@@ -94,6 +94,14 @@ stays private to the publishing owner. It changes neither the replicated
 effects nor the result returned by the owner API. A reader that only
 recognizes the original fixed-size marker rejects an extended value.
 
+Startup inspection checks the outbox through the open owner's storage
+view. While records are pending, the owner remains available for live
+traffic and background delivery. Closing it during inspection would join
+a worker that may be waiting for a disconnected standby, blocking reads
+of unrelated completed receipts. After the outbox drains, a live status
+observation can release the transient owner unless a serving request
+has adopted it. A failed observation cannot prove the queue is empty.
+
 Compiled owners receive a copy of the publisher and the pinned role gate
 alongside the physical owner configuration. Storage commits the mutation,
 its original receipt and required outgoing records together. A second

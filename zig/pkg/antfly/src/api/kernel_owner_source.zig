@@ -1224,7 +1224,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
                 controls.allow_deferred_catalog = true;
                 var lease = try src.acquireDescriptorOnce(2, "docs", descriptor.path, descriptor.view(), .shared, .transient, controls);
                 defer lease.deinit();
-                _ = lease.finishIdleInspection(true);
+                _ = lease.finishInspection(&.{ .stats = .{} }, .retry);
             }
         };
         var inspection = try io.concurrent(Inspection.run, .{&reader});
@@ -1820,7 +1820,7 @@ test "startup reconciliation keeps an admitted busy owner for the next read and 
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "persisted-page") != null);
     // A successful retry used to request physical close here. Leave
     // the same owner available through the next foreground lookup.
-    try std.testing.expect(next.finishIdleInspection(true));
+    try std.testing.expect(next.finishInspection(&.{ .stats = .{} }, .retry));
     next.deinit();
     try std.testing.expectEqual(@as(usize, 1), source.ownerCountForTest());
     var foreground = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
@@ -1829,7 +1829,7 @@ test "startup reconciliation keeps an admitted busy owner for the next read and 
     var after = try foreground.owner().lookupJson("docs", "{\"key\":\"marker\",\"include_all_fields\":true}");
     defer after.deinit();
     try std.testing.expect(std.mem.indexOf(u8, after.bytes(), "persisted-page") != null);
-    try std.testing.expect(!foreground.finishIdleInspection(true));
+    try std.testing.expect(!foreground.finishInspection(&.{ .stats = .{} }, .retry));
     foreground.deinit();
     try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
     // Control: replay the former unpromoted-busy disposition against the
@@ -2856,6 +2856,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const Entry = struct {
+        fn adoptLocked(self: *Entry) void {
+            self.resident = true;
+            self.transient_retirement_pending = false;
+            self.startup_handoff = .none;
+        }
+
         // A matching warm lease can prove a newer projection without a
         // reopen, even if removal and recreation coalesced to identical
         // descriptor bytes. Historical apply cannot advance this clock.
@@ -2917,7 +2923,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         transient_retirement_pending: bool = false,
         // A transient opened by recovery can need a second inspection
         // immediately before its first foreground request arrives.
-        startup_handoff: enum { none, retry, waiting } = .none,
+        startup_handoff: enum { none, retry, waiting, replication } = .none,
         /// Writer preference for structural reconciliation. Once an exclusive
         /// caller observes live readers, new observational/foreground readers
         /// must stop entering so the existing leases can drain.
@@ -3025,16 +3031,29 @@ pub const ProvisionedKernelOwnerSource = struct {
             self.deinit();
         }
 
-        // Give a successful startup retry one handoff to foreground
-        // admission. Bound idle retention to one owner per source. The next
-        // idle inspection retires it normally. A real foreground acquisition
-        // still goes through descriptor, generation and restore validation.
-        fn finishIdleInspection(self: *Lease, startup_retry: bool) bool {
-            lock(&self.source.mutex.state);
-            defer self.source.mutex.unlock();
+        // A transient owner must remain open while its worker waits on a
+        // standby. Only a fresh observation on this same lease generation may
+        // end the hold. Foreground adoption always wins under the state lock.
+        fn finishInspection(self: *Lease, status: ?*const runtime_status.LocalTableRuntimeStatus, inspection: enum { initial, retry, refresh }) bool {
+            // Check indexes outside the registry lock. Keep serving existing
+            // producer work when the startup probe loses the apply guard.
+            if (status == null or runtimeStatusNeedsResidentOwner(status.?.*)) {
+                if (inspection != .refresh) self.retain();
+                return false;
+            }
             const entry = self.entry;
+            if (inspection == .refresh) {
+                if (!self.source.mutex.state.tryLock()) return false;
+            } else lock(&self.source.mutex.state);
+            defer self.source.mutex.unlock();
             if (entry.resident or entry.retired or entry.transient_retirement_pending) return false;
-            if (startup_retry and entry.startup_handoff == .retry and !entry.catalog_deferred and
+            if (inspection == .refresh and (entry.startup_handoff != .replication or entry.active_users != 1)) return false;
+            if (status.?.replication_outbox_pending) {
+                entry.startup_handoff = .replication;
+                return false;
+            }
+            // Give one successful startup retry a handoff to the next reader.
+            if (inspection == .retry and entry.startup_handoff == .retry and !entry.catalog_deferred and
                 !entry.opened_for_historical_apply and !entry.exclusive_pending)
             {
                 for (self.source.entries.items) |other| {
@@ -3058,8 +3077,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn retain(self: *Lease) void {
             lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
-            self.entry.resident = true;
-            self.entry.transient_retirement_pending = false;
+            self.entry.adoptLocked();
         }
 
         pub fn deinit(self: *Lease) void {
@@ -7572,23 +7590,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             break :observed status;
         } else null;
         errdefer if (observed) |*status| status.deinit(alloc);
-        const retain_for_background_work = if (observed) |status|
-            runtimeStatusNeedsResidentOwner(status)
-        else
-            // The status probe lost a best-effort race with Raft apply. Keep
-            // this otherwise-cold owner resident so the periodic refresher can
-            // publish the exact generation proof once the writer guard drains.
-            true;
-
-        // A transient startup inspection normally gives the cold owner back
-        // immediately. Managed enrichment and index catch-up are different:
-        // their retry scheduler lives inside that owner, so retiring it here
-        // strands durable work until an unrelated foreground request happens
-        // to reopen the group. Keep only owners with observed background debt;
-        // idle groups preserve the bounded transient-open contract.
-        if (retain_for_background_work) {
-            lease.retain();
-        } else if (lease.finishIdleInspection(staged_result != null and whole_configured)) {
+        if (lease.finishInspection(
+            if (observed) |*status| status else null,
+            if (staged_result != null and whole_configured) .retry else .initial,
+        )) {
             report(trace_id, group_id, "startup_handoff");
         }
         return .{
@@ -8218,6 +8223,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var parsed = std.json.parseFromSlice(runtime_status.LocalTableRuntimeStatus, self.alloc, response.bytes(), .{}) catch return;
         defer parsed.deinit();
         _ = cache.publishGroups(token, lease.entry.table_name, &.{parsed.value}) catch return;
+        _ = lease.finishInspection(&parsed.value, .refresh);
     }
 
     fn publishDenseCheckpoints(ptr: *anyopaque) !db_types.NativePublicationResult {
@@ -13748,8 +13754,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (exactApplyDescriptor(entry, descriptor) and
                 tryReserveEntryLeaseLocked(entry, .shared))
             {
-                entry.resident = true;
-                entry.transient_retirement_pending = false;
+                entry.adoptLocked();
                 _ = self.owner_cache_hits.fetchAdd(1, .monotonic);
                 return .{ .source = self, .entry = entry, .apply_only = true };
             }
@@ -14101,10 +14106,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return error.StorageKernelOwnerTransitionRequired;
             }
             entry.observeInstalledCatalog(controls);
-            if (residency == .resident) {
-                entry.resident = true;
-                entry.transient_retirement_pending = false;
-            }
+            if (residency == .resident) entry.adoptLocked();
             if (controls.apply_open != null)
                 entry.apply_handoff_until_ns.store(platform_time.monotonicNs() +| apply_handoff_timeout_ns, .release);
             if (controls.historical_raft_apply) {
@@ -16572,8 +16574,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (entry.sql_persistence != null and (!private_child or entry.initial_child_bootstrap_json.len == 0)) return error.SqlRelationOwnerChanged;
             if (entry.retired or entry.closing or entry.generation != generation or
                 !tryReserveEntryLeaseLocked(entry, .shared)) return error.StorageOwnerAdmissionPending;
-            entry.resident = true;
-            entry.transient_retirement_pending = false;
+            entry.adoptLocked();
             return .{ .source = self, .entry = entry, .exclusive = false };
         }
         return error.StorageOwnerAdmissionPending;
@@ -18099,6 +18100,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var observed = try parsed.value.clone(alloc);
         observed.group_id = group_id;
         observed.metadata.lsm_root_generation = lease.entry.generation;
+        _ = lease.finishInspection(&observed, .refresh);
         return observed;
     }
 
@@ -22452,6 +22454,42 @@ test "owner recovery bulk callback preserves bounded identities and uncertain st
     try std.testing.expectEqual(abi.Status.invalid_argument, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), &participants, 65));
     try std.testing.expectEqual(abi.Status.invalid_argument, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), null, 2));
     try std.testing.expectEqual(@as(usize, 4), recorder.calls);
+}
+
+test "source owner retains pending replication only through recovery unless adopted" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var source = ProvisionedKernelOwnerSource.init(a, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const descriptor = ColdOwnerOverlapFixture.descriptor(1);
+    const pending: runtime_status.LocalTableRuntimeStatus = .{ .stats = .{}, .replication_outbox_pending = true };
+    const idle: runtime_status.LocalTableRuntimeStatus = .{ .stats = .{} };
+    for ([_]bool{ false, true }) |adopt| {
+        var startup = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .exclusive_if_idle, .transient, .{});
+        defer startup.deinit();
+        const original = startup.entry;
+        try std.testing.expect(!startup.finishInspection(&pending, .initial));
+        startup.deinit();
+        try std.testing.expectEqual(1, source.ownerCountForTest());
+
+        var check = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
+        defer check.deinit();
+        try std.testing.expect(check.entry == original and !check.entry.resident);
+        _ = check.finishInspection(&pending, .refresh);
+        try std.testing.expect(!check.entry.transient_retirement_pending);
+        if (adopt) {
+            var live = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .forLookup(.{}));
+            defer live.deinit();
+            try std.testing.expect(live.entry == original);
+            try std.testing.expect(live.entry.resident and live.entry.startup_handoff == .none);
+        }
+        _ = check.finishInspection(&idle, .refresh);
+        check.deinit();
+        try std.testing.expectEqual(@as(usize, @intFromBool(adopt)), source.ownerCountForTest());
+    }
 }
 
 test "source owner retains producer completion debt after replay catches up" {

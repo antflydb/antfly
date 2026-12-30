@@ -57357,6 +57357,7 @@ pub const DB = struct {
 
     pub const RuntimeStatusObservation = struct {
         stats: types.DBStats,
+        replication_outbox_pending: bool = false,
         source_authority: ?@import("../source_authority.zig").State = null,
     };
 
@@ -57393,7 +57394,16 @@ pub const DB = struct {
             const authority = @import("../source_authority.zig");
             const state = try authority.load(&txn);
             if (state) |value| _ = try authority.require(&txn, value.kind, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
-            break :blk .{ .stats = stats_value, .source_authority = state };
+            // An unopened outbox starts with a conservative positive hint.
+            // Confirm actual debt in this same snapshot before retaining a cold
+            // owner. Never join the drain or wait on a remote durability gate.
+            const check_outbox = self.local_execution.durable_replication_outbox_maybe.load(.acquire) or
+                self.async_context.primary_replication_outbox_pending.load(.acquire);
+            break :blk .{
+                .stats = stats_value,
+                .source_authority = state,
+                .replication_outbox_pending = check_outbox and try durable_outbox_store.hasPendingTxn(&txn),
+            };
         };
         self.overlayRuntimeStatusRuntimeBestEffort(&result.stats);
         return result;
@@ -187194,7 +187204,7 @@ const TimelineMergeTest = struct {
 };
 
 test "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority" {
-    try exerciseVectorIngressAuthority(.live);
+    try exerciseVectorIngressAuthority(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .live);
 }
 
 test "db ordered timeline merge seed replay waits for a voter plan behind ordered authority" {
@@ -187307,14 +187317,14 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
 }
 
 test "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery" {
-    try exerciseVectorIngressAuthority(.cold_direct);
-    try exerciseVectorIngressAuthority(.cold_dense);
-    try exerciseVectorIngressAuthority(.cold_sparse);
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    try exerciseVectorIngressAuthority(adapter, .cold_direct);
+    try exerciseVectorIngressAuthority(adapter, .cold_dense);
+    try exerciseVectorIngressAuthority(adapter, .cold_sparse);
 }
 
-fn exerciseVectorIngressAuthority(mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
+fn exerciseVectorIngressAuthority(comptime adapter: type, mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
     const alloc = std.testing.allocator;
-    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const Capture = struct {
         bytes: ?[]u8 = null,
         calls: usize = 0,
@@ -220642,6 +220652,13 @@ test "storage.hot_standby client receipt blocks overtaking a missing append unti
 test "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen" {
     const t = std.testing;
     const C = ClientReceiptCounter;
+    const Check = struct {
+        fn pending(db: *DB, expected: bool) !void {
+            const observed = (try db.runtimeStatusObservationConsistentIfAvailable(std.testing.allocator)) orelse return error.MissingStatus;
+            defer types.freeDBStats(std.testing.allocator, observed.stats);
+            try std.testing.expectEqual(expected, observed.replication_outbox_pending);
+        }
+    };
     var dir = try TestDirectory.init("receipt-independent-ack");
     defer dir.cleanup();
     const old = try C.receipt(61, C.increment);
@@ -220652,6 +220669,8 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
     {
         var db = try DB.open(t.allocator, dir.path(), C.options);
         defer db.close();
+        // The startup scan hint alone must not retain an idle owner.
+        try Check.pending(&db, false);
         try db.batch(C.seed);
         // Existing markers lack an outbox link and still need the full drain.
         try db.batchIdentified(C.increment, old, .none);
@@ -220659,6 +220678,7 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
         defer db.local_execution.replication_async_batch_mirror = null;
         try db.batchIdentified(C.increment, first, .none);
         try t.expectError(error.CommitDecisionUnknown, db.batchIdentified(C.increment, second, .none));
+        try Check.pending(&db, true);
         try C.expectCounter(&db, 4, false);
         version = try documentVersionForTest(t.allocator, &db, "counter");
         const attempts = mirror.recovered;
@@ -220669,6 +220689,7 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
     }
     var db = try DB.open(t.allocator, dir.path(), C.options);
     defer db.close();
+    try Check.pending(&db, true);
     try db.batchIdentified(C.increment, first, .none);
     try t.expectError(error.RequestConflict, db.batchIdentified(C.changed, try C.receipt(62, C.changed), .none));
     try t.expectError(error.HASyncCommitWouldBlock, db.batchIdentified(C.increment, old, .none));
@@ -220679,9 +220700,11 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
     const attempts = mirror.recovered;
     try db.batchIdentified(C.increment, first, .none);
     try t.expectEqual(attempts, mirror.recovered);
+    try Check.pending(&db, true);
     mirror.applied = 2;
     try db.batchIdentified(C.increment, second, .none);
     try db.batchIdentified(C.increment, old, .none);
+    try Check.pending(&db, false);
     try t.expect((try apply_receipts.observeClient(db.core.store, second)).durability == .confirmed);
     try t.expectEqual(@as(u64, 2), mirror.received);
     try C.expectCounter(&db, 4, false);
