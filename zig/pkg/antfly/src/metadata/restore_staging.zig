@@ -265,6 +265,14 @@ pub const TriggerHandoff = struct {
 };
 
 pub const Target = struct {
+    /// Document CREATE and restore share the same visibility boundary.
+    /// System catalog relation IDs exist for both document and SQL tables.
+    pub fn documentTimeline(self: *const Target, schema: *const @import("antfly_local_sources").schema_mod.ParsedTableSchema) !bool {
+        if (!tables.usesDocumentTimeline(self.table, schema)) return false;
+        if (!self.table.eligibleForFreshTimeline()) return error.InvalidRestoreMigrationState;
+        return true;
+    }
+
     // Standalone targets (for example sequence preparation) historically
     // used the default JSON encoding. Preserve it when no new field is set.
     pub fn jsonStringify(self: Target, writer: anytype) @TypeOf(writer.*).Error!void {
@@ -758,6 +766,22 @@ pub const PlanGuard = struct {
 };
 
 pub const Plan = struct {
+    /// Apply at distributed reservation, before accepting the signed plan.
+    /// Standalone restore uses the same wire format with local ownership.
+    pub fn requireDistributedTimelines(self: *const Plan, alloc: std.mem.Allocator) !void {
+        for (self.targets) |*target| {
+            // Classify every destination by its physical definition. A SQL
+            // rewrite can preserve documents, and a query population must
+            // never reserve a document timeline for a relational table.
+            const required = tables.freshDocumentTimeline(alloc, target.table) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidRestoreStaging,
+            };
+            if (target.table.statement_timeline != null or required != target.table.requires_statement_timeline)
+                return error.InvalidRestoreStaging;
+        }
+    }
+
     /// The exact owner geometry already required by the publication writer.
     /// Rejoining a burned logical OID must require this same completed phase,
     /// not assume every restore/CTAS passes through target activation.
@@ -3325,6 +3349,10 @@ test "relational integrity restore staging query population derives owner scopes
     defer decoded.deinit();
     try decoded.value.plan.?.validate(a);
     try std.testing.expectEqualDeep(capture, decoded.value.plan.?.targets[0].population.?);
+    try plan.requireDistributedTimelines(a);
+    targets[0].table.requires_statement_timeline = true;
+    try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(a));
+    targets[0].table.requires_statement_timeline = false;
     targets[0].source_table_id = 9;
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validate(a));
     targets[0].source_table_id = 0;

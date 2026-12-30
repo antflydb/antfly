@@ -669,6 +669,7 @@ pub const DirectoryIndexArtifact = struct {
         active_index_root,
         index_generation,
         index_repair,
+        index_rebuild_cursor,
         exact_vector_block,
         source_vector_block,
         hbc_posting_segment,
@@ -727,7 +728,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         else
             error.InvalidArgument,
         .hbc_posting_segment => (try @import("../storage/protected_posting_segment.zig").Scope.init(parent, name)).derive(),
-        .exact_vector_block, .source_vector_block, .lsm_run, .directory_run, .active_index_root, .index_generation, .index_repair => unreachable,
+        .exact_vector_block, .source_vector_block, .lsm_run, .directory_run, .active_index_root, .index_generation, .index_repair, .index_rebuild_cursor => unreachable,
     };
 }
 
@@ -735,19 +736,28 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
     const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
-    if (request.kind == .index_repair) {
+    if (request.kind == .index_repair or request.kind == .index_rebuild_cursor) {
+        const rebuild = @import("../storage/db/backfill_state.zig");
         const repair = @import("../storage/db/derived/index_repair_state.zig");
         const frame = @import("../storage/lsm_backend/wal_checkpoint.zig");
-        if (request.artifact_id != 0 or request.index_name != null or request.shard != null or request.lsm_scope != null)
-            return error.InvalidArgument;
-        if (artifact.file_stat.size > repair.max_sealed_bytes) return error.BackupInputLimitExceeded;
+        if (request.shard != null or request.lsm_scope != null) return error.InvalidArgument;
+        const cursor = request.kind == .index_rebuild_cursor;
+        if (cursor) {
+            if (request.index_name == null or request.index_name.?.len == 0) return error.InvalidArgument;
+        } else if (request.artifact_id != 0 or request.index_name != null) return error.InvalidArgument;
+        const limit: usize = if (cursor) rebuild.max_sealed_bytes else repair.max_sealed_bytes;
+        if (artifact.file_stat.size > limit) return error.BackupInputLimitExceeded;
         const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
         defer alloc.free(wire);
         if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
         // Live replicas can carry pending intents. Only native restore requires
         // a quiescent checkpoint. Never emit candidate paths or replay keys.
-        var state = try repair.decodeCheckpoint(alloc, &artifact.protection, wire);
-        defer state.deinit(alloc);
+        if (cursor) {
+            try rebuild.verifyRetainedCursor(alloc, &artifact.protection, request.index_name.?, request.artifact_id, wire);
+        } else {
+            var state = try repair.decodeCheckpoint(alloc, &artifact.protection, wire);
+            defer state.deinit(alloc);
+        }
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
         try artifact.recheck(io, request);
@@ -755,6 +765,7 @@ pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: Direc
             .format = "directory_index_artifact",
             .kind = @tagName(request.kind),
             .artifact_id = request.artifact_id,
+            .index_name = request.index_name,
             .size_bytes = wire.len,
             .logical_bytes = wire.len - frame.overhead,
             .sha256 = std.fmt.bytesToHex(digest, .lower),

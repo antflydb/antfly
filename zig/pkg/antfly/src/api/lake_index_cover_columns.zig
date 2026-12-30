@@ -458,7 +458,13 @@ test "external lake bounded window profiles covering stripes prune wide columns 
     const Load = struct {
         fn run(backing: A, backend: stores.ArtifactStore, reference: Ref) !void {
             var reads: u64 = 64 * 1024;
-            var loaded = try load(backing, backend, reference, true, &.{ 0, 1 }, 3, .none, null, 256 * 1024, &reads, null);
+            // Fault injection enumerates allocation sites. In-place arena
+            // growth depends on addresses and can skip a site on later runs.
+            var vtable = backing.vtable.*;
+            vtable.resize = A.noResize;
+            vtable.remap = A.noRemap;
+            const deterministic: A = .{ .ptr = backing.ptr, .vtable = &vtable };
+            var loaded = try load(deterministic, backend, reference, true, &.{ 0, 1 }, 3, .none, null, 256 * 1024, &reads, null);
             defer loaded.deinit();
             try std.testing.expect(64 * 1024 - reads < 16 * 1024);
             for (0..count) |i| {

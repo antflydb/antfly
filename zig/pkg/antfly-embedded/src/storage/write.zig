@@ -1694,14 +1694,18 @@ pub fn applyLocalTableSchemaJson(
     schema_json: []const u8,
 ) !void {
     if (comptime storage_engine.enabled) return storage_engine.call("writeApplyLocalTableSchemaJson", .{ alloc, db, schema_json });
-    return applyLocalTableSchemaJsonMode(alloc, db, schema_json, false, null, null);
+    const effective = if (schema_json.len == 0) tables_api.default_schema_json else schema_json;
+    if (!try db.rehydrateSchemaJson(effective)) return db.setSchemaJson(alloc, effective);
+    // Exact rehydration leaves the durable epoch untouched. A reopened
+    // owner can still have schema-derived plans that need reconstruction.
+    try db.core.index_manager.reloadAlgebraicSchemaConfigs(effective);
 }
 
 fn reportOwnerReconcile(id: ?u64, db: *db_mod.DB, phase: []const u8) void {
     if (id) |n| std.log.info("antfly_stall_reconcile id={d} path={s} phase={s}", .{ n, db.core.path, phase });
 }
 
-fn applyLocalTableSchemaJsonMode(alloc: std.mem.Allocator, db: *db_mod.DB, schema_json: []const u8, reconcile: bool, prepared: ?*db_mod.DB.PreparedSchemaRehydration, reconcile_id: ?u64) !void {
+fn installOwnerTableSchema(alloc: std.mem.Allocator, db: *db_mod.DB, schema_json: []const u8, reconcile: bool, prepared: ?*db_mod.DB.PreparedSchemaRehydration, reconcile_id: ?u64) ![]const u8 {
     // The absent/empty catalog contract has the same canonical schema as
     // table creation. Never overwrite only the public marker: its validator
     // and the durable runtime layout must be committed in the same epoch.
@@ -1714,12 +1718,9 @@ fn applyLocalTableSchemaJsonMode(alloc: std.mem.Allocator, db: *db_mod.DB, schem
     const rehydrated = if (prepared) |candidate| try candidate.publish(true) else try db.rehydrateSchemaJsonMode(effective_schema_json, reconcile);
     if (!rehydrated) {
         reportOwnerReconcile(reconcile_id, db, "schema_install");
-        if (reconcile) try db.trySetOwnerSchemaJson(alloc, effective_schema_json) else try db.setSchemaJson(alloc, effective_schema_json);
+        try db.setOwnerSchemaJson(alloc, effective_schema_json, reconcile);
     }
-    // Propagate schema-derived changes to live algebraic indexes so dynamic
-    // template updates take effect without a reopen.
-    reportOwnerReconcile(reconcile_id, db, "schema_algebraic_catalog");
-    try db.core.index_manager.reloadAlgebraicSchemaConfigsMode(effective_schema_json, reconcile);
+    return effective_schema_json;
 }
 
 /// Installed producer configuration for a live compiled owner. Reconciliation
@@ -1873,13 +1874,17 @@ pub fn configureStorageKernelOwnerDbAtOpen(
         const descriptor_version: u32 = if (descriptor_schema) |parsed| parsed.version else 0;
         if (descriptor_version < durable_schema.version) return false;
     }
-    if (schema_json.len > 0) try applyLocalTableSchemaJson(alloc, db, schema_json);
+    if (schema_json.len > 0) _ = try installOwnerTableSchema(alloc, db, schema_json, false, null, null);
     // Schema install and parent ACK are separate committed Raft operations.
     // Once the schema has been installed, the descriptor can equal the durable
     // schema while the child-source/dual fence still protects its old physical
     // indexes. Open the owner for exact topology control, but do not attempt
     // catalog-driven index/runtime mutation or mark it configured yet.
     if (try db.childGenerationSourceDefersOwnerCatalog()) return true;
+    // The owner can miss both a DROP and the later removal of a field
+    // that DROP used. Regenerate plans only for the surviving catalog,
+    // before publishing the installed descriptor or releasing the owner.
+    if (indexes_json.len == 0) try db.core.index_manager.reloadAlgebraicSchemaConfigs(schema_json);
     if (indexes_json.len > 0) {
         try persistPrivacyExecution(alloc, db, indexes_json);
         const installed_matches = if (installed) |state| state.matches(indexes_json) else false;
@@ -1911,6 +1916,7 @@ pub fn configureStorageKernelOwnerDbAtOpen(
                 .enable_index_attribution = true,
             },
         });
+        try db.core.index_manager.reloadAlgebraicSchemaConfigs(schema_json);
         if (installed) |state| state.missing_graph_index = reconciled.missing_graph_index;
         if (replace) try db.resumeEnrichmentRuntimeAfterReconfigure("owner configuration", "*");
         if (!installed_matches) try persistOwnerCatalogContract(alloc, db, indexes_json);
@@ -2139,7 +2145,7 @@ pub fn reconcileStorageKernelOwnerDbControlled(
     }
     report(reconcile_id, db, "schema");
     if (target_index_name == null and schema_json.len > 0) {
-        applyLocalTableSchemaJsonMode(alloc, db, schema_json, true, if (staged) |*candidate| candidate else null, reconcile_id) catch |err| switch (err) {
+        _ = installOwnerTableSchema(alloc, db, schema_json, true, if (staged) |*candidate| candidate else null, reconcile_id) catch |err| switch (err) {
             // Retry from a fresh descriptor if publication raced a catalog change.
             error.WriterLocked, error.PreparedGenerationChanged => {
                 report(reconcile_id, db, if (err == error.WriterLocked) "schema_writer_busy" else "schema_publish_generation_changed");
@@ -2186,6 +2192,15 @@ pub fn reconcileStorageKernelOwnerDbControlled(
         else
             try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, options);
     } else metadata_table_provisioner.IndexReconcileSummary{};
+    if (target_index_name == null and schema_json.len > 0) {
+        // As on cold open, the authoritative catalog may retire a recipe
+        // whose input no longer exists. Do not validate withdrawn recipes.
+        report(reconcile_id, db, "schema_algebraic_catalog");
+        // The schema, catalog and paused provider may already have changed.
+        // A late failure must retire this owner. Only a refusal before the
+        // first mutation may return busy and keep serving the old generation.
+        try db.core.index_manager.reloadAlgebraicSchemaConfigsMode(schema_json, true);
+    }
     if (replace) try db.resumeEnrichmentRuntimeAfterReconfigure("owner reconciliation", target_index_name orelse "*");
     if (indexes_json.len > 0 and !installed_matches) try persistOwnerCatalogContract(alloc, db, indexes_json);
     if (indexes_json.len > 0) if (installed) |state| state.publish(indexes_json);

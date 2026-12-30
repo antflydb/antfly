@@ -16,42 +16,14 @@
 //! Logical identity committed alongside an admitted document batch.
 const std = @import("std");
 
-pub const Digest = [32]u8;
-const field = "{\"request_digest\":\"";
-const suffix = "\",";
-
-pub fn digest(canonical: []const u8) Digest {
-    var hash: Digest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(canonical, &hash, .{});
-    return hash;
-}
-
-/// Reservations compete with document mutations for the same request ID.
-/// Domain separation lets the receipt archive distinguish their outcomes
-/// without reopening the command payload.
-pub fn graphReservation(fingerprint: Digest) Digest {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly:graph-reservation:v1\x00");
-    hash.update(&fingerprint);
-    return hash.finalResult();
-}
-
-/// The reserved prefix is inside the exact bytes attested by consensus.
-pub fn fromAdmitted(batch: []const u8) !?Digest {
-    if (!std.mem.startsWith(u8, batch, field)) return null;
-    const end = field.len + 2 * @sizeOf(Digest);
-    if (batch.len < end + suffix.len or !std.mem.startsWith(u8, batch[end..], suffix))
-        return error.InvalidRequestIdentity;
-    var result: Digest = undefined;
-    _ = std.fmt.hexToBytes(&result, batch[field.len..end]) catch return error.InvalidRequestIdentity;
-    return result;
-}
-
-pub fn addToBatch(alloc: std.mem.Allocator, fingerprint: Digest, batch: []const u8) ![]u8 {
-    if (batch.len == 0 or batch[0] != '{') return error.InvalidReplicatedBatch;
-    const hex = std.fmt.bytesToHex(fingerprint, .lower);
-    return std.mem.concat(alloc, u8, &.{ field, &hex, suffix, batch[1..] });
-}
+const envelope = @import("request_envelope.zig");
+pub const Digest = envelope.Digest;
+pub const Statement = envelope.Statement;
+pub const fromAdmitted = envelope.fromAdmitted;
+pub const addToBatch = envelope.addToBatch;
+const admission = @import("antfly_local_sources").storage_db_types.mutation_admission;
+pub const digest = admission.fingerprintOf;
+pub const graphReservation = admission.graphReservation;
 
 /// An identified Raft command carries its ID in the replicated bytes. The
 /// outer table and batch are deliberately invalid to older row decoders.

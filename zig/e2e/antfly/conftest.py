@@ -59,7 +59,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import pytest
 import requests
-from helpers import create_index_with_retry, start_http_server
+from helpers import create_index_with_retry, start_http_server, write_private_fixture
 from port_reservations import LoopbackPortReservations, find_free_port
 
 pytest_plugins = ("e2e_scheduler",)
@@ -89,27 +89,73 @@ def publication_retry_delay(
     return max(interval_s, float(retry_after))
 
 
+class TableCreateReadiness:
+    """Bind a pending statement timeline to the physical table that reported it."""
+
+    def __init__(self):
+        self.pending_id: int | None = None
+
+    def observe(self, table: dict) -> bool:
+        if "statement_ready" not in table:
+            # Lite, SQL and historical controls can omit the marker entirely.
+            assert self.pending_id is None, "table lost its statement readiness marker"
+            return True
+        ready = table["statement_ready"]
+        assert isinstance(ready, bool), "invalid statement readiness marker"
+        raw = table.get("table_id")
+        assert (
+            type(raw) in (str, int)
+            and re.fullmatch(r"[1-9][0-9]{0,19}", str(raw))
+            and int(raw) < 2**64
+        ), "missing or invalid physical table ID"
+        table_id = int(raw)
+        if self.pending_id is not None:
+            assert table_id == self.pending_id, "table changed identity during CREATE"
+        elif not ready:
+            self.pending_id = table_id
+        return ready
+
+
 def finish_create_table(api, table_name: str, response, *, timeout_s: float = 30.0):
     """Resolve a committed create by observation, never by replaying its POST."""
     created = api._check(response)
     api._created_tables.add(table_name)
-    if response.status_code != 202:
+    return observe_committed_create(
+        table_name,
+        created,
+        lambda: api._request("GET", f"/tables/{table_name}"),
+        api._check,
+        http_status=response.status_code,
+        timeout_s=timeout_s,
+    )
+
+
+def observe_committed_create(
+    table_name, created, get_table, check, *, http_status=202, timeout_s=30.0
+):
+    """Observe a committed CREATE until the same physical table is ready."""
+    readiness = TableCreateReadiness()
+    if http_status == 202:
+        if created.get("status") not in (
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ):
+            raise AssertionError(
+                f"Table create needs intervention: {table_name}: {created}"
+            )
+    elif not isinstance(created, dict) or readiness.observe(created):
         return created
-    status = created.get("status")
-    if status not in ("committed_visibility_pending", "committed_repair_required"):
-        raise AssertionError(
-            f"Table create needs intervention: {table_name}: {created}"
-        )
     deadline = time.monotonic() + timeout_s
     last = created
     while time.monotonic() < deadline:
-        observed = api._request("GET", f"/tables/{table_name}")
+        observed = get_table()
         if observed.status_code == 200:
-            last = api._check(observed)
+            last = check(observed)
             if (last.get("name") or last.get("table_name")) == table_name:
-                return last
+                if readiness.observe(last):
+                    return last
         elif observed.status_code not in (404, 500, 503):
-            api._check(observed)
+            check(observed)
             raise AssertionError(
                 f"Unexpected table observation: {observed.status_code}"
             )
@@ -426,8 +472,20 @@ def wait_for_listener(url: str, timeout: float = 5.0) -> bool:
     return False
 
 
+def comparison_progress(phase, **fields):
+    # Preserve the last observation separately from a completed report.
+    if path := os.getenv("ANTFLY_COMPARISON_PROGRESS"):
+        write_private_fixture(
+            Path(path), dict(phase=phase, sampled_ns=time.monotonic_ns(), **fields)
+        )
+
+
 def _start_stateful_server_with_retry(
-    binary: str, port: int, *, raft_data_config: dict | None = None
+    binary: str,
+    port: int,
+    *,
+    raft_data_config: dict | None = None,
+    enroll_store_root: bool = True,
 ) -> PublicAntflyServer | StandaloneAntflyServer | StatefulAntflyServer:
     if Path(binary).name != "antfly":
         return PublicAntflyServer(binary, "127.0.0.1", port)
@@ -440,7 +498,13 @@ def _start_stateful_server_with_retry(
                 or os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
             ):
                 return StatefulAntflyServer(
-                    binary, "127.0.0.1", port, data_config=raft_data_config
+                    binary,
+                    "127.0.0.1",
+                    port,
+                    data_config=raft_data_config,
+                    # A withheld root must still have an authenticated admin.
+                    metadata_auth_enabled=True,
+                    enroll_store_root=enroll_store_root,
                 )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)
         except RuntimeError as exc:
@@ -1249,7 +1313,13 @@ def _standalone_stateful_command(
 
 
 def _metadata_command(
-    binary: str, *, host: str, raft_port: int, admin_port: int, root: Path
+    binary: str,
+    *,
+    host: str,
+    raft_port: int,
+    admin_port: int,
+    root: Path,
+    health_port: int | None = None,
 ) -> list[str]:
     return [
         binary,
@@ -1263,9 +1333,11 @@ def _metadata_command(
         "--api-port",
         str(admin_port),
         "--health",
-        "false",
+        "true" if health_port is not None else "false",
+        *(["--health-port", str(health_port)] if health_port is not None else []),
+        # Keep role-local auth and service state out of the data process's directory.
         "--data-dir",
-        str(root),
+        str(root / "metadata-runtime"),
         "--raft-tick-ms",
         "5",
         "--control-tick-ms",
@@ -1279,6 +1351,14 @@ def _metadata_command(
     ]
 
 
+def data_control_tick_ms():
+    # Vary data maintenance independently of Raft and metadata clocks.
+    value = int(os.getenv("ANTFLY_E2E_DATA_CONTROL_TICK_MS", "5"))
+    if not 1 <= value <= 60_000:
+        raise ValueError("data control interval must be 1..60000 ms")
+    return value
+
+
 def _data_command(
     binary: str,
     *,
@@ -1288,6 +1368,7 @@ def _data_command(
     metadata_admin_base_uri: str,
     root: Path,
     auth_enabled: bool = False,
+    health_port: int | None = None,
 ) -> list[str]:
     command = [
         binary,
@@ -1301,7 +1382,8 @@ def _data_command(
         "--raft-port",
         str(raft_port),
         "--health",
-        "false",
+        "true" if health_port is not None else "false",
+        *(["--health-port", str(health_port)] if health_port is not None else []),
         "--metadata-api",
         metadata_admin_base_uri,
         "--node-id",
@@ -1313,7 +1395,7 @@ def _data_command(
         "--raft-tick-ms",
         "5",
         "--control-tick-ms",
-        "5",
+        str(data_control_tick_ms()),
         "--replica-root-dir",
         str(root / "data-replicas"),
         "--replica-catalog-path",
@@ -1324,6 +1406,21 @@ def _data_command(
     return command
 
 
+def _stateful_health_enabled() -> bool:
+    # The comparison probes maintenance debt even when per-operation
+    # tracing is off. Allocate the endpoint before launching either role.
+    return any(
+        os.getenv(key) == "1"
+        for key in (
+            "ANTFLY_HOURLY_MEMORY_TRACE",
+            "ANTFLY_HOURLY_DIAGNOSTICS",
+            "ANTFLY_LOG_FLIGHT_RECORDER",
+            "ANTFLY_COMPARISON_DEBT",
+            "ANTFLY_COMPARISON_DRAIN",
+        )
+    )
+
+
 class StatefulAntflyServer:
     def __init__(
         self,
@@ -1332,6 +1429,8 @@ class StatefulAntflyServer:
         port: int,
         *,
         auth_enabled: bool = False,
+        metadata_auth_enabled: bool = False,
+        enroll_store_root: bool = True,
         data_config: dict | None = None,
         metadata_config: dict | None = None,
         metadata_binary: str | None = None,
@@ -1341,6 +1440,13 @@ class StatefulAntflyServer:
         self.metadata_binary = metadata_binary
         self.host = host
         self.auth_enabled = auth_enabled
+        # Enrollment requires an authenticated API. Use the existing data
+        # admin when available, otherwise enable the private metadata admin.
+        self.metadata_auth_enabled = metadata_auth_enabled or (
+            enroll_store_root and not auth_enabled
+        )
+        self.root_enrollment_ns: int | None = None
+        self._bootstrap_admin_instance = secrets.token_hex(16)
         # Both roles must recognize prepared SQL and Cypher writes across
         # restarts. Keep this test authority private to this cluster.
         self._sql_preparation_secret = secrets.token_hex(32)
@@ -1392,13 +1498,27 @@ class StatefulAntflyServer:
                 self.data_raft_port,
             ) = self.port_reservations.reserve_many(3)
             self.data_ports = (self.port, self.data_raft_port)
+            self.health_port = None
+            if _stateful_health_enabled():
+                self.health_port = self.port_reservations.reserve()
+                self.data_ports += (self.health_port,)
+                self.health_url = f"http://{host}:{self.health_port}"
             if self.pgwire_port is not None:
                 self.data_ports += (self.pgwire_port,)
             self.metadata_admin_url = f"http://{host}:{self.metadata_admin_port}"
+            self.metadata_ports = (self.metadata_port, self.metadata_admin_port)
+            self.metadata_health_port = None
+            self.metadata_health_url = None
+            if os.getenv("ANTFLY_COMPARISON_DEBT") == "1":
+                self.metadata_health_port = self.port_reservations.reserve()
+                self.metadata_ports += (self.metadata_health_port,)
+                self.metadata_health_url = f"http://{host}:{self.metadata_health_port}"
             setup.pop_all()
 
         try:
             self._start_processes(truncate_logs=False)
+            if enroll_store_root:
+                self.enroll_local_root()
         except BaseException:
             # Startup failures inside wait_for_server already call stop(). A
             # direct Popen failure does not, so release every reservation and
@@ -1407,8 +1527,22 @@ class StatefulAntflyServer:
                 self.stop()
             raise
 
+    def enroll_local_root(self) -> None:
+        # Only the fixture creating this disposable replica root can approve
+        # it. A restart must recover the approval without a second POST.
+        from store_root_fixture import enroll_local_root
+
+        if self.root_enrollment_ns is None:
+            comparison_progress("enrollment")
+            started = time.monotonic_ns()
+            enroll_local_root(self)
+            self.root_enrollment_ns = time.monotonic_ns() - started
+
     def _start_processes(self, *, truncate_logs: bool) -> None:
         env = os.environ.copy()
+        if self.auth_enabled and self.metadata_auth_enabled:
+            # Independent role stores use the same local principal on reopen.
+            env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = self._bootstrap_admin_instance
         # Preserve explicit configuration, including incomplete pairs so
         # the runtime can reject them. Standalone provisions its own key.
         if not any(
@@ -1432,14 +1566,22 @@ class StatefulAntflyServer:
             raft_port=self.metadata_port,
             admin_port=self.metadata_admin_port,
             root=self.root,
+            health_port=self.metadata_health_port,
         )
         if self.metadata_config_path is not None:
             metadata_command.extend(["--config", str(self.metadata_config_path)])
+        metadata_env = env
+        if self.metadata_auth_enabled:
+            metadata_command.extend(["--auth", "true"])
+            metadata_env = {
+                **env,
+                "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+            }
         self.metadata_proc = self.port_reservations.handoff_to(
-            (self.metadata_port, self.metadata_admin_port),
+            self.metadata_ports,
             lambda: subprocess.Popen(
                 metadata_command,
-                env=env,
+                env=metadata_env,
                 stdout=self.metadata_log_file,
                 stderr=subprocess.STDOUT,
                 cwd=self.root,
@@ -1465,6 +1607,7 @@ class StatefulAntflyServer:
             metadata_admin_base_uri=self.metadata_admin_url,
             root=self.root,
             auth_enabled=self.auth_enabled,
+            health_port=self.health_port,
         )
         if self.data_config_path is not None:
             data_command.extend(["--config", str(self.data_config_path)])
@@ -1540,8 +1683,7 @@ class StatefulAntflyServer:
     def pause(self, *, crash: bool = False) -> None:
         self._stop_processes(crash=crash)
         self.port_reservations.ensure_reserved(
-            self.metadata_port,
-            self.metadata_admin_port,
+            *self.metadata_ports,
             *self.data_ports,
         )
 
@@ -3098,7 +3240,6 @@ def protected_index_cluster(request, monkeypatch):
             backend=backend,
             root_parent=root,
             protect_primary=True,
-            enroll_store_roots=backend == "quepaxa",
             protect_raft_wal=backend == "raft",
             protect_raft_transfer=backend == "raft",
             protect_quepaxa_replica=backend == "quepaxa",
@@ -3554,12 +3695,12 @@ def stateful_api(request: pytest.FixtureRequest):
             if not Path(binary).exists():
                 pytest.skip(f"Public API binary not found: {binary}")
             fresh = request.node.get_closest_marker("fresh_antfly_process")
+            options = fresh.kwargs if fresh else {}
             server = _start_stateful_server_with_retry(
                 binary,
                 find_free_port(),
-                raft_data_config=fresh.kwargs.get("raft_data_config")
-                if fresh
-                else None,
+                raft_data_config=options.get("raft_data_config"),
+                enroll_store_root=options.get("enroll_store_root", True),
             )
         base_url = server.url
         if default_root is None and Path(binary).name == "antfly":

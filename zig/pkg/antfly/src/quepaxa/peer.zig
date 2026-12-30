@@ -212,6 +212,8 @@ pub fn Peer(comptime Log: type) type {
             batch_read_probes: bool = false,
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
+            // Independent of the ordinary row decoder ceiling.
+            statement_decoder: u16 = 0,
             maintenance_decoder_version: ?u16 = null,
             /// Reversible read features, independent of durable command versions.
             read_capabilities: u64 = 0,
@@ -392,6 +394,11 @@ pub fn Peer(comptime Log: type) type {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
                         const available = req.message == .decoder_probe or !self.maintenance_draining;
                         break :blk .{ .decoder_version = if (available) self.config.decoder_version else 0 };
+                    },
+                    .statement_probe => {
+                        _ = try self.log.readUpperBound();
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        break :blk .{ .statement_capability = @import("../common/data_raft_protocol.zig").mountedStatementDecoder(self.config.decoder_version, self.config.statement_decoder) };
                     },
                     .successor_plan_probe => {
                         _ = try self.log.readUpperBound();
@@ -796,17 +803,29 @@ pub fn Peer(comptime Log: type) type {
                 defer if (resolved) |uri| self.alloc.free(uri);
                 const uri = resolved orelse self.config.endpoints[voter];
                 if (uri.len == 0) return error.UnknownPeer;
-                break :remote try self.sendFrame(.{
+                break :remote self.sendFrame(.{
                     .method = .POST,
                     .uri = uri,
                     .body = bytes,
                     .content_type = "application/octet-stream",
                     .max_response_bytes = self.config.max_frame_bytes,
                     .timeout_ms = self.config.request_timeout_ms,
-                }, std.meta.activeTag(message));
+                }, std.meta.activeTag(message)) catch |err| {
+                    // Only transport failures count here. A response that
+                    // fails frame or identity validation stays rejected.
+                    if (message == .decoder_probe and @import("httpx").isRetryableTransportError(err))
+                        return error.DecoderProbeUnavailable;
+                    return err;
+                };
             };
             errdefer response.deinit(self.alloc);
             if (response.status == 413) return error.FrameTooLarge;
+            // A mounted voter can be recovering or retiring. A temporary
+            // HTTP failure carries no evidence about its decoder version.
+            if (message == .decoder_probe) switch (response.status) {
+                408, 429, 502, 503, 504 => return error.DecoderProbeUnavailable,
+                else => {},
+            };
             if (response.status != 200) return error.PeerRequestFailed;
             const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
             try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
@@ -912,6 +931,22 @@ pub fn Peer(comptime Log: type) type {
             try self.io.checkCancel();
             try self.mutex.lock(self.io);
             return self.io.swapCancelProtection(.blocked);
+        }
+
+        // Hold one mutation lock from the deadline and complete prefix check
+        // until the local proposal starts. Never turn a late RPC failure into
+        // evidence that the command was not submitted.
+        fn lockForProposal(self: *Self, admission: ?AppliedPrefix, deadline_awake_ns: ?u64) !std.Io.CancelProtection {
+            const protection = self.lockForMutation() catch |err| {
+                if (deadline_awake_ns != null and err == error.Canceled) return error.ProposalNotStarted;
+                return err;
+            };
+            errdefer self.unlockAfterMutation(protection);
+            if (admission) |cut| try self.validateAppliedPrefixLocked(cut);
+            if (deadline_awake_ns) |deadline| {
+                if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
+            }
+            return protection;
         }
 
         fn unlockAfterMutation(self: *Self, previous: std.Io.CancelProtection) void {
@@ -1236,14 +1271,8 @@ pub fn Peer(comptime Log: type) type {
         pub fn submitSlotBoundAfterUntil(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const started = blk: {
-                const protection = self.lockForMutation() catch |err| {
-                    if (deadline_awake_ns != null and err == error.Canceled) return error.ProposalNotStarted;
-                    return err;
-                };
+                const protection = try self.lockForProposal(null, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
-                if (deadline_awake_ns) |deadline| {
-                    if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
-                }
                 break :blk try self.log.proposeSlotBoundAfter(prefix, nonce, bytes);
             };
             return self.finishPayloadAfter(started, random, max_rounds);
@@ -1391,6 +1420,108 @@ pub fn Peer(comptime Log: type) type {
         pub fn submitSlotBoundResultAfter(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
             const index = try self.submitSlotBoundAfter(prefix, nonce, bytes, random, max_rounds);
             return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
+        }
+
+        /// A predecessor authorized by a native visibility observation.
+        /// The voter receiving a retry may differ, but the ordered roster,
+        /// application, parent, snapshot base and incarnation must match.
+        /// Internal only. This is not a transferable authorization token.
+        pub const AppliedPrefix = struct {
+            config: Log.Config,
+            cut: FrozenPrefix,
+        };
+
+        /// Call from readSnapshot's capture while the peer lock protects
+        /// both application progress and the prefix chain.
+        pub fn appliedPrefixLocked(self: *Self, index: u64) !AppliedPrefix {
+            return .{ .config = self.log.config, .cut = .{ .index = index, .hash = try self.log.prefixHash(index) } };
+        }
+
+        /// Called under the snapshot lock. A compacted log still has the
+        /// ordered digest and original epoch. A snapshot anchor by itself
+        /// does not prove execution of a particular command.
+        pub fn executedPrefixLocked(self: *Self, applied: u64, epoch: u64, index: u64, command: []const u8) !AppliedPrefix {
+            if (index == 0 or index > applied or applied > self.log.committed) return error.PrefixChanged;
+            const slot = try self.log.executedCommand(index, command) orelse return error.PrefixChanged;
+            if (slot.epoch != epoch or epoch != self.log.config.epoch) return error.PrefixChanged;
+            return self.appliedPrefixLocked(index);
+        }
+
+        /// Compare the complete admitted history in the same critical
+        /// section that starts the proposal. An exact receipt can win after
+        /// later slots, but a new command may only win at the original slot.
+        /// A replacement voter must readSnapshot before replay. Local lag
+        /// alone says nothing about whether the admitted history changed.
+        pub fn submitAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !AppliedPrefix {
+            const index = try self.chooseAtPrefix(admission, request_id, bytes, random, max_rounds);
+            try self.applyThrough(index, sink, max_entries);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const applied = try self.appliedPrefixLocked(index);
+            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), applied.cut.hash);
+            return applied;
+        }
+
+        /// Bind the chosen slot under structural admission. Callers must
+        /// release that admission before applying and checking the result.
+        pub fn chooseAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            return self.chooseAtPrefixUntil(admission, request_id, bytes, random, max_rounds, null);
+        }
+
+        pub fn chooseAtPrefixUntil(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const value = Log.digest(request_id, bytes);
+            const started = blk: {
+                const protection = try self.lockForProposal(admission, deadline_awake_ns);
+                defer self.unlockAfterMutation(protection);
+                break :blk try self.startLocked(admission.cut.index, request_id, bytes, false, value);
+            };
+            return self.finishAfter(started, value, random, max_rounds);
+        }
+
+        fn validateAppliedPrefixLocked(self: *Self, admission: AppliedPrefix) !void {
+            var expected = admission.config;
+            expected.node = self.log.config.node;
+            if (!std.meta.eql(expected, self.log.config)) return error.PrefixChanged;
+            if (admission.cut.index > self.log.committed) return error.MissingCommittedPrefix;
+            const hash = self.log.prefixHash(admission.cut.index) catch |err| switch (err) {
+                error.SnapshotRequired => return error.PrefixChanged,
+                else => return err,
+            };
+            if (!std.mem.eql(u8, &hash, &admission.cut.hash)) return error.PrefixChanged;
+        }
+
+        /// Claims use slot-bound identity, but their authority also depends
+        /// on the exact application and roster observed at the predecessor.
+        pub fn submitSlotBoundResultAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.chooseSlotBoundAtPrefix(admission, nonce, bytes, random, max_rounds);
+            return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
+        }
+
+        pub fn chooseSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            return self.chooseSlotBoundAtPrefixUntil(admission, nonce, bytes, random, max_rounds, null);
+        }
+
+        pub fn chooseSlotBoundAtPrefixUntil(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
+            return self.choosePayloadAtPrefix(admission, nonce, bytes, random, max_rounds, deadline_awake_ns);
+        }
+
+        pub fn chooseWindowedAtPrefixUntil(self: *Self, admission: AppliedPrefix, key: WindowedKey, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
+            return self.choosePayloadAtPrefix(admission, key, bytes, random, max_rounds, deadline_awake_ns);
+        }
+
+        fn choosePayloadAtPrefix(self: *Self, admission: AppliedPrefix, key: anytype, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const started = blk: {
+                const protection = try self.lockForProposal(admission, deadline_awake_ns);
+                defer self.unlockAfterMutation(protection);
+                break :blk try switch (@TypeOf(key)) {
+                    WindowedKey => self.log.proposeWindowedAfter(admission.cut.index, key, bytes),
+                    u64 => self.log.proposeSlotBoundAfter(admission.cut.index, key, bytes),
+                    else => @compileError("unsupported prefix identity"),
+                };
+            };
+            return self.finishPayloadAfter(started, random, max_rounds);
         }
 
         /// Read the journal for an exact, locally completed command under the
@@ -1710,14 +1841,14 @@ pub fn Peer(comptime Log: type) type {
             return self.probe(voter, nonce, 0);
         }
 
-        const ProbePurpose = enum { capability, maintenance };
+        const ProbePurpose = enum { capability, proof_activation, maintenance };
         pub const DecoderSupport = enum { supported, incompatible, unavailable };
 
         fn probeDecoder(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !DecoderSupport {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             const message: Wire.Message = switch (purpose) {
-                .capability => .{ .decoder_probe = nonce },
+                .capability, .proof_activation => .{ .decoder_probe = nonce },
                 .maintenance => .{ .maintenance_probe = nonce },
             };
             var got = self.call(voter, try self.log.slot(1), message) catch |err| switch (err) {
@@ -1754,6 +1885,24 @@ pub fn Peer(comptime Log: type) type {
             return evidence;
         }
 
+        /// An ordinary batch decoder does not imply timeline support.
+        /// Require a fresh, exact profile on every configured voter before
+        /// admitting a baseline. Older voters cannot answer this probe.
+        pub fn requireStatementCapability(self: *Self) !void {
+            const protocol = @import("../common/data_raft_protocol.zig");
+            for (0..n) |voter| {
+                var nonce: [32]u8 = undefined;
+                try self.io.randomSecure(&nonce);
+                var got = self.call(voter, try self.log.slot(1), .{ .statement_probe = nonce }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return error.ApplicationDecoderUnavailable,
+                };
+                defer got.response.deinit(self.alloc);
+                if (!protocol.isMountedStatementFloor(got.message.statement_capability))
+                    return error.ApplicationDecoderUnavailable;
+            }
+        }
+
         /// The local decoder ceiling is fixed for this process. Waiting for
         /// remote routes to open cannot change it.
         pub fn requireLocalDecoderVersion(self: *const Self, required: u16) !void {
@@ -1767,10 +1916,31 @@ pub fn Peer(comptime Log: type) type {
             if (try self.decoderSupport(required) != .supported) return error.ApplicationDecoderUnavailable;
         }
 
+        /// Only an observed version mismatch can rule out initial proof
+        /// activation. A missing voter requires a fresh admission attempt.
+        pub fn requireProofDecoderVersion(self: *Self, required: u16) !void {
+            try self.requireLocalDecoderVersion(required);
+            switch (try self.decoderSupport(required)) {
+                .supported => {},
+                .incompatible => return error.ApplicationDecoderUnavailable,
+                .unavailable => return error.DecoderProbeUnavailable,
+            }
+        }
+
         /// A capability already activated by all voters can keep operating
         /// with a majority that still advertises the required decoder.
         pub fn requireDecoderQuorum(self: *Self, required: u16) !void {
             return self.requireDecoderQuorumAmong(required, &self.log.config.members);
+        }
+
+        /// Preserve the distinction between a decoder mismatch and a voter
+        /// which could not be observed. A missing probe is never a yes vote.
+        pub fn requireProofDecoderQuorum(self: *Self, required: u16) !void {
+            switch (try self.probeQuorum(required, &self.log.config.members, .proof_activation)) {
+                .supported => {},
+                .incompatible => return error.ApplicationDecoderUnavailable,
+                .unavailable => return error.DecoderProbeUnavailable,
+            }
         }
 
         /// Confirm a majority of the current configuration using only the
@@ -1802,16 +1972,21 @@ pub fn Peer(comptime Log: type) type {
             if (try self.probeDecoder(self.log.local, required, .capability) != .supported)
                 return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
-            var missing: DecoderSupport = .unavailable;
+            var missing: usize = 0;
+            var mismatch = false;
             for (0..probes) |_| {
                 if (ready > n / 2) return .supported;
                 switch (try (try calls.next()).reply) {
                     .supported => ready += 1,
-                    .incompatible => missing = .incompatible,
-                    .unavailable => {},
+                    .incompatible => mismatch = true,
+                    .unavailable => missing += 1,
                 }
             }
-            return if (ready > n / 2) .supported else missing;
+            if (ready > n / 2) return .supported;
+            // Enrollment may conclude that a proof quorum is impossible only
+            // when even all unavailable voters could not complete one.
+            if (purpose == .proof_activation and ready + missing > n / 2) return .unavailable;
+            return if (mismatch) .incompatible else .unavailable;
         }
 
         /// A draining voter keeps serving but stops counting toward other
@@ -2019,7 +2194,14 @@ pub fn Peer(comptime Log: type) type {
                 }
             };
             var capture: Capture = .{ .log = self.log, .expected = expected };
-            _ = try self.readSnapshot(sink, random, max_entries, max_rounds, &capture);
+            // A fresh quorum may force application of a newer entry. A
+            // busy writer cannot certify the prefix yet. Leave the old pin
+            // in place for the caller's bounded authority check, without
+            // restarting the operation or treating contention as a new owner.
+            _ = self.readSnapshot(sink, random, max_entries, max_rounds, &capture) catch |err| switch (err) {
+                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return error.ReadUnavailable,
+                else => return err,
+            };
         }
 
         const ReadRepair = struct {
@@ -2135,11 +2317,9 @@ pub fn Peer(comptime Log: type) type {
             return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, true, null);
         }
 
-        pub const AppliedPrefix = struct { index: u64, hash: [32]u8 };
-
         /// Return the hash at the applied cursor before maintenance can
         /// compact it. A null capture preserves the ordinary barrier target.
-        pub fn readAppliedPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !AppliedPrefix {
+        pub fn readAppliedPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !FrozenPrefix {
             var hash: [32]u8 = undefined;
             const index = try self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, false, &hash);
             return .{ .index = index, .hash = hash };

@@ -15,6 +15,7 @@
 
 //! Retains prepared owner routes and leased private graph channels for one
 //! statement. Routing plans are built before read-index/capture work begins.
+const CursorCleanup = @import("retained_read_client.zig").Client.SnapshotCleanup;
 const std = @import("std");
 const cypher = @import("cypher");
 const local = @import("antfly_local_sources");
@@ -324,19 +325,17 @@ pub const Statement = struct {
         try checkpoint(ptr);
         var views: std.ArrayList(reads.RelationalReadView) = .empty;
         defer views.deinit(a);
-        errdefer for (views.items) |view| view.deinit();
+        errdefer CursorCleanup.releaseViews(views.items);
         for (self.set.targets, self.set.snapshots) |target, snapshot| {
             if (!std.mem.eql(u8, target.table, table)) continue;
-            if (views.items.len == 256) return error.SqlProgramLimitExceeded;
+            if (views.items.len == CursorCleanup.max_owners) return error.SqlProgramLimitExceeded;
+            // A successful open must immediately join the shared cleanup.
+            try views.ensureUnusedCapacity(a, 1);
             const owner: *Owner = @ptrCast(@alignCast(snapshot.ptr));
-            const view = try owner.read.openSql(a, table, from, to, opts);
-            views.append(a, view) catch |err| {
-                view.deinit();
-                return err;
-            };
+            views.appendAssumeCapacity(try owner.read.openSql(a, table, from, to, opts));
         }
         if (views.items.len == 0) return error.UndefinedGraphTable;
-        const result = try @import("../storage/relational_read_set.zig").Set.create(a, views.items, true);
+        const result = try CursorCleanup.combine(a, views.items, true);
         views.items.len = 0;
         return result;
     }
@@ -368,4 +367,18 @@ test "graph admission batches preserve reclaimable allocators for legacy owner c
     defer arena.deinit();
     const reply = try Statement.Owner.callTyped(&owner, arena.allocator(), .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 });
     try std.testing.expectEqual(@as(usize, 3), reply.work);
+}
+
+test "graph admission reserves SQL cursor cleanup storage before opening an owner" {
+    var statement: Statement = undefined;
+    statement.input = .{ .catalog_json = "", .tables = &.{}, .cut_id = @splat('a'), .expires_ms = std.math.maxInt(u64), .ttl_now_ns = 1 };
+    var owner: Statement.Owner = undefined;
+    // The legacy owner lacks open_sql. Reaching it would fail with
+    // SqlStatementSnapshotRequired before this allocation failure.
+    owner.read = .{ .ptr = &owner, .vtable = &.{ .invoke = undefined, .release = undefined } };
+    statement.set.targets = &.{.{ .table = "docs", .table_id = 1, .group_id = 1 }};
+    statement.set.snapshots = &.{.{ .ptr = &owner, .backend = undefined, .validate = undefined, .close = undefined }};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, Statement.openSql(&statement, failing.allocator(), "docs", "", "", .{}));
+    try std.testing.expectError(error.SqlStatementSnapshotRequired, Statement.openSql(&statement, std.testing.allocator, "docs", "", "", .{}));
 }

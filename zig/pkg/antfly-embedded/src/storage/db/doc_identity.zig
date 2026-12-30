@@ -698,6 +698,27 @@ pub fn readVisibilitySummaryTxn(txn: anytype) !?VisibilitySummary {
     return try decodeVisibilitySummary(raw);
 }
 
+/// Only a proven pristine owner can supply a zero summary before its first
+/// write. Use the caller's read transaction because that first write can
+/// commit after this statement has acquired its reader.
+pub fn readOrProvePristineVisibilitySummaryTxn(txn: *docstore_mod.DocStore.Txn) !?VisibilitySummary {
+    return (try readVisibilityProofTxn(txn)).summary;
+}
+
+/// Only a successful absent-summary proof also certifies that the pinned
+/// store has no user keys or identity mappings. A persisted zero count
+/// alone does not exclude residual mappings after a split.
+pub const VisibilityProof = struct {
+    summary: ?VisibilitySummary = null,
+    pristine: bool = false,
+};
+
+pub fn readVisibilityProofTxn(txn: *docstore_mod.DocStore.Txn) !VisibilityProof {
+    if (try readVisibilitySummaryTxn(txn)) |stored| return .{ .summary = stored };
+    const empty = (try pristineVisibilitySummaryTxn(txn)) orelse return .{};
+    return .{ .summary = empty, .pristine = true };
+}
+
 /// Schema/source lifecycle admission may persist the namespace before the
 /// first row. Namespace presence alone therefore cannot distinguish an old
 /// uncounted store from a pristine owner. Prove the latter with two bounded
@@ -715,8 +736,8 @@ fn initialVisibilitySummaryTxn(store: *docstore_mod.DocStore) !?VisibilitySummar
 
 fn pristineVisibilitySummaryTxn(txn: *docstore_mod.DocStore.Txn) !?VisibilitySummary {
     if (try readNextOrdinalTxn(txn) != 1) return null;
-    // This is a key-only emptiness proof, not an artifact payload read.
-    var cursor = try txn.openPhysicalCursorAdapter();
+    // Never load primary bodies or artifact payloads to prove emptiness.
+    var cursor = try txn.openPhysicalKeyCursorAdapter();
     defer cursor.close();
     if (try cursor.seekAtOrAfter(&.{internal_keys.user_namespace})) |entry|
         if (internal_keys.isInternalUserKey(entry.key)) return null;
@@ -777,6 +798,122 @@ pub fn lookupLiveOrdinalTxn(alloc: Allocator, txn: anytype, doc_id: []const u8) 
 }
 
 pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const []const u8) ![]?DocOrdinal {
+    return lookupOrdinalDirectory(alloc, txn, doc_ids, false);
+}
+
+/// Preserve the same visibility and corruption checks as lookupLiveOrdinalTxn.
+/// Lite holds borrowed values to transaction end, so release the page fork
+/// as soon as its ordinals have been copied.
+pub fn lookupLiveOrdinalPage(alloc: Allocator, txn: anytype, doc_ids: []const []const u8) ![]?DocOrdinal {
+    var page = try txn.forkRead();
+    defer page.abort();
+    return lookupOrdinalDirectory(alloc, &page, doc_ids, true);
+}
+
+/// A scan's identity directory is a namespace of the pinned primary.
+/// Reuse its block read scope across pages. Ordinals are copied before
+/// releasing borrowed values and block pins, including the final page.
+/// Keep scope scratch independent of the caller's per-page arena.
+pub const LiveOrdinalPages = struct {
+    txn: *docstore_mod.DocStore.Txn,
+    alloc: Allocator,
+    scope: ?@import("../backend_erased.zig").ReadScope = null,
+    ordered: ?docstore_mod.DocStore.Txn.CursorAdapter = null,
+    unsupported: bool = false,
+    matched: bool = false,
+    opened: usize = 0,
+    seeks: usize = 0,
+
+    // The cursor borrows its bounds across caller arena resets.
+    const prefix = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_live_doc_to_ordinal_kind };
+    const upper = [_]u8{ prefix[0], prefix[1] + 1 };
+
+    pub fn close(self: *@This()) void {
+        if (self.ordered) |*cursor| cursor.close();
+        self.ordered = null;
+        self.matched = false;
+        if (self.scope) |*scope| scope.close();
+        self.scope = null;
+    }
+
+    fn matchesLiveKey(key: []const u8, id: []const u8) bool {
+        if (key.len < prefix.len + 2 or !std.mem.startsWith(u8, key, &prefix) or !std.mem.endsWith(u8, key, "\x00\x00")) return false;
+        return internal_keys.encodedBodyEquals(key[prefix.len .. key.len - 2], id);
+    }
+
+    /// Primary rows and live identities share the same escaped ID order.
+    /// Walk both on the same native read. Holes, range handoffs and filtered
+    /// pages can break adjacency. Compare the entire key and reseek on
+    /// mismatch to bound work even across large gaps in the directory.
+    pub fn lookupOrdered(self: *@This(), page_alloc: Allocator, ids: []const []const u8) ![]?DocOrdinal {
+        if (ids.len == 0) return &.{};
+        if (self.unsupported) return self.lookup(page_alloc, ids);
+        if (self.ordered == null) {
+            self.ordered = self.txn.openForwardPrefixCursor(&prefix) catch |err| switch (err) {
+                error.Unsupported => {
+                    self.unsupported = true;
+                    return self.lookup(page_alloc, ids);
+                },
+                else => return err,
+            };
+            self.ordered.?.setUpperBound(&upper);
+            self.ordered.?.boundPersistedRunBlockResidency();
+            self.opened += 1;
+        }
+        errdefer self.close();
+        const cursor = &self.ordered.?;
+        const ordinals = try page_alloc.alloc(?DocOrdinal, ids.len);
+        errdefer page_alloc.free(ordinals);
+        var keys = @import("lookup_key_scratch.zig").Scratch.init(page_alloc, ids.len);
+        defer keys.deinit();
+        for (ids, ordinals) |id, *out| {
+            if (self.matched) {
+                if (try cursor.next()) |adjacent| {
+                    if (matchesLiveKey(adjacent.key, id)) {
+                        out.* = try decodeDirectoryOrdinal(adjacent.value, true);
+                        continue;
+                    }
+                }
+            }
+            // Only construct a lookup key for the first row or a gap.
+            const key = try keys.ordinalKey(id, true);
+            self.seeks += 1;
+            const row = try cursor.seekAtOrAfter(key);
+            self.matched = row != null and std.mem.eql(u8, row.?.key, key);
+            out.* = if (self.matched) try decodeDirectoryOrdinal(row.?.value, true) else null;
+        }
+        return ordinals;
+    }
+
+    pub fn lookup(self: *@This(), page_alloc: Allocator, ids: []const []const u8) ![]?DocOrdinal {
+        if (self.scope == null) {
+            self.scope = self.txn.openReadScope(self.alloc) catch |err| switch (err) {
+                // Retain the original pinned-page behavior for adapters
+                // without a block scope or a scoped cursor.
+                error.Unsupported => return lookupLiveOrdinalPage(page_alloc, self.txn, ids),
+                else => return err,
+            };
+            self.opened += 1;
+        }
+        errdefer self.close();
+        const ordinals = try lookupOrdinalDirectory(page_alloc, &self.scope.?, ids, true);
+        errdefer page_alloc.free(ordinals);
+        self.scope.?.reset() catch |err| switch (err) {
+            error.ReadScopeResetUnsupported => self.close(),
+            else => return err,
+        };
+        return ordinals;
+    }
+};
+
+fn decodeDirectoryOrdinal(raw: []const u8, comptime live: bool) !DocOrdinal {
+    if (raw.len != @sizeOf(u32)) return error.InvalidDocIdentity;
+    const ordinal = std.mem.readInt(u32, raw[0..4], .big);
+    if (live and ordinal == 0) return error.InvalidDocIdentity;
+    return ordinal;
+}
+
+fn lookupOrdinalDirectory(alloc: Allocator, txn: anytype, doc_ids: []const []const u8, comptime live: bool) ![]?DocOrdinal {
     const mutable_txn = txn;
     var ordinals = try alloc.alloc(?DocOrdinal, doc_ids.len);
     errdefer alloc.free(ordinals);
@@ -802,7 +939,7 @@ pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const [
     for (doc_ids, 0..) |doc_id, i| {
         pending[i] = .{
             .source_index = i,
-            .key = try keys.identityKey(doc_id),
+            .key = try keys.ordinalKey(doc_id, live),
         };
     }
     std.sort.pdq(PendingOrdinalLookup, pending, {}, PendingOrdinalLookup.lessThan);
@@ -818,8 +955,7 @@ pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const [
     try mutable_txn.getManySorted(read_keys, read_values);
     for (pending, 0..) |item, i| {
         const raw = read_values[i] orelse continue;
-        if (raw.len != @sizeOf(u32)) return error.InvalidDocIdentity;
-        ordinals[item.source_index] = std.mem.readInt(u32, raw[0..4], .big);
+        ordinals[item.source_index] = try decodeDirectoryOrdinal(raw, live);
     }
     return ordinals;
 }
@@ -1284,6 +1420,24 @@ fn deinitVisibilityChunkMap(alloc: Allocator, chunks: *VisibilityChunkMap) void 
     while (it.next()) |chunk| chunk.deinit(alloc);
     chunks.deinit(alloc);
     chunks.* = .empty;
+}
+
+/// Ordinal assignments in an uncommitted primary write. Keys borrow the
+/// directory values until inline projection preparation has finished. Existing
+/// documents without a new assignment still use the committed directory.
+pub const PendingOrdinals = std.StringHashMapUnmanaged(DocOrdinal);
+
+pub fn pendingOrdinalsAlloc(alloc: Allocator, writes: []const docstore_mod.KVPair) !PendingOrdinals {
+    var by_id: PendingOrdinals = .empty;
+    errdefer by_id.deinit(alloc);
+    for (writes) |write| {
+        const ordinal = internal_keys.parseIdentityOrdinalKey(write.key, internal_keys.identity_ordinal_to_doc_kind) orelse continue;
+        if (ordinal == 0) return error.InvalidDocIdentity;
+        const slot = try by_id.getOrPut(alloc, write.value);
+        if (slot.found_existing and slot.value_ptr.* != ordinal) return error.InvalidDocIdentity;
+        slot.value_ptr.* = ordinal;
+    }
+    return by_id;
 }
 
 pub fn visibilitySummaryFromWrites(writes: []const docstore_mod.KVPair) !?VisibilitySummary {
@@ -1838,6 +1992,86 @@ pub fn visiblePrimaryDocSetIfCompleteFromStoreAllocControlled(
 
 pub const default_max_nonvisible_doc_set_entries: usize = 65536;
 
+fn scanOutsideMapping(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    ctx: *anyopaque,
+    comptime visit: anytype,
+) !void {
+    const kind = internal_keys.identity_doc_to_ordinal_kind;
+    if (bounds.start.len != 0) {
+        const start = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.start);
+        defer alloc.free(start);
+        try store.scanReadTxnWithContext(txn, &.{ internal_keys.identity_namespace, kind }, start, .{}, ctx, visit);
+    }
+    if (bounds.end.len != 0) {
+        const end = try internal_keys.identityDocToOrdinalKeyAlloc(alloc, bounds.end);
+        defer alloc.free(end);
+        try store.scanReadTxnWithContext(txn, end, &.{ internal_keys.identity_namespace, kind + 1 }, .{}, ctx, visit);
+    }
+}
+
+/// Whole-store materializations cannot subtract contributions from rows
+/// awaiting split cleanup. Probe each exterior mapping interval once, on
+/// the same root used for both the cells and any exact fallback.
+pub fn hasOutsideRangeFromTxn(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    control: ExecutionControl,
+) !bool {
+    const Probe = struct {
+        fn visit(raw: ?*anyopaque, _: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
+            const found: *bool = @ptrCast(@alignCast(raw.?));
+            found.* = true;
+            return .stop;
+        }
+    };
+    try control.check();
+    var found = false;
+    try scanOutsideMapping(alloc, store, txn, bounds, &found, Probe.visit);
+    try control.check();
+    return found;
+}
+
+/// A split can leave live copies on the old owner until cleanup. Seek only
+/// the two parts of the ordered identity mapping outside the pinned range.
+/// The ordinal domain applies before statistics, score selection and paging.
+pub fn outsideRangeFromTxnAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    bounds: docstore_mod.ByteRange,
+    control: ExecutionControl,
+) !doc_set.ResolvedDocSet {
+    if (bounds.start.len == 0 and bounds.end.len == 0) return .none;
+    try control.check();
+    const Scan = struct {
+        control: ExecutionControl,
+        ordinals: roaring.RoaringBitmap,
+        fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
+            const state: *@This() = @ptrCast(@alignCast(raw.?));
+            try state.control.check();
+            if (key.len < 4 or internal_keys.findComponentTerminator(key, 2) != key.len - 2 or value.len != @sizeOf(DocOrdinal))
+                return error.InvalidDocIdentity;
+            try state.ordinals.add(std.mem.readInt(DocOrdinal, value[0..4], .big));
+            return .@"continue";
+        }
+    };
+    var scan = Scan{ .control = control, .ordinals = roaring.RoaringBitmap.init(alloc) };
+    errdefer scan.ordinals.deinit();
+    try scanOutsideMapping(alloc, store, txn, bounds, &scan, Scan.visit);
+    try control.check();
+    if (scan.ordinals.cardinality() == 0) {
+        scan.ordinals.deinit();
+        return .none;
+    }
+    return .{ .ordinal_bitmap = scan.ordinals };
+}
+
 /// Complement of the broad visible-doc derivation: ordinals for docs that a
 /// query must not return — every deleted doc (query results must resolve to
 /// currently stored docs, matching the include path that drives off primary
@@ -1858,7 +2092,19 @@ pub fn nonVisibleDocSetFromStoreAlloc(
     var txn = try store.beginReadTxn();
     defer txn.abort();
 
-    if (try readVisibilitySummaryTxn(&txn)) |summary| {
+    return nonVisibleDocSetFromTxnAlloc(alloc, store, &txn, generation, max_entries, .{});
+}
+
+pub fn nonVisibleDocSetFromTxnAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    txn: *docstore_mod.DocStore.Txn,
+    generation: ?u64,
+    max_entries: usize,
+    control: ExecutionControl,
+) !?doc_set.ResolvedDocSet {
+    try control.check();
+    if (try readVisibilitySummaryTxn(txn)) |summary| {
         // A request generation at or beyond the latest identity mutation has
         // current-state visibility semantics. Use the compact deleted-ordinal
         // side index just like an unpinned current read; older generations
@@ -1867,13 +2113,13 @@ pub fn nonVisibleDocSetFromStoreAlloc(
             generation.? >= latestGenerationFromSummary(summary);
         if (current_state_read) {
             if (summary.tombstone_ordinals == 0) return .none;
-            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, &txn, summary, max_entries, .{})) |current| {
+            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, txn, summary, max_entries, control)) |current| {
                 return current;
             }
         }
     }
 
-    return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, &txn, generation, max_entries);
+    return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, txn, generation, max_entries, control);
 }
 
 /// Membership is only meaningful for a resolved, nonzero ordinal in this
@@ -1979,7 +2225,9 @@ fn nonVisibleDocSetFromVisibilityChunksAlloc(
     txn: anytype,
     generation: ?u64,
     max_entries: usize,
+    control: ExecutionControl,
 ) !?doc_set.ResolvedDocSet {
+    try control.check();
     const mutable_txn = txn;
 
     const next_ordinal = try readNextOrdinalTxn(mutable_txn);
@@ -1992,6 +2240,7 @@ fn nonVisibleDocSetFromVisibilityChunksAlloc(
 
     var chunk_id: u32 = 0;
     while (chunk_id <= last_chunk_id) : (chunk_id += 1) {
+        try control.check();
         var chunk = (readVisibilityChunkTxn(alloc, mutable_txn, chunk_id) catch |err| switch (err) {
             error.InvalidVisibilityChunk => null,
             else => return err,
@@ -3001,7 +3250,7 @@ fn writeOrdinalDocMappingTxn(txn: anytype, ordinal: DocOrdinal, doc_id: []const 
 fn writeOrdinalStateTxn(alloc: Allocator, txn: anytype, ordinal: DocOrdinal, state: OrdinalState) !void {
     const mutable_txn = txn;
     const key = internal_keys.identityOrdinalStateKey(ordinal);
-    const encoded = encodeOrdinalState(state);
+    const encoded = try encodeOrdinalState(state);
     try mutable_txn.put(key[0..], encoded[0..]);
     const doc_id = (try lookupDocIdTxn(alloc, mutable_txn, ordinal)) orelse return error.InvalidDocIdentity;
     defer alloc.free(doc_id);
@@ -3108,7 +3357,7 @@ fn appendOrdinalStateWrite(
     state: OrdinalState,
 ) !void {
     const state_key = internal_keys.identityOrdinalStateKey(ordinal);
-    const encoded_state = encodeOrdinalState(state);
+    const encoded_state = try encodeOrdinalState(state);
     try writes.append(alloc, .{
         .key = try alloc.dupe(u8, state_key[0..]),
         .value = try alloc.dupe(u8, encoded_state[0..]),
@@ -3181,7 +3430,9 @@ fn appendNamespaceWrite(
     try writes.append(alloc, .{ .key = key, .value = value });
 }
 
-fn encodeOrdinalState(state: OrdinalState) [25]u8 {
+fn encodeOrdinalState(state: OrdinalState) ![25]u8 {
+    // Transactional and batched writes must obey the same rules as readers.
+    try state.validate();
     var out: [25]u8 = undefined;
     std.mem.writeInt(u64, out[0..8], state.canonical_doc_id, .big);
     std.mem.writeInt(u64, out[8..16], state.created_generation, .big);
@@ -3533,7 +3784,7 @@ test "ordinal state round trip" {
         .created_generation = 22,
         .deleted_generation = 33,
     };
-    const encoded = encodeOrdinalState(state);
+    const encoded = try encodeOrdinalState(state);
     const decoded = try decodeOrdinalState(&encoded);
     try std.testing.expectEqual(state.canonical_doc_id, decoded.canonical_doc_id);
     try std.testing.expectEqual(state.created_generation, decoded.created_generation);
@@ -3942,11 +4193,16 @@ test "validate store rejects invalid ordinal generation history" {
     );
     try store.putBatchWithReplay(null, writes.items, &.{}, null);
 
-    const invalid_state = encodeOrdinalState(.{
+    var bad = OrdinalState{
         .canonical_doc_id = canonicalDocId(0, 0, "doc:a"),
         .created_generation = 10,
         .deleted_generation = 9,
-    });
+    };
+    try std.testing.expectError(error.InvalidDocIdentity, encodeOrdinalState(bad));
+    // Corrupt an otherwise well-formed tombstone on disk.
+    bad.deleted_generation = 10;
+    var invalid_state = try encodeOrdinalState(bad);
+    std.mem.writeInt(u64, invalid_state[17..25], 9, .big);
     const state_key = internal_keys.identityOrdinalStateKey(1);
     try store.putBatchWithReplay(null, &.{.{
         .key = state_key[0..],

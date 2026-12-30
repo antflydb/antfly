@@ -820,7 +820,7 @@ test "SQL scope retirement raced committed definition and topology commands pres
         .{ .compare_and_replace_table = .{ .expected = before, .replacement = changed } },
         .{ .upsert_range = range_changed },
         .{ .remove_range = .{ .group_id = 301 } },
-        .{ .upsert_table = .{ .table_id = 999, .name = "unscoped", .min_ranges = 1 } },
+        .{ .upsert_table = .{ .table_id = 999, .requires_statement_timeline = true, .name = "unscoped", .min_ranges = 1 } },
     };
     const raft = @import("../../../raft/state_machine/mod.zig");
     var entries: [commands.len]@import("raft_engine").core.Entry = undefined;

@@ -463,6 +463,7 @@ pub const ReplicaCatalog = struct {
         snapshot_replicas: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator) anyerror!ReplicaCatalogSnapshot,
         read_replica: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) anyerror!ReplicaCatalogPoint,
         revision: *const fn (ptr: *anyopaque) ReplicaCatalogToken,
+        try_revision: ?*const fn (*anyopaque) ?ReplicaCatalogToken = null,
         apply_batch: *const fn (
             ptr: *anyopaque,
             expected_token: ReplicaCatalogToken,
@@ -509,6 +510,13 @@ pub const ReplicaCatalog = struct {
         return try self.vtable.read_replica(self.ptr, alloc, group_id);
     }
 
+    /// Frozen readers must never wait behind a catalog writer. A miss
+    /// disables durable placement evidence for this capture only.
+    pub fn tryToken(self: ReplicaCatalog) ?ReplicaCatalogToken {
+        const read = self.vtable.try_revision orelse return null;
+        return read(self.ptr);
+    }
+
     pub fn token(self: ReplicaCatalog) ReplicaCatalogToken {
         return self.vtable.revision(self.ptr);
     }
@@ -542,6 +550,16 @@ pub const ReplicaCatalog = struct {
         return try self.vtable.prepare_batch(self.ptr, expected_token, upserts, removals);
     }
 };
+
+test "replica catalog frozen admission does not block behind a writer" {
+    var backing = MemoryReplicaCatalog.init(std.testing.allocator);
+    defer backing.deinit();
+    const iface = backing.catalog();
+    try std.testing.expectEqual(iface.token(), iface.tryToken().?);
+    try std.testing.expect(backing.mutex.tryLock());
+    defer backing.mutex.unlock();
+    try std.testing.expect(iface.tryToken() == null);
+}
 
 /// Opaque optimistic-concurrency capability for one catalog generation.
 /// Reconciliation carries this value forward across admission and retirement
@@ -623,6 +641,7 @@ pub const MemoryReplicaCatalog = struct {
                 .snapshot_replicas = snapshotReplicas,
                 .read_replica = readReplica,
                 .revision = revision,
+                .try_revision = tryRevision,
                 .apply_batch = applyBatch,
                 .prepare_batch = prepareBatch,
             },
@@ -698,6 +717,13 @@ pub const MemoryReplicaCatalog = struct {
             .token = .{ .revision = self.current_revision },
             .record = if (record) |value| try value.clone(alloc) else null,
         };
+    }
+
+    fn tryRevision(ptr: *anyopaque) ?ReplicaCatalogToken {
+        const self: *MemoryReplicaCatalog = @ptrCast(@alignCast(ptr));
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        return .{ .revision = self.current_revision };
     }
 
     fn revision(ptr: *anyopaque) ReplicaCatalogToken {
@@ -867,6 +893,7 @@ pub const FileReplicaCatalog = struct {
                 .snapshot_replicas = snapshotReplicas,
                 .read_replica = readReplica,
                 .revision = revision,
+                .try_revision = tryRevision,
                 .apply_batch = applyBatch,
                 .prepare_batch = prepareBatch,
             },
@@ -977,6 +1004,13 @@ pub const FileReplicaCatalog = struct {
             .token = .{ .revision = self.current_revision },
             .record = if (record) |value| try value.clone(alloc) else null,
         };
+    }
+
+    fn tryRevision(ptr: *anyopaque) ?ReplicaCatalogToken {
+        const self: *FileReplicaCatalog = @ptrCast(@alignCast(ptr));
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        return .{ .revision = self.current_revision };
     }
 
     fn revision(ptr: *anyopaque) ReplicaCatalogToken {

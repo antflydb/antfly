@@ -65,6 +65,7 @@ const std_http_executor = @import("../raft/transport/std_http_executor.zig");
 const common_config = @import("antfly_local_sources").common_config;
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const db_mod = @import("antfly_source_root").antfly_sources.selected_db;
+const control_only_storage_sources = @import("storage_source_options").control_only;
 const db_root_identity = @import("antfly_local_sources").storage_db_root_identity;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
@@ -991,6 +992,86 @@ fn seedDefaultSplitCandidateDocs(
     try std.testing.expect(try waitForMedianKeyEquals(cluster, node, group_id, "doc:m", max_rounds));
 }
 
+fn expectDeletedDocument(client: *api_http_client.ApiHttpClient, client_base: []const u8, key: []const u8) !void {
+    var response = try client.fetchLookupResponse(client_base, "docs", key, null);
+    defer response.deinit(client.alloc);
+    try std.testing.expectEqual(@as(u16, 404), response.status);
+}
+
+const PublicReadEndpoint = enum { lookup, query };
+
+// Only the observation loops may wait on these responses. A status by
+// itself cannot distinguish a topology change from a policy conflict.
+pub fn publicReadPending(alloc: std.mem.Allocator, endpoint: PublicReadEndpoint, status: u16, body: []const u8) !bool {
+    if (endpoint == .lookup) {
+        if (status == 404) return std.mem.eql(u8, body, "not found");
+        if (status == 409) return std.mem.eql(u8, body, "read topology changed");
+        if (status == 503 and (std.mem.eql(u8, body, "group leader unavailable") or
+            std.mem.eql(u8, body, "standby read unavailable"))) return true;
+    } else if (status == 409 and std.mem.eql(u8, body, "identity read generation changed")) return true;
+
+    if (status != 503 and status != 409) return false;
+    // Reject unknown fields, including a partial success mixed into an error.
+    const Receipt = struct {
+        code: ?@import("../api/public_table_http.zig").QueryTemporarilyUnavailableReason = null,
+        status: ?u16 = null,
+        @"error": ?[]const u8 = null,
+        action: ?[]const u8 = null,
+        message: []const u8,
+        retryable: bool,
+    };
+    var parsed = std.json.parseFromSlice(Receipt, alloc, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const receipt = parsed.value;
+    if (!receipt.retryable) return false;
+    if (status == 409) return receipt.status == 409 and receipt.code == null and
+        std.mem.eql(u8, receipt.@"error" orelse "", "topology_changed") and
+        std.mem.eql(u8, receipt.action orelse "", "retry_query");
+    if (receipt.status != null or receipt.@"error" != null or receipt.action != null) return false;
+    return switch (receipt.code orelse return false) {
+        .storage_read_temporarily_unavailable => true,
+        .decision_provider_unavailable, .distributed_query_unavailable, .doc_identity_unavailable, .index_rebuilding, .standby_read_unavailable => endpoint == .query,
+        else => false,
+    };
+}
+
+fn requirePublicRead(alloc: std.mem.Allocator, endpoint: PublicReadEndpoint, status: u16, body: []const u8) !void {
+    if (status == 200) return;
+    if (try publicReadPending(alloc, endpoint, status, body)) return error.PublicReadPending;
+    std.debug.print("public VOPR {s} status={d} body={s}\n", .{ @tagName(endpoint), status, body[0..@min(body.len, 256)] });
+    return error.UnexpectedHttpStatus;
+}
+
+test "metadata VOPR public read convergence distinguishes lookup and query errors" {
+    const a = std.testing.allocator;
+    const public_http = @import("../api/public_table_http.zig");
+    const conflict = try public_http.topologyChangedBody(a);
+    defer a.free(conflict);
+    var unavailable = try public_http.queryTemporarilyUnavailableOwnedResponse(a, .distributed_query_unavailable);
+    defer unavailable.deinit(a);
+    var storage = try public_http.storageReadTemporarilyUnavailableOwnedResponse(a);
+    defer storage.deinit(a);
+    try std.testing.expect(try publicReadPending(a, .lookup, 404, "not found"));
+    try std.testing.expect(try publicReadPending(a, .lookup, 409, "read topology changed"));
+    try std.testing.expect(try publicReadPending(a, .lookup, 503, "group leader unavailable"));
+    try std.testing.expect(try publicReadPending(a, .query, 409, conflict));
+    try std.testing.expect(try publicReadPending(a, .query, 503, unavailable.body));
+    try std.testing.expect(!try publicReadPending(a, .lookup, 503, unavailable.body));
+    try std.testing.expect(!try publicReadPending(a, .query, 404, "not found"));
+    for ([_]PublicReadEndpoint{ .lookup, .query }) |endpoint| {
+        try std.testing.expect(try publicReadPending(a, endpoint, 503, storage.body));
+        try std.testing.expect(!try publicReadPending(a, endpoint, 409, "row policy publication changed"));
+        try std.testing.expect(!try publicReadPending(a, endpoint, 503, "unclassified"));
+        try std.testing.expect(!try publicReadPending(a, endpoint, 503,
+            \\{"code":"storage_read_temporarily_unavailable","message":"failed","retryable":false}
+        ));
+        for ([_]u16{ 401, 403, 500, 504 }) |status| try std.testing.expect(!try publicReadPending(a, endpoint, status, storage.body));
+    }
+}
+
 fn expectCountProfile(
     client: *api_http_client.ApiHttpClient,
     client_base: []const u8,
@@ -1005,12 +1086,13 @@ fn expectCountProfile(
     , .{query_text});
     defer std.testing.allocator.free(query_json);
 
-    var count_profile_query = try client.fetchQuery(
+    var count_profile_query = try client.fetchQueryRaw(
         client_base,
         table_name,
         query_json,
     );
-    defer count_profile_query.deinit(std.heap.page_allocator);
+    defer count_profile_query.deinit(client.alloc);
+    try requirePublicRead(client.alloc, .query, count_profile_query.status, count_profile_query.body);
     var count_profile_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.heap.page_allocator, count_profile_query.body, .{});
     defer count_profile_responses.deinit();
     const count_profile_result = count_profile_responses.value.responses.?[0];
@@ -1046,7 +1128,7 @@ fn countProfileProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopa
     _ = cluster;
     const ctx: *CountProfileProgressContext = @ptrCast(@alignCast(ptr));
     expectCountProfile(ctx.client, ctx.client_base, ctx.table_name, ctx.query_text, ctx.expected_total_hits, ctx.expected_shards, ctx.expected_merged) catch |err| switch (err) {
-        error.TestExpectedEqual, error.TestUnexpectedResult, error.UnexpectedHttpStatus => return false,
+        error.TestExpectedEqual, error.TestUnexpectedResult, error.PublicReadPending => return false,
         else => return err,
     };
     return true;
@@ -1099,14 +1181,16 @@ const LookupContainsProgressContext = struct {
 fn lookupContainsProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *LookupContainsProgressContext = @ptrCast(@alignCast(ptr));
-    if (ctx.client.fetchLookup(ctx.client_base, ctx.table_name, ctx.key, null)) |lookup| {
-        var owned_lookup = lookup;
-        defer owned_lookup.deinit(std.heap.page_allocator);
-        return std.mem.indexOf(u8, owned_lookup.body, ctx.needle) != null;
-    } else |err| switch (err) {
-        error.UnexpectedHttpStatus => return false,
+    var lookup = try ctx.client.fetchLookupResponse(ctx.client_base, ctx.table_name, ctx.key, null);
+    defer lookup.deinit(ctx.client.alloc);
+    requirePublicRead(ctx.client.alloc, .lookup, lookup.status, lookup.body) catch |err| switch (err) {
+        error.PublicReadPending => return false,
         else => return err,
-    }
+    };
+    // These keys have one immutable value. A miss can converge, but the
+    // wrong successful row must fail immediately even during replacement.
+    if (std.mem.indexOf(u8, lookup.body, ctx.needle) == null) return error.UnexpectedLookupValue;
+    return true;
 }
 
 fn waitForLookupContains(
@@ -1139,17 +1223,16 @@ const QueryContainsAllProgressContext = struct {
 fn queryContainsAllProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *QueryContainsAllProgressContext = @ptrCast(@alignCast(ptr));
-    if (ctx.client.fetchQuery(ctx.client_base, ctx.table_name, ctx.body)) |query| {
-        var owned_query = query;
-        defer owned_query.deinit(std.heap.page_allocator);
-        expectBodyContainsAll(owned_query.body, ctx.needles) catch |err| switch (err) {
-            error.TestUnexpectedResult => return false,
-        };
-        return true;
-    } else |err| switch (err) {
-        error.UnexpectedHttpStatus => return false,
+    var query = try ctx.client.fetchQueryRaw(ctx.client_base, ctx.table_name, ctx.body);
+    defer query.deinit(ctx.client.alloc);
+    requirePublicRead(ctx.client.alloc, .query, query.status, query.body) catch |err| switch (err) {
+        error.PublicReadPending => return false,
         else => return err,
-    }
+    };
+    expectBodyContainsAll(query.body, ctx.needles) catch |err| switch (err) {
+        error.TestUnexpectedResult => return false,
+    };
+    return true;
 }
 
 fn waitForQueryContainsAll(
@@ -1261,8 +1344,11 @@ const split_left_cutover_body =
 const split_right_cutover_body =
     \\{"inserts":{"doc:m":{"title":"mid","body":"hello middle side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_index"}
 ;
+// These scenarios assert that the just-written text is searchable. The
+// VOPR manual executor only queues work at write durability. Ask the actual
+// transaction coordinator for text visibility before testing its readers.
 const split_post_batch_body =
-    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}}}
+    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_text"}
 ;
 const split_left_post_batch_body =
     \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"}},"sync_level":"full_index"}
@@ -1270,17 +1356,11 @@ const split_left_post_batch_body =
 const split_right_post_batch_body =
     \\{"inserts":{"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_index"}
 ;
-const merge_seed_left_batch_body =
-    \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"}}}
-;
-const merge_seed_right_batch_body =
-    \\{"inserts":{"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
-;
 const merge_seed_batch_body =
-    \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
+    \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_text"}
 ;
 const merge_post_batch_body =
-    \\{"inserts":{"doc:y":{"title":"gamma","body":"hello merged gamma","status":"published"}}}
+    \\{"inserts":{"doc:y":{"title":"gamma","body":"hello merged gamma","status":"published"}},"sync_level":"full_text"}
 ;
 const shared_hello_query_body =
     \\{"full_text_search":{"match":{"field":"body","text":"hello"}},"fields":["title","body"],"limit":10}
@@ -1418,16 +1498,26 @@ const AutomaticMergePublicTrafficFailureMode = enum {
 
 const AutomaticMergePublicTrafficScenario = struct {
     table_id: u64,
-    path_prefix: []const u8,
     description: []const u8,
-    delayed_transport: bool,
-    bootstrap_rounds: usize,
-    range_create_rounds: usize,
-    projected_index_rounds: usize,
-    finalize_rounds: usize,
-    post_failure_leader_wait_rounds: usize = 0,
-    failure_mode: AutomaticMergePublicTrafficFailureMode = .none,
-    verify: MergePublicVerificationConfig,
+    delayed_transport: bool = false,
+    projected_index_rounds: usize = 96,
+    finalize_rounds: usize = 160,
+    post_failure_leader_wait_rounds: usize = 96,
+    failure_mode: enum {
+        none,
+        restart_metadata_leader,
+        restart_donor_group_leader,
+        restart_receiver_group_leader,
+        partition_metadata_leader,
+        replace_after_lost_reply,
+    } = .none,
+    verify: MergePublicVerificationConfig = .{
+        .active_rounds = 96,
+        .absent_rounds = 96,
+        .route_rounds = 96,
+        .leader_rounds = 160,
+        .lookup_rounds = 160,
+    },
 };
 
 const ComposedMergePublicTrafficConfig = struct {
@@ -1673,8 +1763,15 @@ const SplitResolvedGroupsProgressContext = struct {
 fn splitResolvedGroupsProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *SplitResolvedGroupsProgressContext = @ptrCast(@alignCast(ptr));
-    ctx.result.left_group = (try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog, ctx.table_name, "doc:a")) orelse 0;
-    ctx.result.right_group = (try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog, ctx.table_name, "doc:z")) orelse 0;
+    // Observe one *published* routing cut after handoff. Two eventual
+    // lookups can both keep hitting the isolated former leader, or join
+    // opposite sides of a topology update that never coexisted.
+    const alloc = std.testing.allocator;
+    var published = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, ctx.catalog, ctx.table_name, null)) orelse return false;
+    defer published.deinit(alloc);
+    const left = published.resolveRouteForKey("doc:a") orelse return false;
+    const right = published.resolveRouteForKey("doc:z") orelse return false;
+    ctx.result = .{ .left_group = left.group_id, .right_group = right.group_id };
     return ctx.result.left_group != 0 and ctx.result.right_group != 0 and ctx.result.left_group != ctx.result.right_group;
 }
 
@@ -1812,46 +1909,6 @@ fn waitForPublicSplitRoute(
     return ctx;
 }
 
-const PublicMergedRouteProgressContext = struct {
-    catalog_source: api_table_catalog.CatalogSource,
-    table_name: []const u8,
-    key: []const u8,
-    expected_group_id: u64,
-    client_index: ?usize = null,
-};
-
-fn publicMergedRouteProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
-    const ctx: *PublicMergedRouteProgressContext = @ptrCast(@alignCast(ptr));
-    const merged_group = try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog_source, ctx.table_name, ctx.key);
-    if (merged_group != ctx.expected_group_id) return false;
-    ctx.client_index = null;
-    for (0..cluster.cluster.nodes.len) |i| {
-        if (cluster.node(i).status(ctx.expected_group_id) != .active) {
-            ctx.client_index = i;
-            return true;
-        }
-    }
-    return false;
-}
-
-fn waitForPublicMergedRoute(
-    cluster: *MetadataHttpClusterVopr,
-    catalog_source: api_table_catalog.CatalogSource,
-    table_name: []const u8,
-    key: []const u8,
-    expected_group_id: u64,
-    max_rounds: usize,
-) !usize {
-    var ctx = PublicMergedRouteProgressContext{
-        .catalog_source = catalog_source,
-        .table_name = table_name,
-        .key = key,
-        .expected_group_id = expected_group_id,
-    };
-    try std.testing.expect(try cluster.runUntil(max_rounds, &ctx, publicMergedRouteProgressPredicate));
-    return ctx.client_index orelse return error.TestExpectedEqual;
-}
-
 const SingleActiveGroupHostProgressContext = struct {
     group_id: u64,
     host_index: ?usize = null,
@@ -1937,57 +1994,6 @@ fn verifySplitPublicTraffic(
         try std.testing.expect(try waitForHelloCountProfile(cluster, client, client_base, table_name, 5, 2, true, count_rounds));
     }
     if (acknowledged_model) |model| try model.verify(cluster, client, client_base, table_name, cfg.lookup_rounds);
-}
-
-fn verifyMergePublicTraffic(
-    cluster: *MetadataHttpClusterVopr,
-    client: *api_http_client.ApiHttpClient,
-    api_base_uris: []const []const u8,
-    catalog: api_table_catalog.CatalogSource,
-    client_base: []const u8,
-    table_name: []const u8,
-    roots: []const []const u8,
-    merged_group: u64,
-    removed_group: u64,
-    cfg: MergePublicVerificationConfig,
-) !void {
-    try std.testing.expect(try cluster.waitForGroupStatusCount(merged_group, .active, cfg.merged_active_count, cfg.active_rounds));
-    try std.testing.expect(try cluster.waitForGroupStatusCount(removed_group, .absent, cfg.removed_absent_count, cfg.absent_rounds));
-
-    const resolved_group = try waitForResolvedGroupForKey(cluster, catalog, table_name, "doc:z", merged_group, cfg.route_rounds);
-    try std.testing.expectEqual(merged_group, resolved_group);
-
-    // Repair the merged replica set with the right-side document before checking public reads.
-    try mirrorGroupBatchToActiveReplicas(cluster, client, api_base_uris, merged_group, table_name, merge_seed_right_batch_body);
-
-    _ = (try waitForGroupLeaderIndex(cluster, merged_group, cfg.leader_rounds)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndexOnActiveReplicas(cluster, roots, merged_group, api_tables.default_full_text_index_name, 40);
-    const status_index = currentMetadataLeaderIndex(cluster) orelse 0;
-    const merge_groups = [_]u64{merged_group};
-    try reportRuntimeDocIdentityForActiveReplicas(cluster, cluster.node(status_index), roots, table_name, merge_groups[0..], null);
-    try cluster.stepAll();
-
-    try std.testing.expect(try waitForLookupContains(cluster, client, client_base, table_name, "doc:a", "\"alpha\"", cfg.lookup_rounds));
-    try std.testing.expect(try waitForLookupContains(cluster, client, client_base, table_name, "doc:z", "\"zeta\"", cfg.lookup_rounds));
-
-    var post_merge_batch = try client.fetchBatch(client_base, table_name, merge_post_batch_body);
-    defer post_merge_batch.deinit(std.heap.page_allocator);
-    try expectBodyContainsAll(post_merge_batch.body, &.{"\"inserted\":1"});
-    try mirrorGroupBatchToActiveReplicas(cluster, client, api_base_uris, merged_group, table_name, merge_post_batch_body);
-
-    try std.testing.expect(try waitForQueryContainsAll(
-        cluster,
-        client,
-        client_base,
-        table_name,
-        shared_hello_query_body,
-        merge_query_needles[0..],
-        cfg.lookup_rounds,
-    ));
-
-    if (cfg.expect_profile) {
-        try expectHelloCountProfile(client, client_base, table_name, 3, 1, false);
-    }
 }
 
 fn verifyComposedMergePublicTraffic(
@@ -2208,7 +2214,7 @@ fn runAutomaticSplitPublicTrafficScenario(cfg: AutomaticSplitPublicTrafficScenar
         try cluster.restartNode(restart_index);
         try healMetadataFaults(&cluster);
         _ = (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        try waitForMetadataReadAuthority(&cluster, cfg.post_failure_leader_wait_rounds);
+        _ = try waitForMetadataReadAuthority(&cluster, cfg.post_failure_leader_wait_rounds);
         try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
         public_api_open = true;
         client = public_api.client;
@@ -2410,143 +2416,12 @@ pub fn reduceDistributedDataVoprCampaign(
     );
 }
 
-fn runAutomaticMergePublicTrafficScenario(cfg: AutomaticMergePublicTrafficScenario) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const left_group_id = cfg.table_id * 10 + 1;
-    const right_group_id = cfg.table_id * 10 + 2;
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-a", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-b", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-c", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(root_c);
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-a.txt", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-b.txt", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}-c.txt", .{ tmp.sub_path, cfg.path_prefix });
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, cfg.table_id, root_a, cat_a),
-        makeHostVoprConfig(2, cfg.table_id, root_b, cat_b),
-        makeHostVoprConfig(3, cfg.table_id, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, cfg.table_id, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    defer cluster.stopAll();
-    const leader_index = try startBootstrappedMetadataCluster(&cluster, cfg.bootstrap_rounds, true);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{
-        .{
-            .group_id = left_group_id,
-            .table_id = cfg.table_id,
-            .start_key = "doc:a",
-            .end_key = "doc:m",
-        },
-        .{
-            .group_id = right_group_id,
-            .table_id = cfg.table_id,
-            .start_key = "doc:m",
-            .end_key = null,
-        },
-    };
-    try createActiveTableRanges(&workflow, &cluster, leader_index, .{
-        .table_id = cfg.table_id,
-        .name = "docs",
-        .description = cfg.description,
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 3,
-        .min_ranges = 2,
-    }, initial_ranges[0..], cfg.range_create_rounds);
-
-    var auto_loop = metadata_control_loop.MetadataControlLoop.initWithConfig(std.testing.allocator, .{
-        .max_shard_size_bytes = 100,
-        .min_shard_size_bytes = 30,
-    });
-    defer auto_loop.deinit();
-    try bootstrapDesiredLoop(cluster.node(leader_index), &auto_loop);
-
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-    var public_api: PublicApiTestRig(3) = undefined;
-    try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-    defer public_api.deinit();
-    var client = public_api.client;
-    const left_leader_index = (try waitForGroupLeaderIndex(&cluster, left_group_id, 64)) orelse return error.TestExpectedEqual;
-    const right_leader_index = (try waitForGroupLeaderIndex(&cluster, right_group_id, 64)) orelse return error.TestExpectedEqual;
-    const client_base = public_api.api_base_uris[left_leader_index];
-    try std.testing.expect(try waitForNodeProjectedTableFieldContains(&cluster, left_leader_index, "docs", .indexes_json, "\"full_text_index_v0\"", true, cfg.projected_index_rounds));
-    try ensureGroupTextIndex(&cluster, roots[left_leader_index], left_group_id, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndex(&cluster, roots[right_leader_index], right_group_id, api_tables.default_full_text_index_name, 40);
-
-    // Cluster setup owns the transport executor. Inject delay into that
-    // virtual network so this choice actually changes message eligibility.
-    if (cfg.delayed_transport) cluster.virtual_network.delayNextTicks(2);
-    var pre_merge_batch = try client.fetchBatch(client_base, "docs", merge_seed_batch_body);
-    defer pre_merge_batch.deinit(std.heap.page_allocator);
-    if (cfg.delayed_transport) try std.testing.expect(cluster.virtual_network.delayed_count > 0);
-    try std.testing.expect(std.mem.indexOf(u8, pre_merge_batch.body, "\"inserted\":2") != null);
-    try mirrorGroupBatchToActiveReplicas(&cluster, &client, public_api.api_base_uris[0..], left_group_id, "docs", merge_seed_left_batch_body);
-    try mirrorGroupBatchToActiveReplicas(&cluster, &client, public_api.api_base_uris[0..], right_group_id, "docs", merge_seed_right_batch_body);
-
-    try reportMergeCandidateStatuses(cluster.node(leader_index), left_group_id, 16, 10, right_group_id, 12, 12);
-    try cluster.stepAll();
-
-    const merge_summary = try requireLeasedReconcile(cluster.node(leader_index), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), merge_summary.merge_upserts);
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    const transitions = try cluster.node(query_index).listProjectedMergeTransitions(std.testing.allocator);
-    defer cluster.node(query_index).freeProjectedMergeTransitions(std.testing.allocator, transitions);
-    try std.testing.expectEqual(@as(usize, 1), transitions.len);
-    const transition_id = transitions[0].transition_id;
-
-    const transition_observer_index: ?usize = switch (cfg.failure_mode) {
-        .none => null,
-        .restart_metadata_leader => blk: {
-            try cluster.restartNode(query_index);
-            break :blk (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        },
-        .restart_donor_group_leader => blk: {
-            try cluster.restartNode(right_leader_index);
-            break :blk (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        },
-        .partition_metadata_leader => blk: {
-            try isolateMetadataNode(&cluster, query_index);
-            break :blk (try waitForMetadataLeaderExcluding(&cluster, query_index, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        },
-    };
-
-    try std.testing.expect(try waitForMergeTransitionFinalized(&cluster, transition_id, transition_observer_index, query_index, cfg.finalize_rounds));
-
-    const verification_index = transition_observer_index orelse (currentMetadataLeaderIndex(&cluster) orelse query_index);
-    const retirement = try retireFinalizedMergeTransition(cluster.node(verification_index), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), retirement.removal.range_upserts);
-    try std.testing.expectEqual(@as(usize, 1), retirement.removal.range_removals);
-
-    try verifyMergePublicTraffic(&cluster, &client, public_api.api_base_uris[0..], public_api.catalog_sources[verification_index].iface(), client_base, "docs", roots[0..], left_group_id, right_group_id, cfg.verify);
+fn runAutomaticMergePublicTrafficScenario(comptime cfg: AutomaticMergePublicTrafficScenario) !void {
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.automaticMerge(cfg);
+        }
+    }.check, cfg.table_id);
 }
 
 fn makeGroupStatus(
@@ -2895,6 +2770,10 @@ fn reportMergeCandidateStatuses(
     try reportHealthyStoreStatuses(node, group_statuses[0..]);
 }
 
+// The metadata-only harness drives ordinary split and merge intents. Use the
+// same non-document shape as the Raft transition tests for those cases.
+const split_test_schema = @import("../raft/service.zig").test_transition_table_contract.schema_json;
+
 fn createActiveTableRanges(
     workflow: *metadata_table_workflow.TableWorkflow,
     cluster: *MetadataHttpClusterVopr,
@@ -2914,7 +2793,9 @@ fn createActiveTableRangesWithSummary(
     ranges: []const metadata_table_manager.RangeRecord,
     wait_rounds: usize,
 ) !metadata_control_loop.ReconcileSummary {
-    const summary = try workflow.createTableWithRanges(&cluster.node(leader_index), table, ranges);
+    var desired = table;
+    desired.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(cluster.alloc, table);
+    const summary = try workflow.createTableWithRanges(&cluster.node(leader_index), desired, ranges);
     const expected_active = blk: {
         if (ranges.len > 0 and summary.placement_upserts > 0) {
             break :blk @max(@as(usize, 1), summary.placement_upserts / ranges.len);
@@ -2947,6 +2828,7 @@ fn waitForProjectedTablePresenceOnAllNodes(
 
 const ProjectedTablePresenceProgressContext = struct {
     table_name: []const u8,
+    expected_present: bool = true,
 };
 
 fn projectedTablePresenceProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
@@ -2964,7 +2846,7 @@ fn projectedTablePresenceProgressPredicate(cluster: *MetadataHttpClusterVopr, pt
             .split_transitions = &.{},
             .merge_transitions = &.{},
         }, ctx.table_name);
-        if (table == null) return false;
+        if ((table != null) != ctx.expected_present) return false;
     }
     return true;
 }
@@ -3423,8 +3305,10 @@ const TestDescriptorFactory = struct {
     alloc: std.mem.Allocator,
     store: *raft_engine.core.MemoryStorage,
     peers: []const raft_engine.core.types.NodeId,
-    split_runtime: VoprSplitRuntime = .{},
-    merge_runtime: VoprMergeRuntime = .{},
+    // External DataServers own their transitions. The consumer module must
+    // never instantiate the co-located DB runtimes, even during teardown.
+    split_runtime: if (control_only_storage_sources) struct {} else VoprSplitRuntime = .{},
+    merge_runtime: if (control_only_storage_sources) struct {} else VoprMergeRuntime = .{},
     group_stores: std.AutoHashMapUnmanaged(u64, *raft_engine.core.MemoryStorage) = .empty,
     primary_group_id: ?u64 = null,
     trace_group_id: ?u64 = null,
@@ -3433,6 +3317,7 @@ const TestDescriptorFactory = struct {
     retain_transition_runtimes: bool = false,
 
     fn deinitTransitionRuntimes(self: *@This()) void {
+        if (comptime control_only_storage_sources) return;
         self.split_runtime.deinit();
         self.merge_runtime.deinit();
     }
@@ -3566,7 +3451,7 @@ fn makeHostVoprDepsWithTransportExecutor(
             },
         },
         .service = .{
-            .transition_runtime = .{
+            .transition_runtime = if (control_only_storage_sources) null else .{
                 .split = factory.split_runtime.iface(),
                 .merge = factory.merge_runtime.iface(),
             },
@@ -3636,6 +3521,356 @@ test "modeled DB configurator supplies stable physical-root incarnations" {
     try std.testing.expect(first.external_root_incarnation != rebound.external_root_incarnation);
 }
 
+const StatementService = metadata_service.MetadataHttpService;
+const StatementActivation = @import("storage/statement_activation.zig");
+const StatementRoutes = @import("http_routes.zig");
+const StatementRequest = api_operation.RequestContext;
+const DecoderActivation = @import("topology_protocol.zig").Activation;
+
+// DataServers run separately from the metadata-only Raft simulation. Share
+// the real activation, split and grant code with production. Only the Raft
+// driver, transport and simulated roster live here.
+const StatementRuntime = struct {
+    // Cursors, outstanding barriers and test delivery hooks belong to a
+    // particular coordinator. Transport, roster and the owner lock belong
+    // to the fixture and outlive authority transfers.
+    const Publication = struct {
+        index: usize,
+        term: u64,
+        table: u64,
+        decision: [32]u8,
+        owner: StatementActivation.Split.Installed,
+    };
+
+    const Coordinator = struct {
+        rounds: StatementService.SplitRounds = .{},
+        cursor: StatementService.ActivationCursor = .{},
+        parent_after: u64 = 0,
+        split_after: u64 = 0,
+        split_installer: ?StatementService.SplitInstaller = null,
+        observe_merge: ?*?Publication = null,
+    };
+
+    executor: http_common.RequestExecutor,
+    io: std.Io,
+    activation: DecoderActivation,
+    coordinator: Coordinator = .{},
+    worker: std.atomic.Value(bool) = .init(false),
+    owners: std.Io.RwLock = .init,
+    catalog_mutation: std.Io.Mutex = .init,
+    canceled: std.atomic.Value(bool) = .init(false),
+
+    fn roster(cluster: *MetadataHttpClusterVopr, status: raft_engine.core.Status) !@import("reallocation_request.zig").MembershipFingerprint {
+        var ids: [VoprPublicClusterFixture.node_count]u64 = undefined;
+        if (cluster.cluster.configs.len != ids.len) return error.TableTopologyProtocolUpgradeRequired;
+        for (cluster.cluster.configs, &ids) |cfg, *id| id.* = cfg.host.http.host.local_node_id;
+        return confirmRoster(ids, status.conf_state);
+    }
+
+    fn confirmRoster(configured: [VoprPublicClusterFixture.node_count]u64, conf: raft_engine.core.ConfState) !@import("reallocation_request.zig").MembershipFingerprint {
+        var ids = configured;
+        if (conf.voters.len != ids.len or conf.voters_outgoing.len != 0 or
+            conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave)
+            return error.TableTopologyProtocolUpgradeRequired;
+        for (ids) |id| if (id == 0 or std.mem.indexOfScalar(u64, conf.voters, id) == null)
+            return error.TableTopologyProtocolUpgradeRequired;
+        std.mem.sort(u64, &ids, {}, std.sort.asc(u64));
+        for (ids[1..], ids[0 .. ids.len - 1]) |next, prior| if (next == prior) return error.TableTopologyProtocolUpgradeRequired;
+        return @import("reallocation_request.zig").membershipFingerprint(&ids);
+    }
+
+    fn allowMerge(ptr: *anyopaque, queued: transition_state.MergeTransitionRecord) !bool {
+        const driver: *PublicApiLinearizableReadDriver = @ptrCast(@alignCast(ptr));
+        const cluster = driver.cluster orelse return false;
+        const store = cluster.node(driver.node_index).sim().runtime.svc.host.owned_metadata_store orelse return false;
+        return metadata_reconciler.allowOrdinaryMerge(cluster.alloc, store, cluster.metadata_group_id, queued);
+    }
+
+    fn allowCopy(ptr: *anyopaque, queued: transition_state.SplitTransitionRecord, copying: bool) !bool {
+        if (!copying or queued.transition_id == 0) return false;
+        const driver: *PublicApiLinearizableReadDriver = @ptrCast(@alignCast(ptr));
+        const cluster = driver.cluster orelse return false;
+        const store = cluster.node(driver.node_index).sim().runtime.svc.host.owned_metadata_store orelse return false;
+        var scratch = std.heap.ArenaAllocator.init(cluster.alloc);
+        defer scratch.deinit();
+        const row = try store.nextActiveSplitTransition(scratch.allocator(), cluster.metadata_group_id, queued.transition_id - 1) orelse return false;
+        if (row.transition_id != queued.transition_id or row.attempt_epoch != queued.attempt_epoch or
+            row.source_group_id != queued.source_group_id or row.destination_group_id != queued.destination_group_id or
+            row.table_contract.table_id != queued.table_contract.table_id or !std.mem.eql(u8, row.table_contract.table_name, queued.table_contract.table_name) or
+            row.rollback_reason != null) return false;
+        return switch (row.phase) {
+            .prepare, .bootstrap_peer, .replay_deltas => true,
+            else => false,
+        };
+    }
+};
+
+test "metadata VOPR statement activation requires the exact stable voter roster" {
+    var voters = [_]u64{ 3, 1, 2 };
+    const conf = raft_engine.core.ConfState{ .voters = &voters };
+    const ordered = [_]u64{ 1, 2, 3 };
+    try std.testing.expectEqualDeep(@import("reallocation_request.zig").membershipFingerprint(&ordered), try StatementRuntime.confirmRoster(ordered, conf));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(.{ 1, 2, 2 }, conf));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(.{ 1, 2, 4 }, conf));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(ordered, .{ .voters = voters[0..2] }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(ordered, .{ .voters = &voters, .voters_outgoing = &voters }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(ordered, .{ .voters = &voters, .learners_next = voters[0..1] }));
+}
+
+// Hold the simulated store alive across callbacks and concurrent owner RPCs.
+// No scheduler lock is held across an outbound installation.
+const StatementOwner = struct {
+    node: MetadataHttpNodeVopr,
+    state: *StatementRuntime,
+    term: u64,
+    alloc: std.mem.Allocator,
+    metadata_group_id: u64,
+    internal_service_secret: []const u8 = vopr_internal_service_secret,
+    internal_service_issuer: []const u8 = "metadata-vopr",
+    catalog_request: ?StatementRequest = null,
+
+    fn open(cluster: *MetadataHttpClusterVopr) !StatementOwner {
+        const state = if (cluster.statements) |*runtime| runtime else return error.TableTopologyProtocolUpgradeRequired;
+        if (!state.owners.tryLockShared(state.io)) return error.NotLeader;
+        errdefer state.owners.unlockShared(state.io);
+        cluster.scheduler_gate.lock();
+        defer cluster.scheduler_gate.unlock();
+        const index = cluster.currentMetadataLeaderIndex() orelse return error.NotLeader;
+        const node = cluster.node(index);
+        const status = node.sim().raftStatus(cluster.metadata_group_id) orelse return error.NotLeader;
+        if (status.soft.role != .leader or status.hard.current_term == 0) return error.NotLeader;
+        return .{ .node = node, .state = state, .term = status.hard.current_term, .alloc = cluster.alloc, .metadata_group_id = cluster.metadata_group_id };
+    }
+
+    fn close(self: *StatementOwner) void {
+        self.state.owners.unlockShared(self.state.io);
+    }
+
+    pub fn projectedStore(self: *StatementOwner) ?*metadata_storage.ApplyStore {
+        return self.node.sim().runtime.svc.host.owned_metadata_store;
+    }
+
+    pub fn observeMergeTransitionWithBudget(self: *StatementOwner, id: u64, budget: api_table_catalog.RoutingBudget) !?transition_state.MergeObservation {
+        try budget.checkpoint();
+        const observation = try self.node.observeMergeTransition(id);
+        try budget.checkpoint();
+        return observation;
+    }
+
+    pub fn statementExecutor(self: *StatementOwner) http_common.RequestExecutor {
+        return self.state.executor;
+    }
+
+    pub fn statementIo(self: *StatementOwner) std.Io {
+        return self.state.io;
+    }
+
+    pub fn statementRounds(self: *StatementOwner) *StatementService.SplitRounds {
+        return &self.state.coordinator.rounds;
+    }
+
+    pub fn statementLeaderTerm(self: *StatementOwner, request: StatementRequest) !u64 {
+        try request.ensureActive();
+        const cluster = self.node.cluster;
+        cluster.scheduler_gate.lock();
+        defer cluster.scheduler_gate.unlock();
+        if (cluster.teardown_requested or cluster.currentMetadataLeaderIndex() != self.node.index) return error.NotLeader;
+        const status = self.node.sim().raftStatus(self.metadata_group_id) orelse return error.NotLeader;
+        if (status.soft.role != .leader or status.hard.current_term != self.term) return error.NotLeader;
+        if (!std.meta.eql(try StatementRuntime.roster(cluster, status), self.state.activation.membership_fingerprint))
+            return error.TableTopologyProtocolUpgradeRequired;
+        return self.term;
+    }
+
+    pub fn ensureLinearizableReadWithContext(self: *StatementOwner, request: StatementRequest) !void {
+        _ = try self.statementLeaderTerm(request);
+        const target = try authoritativePublicApiRoutingNode(self.node, .{
+            .deadline_ns = request.deadline_ns,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
+        }, &self.node.cluster.linearizable_read_drivers[self.node.index]);
+        if (target.index != self.node.index) return error.NotLeader;
+        _ = try self.statementLeaderTerm(request);
+    }
+
+    fn requireDecoder(self: *StatementOwner, request: StatementRequest) !void {
+        _ = try self.statementLeaderTerm(request);
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const actual = (try store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!actual.satisfies(self.state.activation)) return error.TableTopologyProtocolUpgradeRequired;
+    }
+
+    pub fn checkMountedSuccessorActivation(self: *StatementOwner, term: u64, request: StatementRequest) !void {
+        if (term != self.term) return error.NotLeader;
+        try self.ensureLinearizableReadWithContext(request);
+        try self.requireDecoder(request);
+    }
+
+    pub fn ensureMountedSuccessorActivation(_: *StatementOwner, _: StatementRequest) !void {
+        // This fixture has only Raft voters and never enrolls a mounted group.
+        return error.TableTopologyProtocolUpgradeRequired;
+    }
+
+    pub fn submitStatement(self: *StatementOwner, term: u64, command: metadata_storage.TransitionCommand, request: StatementRequest) !void {
+        if (term != self.term) return error.NotLeader;
+        try self.requireDecoder(request);
+        try self.node.proposeInTerm(&.{command}, self.term, request);
+        _ = try self.statementLeaderTerm(request);
+        // Observe only the successful proposal. The recovery worker receives
+        // no cached receipt or instructions on how to find the decision.
+        if (self.state.coordinator.observe_merge) |observed| {
+            if (command != .publish_statement_split) return;
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const publication = try StatementActivation.decode(arena.allocator(), StatementActivation.Split.Publication, command.publish_statement_split);
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            if (!try store.statementSplitPublished(self.metadata_group_id, publication.table, publication.decision, .{})) return;
+            if (observed.* != null or publication.owners.len != 1) return error.UnexpectedMergePublication;
+            observed.* = .{
+                .index = self.node.index,
+                .term = term,
+                .table = publication.table,
+                .decision = publication.decision,
+                .owner = publication.owners[0],
+            };
+        }
+    }
+
+    // Public CREATE reserves index names. Ordinary writes also need a
+    // complete incoming FK directory to prove that no trigger work is due.
+    // Commit the controller's bounded reconciliation through the leader.
+    fn preparePublicCatalog(self: *StatementOwner) !void {
+        const worker = @import("relation_reconciliation_worker.zig");
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        // Occupancy commands attest their own decoder floor. A statement
+        // decoder vote is valid only at the full statement version.
+        const proof: DecoderActivation = .{
+            .version = @import("topology_protocol.zig").constraint_occupancy_version,
+            .incarnation = self.state.activation.incarnation,
+            .member_count = self.state.activation.member_count,
+            .membership_fingerprint = self.state.activation.membership_fingerprint,
+        };
+        for (0..128) |_| {
+            try self.requireDecoder(.{});
+            const work = try store.relationReconciliationWork(self.metadata_group_id);
+            if (work.foreign_key_backfill == null and
+                @import("standalone_relation_reconciliation.zig").startupPublicationReady(work)) return;
+            const command = switch (try worker.plan(store, work, self.metadata_group_id, proof, false, platform_time.awakeNs(self.state.io))) {
+                .idle => return error.CatalogOccupancyNotReady,
+                .scanning => continue,
+                .command => |value| value,
+            };
+            try command.validateCapabilityAdmission(self.state.activation);
+            const bytes = try command.encodeAlloc(self.alloc);
+            defer self.alloc.free(bytes);
+            try self.submitStatement(self.term, .{ .apply_relation_reconciliation = bytes }, .{});
+        }
+        return error.CatalogOccupancyNotReady;
+    }
+
+    // Adapt the production catalog workflow to the simulated Raft owner.
+    // The same decoder roster, term and request must hold through admission.
+    const projection = @import("table_topology_projection.zig");
+
+    pub fn ensureTableTopologyProtocolReadyWithContext(self: *StatementOwner, request: StatementRequest, version: u16) !u16 {
+        try self.requireDecoder(request);
+        if (self.state.activation.version < version) return error.TableTopologyProtocolUpgradeRequired;
+        return version;
+    }
+
+    pub fn validateTableTopologyProtocolReadinessWithContext(self: *StatementOwner, request: StatementRequest, version: u16) !void {
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(request, version);
+    }
+
+    pub fn lockCatalogMutation(self: *StatementOwner) void {
+        self.state.catalog_mutation.lockUncancelable(self.state.io);
+    }
+
+    pub fn unlockCatalogMutation(self: *StatementOwner) void {
+        self.state.catalog_mutation.unlock(self.state.io);
+    }
+
+    pub fn captureTableCreateGeneration(self: *StatementOwner, alloc: std.mem.Allocator, id: u64) !u64 {
+        return projection.captureCreateGeneration(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, id);
+    }
+
+    pub fn captureTableDropAdmission(self: *StatementOwner, alloc: std.mem.Allocator, name: []const u8) !metadata_service.TableDropAdmission {
+        return projection.captureDrop(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, name);
+    }
+
+    pub fn verifyTableCreateProjection(self: *StatementOwner, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, ranges: []const metadata_table_manager.RangeRecord) !void {
+        return projection.verifyCreate(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, table, ranges);
+    }
+
+    pub fn verifyTableDropProjection(self: *StatementOwner, alloc: std.mem.Allocator, id: u64) !void {
+        return projection.verifyDrop(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, id);
+    }
+
+    // proposeInTerm already waits for the exact proposed index to commit and
+    // apply. Recheck the owner before the workflow verifies the command hash.
+    pub fn proposeTransitionCommandWithReceipt(self: *StatementOwner, command: metadata_storage.TransitionCommand) anyerror!void {
+        if (command != .apply_system_catalog) return error.UnsupportedOperation;
+        return self.submitStatement(self.term, command, self.catalog_request orelse return error.UnsupportedOperation);
+    }
+
+    pub fn waitForTransitionAppliedWithContext(self: *StatementOwner, _: void, request: StatementRequest) anyerror!void {
+        try self.requireDecoder(request);
+    }
+
+    fn deliver(ptr: *anyopaque, intent: StatementActivation.Intent, digest: [32]u8, route: StatementActivation.Range, request: StatementRequest) anyerror!StatementActivation.Ack {
+        const self: *StatementOwner = @ptrCast(@alignCast(ptr));
+        return StatementService.deliverStatementFor(self, intent, digest, route, request);
+    }
+
+    fn advance(self: *StatementOwner, record: transition_state.SplitTransitionRecord, previous: ?transition_state.TransitionPhase, phase: transition_state.TransitionPhase) !void {
+        const request = StatementService.statementRound(self.state.io, api_operation.CancellationToken.fromAtomic(&self.state.canceled));
+        const command = try StatementService.statementSplitCommand(self, record, previous, phase, request) orelse return error.InvalidTableTransitionFence;
+        try StatementService.advanceStatementSplit(self, self.term, command.advance_statement_split, request);
+    }
+
+    fn copyProgress(self: *StatementOwner) !void {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const row = try store.nextActiveSplitTransition(scratch.allocator(), self.metadata_group_id, 0) orelse return;
+        if (row.phase != .prepare and row.phase != .bootstrap_peer) return;
+        const observation = try self.node.observeSplitTransition(row.transition_id) orelse return;
+        const phase = metadata_service.statementCopyPhase(.{
+            .record = row,
+            .execution = @import("transition_controller.zig").TransitionController.describeSplit(row, observation),
+        }) orelse return;
+        try self.advance(row, row.phase, phase);
+    }
+
+    fn step(self: *StatementOwner) !bool {
+        var stage: []const u8 = "decoder";
+        errdefer std.debug.print("vopr statement owner deferred stage={s} term={} node={}\n", .{ stage, self.term, self.node.index });
+        const installer = StatementService.StatementInstaller{ .ptr = self, .deliver = deliver };
+        try self.requireDecoder(.{});
+        const cancellation = api_operation.CancellationToken.fromAtomic(&self.state.canceled);
+        const parents = StatementService.resumeStatementParents(self, &self.state.coordinator.parent_after, null, installer, cancellation);
+        const split = StatementService.resumeStatementSplit(self, &self.state.coordinator.split_after, self.state.coordinator.split_installer, cancellation);
+        stage = "resume";
+        try StatementService.resumeStatementFor(self, &self.state.coordinator.cursor, installer, cancellation);
+        stage = "split";
+        try split;
+        stage = "parents";
+        try parents;
+        stage = "copy";
+        try self.copyProgress();
+        stage = "verify";
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        for ([_]u64{ VoprPublicClusterFixture.table_id, VoprPublicClusterFixture.tenant_table_id }) |id| {
+            const table = try store.getTable(scratch.allocator(), self.metadata_group_id, id) orelse return false;
+            if (!table.requires_statement_timeline or table.statement_timeline == null) return false;
+        }
+        _ = try self.statementLeaderTerm(.{});
+        return true;
+    }
+};
+
 pub const MetadataHttpNodeVopr = struct {
     cluster: *MetadataHttpClusterVopr,
     index: usize,
@@ -3665,7 +3900,11 @@ pub const MetadataHttpNodeVopr = struct {
         self: MetadataHttpNodeVopr,
         ops: raft_shard_ops.ShardOperationAdapter,
     ) !raft_shard_ops.OwnedShardOperationAdapter.Registration {
-        return try self.sim().runtime.svc.replaceTransitionOps(ops);
+        const registration = try self.sim().runtime.svc.replaceTransitionOps(ops);
+        // Replacement seeds pending work from disk. The very first step
+        // can execute it before refreshOwnedMetadataRuntimes runs.
+        self.cluster.bindStatementDrivers(self.index);
+        return registration;
     }
 
     pub fn metadataStatus(self: MetadataHttpNodeVopr) !metadata_service.MetadataStatus {
@@ -3703,16 +3942,26 @@ pub const MetadataHttpNodeVopr = struct {
         deadline_ns: ?u64,
         deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow,
     ) !metadata_api.CatalogRoutingSnapshot {
+        return self.captureRoutingSnapshot(null, .{ .deadline_ns = deadline_ns, .io = deadline_io }, true);
+    }
+
+    fn captureRoutingSnapshot(
+        self: MetadataHttpNodeVopr,
+        table_name: ?[]const u8,
+        budget: api_table_catalog.RoutingBudget,
+        comptime with_definition: bool,
+    ) !metadata_api.CatalogRoutingSnapshot {
+        try budget.checkpoint();
         self.cluster.scheduler_gate.lock();
         defer self.cluster.scheduler_gate.unlock();
         const store = self.sim().runtime.svc.host.owned_metadata_store orelse
             return error.MissingMetadataStore;
-        const projection = try store.captureCatalogProjectionWithClock(
-            self.cluster.alloc,
-            self.cluster.metadata_group_id,
-            deadline_ns,
-            deadline_io,
-        );
+        const alloc = self.cluster.alloc;
+        const group = self.cluster.metadata_group_id;
+        const projection = if (table_name) |name|
+            try store.captureCatalogTablePoint(alloc, group, name, budget, with_definition)
+        else
+            try store.captureCatalogProjectionWithBudget(alloc, group, budget);
         return .{
             .metadata_group_id = self.cluster.metadata_group_id,
             .metadata_incarnation = projection.metadata_incarnation,
@@ -3753,6 +4002,7 @@ pub const MetadataHttpNodeVopr = struct {
             const adapter = cluster.external_shard_db_adapter orelse return error.ExternalShardDbAdapterUnavailable;
             return try adapter.fetchMedianKey(alloc, group_id);
         }
+        if (comptime control_only_storage_sources) return error.ExternalShardDbAdapterUnavailable;
         const preferred_index = currentGroupLeaderIndex(cluster, group_id);
         if (preferred_index) |index| {
             if (try fetchMedianKeyFromReplica(cluster, alloc, index, group_id)) |median| return median;
@@ -4247,12 +4497,35 @@ pub const MetadataHttpNodeVopr = struct {
             } });
         }
         for (plan.table_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_table = record });
-        for (plan.split_admissions) |admission| try commands.append(self.cluster.alloc, .{ .admit_split_transition = .{
-            .expected_source_epoch = admission.expected_source_epoch,
-            .record = admission.record,
-        } });
+        if (self.cluster.statements != null and plan.split_admissions.len != 0) {
+            try self.proposeTransitionCommands(commands.items);
+            commands.clearRetainingCapacity();
+            var owner = try StatementOwner.open(self.cluster);
+            defer owner.close();
+            for (plan.split_admissions) |admission| {
+                const row = admission.record;
+                if (row.phase != .prepare or row.attempt_epoch == 0 or row.attempt_epoch - 1 != admission.expected_source_epoch)
+                    return error.InvalidTableTransitionFence;
+                try owner.advance(row, null, .prepare);
+            }
+        } else {
+            for (plan.split_admissions) |admission| try commands.append(self.cluster.alloc, .{ .admit_split_transition = .{
+                .expected_source_epoch = admission.expected_source_epoch,
+                .record = admission.record,
+            } });
+        }
         for (plan.range_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_range = record });
-        for (plan.split_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_split_transition = record });
+        for (plan.split_upserts) |record| {
+            if (self.cluster.statements != null) {
+                if (record.rollback_reason != null) {
+                    var owner = try StatementOwner.open(self.cluster);
+                    defer owner.close();
+                    try owner.advance(record, record.phase, .rolling_back);
+                }
+                continue;
+            }
+            try commands.append(self.cluster.alloc, .{ .upsert_split_transition = record });
+        }
         for (plan.merge_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_merge_transition = record });
         for (plan.placement_removals) |record| {
             if (!containsProjectedPlacementIntentGroup(projected_intents, record.group_id)) continue;
@@ -4295,6 +4568,10 @@ pub const MetadataHttpNodeVopr = struct {
     }
 
     fn proposeTransitionCommands(self: MetadataHttpNodeVopr, commands: []const metadata_storage.TransitionCommand) anyerror!void {
+        return self.proposeInTerm(commands, null, .{});
+    }
+
+    fn proposeInTerm(self: MetadataHttpNodeVopr, commands: []const metadata_storage.TransitionCommand, term: ?u64, request: StatementRequest) anyerror!void {
         if (commands.len == 0) return;
 
         self.cluster.scheduler_gate.lock();
@@ -4326,7 +4603,9 @@ pub const MetadataHttpNodeVopr = struct {
 
             var attempts: usize = 0;
             command_retry: while (attempts < 8) : (attempts += 1) {
+                request.ensureActive() catch |err| return voprMutationError(err, operation_may_have_been_admitted);
                 const target_index = self.cluster.currentMetadataLeaderIndex() orelse {
+                    if (term != null) return voprMutationError(error.NotLeader, operation_may_have_been_admitted);
                     // Nested/concurrent callers must not advance every
                     // election clock while the recovery owner is trying to
                     // establish one candidate. Their mutation is retryable;
@@ -4352,6 +4631,10 @@ pub const MetadataHttpNodeVopr = struct {
                         return voprMutationError(err, operation_may_have_been_admitted);
                     continue;
                 };
+                if (term) |expected| {
+                    if (target_index != self.index or leader_status.soft.role != .leader or leader_status.hard.current_term != expected)
+                        return voprMutationError(error.NotLeader, operation_may_have_been_admitted);
+                }
                 const proposal_index = leader_status.last_index + 1;
                 self.cluster.node(target_index).sim().propose(self.cluster.metadata_group_id, encoded) catch |err| switch (err) {
                     error.NotLeader => {
@@ -4368,6 +4651,7 @@ pub const MetadataHttpNodeVopr = struct {
                 // applied; otherwise a stale leader can acknowledge a command
                 // that is subsequently overwritten.
                 for (0..16) |_| {
+                    request.ensureActive() catch |err| return voprMutationError(err, operation_may_have_been_admitted);
                     self.cluster.stepAll() catch |err|
                         return voprMutationError(err, operation_may_have_been_admitted);
                     const raft_status = self.cluster.cluster.node(target_index).raftStatus(self.cluster.metadata_group_id) orelse break;
@@ -4380,6 +4664,7 @@ pub const MetadataHttpNodeVopr = struct {
                         break :command_retry;
                     }
                 }
+                if (term != null) return error.MetadataMutationOutcomeUnknown;
             } else {
                 for (self.cluster.cluster.nodes, 0..) |*node, index| {
                     if (node.raftStatus(self.cluster.metadata_group_id)) |raft_status| {
@@ -4401,6 +4686,7 @@ pub const MetadataHttpNodeVopr = struct {
             @max(@as(usize, 4), @min(commands.len * 2, @as(usize, 16)));
         var rounds: usize = 0;
         while (rounds < settle_rounds) : (rounds += 1) {
+            request.ensureActive() catch |err| return voprMutationError(err, operation_may_have_been_admitted);
             self.cluster.stepAll() catch |err|
                 return voprMutationError(err, operation_may_have_been_admitted);
         }
@@ -4451,10 +4737,6 @@ pub const MetadataHttpNodeVopr = struct {
 
 const MetadataLeaderProgressContext = struct {
     index: ?usize = null,
-};
-
-const MetadataSpecificLeaderProgressContext = struct {
-    index: usize,
 };
 
 const MetadataGroupStatusProgressContext = struct {
@@ -4589,6 +4871,7 @@ pub const MetadataHttpClusterVopr = struct {
     metadata_leader_recovery_in_flight: std.atomic.Value(bool) = .init(false),
     metadata_proposal_post_apply_failure: ?anyerror = null,
     next_reallocation_request_id: u128 = 1,
+    statements: ?StatementRuntime = null,
     data_plane_ownership: DataPlaneOwnership = .co_located,
     /// Borrowed production RPC adapter when data groups live in external owners.
     external_shard_db_adapter: ?metadata_mod.ShardDbAdapter = null,
@@ -4828,6 +5111,7 @@ pub const MetadataHttpClusterVopr = struct {
         defer self.scheduler_gate.unlock();
         if (self.teardown_requested) return;
         self.teardown_requested = true;
+        if (self.statements) |*state| state.canceled.store(true, .release);
         for (self.cluster.nodes, 0..) |*host, index| {
             if (self.cluster.node_live[index] and !self.restart_in_progress[index]) host.runtime.svc.beginTransportShutdown();
         }
@@ -4892,6 +5176,21 @@ pub const MetadataHttpClusterVopr = struct {
             if (!self.virtual_network.serializedDrainBusy()) return true;
         }
         return false;
+    }
+
+    // The caller holds the scheduler gate and the ReadIndex mutex. External
+    // split actions request a fresh source grant through this same driver.
+    // Let the independent scheduler own those actions and all Raft ticks.
+    fn stepReadIndexLocked(self: *MetadataHttpClusterVopr) !void {
+        if (self.data_plane_ownership != .external) return self.stepAll();
+        if (!try self.waitForSerializedDrain()) return;
+        for (self.cluster.node_live) |live| if (!live) return error.SimulationNodeUnavailable;
+        _ = try self.virtual_network.drainDue(null);
+        for (0..self.cluster.nodes.len) |i| {
+            try self.cluster.node(i).runtime.svc.runRaftProgressOnly();
+            _ = try self.virtual_network.drainDue(null);
+        }
+        _ = try self.virtual_network.advanceTicks(1);
     }
 
     pub fn stepAll(self: *MetadataHttpClusterVopr) anyerror!void {
@@ -4986,6 +5285,8 @@ pub const MetadataHttpClusterVopr = struct {
     }
 
     pub fn restartNode(self: *MetadataHttpClusterVopr, index: usize) !void {
+        if (self.statements) |*state| state.owners.lockUncancelable(state.io);
+        defer if (self.statements) |*state| state.owners.unlock(state.io);
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         if (index >= self.cluster.nodes.len) return error.InvalidNodeIndex;
@@ -5415,9 +5716,18 @@ pub const MetadataHttpClusterVopr = struct {
         try self.installPlacementIntents(index, selected);
     }
 
+    fn bindStatementDrivers(self: *MetadataHttpClusterVopr, index: usize) void {
+        if (self.statements == null) return;
+        const transitions = if (self.cluster.node(index).runtime.svc.transition_svc) |*svc| svc else return;
+        const driver = &self.linearizable_read_drivers[index];
+        transitions.split_driver_guard = .{ .ptr = driver, .allow = StatementRuntime.allowCopy };
+        transitions.merge_driver_guard = .{ .ptr = driver, .allow = StatementRuntime.allowMerge };
+    }
+
     fn refreshLocalTransitions(self: *MetadataHttpClusterVopr, index: usize) !void {
         const sim = self.cluster.node(index);
         const transition_svc = if (sim.runtime.svc.transition_svc) |*svc| svc else return;
+        self.bindStatementDrivers(index);
         const store = sim.runtime.svc.host.owned_metadata_store orelse return;
 
         const split_records = try store.listSplitTransitions(self.alloc, self.metadata_group_id);
@@ -5564,11 +5874,6 @@ fn metadataLeaderProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyo
     const ctx: *MetadataLeaderProgressContext = @ptrCast(@alignCast(ptr));
     ctx.index = cluster.currentMetadataLeaderIndex();
     return ctx.index != null;
-}
-
-fn metadataSpecificLeaderProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
-    const ctx: *MetadataSpecificLeaderProgressContext = @ptrCast(@alignCast(ptr));
-    return cluster.currentMetadataLeaderIndex() == ctx.index;
 }
 
 fn metadataGroupStatusProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
@@ -6202,7 +6507,7 @@ fn healMetadataFaults(cluster: *MetadataHttpClusterVopr) !void {
     }
 }
 
-fn waitForMetadataReadAuthority(cluster: *MetadataHttpClusterVopr, max_rounds: usize) !void {
+fn waitForMetadataReadAuthority(cluster: *MetadataHttpClusterVopr, max_rounds: usize) !PublicApiLinearizableReadProof {
     for (0..max_rounds) |_| {
         try cluster.stepAll();
         const leader_index = cluster.currentMetadataLeaderIndex() orelse continue;
@@ -6213,7 +6518,7 @@ fn waitForMetadataReadAuthority(cluster: *MetadataHttpClusterVopr, max_rounds: u
         _ = proof.authoritativeNode(cluster) catch |err| switch (err) {
             error.NotLeader, error.MetadataLinearizableReadTimeout => continue,
         };
-        return;
+        return proof;
     }
     return error.MetadataLinearizableReadTimeout;
 }
@@ -6226,15 +6531,6 @@ fn waitForMetadataLeaderExcluding(
     var ctx = MetadataLeaderExcludingProgressContext{ .excluded_index = excluded_index };
     if (try cluster.runUntil(max_rounds, &ctx, metadataLeaderExcludingProgressPredicate)) return ctx.index;
     return null;
-}
-
-fn waitForMetadataLeaderIndex(
-    cluster: *MetadataHttpClusterVopr,
-    index: usize,
-    max_rounds: usize,
-) !bool {
-    var ctx = MetadataSpecificLeaderProgressContext{ .index = index };
-    return try cluster.runUntil(max_rounds, &ctx, metadataSpecificLeaderProgressPredicate);
 }
 
 const MetadataLeaderExcludingProgressContext = struct {
@@ -6314,7 +6610,8 @@ fn applyCreateTableMutation(
     const target = currentMetadataMutationNode(node);
     var workflow = metadata_table_workflow.TableWorkflow.init(node.cluster.alloc);
     defer workflow.deinit();
-    const table = api_tables.deriveTableRecord(table_name, req);
+    var table = api_tables.deriveTableRecord(table_name, req);
+    table.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(node.cluster.alloc, table);
     _ = try workflow.createTable(&target, table, api_tables.deriveInitialRange(table));
     try target.runRound();
 }
@@ -6345,6 +6642,11 @@ fn applyDropTableMutation(
         }) orelse return if (binding.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
         defer projection.deinit(alloc);
         binding.check(projection.table.table_id) catch return error.TableDropBindingChanged;
+        const revision = if (binding.creation_fence != null and binding.creation_fence.? == .catalog)
+            (try store.systemCatalogMeta(alloc, target.cluster.metadata_group_id)).revision
+        else
+            null;
+        try binding.checkCreation(projection.fence.generation, revision);
         if (projection.fence.active()) return error.TableTransitionActive;
         if (projection.extension_owned) return error.ExtensionOwnedObject;
 
@@ -6569,14 +6871,13 @@ const PublicApiLinearizableReadDriver = struct {
     }
 
     fn ensureUntil(self: *@This(), budget: api_table_catalog.RoutingBudget) !PublicApiLinearizableReadProof {
+        try budget.checkpoint();
         self.ensure_mutex.lockUncancelable(self.io());
         defer self.ensure_mutex.unlock(self.io());
         const cluster = self.cluster orelse return error.MetadataLinearizableReadTimeout;
         cluster.scheduler_gate.lock();
         defer cluster.scheduler_gate.unlock();
-        if (budget.deadline_ns) |deadline| {
-            if (budget.nowNs() >= deadline) return error.DeadlineExceeded;
-        }
+        try budget.checkpoint();
         const status_before = cluster.cluster.node(self.node_index).raftStatus(cluster.metadata_group_id) orelse
             return error.MetadataLinearizableReadTimeout;
         if (status_before.soft.role != .leader) return error.NotLeader;
@@ -6594,10 +6895,8 @@ const PublicApiLinearizableReadDriver = struct {
 
         var rounds: usize = 0;
         while (rounds < self.max_rounds) : (rounds += 1) {
-            if (budget.deadline_ns) |deadline| {
-                if (budget.nowNs() >= deadline) return error.DeadlineExceeded;
-            }
-            try cluster.stepAll();
+            try cluster.stepReadIndexLocked();
+            try budget.checkpoint();
             const read_index = self.completedReadIndex(sequence) orelse continue;
             const status_after = cluster.cluster.node(self.node_index).raftStatus(cluster.metadata_group_id) orelse
                 return error.MetadataLinearizableReadTimeout;
@@ -6617,6 +6916,13 @@ const PublicApiLinearizableReadDriver = struct {
         return error.MetadataLinearizableReadTimeout;
     }
 };
+
+test "metadata VOPR canceled statement read stops before entering Raft" {
+    var driver = PublicApiLinearizableReadDriver{ .node_index = 0 };
+    const canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, driver.ensureUntil(.{ .cancellation = .fromAtomic(&canceled) }));
+    try std.testing.expectEqual(@as(u64, 0), driver.request_sequence);
+}
 
 test "public api linearizable read driver ignores a delayed earlier generation" {
     var driver = PublicApiLinearizableReadDriver{ .node_index = 2 };
@@ -6749,7 +7055,7 @@ const PublicApiStatusSource = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const target = authoritativePublicApiRoutingNode(
             self.node,
-            .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io },
+            .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation },
             self.linearizable_read_driver,
         ) catch |err| switch (err) {
             error.CatalogRoutingSnapshotTimeout => return error.MetadataLinearizableReadTimeout,
@@ -6858,16 +7164,37 @@ pub const MetadataAdminVoprSource = struct {
     pub fn iface(self: *@This()) metadata_http_server.AdminSource {
         return .{
             .ptr = self,
-            .vtable = &.{
+            // statementGrant builds function pointers. Keep the table in
+            // static storage for the entire listener lifetime.
+            .vtable = &comptime metadata_http_server.AdminSource.VTable{
                 .system_catalog = systemCatalog,
+                .ensure_store_root_readiness = decoderReadiness,
+                .ensure_store_root_signing_readiness = decoderReadiness,
+                .ensure_schema_reader_readiness = decoderReadiness,
+                .statement_preparation = statementPreparation,
+                .statement_barrier = statementGrant(StatementRoutes.StatementBarrierGrant, metadata_http_server.AdminSource.readStatementBarrier),
+                .statement_source = statementGrant(StatementRoutes.StatementSourceGrant, metadata_http_server.AdminSource.readStatementSource),
+                .statement_parent = statementGrant(StatementRoutes.StatementParentReply, metadata_http_server.AdminSource.readStatementParent),
+                .statement_split_delivery = statementGrant(StatementRoutes.StatementSplitReply, metadata_http_server.AdminSource.readStatementSplitDelivery),
                 .catalog_identity = catalogIdentity,
                 .head = head,
                 .linearizable_head = linearizableHead,
                 .linearizable_snapshot = linearizableSnapshot,
                 .status = status,
+                // As in the QuePaxa adapter, both views come from the same
+                // owner. Control transfers must nevertheless use their own
+                // production admission budget, including during root refresh.
+                .control_snapshot = adminSnapshot,
                 .admin_snapshot = adminSnapshot,
                 .routing_snapshot = routingSnapshot,
+                .table_routing_snapshot = tableRoutingSnapshot,
                 .linearizable_routing_snapshot = linearizableRoutingSnapshot,
+                .linearizable_table_routing_snapshot = linearizableTableRoutingSnapshot,
+                .linearizable_table_projection = linearizableTableProjection,
+                .linearizable_routing_token = linearizableRoutingToken,
+                .owner_readiness = ownerReadiness,
+                .decision_admission = decisionAdmission,
+                .raft_snapshot_policy = raftSnapshotPolicy,
                 .free_routing_snapshot = freeRoutingSnapshot,
                 .privacy_policy_binding = privacyPolicyBinding,
                 .validate_publication = validatePublication,
@@ -6875,7 +7202,10 @@ pub const MetadataAdminVoprSource = struct {
                 .free_admin_snapshot = freeAdminSnapshot,
                 .create_table = createTable,
                 .drop_table = dropTable,
+                .drop_table_exact_with_context = dropTableExact,
+                .mutate_schema = mutateSchema,
                 .update_schema = updateSchema,
+                .replace_table_definition = replaceTableDefinition,
                 .create_index = createIndex,
                 .drop_index = dropIndex,
                 .upsert_node = upsertNode,
@@ -6892,6 +7222,48 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
+    fn statementOwner(ptr: *anyopaque, request: api_operation.RequestContext) !StatementOwner {
+        try request.ensureActive();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var owner = try StatementOwner.open(self.node.cluster);
+        errdefer owner.close();
+        if (owner.node.index != self.node.index) return error.NotLeader;
+        try owner.requireDecoder(request);
+        return owner;
+    }
+
+    fn decoderReadiness(ptr: *anyopaque, request: StatementRequest) !metadata_api.StoreDecoderReadiness {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        try owner.requireDecoder(request);
+        return .{ .activated_version = owner.state.activation.version };
+    }
+
+    fn statementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !StatementActivation.Intent {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        const plan = try metadata_http_server.AdminSource.readStatementPreparation(store, owner.metadata_group_id, alloc, request, input);
+        _ = try owner.statementLeaderTerm(request);
+        return plan;
+    }
+
+    fn statementGrant(comptime Result: type, comptime read: anytype) *const fn (*anyopaque, std.mem.Allocator, StatementRequest, StatementRoutes.StatementPreparationRequest) anyerror!Result {
+        return struct {
+            fn call(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !Result {
+                var owner = try statementOwner(ptr, request);
+                defer owner.close();
+                return read(&owner, alloc, request, input) catch |err| {
+                    if (err != error.NotLeader and err != error.TransitionOperationBusy)
+                        std.log.warn("simulated grant failure type={s} err={s}", .{ @typeName(Result), @errorName(err) });
+                    return err;
+                };
+            }
+        }.call;
+    }
+
     /// Model the production read protocol against the actual replicated
     /// store. A missing capability is an upgrade failure, not a legacy read.
     fn catalogIdentity(ptr: *anyopaque) !metadata_api.CatalogIdentity {
@@ -6902,30 +7274,84 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
+    fn routingBudget(request: api_operation.RequestContext) api_table_catalog.RoutingBudget {
+        return .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation };
+    }
+
+    fn ownerReadiness(ptr: *anyopaque, input: metadata_api.OwnerReadinessRequest, request: api_operation.RequestContext) !metadata_api.OwnerReadiness {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        const budget = routingBudget(request);
+        const allowed = try metadata_service.selectedOwnersAllowIdentityRead(&owner, input, budget);
+        var result = try store.ownerReadiness(owner.alloc, owner.metadata_group_id, input, budget);
+        if (result.status == .ready and !allowed) result.status = .identity_unavailable;
+        _ = try owner.statementLeaderTerm(request);
+        return result;
+    }
+
+    fn decisionAdmission(ptr: *anyopaque, input: metadata_api.DecisionAdmissionRequest, request: api_operation.RequestContext) !metadata_api.DecisionAdmission {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        const result = try store.decisionAdmission(owner.alloc, owner.metadata_group_id, input, routingBudget(request));
+        _ = try owner.statementLeaderTerm(request);
+        return result;
+    }
+
+    fn raftSnapshotPolicy(ptr: *anyopaque, group: u64, request: api_operation.RequestContext) !metadata_api.RaftSnapshotPolicy {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        return store.raftSnapshotPolicy(owner.alloc, owner.metadata_group_id, group);
+    }
+
     fn privacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: api_operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
-        try request.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        const budget: api_table_catalog.RoutingBudget = .{
-            .deadline_ns = request.deadline_ns,
-            .io = request.deadline_io,
-            .cancellation = request.cancellation,
+        var cut = try linearizableTableRoutingSnapshot(ptr, table_name, request);
+        defer self.node.freeCatalogRoutingSnapshot(&cut);
+        const version = if (cut.tables.len == 0) @as([64]u8, @splat(0)) else @import("antfly_local_sources").privacy_catalog.policyBinding(self.node.cluster.alloc, cut.tables[0].indexes_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidPrivacyCatalog,
         };
-        const target = try authoritativePublicApiRoutingNode(self.node, budget, null);
-        target.cluster.scheduler_gate.lock();
-        defer target.cluster.scheduler_gate.unlock();
-        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
-        return store.capturePrivacyPolicyBinding(target.cluster.alloc, target.cluster.metadata_group_id, table_name, budget);
+        try request.ensureActive();
+        return .{
+            .metadata_group_id = cut.metadata_group_id,
+            .metadata_incarnation = cut.metadata_incarnation,
+            .catalog_revision = cut.catalog_revision,
+            .policy_version = version,
+        };
     }
 
     fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         try context.ensureActive();
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (input == .mutate) return error.UnsupportedOperation;
-        const target = try authoritativePublicApiRoutingNode(self.node, .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }, null);
+        if (input == .mutate) {
+            const mutation = input.mutate.mutation;
+            if (mutation.kind != .table or (mutation.action != .create and mutation.action != .drop) or
+                mutation.sql_owner != null or mutation.sql_temporary_owner != null or mutation.native_service != null)
+                return error.UnsupportedOperation;
+            var owner = try statementOwner(ptr, context);
+            defer owner.close();
+            owner.catalog_request = context;
+            return @import("../system_catalog/operations.zig").mutate(&owner, alloc, context, input.mutate);
+        }
+        // Gateway index lists and detail reads include catalog annotations
+        // even when no descriptions have been installed.
+        if (input == .sql_index_annotations)
+            try @import("../system_catalog/replicated_reads.zig").authorize(context, input);
+        const target = try readAuthority(ptr, context);
         const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
+            .sql_index_annotations => |request| try store.getSqlIndexAnnotations(alloc, group_id, request),
+            .shuffle_join_lease_read => |job| blk: {
+                if (job == 0) return error.InvalidRequest;
+                break :blk try std.json.Stringify.valueAlloc(alloc, try store.getShuffleJoinLease(group_id, job), .{});
+            },
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
             // Public lookups use this stamp for the row-policy proof.
@@ -6933,13 +7359,10 @@ pub const MetadataAdminVoprSource = struct {
                 if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
                 break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
             },
-            .setting_mutate => return error.Forbidden,
+            .setting_mutate, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.Forbidden,
             // VOPR's public catalog façade does not own the private
             // publication/coordination protocols. Keep these explicit so a
             // newly added Call remains visible to exhaustive compilation.
-            .shuffle_join_lease_read,
-            .shuffle_join_lease_upsert,
-            .shuffle_join_lease_remove,
             .managed_table_file,
             .advance_managed_table,
             .reserve_managed_cohort_files,
@@ -7034,7 +7457,6 @@ pub const MetadataAdminVoprSource = struct {
             .relational_index_publish_status,
             .relational_index_cancel,
             .relational_index_cancel_status,
-            .sql_index_annotations,
             .sql_catalog_prepare,
             .sql_catalog_mutate,
             .sql_catalog_outcome,
@@ -7197,19 +7619,15 @@ pub const MetadataAdminVoprSource = struct {
     }
 
     fn linearizableHead(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.MetadataHead {
+        _ = try readAuthority(ptr, request);
         try request.ensureActive();
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
-        return try head(ptr);
+        return head(ptr);
     }
 
     fn linearizableSnapshot(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.AdminSnapshot {
+        const target = try readAuthority(ptr, request);
         try request.ensureActive();
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
-        return try target.adminSnapshot();
+        return target.adminSnapshot();
     }
 
     fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
@@ -7227,15 +7645,43 @@ pub const MetadataAdminVoprSource = struct {
         return try self.node.catalogRoutingSnapshot(deadline_ns);
     }
 
-    fn linearizableRoutingSnapshot(
-        ptr: *anyopaque,
-        request: api_operation.RequestContext,
-    ) !metadata_api.CatalogRoutingSnapshot {
+    fn tableRoutingSnapshot(ptr: *anyopaque, name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return self.node.captureRoutingSnapshot(name, .{ .deadline_ns = deadline_ns }, true);
+    }
+
+    fn readAuthority(ptr: *anyopaque, request: api_operation.RequestContext) !MetadataHttpNodeVopr {
         try request.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
-        return try target.catalogRoutingSnapshot(request.deadline_ns);
+        // The remote catalog remembers the responding URI for later applied
+        // reads. A partitioned replica cannot serve another node's ReadIndex
+        // and then return its own pre-transition cover on that same URI.
+        const cluster = self.node.cluster;
+        if (cluster.currentMetadataLeaderIndex() != self.node.index) return error.NotLeader;
+        return authoritativePublicApiRoutingNode(self.node, routingBudget(request), &cluster.linearizable_read_drivers[self.node.index]);
+    }
+
+    fn linearizableRoutingSnapshot(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+        const target = try readAuthority(ptr, request);
+        return target.captureRoutingSnapshot(null, routingBudget(request), true);
+    }
+
+    fn linearizableTableRoutingSnapshot(ptr: *anyopaque, name: []const u8, request: api_operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+        const target = try readAuthority(ptr, request);
+        return target.captureRoutingSnapshot(name, routingBudget(request), true);
+    }
+
+    fn linearizableTableProjection(ptr: *anyopaque, name: []const u8, request: api_operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+        const target = try readAuthority(ptr, request);
+        return target.captureRoutingSnapshot(name, routingBudget(request), false);
+    }
+
+    fn linearizableRoutingToken(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.CatalogRoutingChangeToken {
+        const target = try readAuthority(ptr, request);
+        target.cluster.scheduler_gate.lock();
+        defer target.cluster.scheduler_gate.unlock();
+        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
+        return @import("catalog_watch.zig").routingToken(target.cluster.metadata_group_id, store);
     }
 
     fn freeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -7247,9 +7693,7 @@ pub const MetadataAdminVoprSource = struct {
         ptr: *anyopaque,
         contract: metadata_api.CatalogPublicationContract,
     ) !bool {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
+        const target = try readAuthority(ptr, .{});
         var snapshot = try target.adminSnapshot();
         defer target.freeAdminSnapshot(&snapshot);
         return contract.matches(&snapshot);
@@ -7259,9 +7703,7 @@ pub const MetadataAdminVoprSource = struct {
         ptr: *anyopaque,
         contract: metadata_api.CatalogTablePublicationContract,
     ) !bool {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
+        const target = try readAuthority(ptr, .{});
         var snapshot = try target.adminSnapshot();
         defer target.freeAdminSnapshot(&snapshot);
         return contract.matches(&snapshot);
@@ -7288,7 +7730,32 @@ pub const MetadataAdminVoprSource = struct {
         table_name: []const u8,
     ) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        _ = try applyDropTableMutation(self.node, alloc, .{ .name = table_name });
+        var result = try applyDropTableMutation(self.node, alloc, .{ .name = table_name });
+        defer result.deinit(alloc);
+    }
+
+    fn dropTableExact(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        binding: @import("topology_protocol.zig").DropTarget,
+    ) !metadata_table_topology_mutations.DropResult {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try request.ensureActive();
+        return applyDropTableMutation(self.node, alloc, binding);
+    }
+
+    fn mutateSchema(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        mode: api_tables.SchemaMutationMode,
+        body: []const u8,
+        expected_version: ?u32,
+    ) !api_tables.SchemaMutationResult {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var source = PublicApiStatusSource{ .node = self.node };
+        return PublicApiStatusSource.mutateSchema(&source, alloc, table_name, mode, body, expected_version);
     }
 
     pub fn updateSchema(
@@ -7299,6 +7766,11 @@ pub const MetadataAdminVoprSource = struct {
     ) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try applyUpdateSchemaMutation(self.node, alloc, table_name, schema_json);
+    }
+
+    fn replaceTableDefinition(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return applyReplaceTableDefinitionMutation(self.node, expected, replacement);
     }
 
     pub fn createIndex(
@@ -7941,7 +8413,7 @@ pub const VoprPublicClusterFixture = struct {
     fn initWithDataPlaneOwnership(
         alloc: std.mem.Allocator,
         sim: *vopr.vopr_io.VoprIo,
-        data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+        comptime data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
     ) !*VoprPublicClusterFixture {
         const self = try create(alloc, sim);
         errdefer self.deinit();
@@ -7970,9 +8442,13 @@ pub const VoprPublicClusterFixture = struct {
         return self.bootstrapWithDataPlaneOwnership(.external);
     }
 
-    fn bootstrapWithDataPlaneOwnership(
+    pub fn bootstrapExternalQuorum(self: *VoprPublicClusterFixture) !void {
+        try self.bootstrapQuorum(.external);
+    }
+
+    fn bootstrapQuorum(
         self: *VoprPublicClusterFixture,
-        data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+        comptime data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
     ) !void {
         if (self.bootstrap_phase != .created) return error.PublicClusterFixtureAlreadyBootstrapped;
         const alloc = self.alloc;
@@ -8027,8 +8503,10 @@ pub const VoprPublicClusterFixture = struct {
                 .retain_transition_runtimes = true,
             };
             self.factory_count += 1;
-            self.factories[index].split_runtime.replica_root_dir = self.roots[index];
-            self.factories[index].merge_runtime.replica_root_dir = self.roots[index];
+            if (data_plane_ownership == .co_located) {
+                self.factories[index].split_runtime.replica_root_dir = self.roots[index];
+                self.factories[index].merge_runtime.replica_root_dir = self.roots[index];
+            }
         }
         self.bootstrap_phase = .local_resources_ready;
 
@@ -8099,21 +8577,33 @@ pub const VoprPublicClusterFixture = struct {
             );
         }
         self.bootstrap_phase = .raft_wire_ready;
-        for (0..node_count) |index| {
-            self.cluster.backendRuntime(index).setDbOpenConfigurator(self.modeled_configurators[index].iface());
-            self.factories[index].split_runtime.backend_runtime = self.cluster.backendRuntime(index);
-            self.factories[index].merge_runtime.backend_runtime = self.cluster.backendRuntime(index);
+        if (data_plane_ownership == .co_located) {
+            for (0..node_count) |index| {
+                self.cluster.backendRuntime(index).setDbOpenConfigurator(self.modeled_configurators[index].iface());
+                self.factories[index].split_runtime.backend_runtime = self.cluster.backendRuntime(index);
+                self.factories[index].merge_runtime.backend_runtime = self.cluster.backendRuntime(index);
+            }
         }
         self.metadata_leader_index = try finishBootstrappedMetadataCluster(&self.cluster, 48, true);
         self.bootstrap_phase = .metadata_quorum_ready;
+    }
 
+    fn bootstrapWithDataPlaneOwnership(
+        self: *VoprPublicClusterFixture,
+        comptime data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+    ) !void {
+        if (comptime control_only_storage_sources and data_plane_ownership == .co_located)
+            return error.CoLocatedDataPlaneRequiresPhysicalStorage;
+        try self.bootstrapQuorum(data_plane_ownership);
+        const alloc = self.alloc;
+        const sim = self.sim;
         var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
         defer workflow.deinit();
         const ranges = [_]metadata_table_manager.RangeRecord{
             .{
                 .group_id = data_group_id,
                 .table_id = table_id,
-                .start_key = "doc:a",
+                .start_key = if (data_plane_ownership == .external) "" else "doc:a",
                 .end_key = "doc:m",
             },
             .{
@@ -8416,6 +8906,68 @@ pub const VoprPublicClusterFixture = struct {
         try self.cluster.node(leader_index).completeReplicationSourceCutoverRetirementDurable(expected);
     }
 
+    // All metadata voters here are concrete instances of the same linked
+    // decoder. Check every live replica's applied incarnation and actual
+    // stable Raft configuration before reserving that proof for this roster.
+    pub fn configureStatementTransport(self: *VoprPublicClusterFixture, executor: http_common.RequestExecutor) !void {
+        const cluster = &self.cluster;
+        if (cluster.data_plane_ownership != .external or cluster.statements != null) return error.InvalidArgument;
+        const proof = try waitForMetadataReadAuthority(cluster, 48);
+        const node = cluster.node(proof.node_index);
+        const identity = try node.metadataIncarnation() orelse return error.MetadataIncarnationUnavailable;
+        const status = node.sim().raftStatus(metadata_group_id) orelse return error.NotLeader;
+        if (status.soft.role != .leader or status.hard.current_term != proof.term) return error.NotLeader;
+        const fingerprint = try StatementRuntime.roster(cluster, status);
+        for (cluster.cluster.node_live, 0..) |live, index| {
+            if (!live or cluster.restart_in_progress[index]) return error.SimulationNodeUnavailable;
+            const peer = cluster.node(index);
+            const observed = peer.sim().raftStatus(metadata_group_id) orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!std.meta.eql(try StatementRuntime.roster(cluster, observed), fingerprint) or
+                !std.meta.eql((try peer.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable, identity))
+                return error.TableTopologyProtocolUpgradeRequired;
+        }
+        const activation = DecoderActivation{
+            .incarnation = identity,
+            .member_count = node_count,
+            .membership_fingerprint = fingerprint,
+            .version = @import("topology_protocol.zig").current_version,
+            .statement_decoder_v1 = true,
+        };
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, activation, .{});
+        defer self.alloc.free(encoded);
+        try node.proposeInTerm(&.{.{ .activate_topology_protocol = encoded }}, proof.term, .{});
+        cluster.statements = .{ .executor = executor, .io = self.sim.io(), .activation = activation };
+        errdefer cluster.statements = null;
+        var owner = try StatementOwner.open(cluster);
+        defer owner.close();
+        // Both deployment fixtures issue ordinary public writes. Complete
+        // incoming FK coverage before either can ask for trigger bindings.
+        try owner.preparePublicCatalog();
+    }
+
+    /// One control-round owner drives the same durable queue, barrier,
+    /// parent decision and successor installation as the production service.
+    pub fn runStatementRound(self: *VoprPublicClusterFixture) !bool {
+        const state = if (self.cluster.statements) |*runtime| runtime else return error.TableTopologyProtocolUpgradeRequired;
+        if (state.worker.swap(true, .acq_rel)) return false;
+        defer state.worker.store(false, .release);
+        var owner = StatementOwner.open(&self.cluster) catch |err| switch (err) {
+            error.NotLeader => return false,
+            else => return err,
+        };
+        defer owner.close();
+        return owner.step() catch |err| switch (err) {
+            // An install RPC can time out locally or return HTTP 503 when
+            // the selected voter is still converging. Keep the durable
+            // PREPARE for the next bounded control round.
+            // A mounted owner can explicitly defer installation behind an
+            // ordered apply. Keep the same durable decision and route.
+            error.StorageBusy, error.GroupLeaderUnavailable, error.Timeout => false,
+            error.NotLeader, error.ReadUnavailable, error.MetadataLinearizableReadTimeout, error.CatalogRoutingSnapshotTimeout, error.StatementPlacementChanged, error.InvalidTimelineOwner, error.SplitBootstrapIncomplete, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream => false,
+            else => return err,
+        };
+    }
+
     /// Admit a structural transition into the metadata quorum while real,
     /// externally owned DataServers execute the data-plane commands. Keeping
     /// this operation on the deployment-shaped fixture avoids teaching a
@@ -8480,37 +9032,51 @@ pub const VoprPublicClusterFixture = struct {
     ) !?data_mod.RangeTransitionPhase {
         const leader_index = currentMetadataLeaderIndex(&self.cluster) orelse
             return null;
-        const observation = try self.cluster.node(leader_index).observeSplitTransition(transition_id) orelse
-            return null;
-        return observation.status.phase;
+        const node = self.cluster.node(leader_index);
+        const rows = try node.listProjectedSplitTransitions(self.alloc);
+        defer node.freeProjectedSplitTransitions(self.alloc, rows);
+        const row = rows[findSplitTransition(rows, transition_id) orelse return null];
+        return switch (row.phase) {
+            .prepare => .prepare,
+            .bootstrap_peer => .bootstrap_peer,
+            .replay_deltas => .replay_deltas,
+            .cutover_pending, .finalizing => .cutover_ready,
+            .finalized => .finalized,
+            .rolling_back => .rolling_back,
+            .rolled_back => .rolled_back,
+        };
     }
 
-    /// Publish the finalized transition marker, then atomically replace the
-    /// old range with its two post-split ranges and retire the marker. These
-    /// are deliberately separate reconcile commits: readers must never see
-    /// unfenced topology before the terminal transition is durable.
-    pub fn retireExternalDataSplit(
-        self: *VoprPublicClusterFixture,
-        transition_id: u64,
-    ) !void {
-        if (!try self.externalDataSplitFinalized(transition_id))
-            return error.ExternalDataSplitNotFinalized;
-        const leader_index = currentMetadataLeaderIndex(&self.cluster) orelse
-            return error.MetadataLeaderUnavailable;
-        var workflow = metadata_table_workflow.TableWorkflow.init(self.alloc);
-        defer workflow.deinit();
-        try workflow.bootstrapDesiredFromCommitted(&self.cluster.node(leader_index));
+    /// Native publication commits both routes and the terminal transition
+    /// together. Only retire the marker after observing that exact cut.
+    pub fn retireExternalDataSplit(self: *VoprPublicClusterFixture, transition_id: u64) !void {
+        try self.retireTableSplit(table_id, transition_id);
+    }
 
-        const terminal = try self.cluster.node(leader_index).reconcileOnceEnsuringLease(workflow.controlLoop());
-        if (terminal.split_upserts != 1 or terminal.split_removals != 0 or
-            terminal.range_upserts != 0 or terminal.range_removals != 0)
-            return error.ExternalDataSplitTerminalPublicationMismatch;
-        try self.cluster.stepAll();
-
-        const removal = try self.cluster.node(leader_index).reconcileOnceEnsuringLease(workflow.controlLoop());
-        if (removal.split_removals != 1 or removal.range_upserts != 2)
-            return error.ExternalDataSplitTopologyPublicationMismatch;
-        try self.cluster.stepAll();
+    fn retireTableSplit(self: *VoprPublicClusterFixture, expected_table: u64, transition_id: u64) !void {
+        var owner = try StatementOwner.open(&self.cluster);
+        defer owner.close();
+        const request = StatementService.statementRound(owner.statementIo(), api_operation.CancellationToken.fromAtomic(&owner.state.canceled));
+        try owner.ensureLinearizableReadWithContext(request);
+        var snapshot = try owner.node.adminSnapshot();
+        defer owner.node.freeAdminSnapshot(&snapshot);
+        const row = snapshot.split_transitions[findSplitTransition(snapshot.split_transitions, transition_id) orelse return error.ExternalDataSplitNotFinalized];
+        if (row.phase != .finalized or row.table_contract.table_id != expected_table) return error.ExternalDataSplitNotFinalized;
+        const boundary = row.split_key orelse return error.ExternalDataSplitTopologyPublicationMismatch;
+        var left = false;
+        var right = false;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != expected_table) continue;
+            if (range.group_id == row.source_group_id) left = std.mem.eql(u8, range.end_key orelse "", boundary);
+            if (range.group_id == row.destination_group_id) right = std.mem.eql(u8, range.start_key, boundary) and
+                (range.end_key == null) == (row.source_range_end == null) and
+                std.mem.eql(u8, range.end_key orelse "", row.source_range_end orelse "");
+        }
+        if (!left or !right) return error.ExternalDataSplitTopologyPublicationMismatch;
+        try owner.submitStatement(owner.term, .{ .remove_split_transition = .{ .transition_id = transition_id } }, request);
+        const remaining = try owner.node.listProjectedSplitTransitions(self.alloc);
+        defer owner.node.freeProjectedSplitTransitions(self.alloc, remaining);
+        if (findSplitTransition(remaining, transition_id) != null) return error.ExternalDataSplitTerminalPublicationMismatch;
     }
 
     fn initializeExternalProjectedTables(
@@ -8523,6 +9089,7 @@ pub const VoprPublicClusterFixture = struct {
         // admission does not install a different projection provenance.
         const docs_summary = try workflow.createTableWithRanges(&self.cluster.node(self.metadata_leader_index), .{
             .table_id = table_id,
+            .requires_statement_timeline = true,
             .name = "docs",
             .description = "full cluster VOPR documents",
             .schema_json = api_tables.default_schema_json,
@@ -8546,11 +9113,12 @@ pub const VoprPublicClusterFixture = struct {
         const tenant_ranges = [_]metadata_table_manager.RangeRecord{.{
             .group_id = tenant_data_group_id,
             .table_id = tenant_table_id,
-            .start_key = "tenant:a",
+            .start_key = "",
             .end_key = null,
         }};
         const tenant_summary = try workflow.createTableWithRanges(&self.cluster.node(self.metadata_leader_index), .{
             .table_id = tenant_table_id,
+            .requires_statement_timeline = true,
             .name = "tenant_b_docs",
             .description = "full cluster VOPR tenant-isolation documents",
             .schema_json = api_tables.default_schema_json,
@@ -8573,6 +9141,7 @@ pub const VoprPublicClusterFixture = struct {
     }
 
     pub fn start(self: *VoprPublicClusterFixture, mode: FaultMode) !void {
+        if (comptime control_only_storage_sources) return error.CoLocatedDataPlaneRequiresPhysicalStorage;
         self.fault_mode = mode;
         if (mode != .graph_transport_failure) self.graph_fault_workload_ready.set(self.sim.io());
         switch (mode) {
@@ -8797,22 +9366,18 @@ pub const VoprPublicClusterFixture = struct {
         };
         defer tenant_query.deinit(self.alloc);
         self.tenant_read_sound = std.mem.indexOf(u8, tenant_query.body, "\"_id\":\"tenant:z\"") != null;
-        if (self.client.fetchLookup(
+        var absence = self.client.fetchLookupResponse(
             self.api_base_uris[self.client_index],
             "docs",
             "tenant:z",
             null,
-        )) |response| {
-            var unexpected = response;
-            unexpected.deinit(self.alloc);
-        } else |err| {
-            if (err == error.UnexpectedHttpStatus) {
-                self.table_isolation_sound = self.tenant_read_sound;
-            } else {
-                self.request_errors +|= 1;
-                self.last_request_error_code = @intFromError(err);
-            }
-        }
+        ) catch |err| {
+            self.request_errors +|= 1;
+            self.last_request_error_code = @intFromError(err);
+            return;
+        };
+        defer absence.deinit(self.alloc);
+        self.table_isolation_sound = self.tenant_read_sound and absence.status == 404;
     }
 
     fn runGraphReader(self: *VoprPublicClusterFixture) void {
@@ -9107,18 +9672,25 @@ pub const VoprPublicClusterFixture = struct {
         self.graph_fault_recovered.set(self.sim.io());
     }
 
-    fn restartNodeAndWait(self: *VoprPublicClusterFixture, node_index: usize) !bool {
+    // Both bootstrap modes replace the metadata simulation's default
+    // in-process routes with HTTP listeners. A replacement process must
+    // rebind those listeners before the next delivery can run.
+    pub fn restartWireNode(self: *VoprPublicClusterFixture, node_index: usize) !void {
         try self.cluster.restartNode(node_index);
         self.raft_wire_runtimes[node_index].setTarget(
             self.cluster.cluster.node(node_index).serverRequestExecutor(),
         );
-        self.read_sources[node_index].read_safety_barrier =
-            read_gate.alreadyReadSafeBarrier();
         const restarted_node_id = self.cluster.cluster.configs[node_index].host.http.host.local_node_id;
         try self.cluster.virtual_network.registerNode(
             restarted_node_id,
             self.raft_wire_targets[node_index].executor(),
         );
+    }
+
+    fn restartNodeAndWait(self: *VoprPublicClusterFixture, node_index: usize) !bool {
+        try self.restartWireNode(node_index);
+        self.read_sources[node_index].read_safety_barrier =
+            read_gate.alreadyReadSafeBarrier();
         var recovered = false;
         var rounds: usize = 0;
         while (rounds < 192) : (rounds += 1) {
@@ -10888,6 +11460,7 @@ fn metadataVoprCreateActiveTable(
     _ = try metadataVoprCreateTableWithRanges(cluster, workflow, .{
         .table_id = table_id,
         .name = table_name,
+        .schema_json = split_test_schema,
         .desired_replica_count = desired_replica_count,
         .min_ranges = 1,
     }, ranges[0..], 16);
@@ -10906,10 +11479,12 @@ fn metadataVoprCreateTableWithRanges(
     ranges: []const metadata_table_manager.RangeRecord,
     max_rounds: usize,
 ) !metadata_control_loop.ReconcileSummary {
+    var desired = table;
+    desired.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(cluster.alloc, table);
     var rounds: usize = 0;
     while (rounds < max_rounds) : (rounds += 1) {
         const leader_index = try metadataVoprLeaderIndex(cluster);
-        return workflow.createTableWithRanges(&cluster.node(leader_index), table, ranges) catch |err| switch (err) {
+        return workflow.createTableWithRanges(&cluster.node(leader_index), desired, ranges) catch |err| switch (err) {
             error.NotLeader => {
                 try cluster.stepAll();
                 continue;
@@ -11042,6 +11617,9 @@ fn metadataVoprRunExpandedLivenessWorkload(
     _ = try metadataVoprCreateTableWithRanges(cluster, &merge_workflow, .{
         .table_id = merge_table_id,
         .name = "vopr-merge",
+        // Relational control for the generated add-range and merge history.
+        // The linked non-host scenario covers this partition with two document ranges.
+        .schema_json = split_test_schema,
         .desired_replica_count = 1,
         .min_ranges = 2,
     }, merge_left_range[0..], 16);
@@ -11631,6 +12209,7 @@ test "metadata VOPR http cluster drives table placement convergence" {
     defer workflow.deinit();
     const summary = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 41,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -11707,6 +12286,7 @@ test "metadata-only cluster preserves external data placements without shadow re
     defer workflow.deinit();
     const summary = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 46,
+        .requires_statement_timeline = true,
         .name = "external_docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -11719,6 +12299,12 @@ test "metadata-only cluster preserves external data placements without shadow re
     try std.testing.expectEqual(@as(usize, 3), summary.placement_upserts);
     for (0..8) |_| try cluster.stepAll();
 
+    const read_leader = cluster.currentMetadataLeaderIndex() orelse return error.TestExpectedEqual;
+    const before = cluster.manual_clock.clock().nowRealtimeMs();
+    const proof = try cluster.linearizable_read_drivers[read_leader].ensureUntil(.{});
+    try std.testing.expectEqual(read_leader, (try proof.authoritativeNode(&cluster)).index);
+    try std.testing.expectEqual(before, cluster.manual_clock.clock().nowRealtimeMs());
+
     const intents = try cluster.node(leader_index).listProjectedPlacementIntents(std.testing.allocator);
     defer cluster.node(leader_index).freeProjectedPlacementIntents(std.testing.allocator, intents);
     try std.testing.expectEqual(@as(usize, 3), intents.len);
@@ -11730,90 +12316,20 @@ test "metadata-only cluster preserves external data placements without shadow re
 }
 
 test "metadata VOPR http cluster serves public lifecycle from a non-host node after public create" {
-    var vopr_alloc_state: LeanVoprAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    defer _ = vopr_alloc_state.deinit();
-    const vopr_alloc = vopr_alloc_state.allocator();
+    try PublicDocumentScenario.run(publicDocumentLifecycle, 4860);
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-a", .{tmp.sub_path});
-    defer vopr_alloc.free(root_a);
-    const root_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-b", .{tmp.sub_path});
-    defer vopr_alloc.free(root_b);
-    const root_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-c", .{tmp.sub_path});
-    defer vopr_alloc.free(root_c);
-    const root_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-d", .{tmp.sub_path});
-    defer vopr_alloc.free(root_d);
-    const cat_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-a.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-b.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-c.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-d.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4860, root_a, cat_a),
-        makeHostVoprConfig(2, 4860, root_b, cat_b),
-        makeHostVoprConfig(3, 4860, root_c, cat_c),
-        makeHostVoprConfig(4, 4860, root_d, cat_d),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(vopr_alloc, 4860, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var api_base_uris: [4][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-
-    var public_api: PublicApiTestRig(4) = undefined;
-    try public_api.initLeaderBackedInPlace(vopr_alloc, &cluster, roots);
-    defer public_api.deinit();
-    api_base_uris = public_api.api_base_uris;
-    var client = public_api.client;
-
-    const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "clustered public docs");
-    defer std.heap.page_allocator.free(create_body);
-    var created = try client.createTable(api_base_uris[0], "docs", create_body);
-    defer created.deinit(std.heap.page_allocator);
-    var created_table = try std.json.parseFromSlice(struct { name: []const u8 }, std.heap.page_allocator, created.body, .{ .ignore_unknown_fields = true });
-    defer created_table.deinit();
-    try std.testing.expectEqualStrings("docs", created_table.value.name);
-
-    const created_range = try waitForFirstProjectedRange(&cluster, leader_index, null, 3, true, 48);
-    const group_id = created_range.group_id;
-    try std.testing.expectEqual(@as(usize, 3), created_range.active_count);
-    const client_index = created_range.non_host_index orelse return error.TestExpectedEqual;
-    const client_base = api_base_uris[client_index];
+fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
+    const cluster = scenario.cluster();
+    const fixture = scenario.fixture;
+    var client = scenario.publicClient();
+    const created = try scenario.createPublicRange("clustered public docs");
+    defer fixture.alloc.free(created.physical_name);
+    const group_id = created.group_id;
+    const gateway = try scenario.addNonHost();
+    try gateway.expectAbsent(group_id);
+    const client_index = gateway.follower;
+    const client_base = gateway.api_url.?;
 
     // Exercise the local/eventual and leader-authoritative compact routing
     // paths independently. The authoritative capture must complete a real
@@ -11828,18 +12344,15 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
     var eventual_routing = try routing.eventualSnapshot(null);
     defer eventual_routing.deinit();
     try std.testing.expectEqual(@as(usize, 1), eventual_routing.value.tables.len);
-    try std.testing.expectEqualStrings("docs", eventual_routing.value.tables[0].name);
+    try std.testing.expectEqualStrings(created.physical_name, eventual_routing.value.tables[0].name);
     var authoritative_routing = try routing.linearizableSnapshot(
         local_catalog.budget(null).nowNs() +| (5 * std.time.ns_per_s),
     );
     defer authoritative_routing.deinit();
     try std.testing.expectEqual(@as(usize, 1), authoritative_routing.value.tables.len);
-    try std.testing.expectEqualStrings("docs", authoritative_routing.value.tables[0].name);
+    try std.testing.expectEqualStrings(created.physical_name, authoritative_routing.value.tables[0].name);
     try std.testing.expectEqual(cluster.metadata_group_id, authoritative_routing.value.metadata_group_id);
     try std.testing.expect(authoritative_routing.value.catalog_revision >= eventual_routing.value.catalog_revision);
-
-    const group_leader_index = (try waitForGroupLeaderIndex(&cluster, group_id, 96)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndex(&cluster, roots[group_leader_index], group_id, api_tables.default_full_text_index_name, 40);
 
     const TableListEntry = struct { name: []const u8 };
 
@@ -11860,16 +12373,34 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
         \\{"default_type":"doc","enforce_types":true,"document_schemas":{"doc":{"schema":{"type":"object","properties":{"title":{"type":"text"},"body":{"type":"text"},"status":{"type":"keyword"}}}}}}
     );
     defer updated_schema.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, updated_schema.body, "\"document_schemas\"") != null);
-    try std.testing.expect(try waitForProjectedTableFieldContains(&cluster, "docs", .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
-    try std.testing.expect(try waitForNodeProjectedTableFieldContains(&cluster, client_index, "docs", .indexes_json, "\"full_text_index_v0\"", true, 96));
+    // Pending visibility acknowledges the mutation without a schema body.
+    // Observe it through the same non-host without replaying the PUT.
+    switch (updated_schema.outcome) {
+        .applied => try std.testing.expect(std.mem.indexOf(u8, updated_schema.body, "\"document_schemas\"") != null),
+        .committed_visibility_pending => {},
+        else => return error.UnexpectedPublicSchemaOutcome,
+    }
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
+    try std.testing.expect(try waitForNodeProjectedTableFieldContains(cluster, client_index, created.physical_name, .indexes_json, "\"full_text_index_v0\"", true, 96));
+    try gateway.server.?.refreshRemoteMetadataSnapshot();
+    var observed_schema = try client.fetchTable(client_base, "docs");
+    defer observed_schema.deinit(std.heap.page_allocator);
+    var observed = try std.json.parseFromSlice(metadata_openapi.TableStatus, std.heap.page_allocator, observed_schema.body, .{});
+    defer observed.deinit();
+    const table_id = observed.value.table_id orelse return error.PublicTableIdMissing;
+    try std.testing.expectEqual(created.table_id, try std.fmt.parseInt(u64, table_id, 10));
+    try std.testing.expect(observed.value.statement_ready orelse false);
+    const schema = observed.value.schema orelse return error.PublicSchemaMissing;
+    const schemas = schema.document_schemas orelse return error.PublicSchemaMissing;
+    try std.testing.expect(schemas.map.get("doc") != null);
 
     const create_index_body = try test_contract_helpers.encodeCreateIndexRequest(std.heap.page_allocator, "embed_idx");
     defer std.heap.page_allocator.free(create_index_body);
     var created_index = try client.createTableIndex(client_base, "docs", "embed_idx", create_index_body);
     defer created_index.deinit(std.heap.page_allocator);
-    try std.testing.expect(try waitForProjectedTableFieldContains(&cluster, "docs", .indexes_json, "\"embed_idx\"", true, 40));
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .indexes_json, "\"embed_idx\"", true, 40));
 
+    try scenario.maintainAll();
     var listed_indexes = try client.fetchTableIndexes(client_base, "docs");
     defer listed_indexes.deinit(std.heap.page_allocator);
     var parsed_indexes = try std.json.parseFromSlice([]std.json.Value, std.heap.page_allocator, listed_indexes.body, .{});
@@ -11877,9 +12408,10 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
     try std.testing.expectEqual(@as(usize, 3), parsed_indexes.value.len);
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello clustered world","status":"published"},"doc:b":{"title":"beta","body":"secondary clustered document","status":"draft"}}}
+        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello clustered world","status":"published"},"doc:b":{"title":"beta","body":"secondary clustered document","status":"draft"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":2") != null);
 
     var query = try client.fetchQuery(client_base, "docs",
@@ -11899,12 +12431,15 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
         \\{"deletes":["doc:a"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":1") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:a", null));
+    try expectDeletedDocument(&client, client_base, "doc:a");
 
     var dropped_index = try client.deleteTableIndex(client_base, "docs", "embed_idx");
     defer dropped_index.deinit(std.heap.page_allocator);
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .indexes_json, "\"embed_idx\"", false, 40));
 
+    try gateway.server.?.refreshRemoteMetadataSnapshot();
     var listed_indexes_after_drop = try client.fetchTableIndexes(client_base, "docs");
     defer listed_indexes_after_drop.deinit(std.heap.page_allocator);
     var parsed_indexes_after_drop = try std.json.parseFromSlice([]std.json.Value, std.heap.page_allocator, listed_indexes_after_drop.body, .{});
@@ -11913,6 +12448,10 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
 
     var dropped_table = try client.dropTable(client_base, "docs");
     defer dropped_table.deinit(std.heap.page_allocator);
+    try std.testing.expect(dropped_table.outcome == .applied);
+    var absent = ProjectedTablePresenceProgressContext{ .table_name = created.physical_name, .expected_present = false };
+    try std.testing.expect(try cluster.runUntil(40, &absent, projectedTablePresenceProgressPredicate));
+    try gateway.server.?.refreshRemoteMetadataSnapshot();
     var listed_tables_after_drop = try client.fetchTables(client_base, null);
     defer listed_tables_after_drop.deinit(std.heap.page_allocator);
     var parsed_tables_after_drop = try std.json.parseFromSlice([]TableListEntry, std.heap.page_allocator, listed_tables_after_drop.body, .{ .ignore_unknown_fields = true });
@@ -12015,185 +12554,60 @@ test "metadata VOPR http cluster seeds default admin for auth-enabled public api
 }
 
 test "metadata VOPR http cluster forwards public split flow from a non-host node after public create" {
-    var vopr_alloc_state: LeanVoprAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    defer _ = vopr_alloc_state.deinit();
-    const vopr_alloc = vopr_alloc_state.allocator();
+    try PublicDocumentScenario.run(publicDocumentSplit, 4861);
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-a", .{tmp.sub_path});
-    defer vopr_alloc.free(root_a);
-    const root_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-b", .{tmp.sub_path});
-    defer vopr_alloc.free(root_b);
-    const root_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-c", .{tmp.sub_path});
-    defer vopr_alloc.free(root_c);
-    const root_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-d", .{tmp.sub_path});
-    defer vopr_alloc.free(root_d);
-    const cat_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-a.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-b.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-c.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-d.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4861, root_a, cat_a),
-        makeHostVoprConfig(2, 4861, root_b, cat_b),
-        makeHostVoprConfig(3, 4861, root_c, cat_c),
-        makeHostVoprConfig(4, 4861, root_d, cat_d),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(vopr_alloc, 4861, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var metadata_admin_listeners: [4]metadata_http_test_runtime.Runtime = undefined;
-    var metadata_admin_servers: [4]metadata_http_server.MetadataHttpServer = undefined;
-    var metadata_admin_sources: [4]MetadataAdminVoprSource = undefined;
-    var metadata_apis: [4][]const u8 = undefined;
-    try startMetadataAdminServers(
-        4,
-        vopr_alloc,
-        &cluster,
-        &http_io,
-        &metadata_admin_listeners,
-        &metadata_admin_servers,
-        &metadata_admin_sources,
-        &metadata_apis,
-    );
-    defer for (&metadata_admin_listeners) |*listener| listener.deinit();
-    defer deinitMetadataAdminServers(4, &metadata_admin_servers);
-    defer for (metadata_apis) |uri| vopr_alloc.free(uri);
-
-    var listeners: [4]api_http_test_runtime.Runtime = undefined;
-    var servers: [4]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [4]PublicApiStatusSource = undefined;
-    var catalog_sources: [4]PublicApiCatalogSource = undefined;
-    var routers: [4]PublicApiRouter(4) = undefined;
-    var read_sources: [4]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [4]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [4][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-    try startPublicApiServers(
-        4,
-        vopr_alloc,
-        &cluster,
-        http_io.io(),
-        http_io.async_limit,
-        &roots,
-        .local,
-        forward_executor.executor(),
-        &listeners,
-        &servers,
-        &status_sources,
-        &catalog_sources,
-        &routers,
-        &read_sources,
-        &write_sources,
-        .{},
-        &api_base_uris,
-    );
-    defer for (api_base_uris) |uri| vopr_alloc.free(uri);
-    defer deinitPublicApiStack(4, &listeners, &servers, &write_sources);
-
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, client_executor.executor());
-
-    const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "split public docs");
-    defer std.heap.page_allocator.free(create_body);
-    var created = try client.createTable(api_base_uris[0], "docs", create_body);
-    defer created.deinit(std.heap.page_allocator);
-    var created_table = try std.json.parseFromSlice(struct { name: []const u8 }, std.heap.page_allocator, created.body, .{ .ignore_unknown_fields = true });
-    defer created_table.deinit();
-    try std.testing.expectEqualStrings("docs", created_table.value.name);
-
-    const created_range = try waitForFirstProjectedRange(&cluster, leader_index, null, 3, false, 96);
-    const table_id = created_range.table_id;
-    const source_group_id = created_range.group_id;
-    try std.testing.expect(table_id != 0);
-    try std.testing.expect(source_group_id != 0);
-    try ensureGroupTextIndexOnActiveReplicas(&cluster, roots[0..], source_group_id, api_tables.default_full_text_index_name, 40);
-    try reportSplitCandidateStatus(&cluster.node(leader_index), source_group_id, 12, 4096, "doc:m");
-
+fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
+    const cluster = scenario.cluster();
+    const fixture = scenario.fixture;
+    var client = scenario.publicClient();
+    const created = try scenario.createPublicRange("split public docs");
+    defer fixture.alloc.free(created.physical_name);
+    const group_id = created.group_id;
+    const before = try scenario.captureSplitFence(fixture.data_servers[0].read_source.catalog, created.physical_name, created.table_id, group_id);
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, fixture.executor.executor());
+    _ = metadata_client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
     const split_body = try std.fmt.allocPrint(std.testing.allocator, "{{\"transition_id\":486101,\"source_group_id\":{d},\"destination_group_id\":{d},\"split_key\":\"doc:m\"}}", .{
-        source_group_id,
-        source_group_id + 1,
+        group_id,
+        group_id + 1,
     });
     defer std.testing.allocator.free(split_body);
     try metadata_client.requestTableSplit(
-        metadata_apis[currentMetadataLeaderIndex(&cluster) orelse leader_index],
-        "docs",
+        fixture.metadata_base_uris[(try scenario.leader()).index],
+        created.physical_name,
         split_body,
     );
 
-    try std.testing.expect(try waitForSplitTransitionFinalized(&cluster, 486101, null, leader_index, 48));
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const reconcile_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    try workflow.bootstrapDesiredFromCommitted(&cluster.node(reconcile_index));
-    _ = try retireFinalizedSplitTransition(cluster.node(reconcile_index), workflow.controlLoop());
-
-    const split_route = try waitForPublicSplitRoute(&cluster, catalog_sources[0..], "docs", leader_index, 48);
-    const left_group = split_route.left_group;
-    const right_group = split_route.right_group;
+    try scenario.finishSplit(created.table_id, 486101);
+    const gateway = try scenario.addNonHost();
+    const route = try waitForSplitResolvedGroups(cluster, gateway.server.?.read_source.catalog, created.physical_name, 48);
+    const left_group = route.left_group;
+    const right_group = route.right_group;
     try std.testing.expect(left_group != 0);
     try std.testing.expect(right_group != 0);
     try std.testing.expect(left_group != right_group);
-    const routed_client_index = split_route.client_index orelse return error.TestExpectedEqual;
-    const client_base = api_base_uris[routed_client_index];
-
-    const left_leader_index = (try waitForGroupLeaderIndex(&cluster, left_group, 96)) orelse return error.TestExpectedEqual;
-    const right_leader_index = (try waitForGroupLeaderIndex(&cluster, right_group, 96)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndex(&cluster, roots[left_leader_index], left_group, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndex(&cluster, roots[right_leader_index], right_group, api_tables.default_full_text_index_name, 40);
-    try reportMergeCandidateStatuses(&cluster.node(leader_index), left_group, 16, 4096, right_group, 12, 3072);
+    try std.testing.expectEqual(group_id, left_group);
+    try std.testing.expectEqual(group_id + 1, right_group);
+    _ = try scenario.waitGroupLeader(left_group, 3);
+    _ = try scenario.waitGroupLeader(right_group, 3);
+    try gateway.expectAbsent(left_group);
+    try gateway.expectAbsent(right_group);
+    errdefer {
+        scenario.traceSplitGroup(left_group);
+        scenario.traceSplitGroup(right_group);
+    }
+    const client_base = gateway.api_url.?;
+    try scenario.maintainAll();
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
+        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":4") != null);
+    try scenario.publishAfterBatch();
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
@@ -12207,249 +12621,86 @@ test "metadata VOPR http cluster forwards public split flow from a non-host node
     try std.testing.expect(std.mem.indexOf(u8, query.body, "\"_id\":\"doc:z\"") != null);
 
     try expectHelloCountProfile(&client, client_base, "docs", 4, 2, true);
+    try scenario.verifySplitOwners(gateway.server.?.read_source.catalog, created.physical_name, before, route, 48);
 
     var deleted = try client.fetchBatch(client_base, "docs",
         \\{"deletes":["doc:y","doc:z"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":2") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster forwards public merge flow from a non-host node after public create" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    try PublicDocumentScenario.run(publicDocumentMerge, 4862);
+}
 
-    var vopr_alloc_state: LeanVoprAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    defer _ = vopr_alloc_state.deinit();
-    const vopr_alloc = vopr_alloc_state.allocator();
+fn publicDocumentMerge(scenario: *PublicDocumentScenario) !void {
+    const fixture = scenario.fixture;
+    const created = try scenario.createPublicRange("merge public docs");
+    defer fixture.alloc.free(created.physical_name);
+    const left = created.group_id;
+    const right = left + 1;
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, fixture.executor.executor());
+    _ = metadata_client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+    const split_body = try std.fmt.allocPrint(fixture.alloc, "{{\"transition_id\":486201,\"source_group_id\":{d},\"destination_group_id\":{d},\"split_key\":\"doc:m\"}}", .{ left, right });
+    defer fixture.alloc.free(split_body);
+    try metadata_client.requestTableSplit(fixture.metadata_base_uris[(try scenario.leader()).index], created.physical_name, split_body);
+    try scenario.finishSplit(created.table_id, 486201);
+    _ = try scenario.waitGroupLeader(left, 3);
+    _ = try scenario.waitGroupLeader(right, 3);
+    const gateway = try scenario.addNonHost();
+    try scenario.maintainAll();
+    try gateway.expectAbsent(left);
+    try gateway.expectAbsent(right);
+    const groups = try waitForSplitResolvedGroups(scenario.cluster(), gateway.server.?.read_source.catalog, created.physical_name, 48);
+    try std.testing.expectEqual(left, groups.left_group);
+    try std.testing.expectEqual(right, groups.right_group);
 
-    var store_a = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-a", .{tmp.sub_path});
-    defer vopr_alloc.free(root_a);
-    const root_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-b", .{tmp.sub_path});
-    defer vopr_alloc.free(root_b);
-    const root_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-c", .{tmp.sub_path});
-    defer vopr_alloc.free(root_c);
-    const root_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-d", .{tmp.sub_path});
-    defer vopr_alloc.free(root_d);
-    const cat_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-a.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-b.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-c.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-merge-d.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4862, root_a, cat_a),
-        makeHostVoprConfig(2, 4862, root_b, cat_b),
-        makeHostVoprConfig(3, 4862, root_c, cat_c),
-        makeHostVoprConfig(4, 4862, root_d, cat_d),
+    const base = gateway.api_url.?;
+    var client = scenario.publicClient();
+    var seed = try client.fetchBatch(base, "docs", merge_seed_batch_body);
+    defer seed.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), seed.status);
+    try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
+    try scenario.publishAfterBatch();
+    try expectHelloCountProfile(&client, base, "docs", 2, 2, true);
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    const merge_body = try std.fmt.allocPrint(fixture.alloc, "{{\"transition_id\":486202,\"donor_group_id\":{d},\"receiver_group_id\":{d}}}", .{ right, left });
+    defer fixture.alloc.free(merge_body);
+    try metadata_client.requestTableMerge(fixture.metadata_base_uris[(try scenario.leader()).index], created.physical_name, merge_body);
+    const verify: MergePublicVerificationConfig = .{
+        .active_rounds = 96,
+        .absent_rounds = 96,
+        .route_rounds = 96,
+        .leader_rounds = 160,
+        .lookup_rounds = 160,
     };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
+    try scenario.finishMerge(created.table_id, left, 486202, 160, verify);
+    try gateway.expectAbsent(left);
+    try gateway.expectAbsent(right);
+    try scenario.verifyMergedDocuments(&gateway.server.?, base, created.physical_name, left, verify);
 
-    var cluster = try MetadataHttpClusterVopr.init(vopr_alloc, 4862, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var metadata_admin_listeners: [4]metadata_http_test_runtime.Runtime = undefined;
-    var metadata_admin_servers: [4]metadata_http_server.MetadataHttpServer = undefined;
-    var metadata_admin_sources: [4]MetadataAdminVoprSource = undefined;
-    var metadata_apis: [4][]const u8 = undefined;
-    try startMetadataAdminServers(
-        4,
-        vopr_alloc,
-        &cluster,
-        &http_io,
-        &metadata_admin_listeners,
-        &metadata_admin_servers,
-        &metadata_admin_sources,
-        &metadata_apis,
+    var updated = try client.fetchBatch(base, "docs",
+        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello merged right side"}},"sync_level":"full_text"}
     );
-    defer for (&metadata_admin_listeners) |*listener| listener.deinit();
-    defer deinitMetadataAdminServers(4, &metadata_admin_servers);
-    defer for (metadata_apis) |uri| vopr_alloc.free(uri);
-
-    var listeners: [4]api_http_test_runtime.Runtime = undefined;
-    var servers: [4]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [4]PublicApiStatusSource = undefined;
-    var catalog_sources: [4]PublicApiCatalogSource = undefined;
-    var routers: [4]PublicApiRouter(4) = undefined;
-    var read_sources: [4]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [4]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [4][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-    try startPublicApiServers(
-        4,
-        vopr_alloc,
-        &cluster,
-        http_io.io(),
-        http_io.async_limit,
-        &roots,
-        .local,
-        forward_executor.executor(),
-        &listeners,
-        &servers,
-        &status_sources,
-        &catalog_sources,
-        &routers,
-        &read_sources,
-        &write_sources,
-        .{},
-        &api_base_uris,
-    );
-    defer for (api_base_uris) |uri| vopr_alloc.free(uri);
-    defer deinitPublicApiStack(4, &listeners, &servers, &write_sources);
-
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, client_executor.executor());
-
-    const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "merge public docs");
-    defer std.heap.page_allocator.free(create_body);
-    _ = try client.createTable(api_base_uris[0], "docs", create_body);
-
-    const created_range = try waitForFirstProjectedRange(&cluster, leader_index, 1, null, false, 96);
-    const table_id = created_range.table_id;
-    const source_group_id = created_range.group_id;
-    try std.testing.expect(table_id != 0);
-    try std.testing.expect(source_group_id != 0);
-    try ensureGroupTextIndexOnActiveReplicas(&cluster, roots[0..], source_group_id, api_tables.default_full_text_index_name, 40);
-    try reportSplitCandidateStatus(&cluster.node(leader_index), source_group_id, 12, 4096, "doc:m");
-
-    const split_body = try std.fmt.allocPrint(std.testing.allocator, "{{\"transition_id\":486201,\"source_group_id\":{d},\"destination_group_id\":{d},\"split_key\":\"doc:m\"}}", .{
-        source_group_id,
-        source_group_id + 1,
-    });
-    defer std.testing.allocator.free(split_body);
-    try metadata_client.requestTableSplit(
-        metadata_apis[currentMetadataLeaderIndex(&cluster) orelse leader_index],
-        "docs",
-        split_body,
-    );
-
-    try std.testing.expect(try waitForSplitTransitionFinalized(&cluster, 486201, null, leader_index, 48));
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const reconcile_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    try workflow.bootstrapDesiredFromCommitted(&cluster.node(reconcile_index));
-    _ = try retireFinalizedSplitTransition(cluster.node(reconcile_index), workflow.controlLoop());
-
-    const split_route = try waitForPublicSplitRoute(&cluster, catalog_sources[0..], "docs", leader_index, 48);
-    const left_group = split_route.left_group;
-    const right_group = split_route.right_group;
-    try std.testing.expect(left_group != 0);
-    try std.testing.expect(right_group != 0);
-    try std.testing.expect(left_group != right_group);
-    try std.testing.expect(try cluster.waitForGroupStatusCount(left_group, .active, 3, 48));
-    try std.testing.expect(try cluster.waitForGroupStatusCount(right_group, .active, 3, 48));
-
-    const left_leader_index = (try waitForGroupLeaderIndex(&cluster, left_group, 96)) orelse return error.TestExpectedEqual;
-    const right_leader_index = (try waitForGroupLeaderIndex(&cluster, right_group, 96)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndex(&cluster, roots[left_leader_index], left_group, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndex(&cluster, roots[right_leader_index], right_group, api_tables.default_full_text_index_name, 40);
-    try reportMergeCandidateStatuses(&cluster.node(leader_index), left_group, 16, 4096, right_group, 12, 3072);
-
-    var pre_merge_batch = try client.fetchBatch(api_base_uris[0], "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side"},"doc:z":{"title":"zeta","body":"hello right side"}}}
-    );
-    defer pre_merge_batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, pre_merge_batch.body, "\"inserted\":2") != null);
-
-    const merge_body = try std.fmt.allocPrint(std.testing.allocator, "{{\"transition_id\":486202,\"donor_group_id\":{d},\"receiver_group_id\":{d}}}", .{
-        right_group,
-        left_group,
-    });
-    defer std.testing.allocator.free(merge_body);
-    try metadata_client.requestTableMerge(
-        metadata_apis[currentMetadataLeaderIndex(&cluster) orelse leader_index],
-        "docs",
-        merge_body,
-    );
-
-    try std.testing.expect(try waitForMergeTransitionFinalized(&cluster, 486202, null, leader_index, 48));
-    var merge_workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer merge_workflow.deinit();
-    const merge_reconcile_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    try merge_workflow.bootstrapDesiredFromCommitted(&cluster.node(merge_reconcile_index));
-    _ = try retireFinalizedMergeTransition(cluster.node(merge_reconcile_index), merge_workflow.controlLoop());
-    try std.testing.expect(try cluster.waitForGroupStatusCount(left_group, .active, 3, 48));
-    try std.testing.expect(try cluster.waitForGroupStatus(right_group, .absent, 48));
-
-    const routed_client_index = try waitForPublicMergedRoute(&cluster, catalog_sources[0].iface(), "docs", "doc:z", left_group, 48);
-    const client_base = api_base_uris[routed_client_index];
-
-    const merged_leader_index = (try waitForGroupLeaderIndex(&cluster, left_group, 48)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndex(&cluster, roots[merged_leader_index], left_group, api_tables.default_full_text_index_name, 40);
-
-    var post_merge_batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello merged right side"}}}
-    );
-    defer post_merge_batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, post_merge_batch.body, "\"inserted\":1") != null);
-    try mirrorGroupBatchToActiveReplicas(&cluster, &client, api_base_uris[0..], left_group, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side"},"doc:z":{"title":"zeta","body":"hello merged right side"}}}
-    );
-
-    var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
+    defer updated.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), updated.status);
+    try expectBodyContainsAll(updated.body, &.{"\"inserted\":1"});
+    try scenario.publishAfterBatch();
+    var lookup = try client.fetchLookup(base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"zeta\"") != null);
-
-    var query = try client.fetchQuery(client_base, "docs",
-        \\{"full_text_search":{"match":{"field":"body","text":"hello"}},"fields":["title","body"],"limit":10}
-    );
-    defer query.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, query.body, "\"_id\":\"doc:a\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, query.body, "\"_id\":\"doc:z\"") != null);
-
-    try expectHelloCountProfile(&client, client_base, "docs", 2, 1, false);
-
-    var deleted = try client.fetchBatch(client_base, "docs",
+    try expectBodyContainsAll(lookup.body, &.{"hello merged right side"});
+    try expectHelloCountProfile(&client, base, "docs", 2, 1, false);
+    var deleted = try client.fetchBatch(base, "docs",
         \\{"deletes":["doc:z"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":1") != null);
-    try mirrorGroupBatchToActiveReplicas(&cluster, &client, api_base_uris[0..], left_group, "docs",
-        \\{"deletes":["doc:z"]}
-    );
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
+    try expectBodyContainsAll(deleted.body, &.{"\"deleted\":1"});
+    try expectDeletedDocument(&client, base, "doc:z");
 }
 
 test "metadata VOPR http cluster survives metadata leader restart during placement reconcile" {
@@ -12505,6 +12756,7 @@ test "metadata VOPR http cluster survives metadata leader restart during placeme
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 42,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -12578,6 +12830,7 @@ test "metadata VOPR http cluster drops table topology across leader restart" {
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 43,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -12720,6 +12973,7 @@ test "metadata VOPR http cluster converges placement after candidate churn" {
     try workflow.setPlacementCandidates(&.{ 1, 2 });
     const create_summary = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 44,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 2,
         .min_ranges = 1,
@@ -12821,6 +13075,7 @@ test "metadata VOPR http cluster drives split intent through the control loop" {
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 45,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, .{
@@ -12854,7 +13109,7 @@ test "metadata VOPR http cluster drives split intent through the control loop" {
     try std.testing.expect(observation.status.phase != .prepare or observation.status.source_split_phase != .prepare);
 }
 
-test "metadata VOPR http cluster drives merge intent through the control loop" {
+test "metadata VOPR http cluster drives merge intent through the control loop (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -12908,6 +13163,7 @@ test "metadata VOPR http cluster drives merge intent through the control loop" {
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 46,
+        .schema_json = split_test_schema,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 2,
@@ -13013,6 +13269,7 @@ test "metadata VOPR http cluster drives automatic split through the control loop
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 451,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13051,238 +13308,19 @@ test "metadata VOPR http cluster drives automatic split through the control loop
 }
 
 test "metadata VOPR http cluster uses live median key for automatic split planning" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    factory_a.split_runtime.replica_root_dir = root_a;
-    factory_b.split_runtime.replica_root_dir = root_b;
-    factory_c.split_runtime.replica_root_dir = root_c;
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4510, root_a, cat_a),
-        makeHostVoprConfig(2, 4510, root_b, cat_b),
-        makeHostVoprConfig(3, 4510, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4510, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    defer cluster.stopAll();
-    const leader_index = try startBootstrappedMetadataCluster(&cluster, 48, true);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 45112,
-        .table_id = 4512,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    try createActiveTableRanges(&workflow, &cluster, leader_index, .{
-        .table_id = 4512,
-        .name = "docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 3,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 32);
-
-    var auto_loop = metadata_control_loop.MetadataControlLoop.initWithConfig(std.testing.allocator, .{
-        .max_shard_size_bytes = 100,
-    });
-    defer auto_loop.deinit();
-    try bootstrapDesiredLoop(cluster.node(leader_index), &auto_loop);
-
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-    var public_api: PublicApiTestRig(3) = undefined;
-    try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-    defer public_api.deinit();
-    var client = public_api.client;
-    const client_index = (try waitForGroupLeaderIndex(&cluster, 45112, 64)) orelse return error.TestExpectedEqual;
-    const client_base = public_api.api_base_uris[client_index];
-    try ensureGroupTextIndex(&cluster, roots[client_index], 45112, api_tables.default_full_text_index_name, 40);
-
-    var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"left"},"doc:m":{"title":"mid","body":"middle"},"doc:z":{"title":"zeta","body":"right"}}}
-    );
-    defer batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":3") != null);
-
-    var lookup = try client.fetchLookup(client_base, "docs", "doc:m", null);
-    defer lookup.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"mid\"") != null);
-
-    try reportSplitCandidateStatus(cluster.node(leader_index), 45112, 256, 180, "doc:t");
-    try cluster.stepAll();
-
-    const split_summary = try requireLeasedReconcile(cluster.node(leader_index), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), split_summary.split_admissions);
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    const transitions = try cluster.node(query_index).listProjectedSplitTransitions(std.testing.allocator);
-    defer cluster.node(query_index).freeProjectedSplitTransitions(std.testing.allocator, transitions);
-    try std.testing.expectEqual(@as(usize, 1), transitions.len);
-    try std.testing.expectEqualStrings("doc:m", transitions[0].split_key.?);
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.liveMedian(4512, 45112, false);
+        }
+    }.check, 4512);
 }
 
 test "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const root_d = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-d", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_d);
-    factory_a.split_runtime.replica_root_dir = root_a;
-    factory_b.split_runtime.replica_root_dir = root_b;
-    factory_c.split_runtime.replica_root_dir = root_c;
-    factory_d.split_runtime.replica_root_dir = root_d;
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-d.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4510, root_a, cat_a),
-        makeHostVoprConfig(2, 4510, root_b, cat_b),
-        makeHostVoprConfig(3, 4510, root_c, cat_c),
-        makeHostVoprConfig(4, 4510, root_d, cat_d),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4510, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    defer cluster.stopAll();
-    const initial_leader = try startBootstrappedMetadataCluster(&cluster, 48, true);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 45113,
-        .table_id = 4513,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    try createActiveTableRanges(&workflow, &cluster, initial_leader, .{
-        .table_id = 4513,
-        .name = "docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 3,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 48);
-
-    var remote_metadata_leader: ?usize = null;
-    for (0..4) |i| {
-        if (cluster.node(i).status(45113) != .active) {
-            remote_metadata_leader = i;
-            break;
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.liveMedian(4513, 45113, true);
         }
-    }
-    const forced_leader = remote_metadata_leader orelse return error.TestExpectedEqual;
-
-    // An ordinary campaign can be rejected while the leader lease is
-    // valid. Let the leader catch up the non-host and hand off explicitly.
-    {
-        cluster.scheduler_gate.lock();
-        defer cluster.scheduler_gate.unlock();
-        const current = cluster.currentMetadataLeaderIndex() orelse return error.TestExpectedEqual;
-        if (current != forced_leader) {
-            const target_id = cluster.cluster.configs[forced_leader].host.http.host.local_node_id;
-            try cluster.node(current).sim().transferLeader(cluster.metadata_group_id, target_id);
-        }
-    }
-    try std.testing.expect(try waitForMetadataLeaderIndex(&cluster, forced_leader, 96));
-    try std.testing.expect(cluster.node(forced_leader).status(45113) != .active);
-
-    var auto_loop = metadata_control_loop.MetadataControlLoop.initWithConfig(std.testing.allocator, .{
-        .max_shard_size_bytes = 100,
-    });
-    defer auto_loop.deinit();
-    try bootstrapDesiredLoop(cluster.node(forced_leader), &auto_loop);
-
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-    var public_api: PublicApiTestRig(4) = undefined;
-    try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-    defer public_api.deinit();
-    var client = public_api.client;
-    const client_index = (try waitForGroupLeaderIndex(&cluster, 45113, 64)) orelse return error.TestExpectedEqual;
-    const client_base = public_api.api_base_uris[client_index];
-    try ensureGroupTextIndex(&cluster, roots[client_index], 45113, api_tables.default_full_text_index_name, 40);
-
-    var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"left"},"doc:m":{"title":"mid","body":"middle"},"doc:z":{"title":"zeta","body":"right"}}}
-    );
-    defer batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":3") != null);
-
-    var lookup = try client.fetchLookup(client_base, "docs", "doc:m", null);
-    defer lookup.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"mid\"") != null);
-
-    try reportSplitCandidateStatus(cluster.node(forced_leader), 45113, 256, 180, "doc:t");
-    try cluster.stepAll();
-
-    const split_summary = try requireLeasedReconcile(cluster.node(forced_leader), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), split_summary.split_admissions);
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse forced_leader;
-    const transitions = try cluster.node(query_index).listProjectedSplitTransitions(std.testing.allocator);
-    defer cluster.node(query_index).freeProjectedSplitTransitions(std.testing.allocator, transitions);
-    try std.testing.expectEqual(@as(usize, 1), transitions.len);
-    try std.testing.expectEqualStrings("doc:m", transitions[0].split_key.?);
+    }.check, 4513);
 }
 
 test "metadata VOPR http cluster completes automatic split after metadata leader restart" {
@@ -13349,6 +13387,7 @@ test "metadata VOPR http cluster completes automatic split after metadata leader
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4515,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13450,6 +13489,7 @@ test "metadata VOPR http cluster completes automatic split after metadata leader
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4516,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13557,6 +13597,7 @@ test "metadata VOPR http cluster completes automatic split under delayed raft tr
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4517,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 64);
@@ -13662,6 +13703,7 @@ test "metadata VOPR http cluster completes automatic split after leader restart 
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4519,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 64);
@@ -13763,6 +13805,7 @@ test "metadata VOPR http cluster completes automatic split after source group le
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4544,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13865,6 +13908,7 @@ test "metadata VOPR http cluster completes automatic split after destination gro
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4545,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13993,6 +14037,7 @@ test "metadata VOPR http cluster completes automatic split after leader partitio
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4521,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 64);
@@ -14029,8 +14074,16 @@ test "metadata VOPR http cluster completes automatic split after leader partitio
     try std.testing.expectEqual(@as(usize, 2), ranges.len);
 }
 
+fn runNativeSplitTraffic(comptime cfg: AutomaticSplitPublicTrafficScenario) !void {
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.automaticSplit(cfg);
+        }
+    }.check, cfg.table_id);
+}
+
 test "metadata VOPR http cluster serves public traffic across automatic split under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4518,
         .path_prefix = "metadata-vopr-auto-split-public-delay",
         .description = "automatic split public delay docs",
@@ -14050,7 +14103,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split un
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after leader restart under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4523,
         .path_prefix = "metadata-vopr-auto-split-public-delay-restart",
         .description = "automatic split public delay restart docs",
@@ -14073,7 +14126,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4548,
         .path_prefix = "metadata-vopr-auto-split-public-source-restart",
         .description = "automatic split public source restart docs",
@@ -14095,7 +14148,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4522,
         .path_prefix = "metadata-vopr-auto-split-public-delay-partition",
         .description = "automatic split public delay partition docs",
@@ -14118,7 +14171,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4527,
         .path_prefix = "metadata-vopr-auto-split-public-partition",
         .description = "automatic split public partition docs",
@@ -14171,7 +14224,7 @@ test "metadata VOPR distributed data survives split partition node restart and m
     partitioned_replay.deinit();
 }
 
-test "metadata VOPR http cluster drives automatic merge through the control loop" {
+test "metadata VOPR http cluster drives automatic merge through the control loop (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14238,6 +14291,7 @@ test "metadata VOPR http cluster drives automatic merge through the control loop
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 452,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14278,7 +14332,7 @@ test "metadata VOPR http cluster drives automatic merge through the control loop
     try std.testing.expectEqual(@as(usize, 0), remaining_merges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge after metadata leader restart" {
+test "metadata VOPR http cluster completes automatic merge after metadata leader restart (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14345,6 +14399,7 @@ test "metadata VOPR http cluster completes automatic merge after metadata leader
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4525,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14384,7 +14439,7 @@ test "metadata VOPR http cluster completes automatic merge after metadata leader
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge after donor group leader restart" {
+test "metadata VOPR http cluster completes automatic merge after donor group leader restart (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14451,6 +14506,7 @@ test "metadata VOPR http cluster completes automatic merge after donor group lea
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4546,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14491,7 +14547,7 @@ test "metadata VOPR http cluster completes automatic merge after donor group lea
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge after receiver group leader restart" {
+test "metadata VOPR http cluster completes automatic merge after receiver group leader restart (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14558,6 +14614,7 @@ test "metadata VOPR http cluster completes automatic merge after receiver group 
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4547,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14598,7 +14655,7 @@ test "metadata VOPR http cluster completes automatic merge after receiver group 
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge after metadata leader partition" {
+test "metadata VOPR http cluster completes automatic merge after metadata leader partition (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14665,6 +14722,7 @@ test "metadata VOPR http cluster completes automatic merge after metadata leader
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4526,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14703,7 +14761,7 @@ test "metadata VOPR http cluster completes automatic merge after metadata leader
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge under delayed raft transport" {
+test "metadata VOPR http cluster completes automatic merge under delayed raft transport (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14777,6 +14835,7 @@ test "metadata VOPR http cluster completes automatic merge under delayed raft tr
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4529,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14813,7 +14872,7 @@ test "metadata VOPR http cluster completes automatic merge under delayed raft tr
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge after leader restart under delayed raft transport" {
+test "metadata VOPR http cluster completes automatic merge after leader restart under delayed raft transport (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -14887,6 +14946,7 @@ test "metadata VOPR http cluster completes automatic merge after leader restart 
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4531,
         .name = "docs",
         .desired_replica_count = 3,
@@ -14926,7 +14986,7 @@ test "metadata VOPR http cluster completes automatic merge after leader restart 
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
 }
 
-test "metadata VOPR http cluster completes automatic merge after leader partition under delayed raft transport" {
+test "metadata VOPR http cluster completes automatic merge after leader partition under delayed raft transport (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15000,6 +15060,7 @@ test "metadata VOPR http cluster completes automatic merge after leader partitio
         },
     };
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
+        .schema_json = split_test_schema,
         .table_id = 4532,
         .name = "docs",
         .desired_replica_count = 3,
@@ -15041,11 +15102,8 @@ test "metadata VOPR http cluster completes automatic merge after leader partitio
 test "metadata VOPR http cluster serves public traffic across automatic merge under delayed raft transport" {
     try runAutomaticMergePublicTrafficScenario(.{
         .table_id = 4530,
-        .path_prefix = "metadata-vopr-auto-merge-public-delay",
         .description = "automatic merge public delay docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 64,
         .finalize_rounds = 128,
         .verify = .{
@@ -15054,7 +15112,6 @@ test "metadata VOPR http cluster serves public traffic across automatic merge un
             .route_rounds = 64,
             .leader_rounds = 128,
             .lookup_rounds = 160,
-            .expect_profile = true,
         },
     });
 }
@@ -15062,11 +15119,8 @@ test "metadata VOPR http cluster serves public traffic across automatic merge un
 test "metadata VOPR http cluster serves public traffic across automatic merge after leader restart under delayed raft transport" {
     try runAutomaticMergePublicTrafficScenario(.{
         .table_id = 4534,
-        .path_prefix = "metadata-vopr-auto-merge-public-delay-restart",
         .description = "automatic merge public delay restart docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 96,
         .finalize_rounds = 160,
         .post_failure_leader_wait_rounds = 96,
@@ -15077,7 +15131,6 @@ test "metadata VOPR http cluster serves public traffic across automatic merge af
             .route_rounds = 96,
             .leader_rounds = 160,
             .lookup_rounds = 160,
-            .expect_profile = true,
         },
     });
 }
@@ -15085,11 +15138,8 @@ test "metadata VOPR http cluster serves public traffic across automatic merge af
 test "metadata VOPR http cluster serves public traffic across automatic merge after donor leader restart under delayed raft transport" {
     try runAutomaticMergePublicTrafficScenario(.{
         .table_id = 4549,
-        .path_prefix = "metadata-vopr-auto-merge-public-donor-restart",
         .description = "automatic merge public donor restart docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 96,
         .finalize_rounds = 160,
         .post_failure_leader_wait_rounds = 96,
@@ -15107,11 +15157,8 @@ test "metadata VOPR http cluster serves public traffic across automatic merge af
 test "metadata VOPR http cluster serves public traffic across automatic merge after leader partition under delayed raft transport" {
     try runAutomaticMergePublicTrafficScenario(.{
         .table_id = 4533,
-        .path_prefix = "metadata-vopr-auto-merge-public-delay-partition",
         .description = "automatic merge public delay partition docs",
         .delayed_transport = true,
-        .bootstrap_rounds = 48,
-        .range_create_rounds = 64,
         .projected_index_rounds = 96,
         .finalize_rounds = 160,
         .post_failure_leader_wait_rounds = 96,
@@ -15123,7 +15170,6 @@ test "metadata VOPR http cluster serves public traffic across automatic merge af
             .leader_rounds = 160,
             .lookup_rounds = 160,
             .removed_absent_count = 2,
-            .expect_profile = true,
         },
     });
 }
@@ -15131,11 +15177,8 @@ test "metadata VOPR http cluster serves public traffic across automatic merge af
 test "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader partition" {
     try runAutomaticMergePublicTrafficScenario(.{
         .table_id = 4528,
-        .path_prefix = "metadata-vopr-auto-merge-public-partition",
         .description = "automatic merge public partition docs",
         .delayed_transport = false,
-        .bootstrap_rounds = 24,
-        .range_create_rounds = 32,
         .projected_index_rounds = 64,
         .finalize_rounds = 64,
         .post_failure_leader_wait_rounds = 64,
@@ -15147,8 +15190,47 @@ test "metadata VOPR http cluster serves public traffic across automatic merge af
             .leader_rounds = 96,
             .lookup_rounds = 160,
             .removed_absent_count = 2,
-            .expect_profile = true,
         },
+    });
+}
+
+test "metadata VOPR http cluster serves public traffic across automatic merge without an injected fault" {
+    try runAutomaticMergePublicTrafficScenario(.{
+        .table_id = 4535,
+        .description = "automatic merge public none",
+        .failure_mode = .none,
+    });
+}
+
+test "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader restart" {
+    try runAutomaticMergePublicTrafficScenario(.{
+        .table_id = 4536,
+        .description = "automatic merge public restart_metadata_leader",
+        .failure_mode = .restart_metadata_leader,
+    });
+}
+
+test "metadata VOPR http cluster serves public traffic across automatic merge after donor group leader restart" {
+    try runAutomaticMergePublicTrafficScenario(.{
+        .table_id = 4537,
+        .description = "automatic merge public restart_donor_group_leader",
+        .failure_mode = .restart_donor_group_leader,
+    });
+}
+
+test "metadata VOPR http cluster serves public traffic across automatic merge after receiver group leader restart" {
+    try runAutomaticMergePublicTrafficScenario(.{
+        .table_id = 4538,
+        .description = "automatic merge public restart_receiver_group_leader",
+        .failure_mode = .restart_receiver_group_leader,
+    });
+}
+
+test "metadata VOPR http cluster recovers automatic merge after a lost receipt and two leader transfers" {
+    try runAutomaticMergePublicTrafficScenario(.{
+        .table_id = 4539,
+        .description = "automatic merge public replace_after_lost_reply",
+        .failure_mode = .replace_after_lost_reply,
     });
 }
 
@@ -15208,6 +15290,7 @@ test "metadata VOPR http cluster survives leader restart before forced automatic
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 453,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -15320,6 +15403,7 @@ test "metadata VOPR http cluster publishes split topology after finalize" {
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 47,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -15348,7 +15432,7 @@ test "metadata VOPR http cluster publishes split topology after finalize" {
     try std.testing.expectEqual(@as(usize, 0), splits.len);
 }
 
-test "metadata VOPR http cluster publishes merge topology after finalize" {
+test "metadata VOPR http cluster publishes merge topology after finalize (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15417,6 +15501,7 @@ test "metadata VOPR http cluster publishes merge topology after finalize" {
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 48,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 2,
     }, initial_ranges[0..], 32);
@@ -15507,6 +15592,7 @@ test "metadata VOPR http cluster provisions split destination replicas across no
     const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
         .table_id = 481,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 40);
@@ -15531,7 +15617,7 @@ test "metadata VOPR http cluster provisions split destination replicas across no
     try std.testing.expect(try cluster.waitForGroupStatus(4812, .active, 40));
 }
 
-test "metadata VOPR http cluster retires merge donor replicas across nodes" {
+test "metadata VOPR http cluster retires merge donor replicas across nodes (relational control)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -15600,6 +15686,7 @@ test "metadata VOPR http cluster retires merge donor replicas across nodes" {
     const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
         .table_id = 482,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 2,
     }, initial_ranges[0..], 40);
@@ -15626,226 +15713,1217 @@ test "metadata VOPR http cluster retires merge donor replicas across nodes" {
     try std.testing.expect(try cluster.waitForGroupStatus(4822, .absent, 40));
 }
 
-test "metadata VOPR http cluster forwards public table io from a non-host node" {
-    const TestStatusSource = struct {
-        node: MetadataHttpNodeVopr,
+// Real storage owners for document tests. Metadata hosts no shadow replicas.
+// Keep the fixture and every in-flight request alive through scheduler drain.
+const PublicDocumentScenario = struct {
+    const Fixture = @import("../vopr/production_cluster.zig").Fixture;
+    const Scenario = *const fn (*PublicDocumentScenario) anyerror!void;
 
-        fn iface(self: *@This()) api_http_server.StatusSource {
-            return .{
-                .ptr = self,
-                .vtable = &.{
-                    .status = status,
-                    .admin_snapshot = adminSnapshot,
-                    .free_admin_snapshot = freeAdminSnapshot,
-                },
+    fixture: *Fixture,
+    non_host: ?*NonHost = null,
+
+    // The non-host connects after all three voters are placed. It owns a
+    // separate enrolled store, API listener and Raft transport. Start with
+    // a follower and keep all voters available for authoritative requests.
+    const NonHost = struct {
+        const Lane = @import("../storage/vopr_durable_job_lane.zig").Lane;
+        const Backend = @import("antfly_local_sources").storage_background_runtime.BackendRuntimeHandle;
+        const Capacity = @import("../vopr/production_cluster.zig").ModeledCapacitySource;
+
+        runtime: ?Backend = null,
+        jobs: ?Lane = null,
+        root_buffer: [128]u8 = undefined,
+        catalog_buffer: [128]u8 = undefined,
+        capacity: Capacity = undefined,
+        server: ?data_mod.runtime.DataServer = null,
+        transport: ?raft_transport.HttpxRuntime = null,
+        api_url: ?[]u8 = null,
+        follower: usize = 0,
+
+        fn start(self: *NonHost, fixture: *Fixture) !void {
+            const alloc = fixture.alloc;
+            const io = fixture.sim.io();
+            const quorum = &fixture.metadata.?.cluster;
+            const current = (try waitForMetadataReadAuthority(quorum, 48)).node_index;
+            self.follower = (current + 1) % VoprPublicClusterFixture.node_count;
+            var metadata_urls: [VoprPublicClusterFixture.node_count][]const u8 = undefined;
+            for (&metadata_urls, 0..) |*url, i| url.* = fixture.metadata_base_uris[(self.follower + i) % metadata_urls.len];
+            const executors: [VoprPublicClusterFixture.node_count]http_common.RequestExecutor = @splat(fixture.executor.executor());
+            self.runtime = try Backend.init(alloc, .{
+                .backend = .manual,
+                .borrowed_io = .{ .general = io },
+                .filesystem_io = io,
+            });
+            self.jobs = Lane.init(alloc, io);
+            self.runtime.?.ptr().durable_jobs = self.jobs.?.lane();
+            self.capacity = .{
+                .sim = fixture.sim,
+                .root = try std.fmt.bufPrint(&self.root_buffer, ".zig-cache/tmp/{s}/production-data-4", .{fixture.metadata.?.tmp.sub_path}),
+                .catalog = try std.fmt.bufPrint(&self.catalog_buffer, ".zig-cache/tmp/{s}/production-data-4.catalog", .{fixture.metadata.?.tmp.sub_path}),
+                .capacity_bytes = 2 * 1024 * 1024 * 1024,
+                .domain_id = @as(u128, vopr.id.stable("full-cluster", "public-nonhost")),
             };
-        }
-
-        fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.metadataStatus();
-        }
-
-        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.adminSnapshot();
-        }
-
-        fn freeAdminSnapshot(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.node.freeAdminSnapshot(snapshot);
-        }
-    };
-
-    const TestCatalogSource = PublicApiCatalogSource;
-
-    const TestRouter = struct {
-        node: MetadataHttpNodeVopr,
-        cluster: *MetadataHttpClusterVopr,
-        api_base_uris: *const [3][]const u8,
-
-        fn iface(self: *@This()) api_table_router.HostedGroupRouter {
-            return .{
-                .ptr = self,
-                .vtable = &.{
-                    .local_node_id = localNodeId,
-                    .local_status = localStatus,
-                    .group_leader_node_id = groupLeaderNodeId,
-                    .node_status = nodeStatus,
-                    .node_base_uri = nodeBaseUri,
+            self.server = try data_mod.runtime.DataServer.initFromMetadataApiUrls(alloc, .{
+                .replica_root_dir = self.capacity.root,
+                .replica_catalog_path = self.capacity.catalog,
+                .data_raft_state_backend = .file_image,
+                .store_registration = .{
+                    .node_id = 4,
+                    .store_id = 4,
+                    .api_url = "",
+                    .raft_url = "",
+                    .failure_domain = "rack-d",
                 },
-            };
-        }
-
-        fn localNodeId(ptr: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @as(u64, @intCast(self.node.index + 1));
-        }
-
-        fn localStatus(ptr: *anyopaque, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.node.status(group_id);
-        }
-
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: api_table_router.RouteBudget) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.cluster.cluster.nodes) |*sim| {
-                if (sim.leaderId(group_id)) |leader_id| return leader_id;
+                .process_memory_limit_bytes = 512 * 1024 * 1024,
+                .capacity_source = self.capacity.source(),
+                .backend_runtime = self.runtime.?.ptr(),
+                .h1_disconnect_probe = fixture.http_disconnect_probe.iface(),
+                .api_server_cfg = .{
+                    .internal_service_secret = vopr_internal_service_secret,
+                    .internal_service_issuer = "metadata-vopr",
+                    .setting_authority_secret = Fixture.settings_key,
+                    .setting_authority_issuer = Fixture.settings_issuer,
+                },
+                .metadata_request_executors = &executors,
+                .data_raft_request_executor = fixture.raft_executor.executor(),
+                .data_raft_listener_external = true,
+                .data_raft_async_send_worker_count = 1,
+            }, &metadata_urls);
+            const server = &self.server.?;
+            const raft = server.data_raft orelse return error.MissingDataRaft;
+            self.transport = try raft_transport.HttpxRuntime.start(alloc, io, raft.host.http_host.server.executor());
+            server.store_registration.?.raft_url = self.transport.?.base_uri;
+            try server.startPublicHttp();
+            self.api_url = try server.baseUri(alloc);
+            try fixture.enrollDataServer(server, self.capacity.root);
+            try server.refreshRemoteMetadataSnapshot();
+            try server.runControlRoundOnly();
+            const leader_index = (try waitForMetadataReadAuthority(quorum, 48)).node_index;
+            try std.testing.expect(leader_index != self.follower);
+            const leader_node = quorum.node(leader_index);
+            var snapshot = try leader_node.adminSnapshot();
+            defer leader_node.freeAdminSnapshot(&snapshot);
+            for (snapshot.stores) |store| {
+                if (store.store_id != 4 or store.node_id != 4) continue;
+                try std.testing.expect(store.reporter_incarnation != 0);
+                try std.testing.expect(store.replica_root_incarnation != 0);
+                try std.testing.expect(!std.mem.allEqual(u8, &store.replica_root_public_key, 0));
+                try std.testing.expectEqualStrings(self.api_url.?, store.api_url);
+                try std.testing.expectEqualStrings(self.transport.?.base_uri, store.raft_url);
+                return;
             }
-            return null;
+            return error.StoreRegistrationNotVisible;
         }
 
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.cluster.cluster.nodes.len) return .absent;
-            return self.cluster.node(@intCast(node_id - 1)).status(group_id);
+        fn expectAbsent(self: *NonHost, group: u64) !void {
+            const raft = self.server.?.data_raft orelse return error.MissingDataRaft;
+            try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, raft.host.http_host.host.status(group));
+            try std.testing.expect(raft.host.http_host.host.raftStatus(group) == null);
         }
 
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.api_base_uris.len) return null;
-            return try alloc.dupe(u8, self.api_base_uris[node_id - 1]);
+        fn stop(self: *NonHost) void {
+            if (self.server) |*server| {
+                server.beginTeardown();
+                if (server.data_raft) |raft| raft.beginTransportShutdown();
+            }
+            if (self.transport) |*transport| transport.requestStop();
+        }
+
+        fn deinit(self: *NonHost, alloc: std.mem.Allocator) void {
+            if (self.server) |*server| server.quiesceBackgroundWork();
+            if (self.transport) |*transport| transport.deinit();
+            if (self.server) |*server| server.deinit();
+            if (self.api_url) |url| alloc.free(url);
+            if (self.jobs) |*jobs| jobs.deinit();
+            if (self.runtime) |*runtime| runtime.deinit();
+            alloc.destroy(self);
         }
     };
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4830, root_a, cat_a),
-        makeHostVoprConfig(2, 4830, root_b, cat_b),
-        makeHostVoprConfig(3, 4830, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4830, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 4831,
-        .table_id = 483,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
-        .table_id = 483,
-        .name = "docs",
-        .description = "forwarded docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 1,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 40);
-    try std.testing.expectEqual(@as(usize, 1), create_summary.placement_upserts);
-
-    const actual_host_index = try waitForSingleActiveGroupHost(&cluster, 4831, 40);
-    const client_index: usize = if (actual_host_index == 0) 1 else 0;
-    try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, cluster.node(client_index).status(4831));
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var listeners: [3]api_http_test_runtime.Runtime = undefined;
-    var servers: [3]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [3]TestStatusSource = undefined;
-    var catalog_sources: [3]TestCatalogSource = undefined;
-    var routers: [3]TestRouter = undefined;
-    var read_sources: [3]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [3]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [3][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-
-    const http_alloc = leanVoprHttpAllocator();
-    for (0..3) |i| {
-        status_sources[i] = .{ .node = cluster.node(i) };
-        catalog_sources[i] = .{ .node = cluster.node(i) };
-        routers[i] = .{ .node = cluster.node(i), .cluster = &cluster, .api_base_uris = &api_base_uris };
-        read_sources[i] = api_table_reads.HostedProvisionedTableReadSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            read_gate.alreadyReadSafeBarrier(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = read_sources[i].withIo(&http_io);
-        _ = read_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        write_sources[i] = api_table_writes.HostedProvisionedTableWriteSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = write_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        attachHostedSourcesBackendRuntimeForVopr(&read_sources[i], &write_sources[i], cluster.backendRuntime(i));
-        servers[i] = api_http_server.ApiHttpServer.initForTestingWithRequestAllocator(
-            std.testing.allocator,
-            http_alloc,
-            .{ .internal_service_secret = vopr_internal_service_secret, .internal_service_issuer = "metadata-vopr" },
-            status_sources[i].iface(),
-            read_sources[i].source(),
-            write_sources[i].source(),
-        );
-        listeners[i] = try api_http_test_runtime.Runtime.startShared(http_alloc, http_io.io(), &servers[i]);
+    fn addNonHost(self: *PublicDocumentScenario) !*NonHost {
+        const non_host = try self.fixture.alloc.create(NonHost);
+        non_host.* = .{};
+        self.non_host = non_host;
+        try non_host.start(self.fixture);
+        return non_host;
     }
-    for (0..3) |i| api_base_uris[i] = try listeners[i].baseUri(std.testing.allocator);
-    defer for (api_base_uris) |uri| std.testing.allocator.free(uri);
-    defer deinitPublicApiStack(3, &listeners, &servers, &write_sources);
 
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    const client_base = api_base_uris[client_index];
+    fn run(scenario: Scenario, seed: u64) !void {
+        var allocator = LeanVoprAllocator.init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+        // The scenario allocator is separate from std.testing.allocator.
+        // Preserve the original failure, and also fail successful runs
+        // when RPC buffers or statement readers outlive fixture teardown.
+        const result = runWithAllocator(scenario, seed, allocator.allocator());
+        const leaks = allocator.deinit();
+        try result;
+        try std.testing.expectEqual(@as(usize, 0), leaks);
+    }
+
+    fn runWithAllocator(scenario: Scenario, seed: u64, alloc: std.mem.Allocator) !void {
+        var sim = try vopr.vopr_io.VoprIo.init(.{
+            .seed = seed,
+            .tasks = .{ .stack_size = 32 * 1024 * 1024 },
+            .network = .{ .max_sockets = 96, .stream_capacity = 256 * 1024 },
+            .files = .{ .capacity_bytes = 64 * 1024 * 1024 },
+            .instrumentation = .{ .enabled = false, .map_digest = seed },
+        });
+        defer sim.deinit();
+        {
+            const fixture = try Fixture.create(alloc, &sim);
+            defer fixture.deinit();
+            var test_case = PublicDocumentScenario{ .fixture = fixture };
+            defer if (test_case.non_host) |server| server.deinit(alloc);
+            var task = try sim.io().concurrent(execute, .{ &test_case, scenario });
+            defer {
+                if (test_case.non_host) |server| server.stop();
+                if (!fixture.cleanup_sound) fixture.beginTeardown();
+                _ = sim.cancelAndDrainTasksForTeardown(alloc, 100_000) catch |err|
+                    std.debug.panic("public scenario teardown failed with {s}", .{@errorName(err)});
+                if (task.any_future != null) task.cancel(sim.io()) catch {};
+            }
+            var choices = vopr.choice.PrefixedCooperativeSeeded.init(&.{}, seed);
+            var enabled: vopr.transition.List = .{};
+            defer enabled.deinit(alloc);
+            var events: vopr.event.Sink = .{};
+            defer events.deinit(alloc);
+            const scheduler = sim.scheduler();
+            for (0..1_000_000) |step| {
+                const snapshot = sim.futureTaskSnapshot(task.any_future orelse break) orelse return error.PublicScenarioTaskMissing;
+                if (snapshot.status == .finished) break;
+                enabled.items.clearRetainingCapacity();
+                events.deinit(alloc);
+                try scheduler.enumerateReady(&enabled, alloc);
+                try enabled.canonicalize();
+                if (enabled.items.items.len == 0) return error.PublicScenarioDeadlock;
+                const selected = try choices.source().choose(.{
+                    .site_id = vopr.id.stable("choice", "metadata.public-document.scheduler"),
+                    .site_name = "metadata.public-document.scheduler",
+                    .occurrence = step,
+                    .enabled = enabled.items.items,
+                });
+                try scheduler.executeReady(selected, &events, alloc);
+            } else return error.PublicScenarioTransitionBudgetExceeded;
+            try task.await(sim.io());
+        }
+        if (sim.firstCapabilityViolation()) |failure|
+            std.debug.print("public document VOPR seed={d} first capability violation={s} sequence={d}\n", .{ seed, @tagName(failure.operation), failure.sequence });
+        try sim.ensureNoCapabilityViolation();
+        try std.testing.expect(sim.scheduler().quiescent());
+    }
+
+    fn execute(self: *PublicDocumentScenario, scenario: Scenario) anyerror!void {
+        try self.fixture.startPublicScenario();
+        for (&self.fixture.data_servers) |*server| {
+            const http = if (server.http_server) |*value| value else return error.PublicScenarioServerMissing;
+            if (http.cfg.statement_install == null or http.cfg.statement_participant == null)
+                return error.PublicScenarioStatementTransportMissing;
+        }
+        try scenario(self);
+        if (self.fixture.driver_failure) |err| return err;
+
+        // Finish normally while the scheduler can still service waits. The
+        // harness keeps its bounded cancellation path for failed histories.
+        if (self.non_host) |gateway| {
+            gateway.stop();
+            gateway.deinit(self.fixture.alloc);
+            self.non_host = null;
+        }
+        try self.fixture.finishPublicScenario();
+    }
+
+    fn cluster(self: *PublicDocumentScenario) *MetadataHttpClusterVopr {
+        return &self.fixture.metadata.?.cluster;
+    }
+
+    fn leader(self: *PublicDocumentScenario) !MetadataHttpNodeVopr {
+        const quorum = self.cluster();
+        return quorum.node(quorum.currentMetadataLeaderIndex() orelse return error.MetadataLeaderUnavailable);
+    }
+
+    fn publicClient(self: *PublicDocumentScenario) api_http_client.ApiHttpClient {
+        var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, self.fixture.public_executor.executor());
+        _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+        return client;
+    }
+
+    const CreatedRange = struct { table_id: u64, group_id: u64, physical_name: []u8 };
+
+    fn submitPublicCreate(self: *PublicDocumentScenario, description: []const u8) anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var client = self.publicClient();
+        const body = try test_contract_helpers.encodeCreateTableRequest(alloc, description);
+        defer alloc.free(body);
+        var created = try client.createTable(self.fixture.data_api_uris[0], "docs", body);
+        defer created.deinit(alloc);
+        // A committed CREATE can precede activation. Observe it below without
+        // resubmitting the mutation or accepting other committed outcomes.
+        switch (created.outcome) {
+            .applied => {},
+            .committed_visibility_pending => return,
+            else => return error.UnexpectedPublicCreateOutcome,
+        }
+        var table = try std.json.parseFromSlice(struct { name: []const u8 }, alloc, created.body, .{ .ignore_unknown_fields = true });
+        defer table.deinit();
+        try std.testing.expectEqualStrings("docs", table.value.name);
+    }
+
+    // Public CREATE waits for the timeline. Drive placement and activation
+    // while the request is outstanding, as the production controllers do.
+    fn createPublicRange(self: *PublicDocumentScenario, description: []const u8) !CreatedRange {
+        const io = self.fixture.sim.io();
+        var task = try io.concurrent(submitPublicCreate, .{ self, description });
+        defer if (task.any_future != null) task.cancel(io) catch {};
+        var range = FirstProjectedRangeProgressContext{
+            .fallback_index = (try self.leader()).index,
+            .expected_range_count = 1,
+            .expected_active_count = 0,
+        };
+        for (0..128) |_| {
+            if (try firstProjectedRangeProgressPredicate(self.cluster(), &range)) break;
+            if (task.any_future) |future| {
+                const state = self.fixture.sim.futureTaskSnapshot(future) orelse return error.PublicScenarioTaskMissing;
+                if (state.status != .finished) {
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    continue;
+                }
+            }
+            try task.await(io);
+            return error.PublicCreateMissingProjection;
+        } else return error.PublicCreateProjectionTimeout;
+        try std.testing.expect(range.table_id != 0 and range.group_id != 0);
+        const node = try self.leader();
+        const alloc = self.fixture.alloc;
+        const tables = try node.listProjectedTables(alloc);
+        defer node.freeProjectedTables(alloc, tables);
+        try std.testing.expectEqual(@as(usize, 1), tables.len);
+        try std.testing.expectEqual(range.table_id, tables[0].table_id);
+        const physical = tables[0].name;
+        try std.testing.expect(std.mem.startsWith(u8, physical, "table:"));
+
+        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
+        defer workflow.deinit();
+        try workflow.bootstrapDesiredFromCommitted(&node);
+        _ = try node.reconcileOnceEnsuringLease(workflow.controlLoop());
+        _ = try self.awaitActivation(physical, range.table_id, range.group_id, 3);
+        try task.await(io);
+        try self.maintainAll();
+
+        var client = self.publicClient();
+        var observed = try client.fetchTable(self.fixture.data_api_uris[0], "docs");
+        defer observed.deinit(std.heap.page_allocator);
+        const Status = struct { name: []const u8, table_id: []const u8, statement_ready: bool };
+        var table = try std.json.parseFromSlice(Status, alloc, observed.body, .{ .ignore_unknown_fields = true });
+        defer table.deinit();
+        try std.testing.expectEqualStrings("docs", table.value.name);
+        try std.testing.expectEqual(range.table_id, try std.fmt.parseInt(u64, table.value.table_id, 10));
+        try std.testing.expect(table.value.statement_ready);
+        return .{ .table_id = range.table_id, .group_id = range.group_id, .physical_name = try alloc.dupe(u8, physical) };
+    }
+
+    fn createRange(self: *PublicDocumentScenario, workflow: *metadata_table_workflow.TableWorkflow, id: u64, group: u64, description: []const u8, replicas: u16) !usize {
+        const node = try self.leader();
+        const summary = try workflow.createTable(&node, .{
+            .table_id = id,
+            .name = "docs",
+            .description = description,
+            .schema_json = api_tables.default_schema_json,
+            .indexes_json = api_tables.default_indexes_json,
+            .desired_replica_count = replicas,
+            .min_ranges = 1,
+            .requires_statement_timeline = true,
+        }, .{ .group_id = group, .table_id = id, .start_key = "", .end_key = null });
+        try std.testing.expectEqual(@as(usize, replicas), summary.placement_upserts);
+        return self.awaitActivation("docs", id, group, replicas);
+    }
+
+    fn awaitActivation(self: *PublicDocumentScenario, name: []const u8, id: u64, group: u64, replicas: usize) !usize {
+        // The first activation needs a live voter. Run placement and data
+        // Raft before polling the same recovery driver used by the workload.
+        for (0..128) |_| {
+            try self.refreshCatalogs();
+            try self.fixture.runDataControlRound();
+            if (self.groupLeader(group, replicas) != null) break;
+            if (self.fixture.driver_failure) |err| return err;
+            try self.fixture.sim.io().sleep(.fromMilliseconds(100), .awake);
+        } else return error.PublicScenarioPlacementTimeout;
+        for (0..128) |_| {
+            try self.fixture.runOneControlRound();
+            const current = try self.leader();
+            var snapshot = try current.adminSnapshot();
+            defer current.freeAdminSnapshot(&snapshot);
+            const table = api_tables.findTableByName(&snapshot, name) orelse return error.TableNotFound;
+            try std.testing.expectEqual(id, table.table_id);
+            try std.testing.expect(table.requires_statement_timeline);
+            if (table.statement_timeline == null) continue;
+            try self.refreshCatalogs();
+            return self.groupLeader(group, replicas) orelse error.PublicScenarioLeaderUnavailable;
+        }
+        return error.PublicScenarioActivationTimeout;
+    }
+
+    fn refreshCatalogs(self: *PublicDocumentScenario) !void {
+        for (&self.fixture.data_servers) |*server| try server.refreshRemoteMetadataSnapshot();
+    }
+
+    fn groupLeader(self: *PublicDocumentScenario, group: u64, replicas: usize) ?usize {
+        var result: ?usize = null;
+        var active: usize = 0;
+        for (&self.fixture.data_servers, 0..) |*server, i| {
+            const raft = server.data_raft orelse return null;
+            const host = raft.host.http_host.host;
+            if (host.status(group) == .absent) continue;
+            const status = host.raftStatus(group) orelse return null;
+            if (host.status(group) != .active or status.conf_state.voters.len != replicas or
+                status.conf_state.voters_outgoing.len != 0 or
+                std.mem.indexOfScalar(u64, status.conf_state.voters, status.id) == null) return null;
+            active += 1;
+            if (status.soft.role == .leader) {
+                if (result != null) return null;
+                result = i;
+            }
+        }
+        return if (active == replicas) result else null;
+    }
+
+    fn waitGroupLeader(self: *PublicDocumentScenario, group: u64, replicas: usize) !usize {
+        return self.waitGroupLeaderWithin(group, replicas, 96);
+    }
+
+    fn waitGroupLeaderWithin(self: *PublicDocumentScenario, group: u64, replicas: usize, rounds: usize) !usize {
+        for (0..rounds) |_| {
+            if (self.groupLeader(group, replicas)) |index| return index;
+            try self.fixture.runOneControlRound();
+        }
+        return error.PublicScenarioLeaderUnavailable;
+    }
+
+    // Manual scenarios schedule data control explicitly. A metadata
+    // election tick alone cannot resolve participants or advance idle
+    // frontiers after a cross-range batch.
+    fn publishAfterBatch(self: *PublicDocumentScenario) !void {
+        try self.fixture.runOneControlRound();
+        try self.maintainAll();
+    }
+
+    fn maintainAll(self: *PublicDocumentScenario) !void {
+        try self.refreshCatalogs();
+        for (0..VoprPublicClusterFixture.node_count) |index| try self.fixture.runManagedIndexMaintenance(index);
+        if (self.non_host) |gateway| try gateway.server.?.refreshRemoteMetadataSnapshot();
+    }
+
+    fn expectNonHost(self: *PublicDocumentScenario, i: usize, group: u64) !void {
+        const raft = self.fixture.data_servers[i].data_raft orelse return error.MissingDataRaft;
+        try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, raft.host.http_host.host.status(group));
+        try std.testing.expect(raft.host.http_host.host.raftStatus(group) == null);
+    }
+
+    // The adapter performs the same authenticated median RPC as deployment
+    // scaling. Never look for a shadow database below a metadata replica.
+    fn admitAtMedian(self: *PublicDocumentScenario, group: u64, metadata_leader: usize) !u64 {
+        const quorum = self.cluster();
+        const fixture = self.fixture;
+        const metadata = fixture.metadata.?;
+        var adapter = @import("../raft/hosted_shard_ops.zig").HostedShardDbAdapter.init(
+            fixture.alloc,
+            try metadata.externalCatalogSource(metadata_leader),
+            fixture.transition_routers[metadata_leader].router(),
+            fixture.executor.executor(),
+            null,
+        );
+        _ = adapter.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+        quorum.external_shard_db_adapter = adapter.adapter();
+        defer quorum.external_shard_db_adapter = null;
+        // Metadata transfer alone does not refresh a data leader report.
+        // The authenticated median RPC selects an eligible remote replica
+        // from these reports, just like the reconcile pass below.
+        for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+        try quorum.stepAll();
+        if (!try waitForMedianKeyEquals(quorum, quorum.node(metadata_leader), group, "doc:m", 64))
+            return error.MedianReplicaNotReady;
+
+        var loop = metadata_control_loop.MetadataControlLoop.initWithConfig(fixture.alloc, .{
+            .max_shard_size_bytes = 100,
+        });
+        defer loop.deinit();
+        loop.setClock(fixture.backend_runtimes[0].ptr().clock());
+        loop.reconciler.config.monotonic_clock = fixture.backend_runtimes[0].ptr().monotonicClock();
+        try loop.stateRef().syncProjected(quorum.node(metadata_leader));
+        try loop.stateRef().seedDesiredFromProjected();
+        // A real report includes physical roots, the current leader and its
+        // voter fingerprint. Do not synthesize sizes or a split key.
+        for (0..32) |_| {
+            for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+            try quorum.stepAll();
+            const summary = try requireLeasedReconcile(quorum.node(metadata_leader), &loop);
+            if (summary.split_admissions != 0) {
+                try std.testing.expectEqual(@as(usize, 1), summary.split_admissions);
+                const current = try self.leader();
+                const records = try current.listProjectedSplitTransitions(fixture.alloc);
+                defer current.freeProjectedSplitTransitions(fixture.alloc, records);
+                try std.testing.expectEqual(@as(usize, 1), records.len);
+                try std.testing.expectEqual(group, records[0].source_group_id);
+                try std.testing.expectEqualStrings("doc:m", records[0].split_key.?);
+                return records[0].transition_id;
+            }
+            try fixture.runOneControlRound();
+        }
+        return error.PublicScenarioAutomaticSplitAdmissionTimeout;
+    }
+
+    // A public fixture has a live metadata tick driver. Hold its turn while
+    // delivering the leadership handoff, including the new term's Ready work.
+    // Calling runUntil here would race the driver and can tick through the
+    // transfer timeout before the target is scheduled. Use the actual Raft
+    // voter id (which need not equal the HTTP host's node id).
+    fn startMetadataTransferLocked(self: *PublicDocumentScenario, prior: usize, next: usize) !u64 {
+        const quorum = self.cluster();
+        const group = quorum.metadata_group_id;
+        const source = quorum.node(prior).sim().raftStatus(group) orelse return error.MetadataLeaderUnavailable;
+        const target = quorum.node(next).sim().raftStatus(group) orelse return error.MetadataTransferTargetMissing;
+        if (quorum.currentMetadataLeaderIndex() != prior) return error.NotLeader;
+        try quorum.node(prior).sim().transferLeader(group, target.id);
+        return source.hard.current_term;
+    }
+
+    fn stepMetadataTransferLocked(self: *PublicDocumentScenario, next: usize, term: u64) !?u64 {
+        const quorum = self.cluster();
+        const driver = &quorum.linearizable_read_drivers[next];
+        {
+            driver.ensure_mutex.lockUncancelable(driver.io());
+            defer driver.ensure_mutex.unlock(driver.io());
+            quorum.scheduler_gate.lock();
+            defer quorum.scheduler_gate.unlock();
+            try quorum.stepReadIndexLocked();
+        }
+        if (quorum.currentMetadataLeaderIndex() != next) return null;
+        const current = quorum.node(next).sim().raftStatus(quorum.metadata_group_id) orelse return null;
+        if (current.hard.current_term <= term) return error.MetadataTransferTermDidNotAdvance;
+        return current.hard.current_term;
+    }
+
+    fn liveMedian(self: *PublicDocumentScenario, table: u64, group: u64, transfer: bool) !void {
+        var workflow = metadata_table_workflow.TableWorkflow.init(self.fixture.alloc);
+        defer workflow.deinit();
+        const source = try self.createRange(&workflow, table, group, "live median docs", 3);
+        const quorum = self.cluster();
+        var metadata_leader = (try self.leader()).index;
+        if (transfer) {
+            const target = (metadata_leader + 1) % VoprPublicClusterFixture.node_count;
+            {
+                const fixture = self.fixture;
+                try fixture.metadata_driver_turn.lock(fixture.sim.io());
+                defer fixture.metadata_driver_turn.unlock(fixture.sim.io());
+                const term = try self.startMetadataTransferLocked(metadata_leader, target);
+                for (0..96) |_| {
+                    if (try self.stepMetadataTransferLocked(target, term) != null) break;
+                } else return error.MedianLeaderTransferTimeout;
+            }
+            metadata_leader = (try waitForMetadataReadAuthority(quorum, 96)).node_index;
+            try std.testing.expectEqual(target, metadata_leader);
+            if (quorum.node(metadata_leader).status(group) == .active) return error.MedianPlannedByLocalHost;
+        }
+
+        var client = self.publicClient();
+        const client_base = self.fixture.data_api_uris[source];
+        try self.maintainAll();
+        var batch = try client.fetchBatch(client_base, "docs",
+            \\{"inserts":{"doc:a":{"title":"alpha","body":"left"},"doc:m":{"title":"mid","body":"middle"},"doc:z":{"title":"zeta","body":"right"}},"sync_level":"full_index"}
+        );
+        defer batch.deinit(std.heap.page_allocator);
+        if (std.mem.indexOf(u8, batch.body, "\"inserted\":3") == null) return error.MedianBatchIncomplete;
+        var lookup = try client.fetchLookup(client_base, "docs", "doc:m", null);
+        defer lookup.deinit(std.heap.page_allocator);
+        if (std.mem.indexOf(u8, lookup.body, "\"mid\"") == null) return error.MedianLookupMissing;
+        _ = try self.admitAtMedian(group, metadata_leader);
+    }
+
+    // Copy the activated capability by value before the split. No catalog
+    // borrow, owner lease or client survives a possible server replacement.
+    fn captureSplitFence(self: *PublicDocumentScenario, catalog: api_table_catalog.CatalogSource, name: []const u8, table: u64, group: u64) !metadata_api.CatalogRouteFence {
+        const alloc = self.fixture.alloc;
+        var original = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, name, null)) orelse return error.TableNotFound;
+        defer original.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), original.ranges.len);
+        try std.testing.expect(original.coversKeyspace());
+        const route = original.resolveRouteForKey("doc:z") orelse return error.MissingSplitRoute;
+        const before = original.fenceForRoute(route);
+        try before.validate();
+        try std.testing.expectEqual(table, before.table_id);
+        try std.testing.expectEqual(group, before.route.group_id);
+        try std.testing.expect(before.requires_statement_timeline and before.statement_timeline != null);
+        try original.validateGroupFence(before, .{});
+        return before;
+    }
+
+    fn verifySplitOwners(
+        self: *PublicDocumentScenario,
+        catalog: api_table_catalog.CatalogSource,
+        name: []const u8,
+        before: metadata_api.CatalogRouteFence,
+        groups: SplitResolvedGroups,
+        rounds: usize,
+    ) !void {
+        const fixture = self.fixture;
+        const alloc = fixture.alloc;
+        var published = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, name, null)) orelse return error.TableNotFound;
+        defer published.deinit(alloc);
+        const point = published.authoritativePoint(catalog) orelse return error.MissingSplitDescriptor;
+        try std.testing.expectEqual(@as(usize, 2), published.ranges.len);
+        try std.testing.expect(published.coversKeyspace());
+        try std.testing.expectEqual(before.table_id, published.table_id);
+        try std.testing.expectEqual(before.metadata_group_id, point.metadata_group_id);
+        try std.testing.expectEqualDeep(before.metadata_incarnation, point.metadata_incarnation);
+        try std.testing.expect(point.catalog_revision > before.catalog_revision);
+        try std.testing.expect(published.requires_statement_timeline);
+        try std.testing.expectEqualDeep(before.statement_timeline, published.statement_timeline);
+        try std.testing.expectError(error.TopologyChanged, published.validateGroupFence(before, .{}));
+
+        // Use one independent authoritative point for both current leaders.
+        // Observe only: a cold open or descriptor refresh could repair the
+        // very owner left stale by the handoff and mask a bad publication.
+        for ([_][]const u8{ "doc:a", "doc:z" }, [_]u64{ groups.left_group, groups.right_group }) |key, group| {
+            const route = published.resolveRouteForKey(key) orelse return error.MissingSplitRoute;
+            try std.testing.expectEqual(group, route.group_id);
+            const fence = published.fenceForRoute(route);
+            try fence.validate();
+            try published.validateGroupFence(fence, .{});
+            const ns = route.identity_namespace;
+            const lineage = fence.statement_timeline.?.lineage;
+            for (0..rounds) |_| {
+                const index = self.groupLeader(group, 3) orelse return error.PublicScenarioLeaderUnavailable;
+                const owner = fixture.data_servers[index].kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                var descriptor = try owner.loadDescriptorFromRoutingSnapshot(alloc, group, name, point.*);
+                defer descriptor.deinit(alloc);
+                // This probe never queues for an open or a writer. The
+                // scenario's bounded progress rounds govern contention.
+                const observed = owner.observeResidentStatement(group, name, descriptor, lineage, null, .decision, std.math.maxInt(u64)) catch |err| switch (err) {
+                    error.StatementOwnerNotResident, error.RaftApplyWriterUnavailable, error.StorageBusy, error.StorageReadTemporarilyUnavailable => {
+                        try fixture.sim.io().sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                try std.testing.expect(observed.progress.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }));
+                try std.testing.expectEqualDeep(lineage, observed.progress.progress.owner.lineage);
+                try std.testing.expect(observed.progress.progress.seal == null);
+                break;
+            } else return error.SplitOwnerDescriptorUnavailable;
+        }
+    }
+
+    fn automaticSplit(self: *PublicDocumentScenario, cfg: AutomaticSplitPublicTrafficScenario) !void {
+        const fixture = self.fixture;
+        const quorum = self.cluster();
+        const group = cfg.table_id * 10 + 1;
+        var workflow = metadata_table_workflow.TableWorkflow.init(fixture.alloc);
+        defer workflow.deinit();
+        const source = try self.createRange(&workflow, cfg.table_id, group, cfg.description, 3);
+        try self.maintainAll();
+        try std.testing.expect(try waitForNodeProjectedTableFieldContains(quorum, source, "docs", .indexes_json, "\"full_text_index_v0\"", true, cfg.projected_index_rounds));
+        var seed_client = self.publicClient();
+        const previous_delays = quorum.virtual_network.delayed_count;
+        if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
+        var seed = try seed_client.fetchBatch(fixture.data_api_uris[source], "docs", split_seed_batch_body);
+        defer seed.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 201), seed.status);
+        if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > previous_delays);
+        try std.testing.expect(std.mem.indexOf(u8, seed.body, "\"inserted\":3") != null);
+        if (cfg.ensure_source_group_text_index_before_transition) try self.maintainAll();
+        const before = try self.captureSplitFence(fixture.data_servers[source].read_source.catalog, "docs", cfg.table_id, group);
+        var ingress = source;
+        const transition = try self.admitAtMedian(group, (try self.leader()).index);
+        const owner = (try self.leader()).index;
+        const phase = try fixture.metadata.?.externalDataSplitPhase(transition) orelse return error.PublicScenarioSplitMissing;
+        switch (phase) {
+            .prepare, .bootstrap_peer, .replay_deltas, .cutover_ready => {},
+            else => return error.PublicScenarioSplitClosedBeforeFault,
+        }
+        switch (cfg.failure_mode) {
+            .none => {},
+            .restart_metadata_leader => {
+                try fixture.restartHostedMetadataNode(owner);
+                _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .restart_source_group_leader => {
+                const live_source = self.groupLeader(group, 3) orelse return error.PublicScenarioLeaderUnavailable;
+                try fixture.restartPublicScenarioDataServer(live_source);
+                ingress = live_source;
+                _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .partition_metadata_leader => {
+                try isolateMetadataNode(quorum, owner);
+                _ = (try waitForMetadataLeaderExcluding(quorum, owner, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .partition_then_restart_source_with_storage_crash => return error.ModeledStorageRequired,
+        }
+        if (cfg.failure_mode != .none) {
+            const proof = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
+            if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
+        }
+        try self.finishSplitWithin(cfg.table_id, transition, cfg.finalize_rounds);
+        if (cfg.failure_mode == .partition_metadata_leader) try self.verifyIsolatedCatalog(owner, 1, 2);
+        var stage: enum { lookup_route, membership, publication, report, lookup, write, maintenance, query, count, owners } = .lookup_route;
+        errdefer std.log.warn("post-split verification stage={s}", .{@tagName(stage)});
+
+        // The statement decision publishes both ranges atomically, before
+        // marker retirement. Verify the two committed records and all data
+        // through ordinary reads without repairing either group by hand.
+        const current = try self.leader();
+        const ranges = try current.listProjectedRanges(fixture.alloc);
+        defer current.freeProjectedRanges(fixture.alloc, ranges);
+        try std.testing.expectEqual(@as(usize, 2), ranges.len);
+        const verify = cfg.verify;
+        const groups = try waitForSplitResolvedGroups(quorum, fixture.data_servers[ingress].read_source.catalog, "docs", verify.route_rounds);
+        try std.testing.expectEqual(group, groups.left_group);
+        try std.testing.expect(groups.right_group != group);
+        errdefer {
+            self.traceSplitGroup(groups.left_group);
+            self.traceSplitGroup(groups.right_group);
+        }
+        stage = .membership;
+        for ([_]u64{ groups.left_group, groups.right_group }, [_]usize{ verify.left_active_count, verify.right_active_count }) |id, required| {
+            _ = try self.waitGroupLeaderWithin(id, 3, verify.leader_rounds);
+            var active: usize = 0;
+            for (&fixture.data_servers) |*server| {
+                const raft = server.data_raft orelse return error.MissingDataRaft;
+                if (raft.host.http_host.host.status(id) == .active) active += 1;
+            }
+            try std.testing.expect(active >= required);
+        }
+        stage = .publication;
+        try self.maintainAll();
+        stage = .report;
+        for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+        stage = .lookup;
+        // A replacement server owns new endpoint storage. Acquire the URI
+        // after the fault, never retain its predecessor across the restart.
+        var client = self.publicClient();
+        const base = fixture.data_api_uris[ingress];
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:a", "\"alpha\"", verify.lookup_rounds));
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:m", "\"mid\"", verify.lookup_rounds));
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:z", "\"zeta\"", verify.lookup_rounds));
+        stage = .write;
+        var inserted = try client.fetchBatch(base, "docs", split_post_batch_body);
+        defer inserted.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 201), inserted.status);
+        try expectBodyContainsAll(inserted.body, &.{"\"inserted\":2"});
+        stage = .maintenance;
+        try self.publishAfterBatch();
+        stage = .query;
+        try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &split_query_needles, verify.lookup_rounds));
+        stage = .count;
+        try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 5, 2, true, verify.count_profile_rounds orelse verify.lookup_rounds));
+        stage = .owners;
+        try self.verifySplitOwners(fixture.data_servers[ingress].read_source.catalog, "docs", before, groups, verify.route_rounds);
+    }
+
+    // Run the ordinary authenticated successor RPC. Discard its first
+    // successful reply and suppress further delivery until both elections.
+    const MergeReplyLoss = struct {
+        scenario: *PublicDocumentScenario,
+        receiver: u64,
+        transition: u64,
+        metadata_index: usize = undefined,
+        replacement_term: u64 = 0,
+        next_epoch: u64 = 0,
+        activation: [32]u8 = undefined,
+        term: u64 = 0,
+        digest: [32]u8 = @splat(0),
+        lost: ?StatementActivation.Split.Installed = null,
+        published: ?StatementRuntime.Publication = null,
+
+        fn deliver(ptr: *anyopaque, node: u64, term: u64, name: []const u8, table: u64, group: u64, digest: [32]u8, request: StatementRequest) anyerror!?StatementActivation.Split.Installed {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group != self.receiver or node == 0 or node > VoprPublicClusterFixture.node_count)
+                return error.UnexpectedMergeReceiver;
+            if (self.lost != null) return error.Timeout;
+            const issuing = try self.scenario.leader();
+            const status = issuing.sim().raftStatus(issuing.cluster.metadata_group_id) orelse return error.NotLeader;
+            if (status.hard.current_term != term) return error.NotLeader;
+            const fixture = self.scenario.fixture;
+            // Use the same request lifetime as the production delivery loop.
+            // The signed receipt is a value, independent of the HTTP buffers.
+            var arena = std.heap.ArenaAllocator.init(fixture.alloc);
+            defer arena.deinit();
+            var client = api_http_client.ApiHttpClient.init(arena.allocator(), fixture.executor.executor());
+            _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+            const receipt = try @import("../api/distributed_txn.zig").fetchStatementSuccessor(
+                &client,
+                fixture.data_api_uris[@intCast(node - 1)],
+                group,
+                name,
+                table,
+                digest,
+                .{
+                    .deadline_ns = request.deadline_ns,
+                    .io = request.deadline_io,
+                    .cancellation = request.cancellation,
+                },
+            );
+            self.metadata_index = issuing.index;
+            self.term = term;
+            self.digest = digest;
+            self.lost = receipt;
+            return error.Timeout;
+        }
+
+        // Opening the immutable delivery requires ReadIndex on the owner being
+        // checked. A stale local projection cannot satisfy either observation.
+        fn requirePending(self: *@This(), table: u64, index: usize, term: u64) !void {
+            var owner = try StatementOwner.open(self.scenario.cluster());
+            defer owner.close();
+            if (owner.node.index != index or owner.term != term) return error.MergeReceiptAuthorityChanged;
+            const request = StatementService.statementRound(owner.statementIo(), .none);
+            const point = try StatementService.loadStatementSplitDelivery(&owner, owner.alloc, term, table, self.receiver, self.digest, request);
+            defer owner.alloc.free(point.decision);
+            if (point.other_parent_key == null) return error.MergeReceiptMissingDonor;
+            if (self.next_epoch == 0) {
+                var arena = std.heap.ArenaAllocator.init(owner.alloc);
+                defer arena.deinit();
+                const decision = try StatementActivation.Split.Decision.read(arena.allocator(), point.decision);
+                const plan = try decision.split.prepare(arena.allocator(), StatementActivation.Receipt.from(decision.prior), decision.prior);
+                if (plan.kind != .merge or plan.destination != self.receiver or plan.source != self.receiver + 1 or
+                    plan.transition != self.transition or plan.prior.ranges.len != 2 or plan.next.ranges.len != 1 or
+                    plan.next_epoch == 0 or plan.next_epoch == plan.prior_epoch)
+                    return error.UnexpectedMergeDecision;
+                // The injected timeout deliberately bypasses normal publication
+                // validation. Verify that the dropped reply itself certifies
+                // this exact two-parent epoch and log position.
+                const first = self.lost orelse return error.MergeReceiptNotObserved;
+                const placement = first.mounted.placement;
+                const stores = try owner.node.listProjectedStores(owner.alloc);
+                defer owner.node.freeProjectedStores(owner.alloc, stores);
+                const signer = for (stores) |item| {
+                    if (item.node_id == placement.node and item.store_id == placement.store and
+                        item.replica_root_incarnation == placement.root) break item.replica_root_public_key;
+                } else return error.MergeReceiptSignerMissing;
+                const parents = try StatementActivation.Split.Parents.select(&plan, self.receiver, &decision, point.parent_key, point.other_parent_key);
+                try first.verifyPair(&plan, 0, parents.proofs[0..2].*, parents.keys, parents.sequence, signer);
+                self.next_epoch = plan.next_epoch;
+                self.activation = plan.next.logicalDigest();
+            }
+            const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+            if (try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}))
+                return error.MergePublishedWithheldReceipt;
+        }
+
+        fn transferMetadata(self: *@This(), table: u64) !void {
+            const fixture = self.scenario.fixture;
+            const quorum = self.scenario.cluster();
+            const next = (self.metadata_index + 1) % VoprPublicClusterFixture.node_count;
+            // Serialize with the tick driver as for a hosted metadata restart.
+            // Advance the real transfer messages and Ready work, without running
+            // another transition controller or campaigning a different voter.
+            try fixture.metadata_driver_turn.lock(fixture.sim.io());
+            defer fixture.metadata_driver_turn.unlock(fixture.sim.io());
+            try self.requirePending(table, self.metadata_index, self.term);
+            const term = try self.scenario.startMetadataTransferLocked(self.metadata_index, next);
+            if (term != self.term) return error.NotLeader;
+            for (0..96) |_| {
+                const elected = try self.scenario.stepMetadataTransferLocked(next, term) orelse continue;
+                self.requirePending(table, next, elected) catch |err| switch (err) {
+                    error.NotLeader, error.CatalogRoutingSnapshotTimeout => continue,
+                    else => return err,
+                };
+                // Retire the old coordinator and injector together. Rebuild
+                // through the normal queue and authenticated peer transport.
+                const state = &quorum.statements.?;
+                state.owners.lockUncancelable(state.io);
+                defer state.owners.unlock(state.io);
+                if (state.worker.load(.acquire)) return error.MergeCoordinatorBusy;
+                state.coordinator = .{ .observe_merge = &self.published };
+                self.replacement_term = elected;
+                return;
+            }
+            return error.MergeMetadataTransferTimeout;
+        }
+
+        fn replaceLeaders(self: *@This(), table: u64) !void {
+            const scenario = self.scenario;
+            const fixture = scenario.fixture;
+            for (0..128) |_| {
+                try fixture.runOneControlRound();
+                if (self.lost != null) break;
+            } else return error.MergeReceiptNotObserved;
+            const first = self.lost.?;
+            try self.requirePending(table, self.metadata_index, self.term);
+            const old = try scenario.waitGroupLeader(self.receiver, 3);
+            if (old + 1 != first.mounted.placement.node) return error.MergeReceiverChangedBeforeTransfer;
+            const successor = (old + 1) % VoprPublicClusterFixture.node_count;
+            const raft = fixture.data_servers[old].data_raft orelse return error.MissingDataRaft;
+            const target = fixture.data_servers[successor].data_raft orelse return error.MissingDataRaft;
+            const outgoing = raft.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
+            if (outgoing.soft.role != .leader) return error.MergeReceiverChangedBeforeTransfer;
+            const status = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
+            try raft.host.http_host.transferLeader(self.receiver, status.id);
+            for (0..128) |_| {
+                if (scenario.groupLeader(self.receiver, 3) == successor) {
+                    const receiver_status = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
+                    // The recovered entry retains its original term. The live
+                    // receiver must have won a newer election with that entry.
+                    if (receiver_status.hard.current_term <= outgoing.hard.current_term)
+                        return error.MergeReceiverTermDidNotAdvance;
+                    if (receiver_status.hard.commit_index >= first.ack.index and
+                        receiver_status.applied_index >= first.ack.index) break;
+                }
+                try fixture.sim.io().sleep(.fromMilliseconds(10), .awake);
+            } else return error.MergeReceiverTransferTimeout;
+            try self.transferMetadata(table);
+        }
+
+        fn verify(self: *@This(), table: u64) !usize {
+            const first = self.lost orelse return error.MergeReceiptNotObserved;
+            const published = self.published orelse return error.MergeReplayNotObserved;
+            const second = published.owner;
+            const next = (self.metadata_index + 1) % VoprPublicClusterFixture.node_count;
+            if (published.index != next or published.term != self.replacement_term or published.term <= self.term)
+                return error.MergeReplayWrongCoordinator;
+            if (published.table != table or !std.meta.eql(published.decision, self.digest)) return error.MergeDecisionChanged;
+            if (second.mounted.group != self.receiver or
+                second.mounted.placement.node != first.mounted.placement.node % VoprPublicClusterFixture.node_count + 1)
+                return error.MergeReplayWrongReceiver;
+            if (first.mounted.primary_root == second.mounted.primary_root) return error.MergeReplayReusedPrimaryRoot;
+            try std.testing.expectEqual(first.ack.term, second.ack.term);
+            try std.testing.expectEqual(first.ack.index, second.ack.index);
+            var owner = try StatementOwner.open(self.scenario.cluster());
+            defer owner.close();
+            if (owner.node.index == self.metadata_index) return error.MergePublicationOnOldCoordinator;
+            try owner.ensureLinearizableReadWithContext(StatementService.statementRound(owner.statementIo(), .none));
+            const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+            // Go through the same metadata projection as a replacement
+            // coordinator. A pending decision cannot yield a fresh basis.
+            const group = owner.metadata_group_id;
+            if (!try store.statementSplitPublished(group, table, self.digest, .{}))
+                return error.MergeReplayNotPublished;
+            const basis = try store.statementSplitBasis(group, table, .{}) orelse return error.MergeDecisionStillPending;
+            if (basis.ranges != 1 or !std.meta.eql(basis.activation, self.activation))
+                return error.MergeActivationMismatch;
+            if (!try store.quepaxaPlacementReserved(group, self.receiver + 1))
+                return error.MergeDonorNotRetired;
+            if (try store.getRange(owner.alloc, group, self.receiver + 1)) |present| {
+                defer metadata_table_manager.freeRange(owner.alloc, present);
+                return error.MergeDonorStillRouted;
+            }
+            const index: usize = @intCast(second.mounted.placement.node - 1);
+            if (self.scenario.groupLeader(self.receiver, 3) != index) return error.MergeReplayWrongReceiver;
+            return index;
+        }
+
+        fn verifyRoute(self: *@This(), table: u64, index: usize) !void {
+            const fixture = self.scenario.fixture;
+            const catalog = fixture.data_servers[index].read_source.catalog;
+            var route = try api_table_catalog.captureTableRouting(fixture.alloc, catalog, "docs", .init(null), true) orelse return error.TableNotFound;
+            defer route.deinit(fixture.alloc);
+            if (route.table_id != table or route.ranges.len != 1 or route.ranges[0].group_id != self.receiver or
+                route.topology_epoch != self.next_epoch or route.statement_timeline == null)
+                return error.MergeWriteEpochMismatch;
+        }
+    };
+
+    // Start with a native split. Its siblings share a document namespace,
+    // so automatic admission can safely select two nonempty ranges.
+    fn createMergeSiblings(self: *PublicDocumentScenario, workflow: *metadata_table_workflow.TableWorkflow, table: u64, left: u64, description: []const u8) !usize {
+        _ = try self.createRange(workflow, table, left, description, 3);
+        for (&self.fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+        const node = try self.leader();
+        const id = table * 100 + 1;
+        const admission = try workflow.requestSplit(&node, .{
+            .transition_id = id,
+            .table_id = table,
+            .source_group_id = left,
+            .destination_group_id = left + 1,
+            .split_key = "doc:m",
+        });
+        try std.testing.expectEqual(@as(usize, 1), admission.split_admissions);
+        try self.finishSplit(table, id);
+        const source = try self.waitGroupLeader(left, 3);
+        _ = try self.waitGroupLeader(left + 1, 3);
+        try self.maintainAll();
+        return source;
+    }
+
+    fn nominateMerge(self: *PublicDocumentScenario, table: u64, left: u64) !u64 {
+        const fixture = self.fixture;
+        var loop = metadata_control_loop.MetadataControlLoop.initWithConfig(fixture.alloc, .{
+            .max_shard_size_bytes = 256 * 1024 * 1024,
+            .min_shard_size_bytes = 128 * 1024 * 1024,
+            .min_shard_merge_age_millis = 0,
+        });
+        defer loop.deinit();
+        loop.setClock(fixture.backend_runtimes[0].ptr().clock());
+        loop.reconciler.config.monotonic_clock = fixture.backend_runtimes[0].ptr().monotonicClock();
+        try loop.stateRef().syncProjected(try self.leader());
+        try loop.stateRef().seedDesiredFromProjected();
+        for (0..32) |_| {
+            for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+            try self.cluster().stepAll();
+            const summary = try requireLeasedReconcile(try self.leader(), &loop);
+            if (summary.merge_upserts != 0) {
+                try std.testing.expectEqual(@as(usize, 1), summary.merge_upserts);
+                const current = try self.leader();
+                const records = try current.listProjectedMergeTransitions(fixture.alloc);
+                defer current.freeProjectedMergeTransitions(fixture.alloc, records);
+                try std.testing.expectEqual(@as(usize, 1), records.len);
+                const record = records[0];
+                try std.testing.expect(record.phase == .prepare and record.online == null);
+                try std.testing.expectEqual(table, record.table_contract.table_id);
+                try std.testing.expectEqual(left, record.receiver_group_id);
+                try std.testing.expectEqual(left + 1, record.donor_group_id);
+                return record.transition_id;
+            }
+            try fixture.runOneControlRound();
+        }
+        return error.PublicScenarioAutomaticMergeAdmissionTimeout;
+    }
+
+    fn finishMerge(self: *PublicDocumentScenario, table: u64, left: u64, transition: u64, rounds: usize, verify: MergePublicVerificationConfig) !void {
+        const fixture = self.fixture;
+        const quorum = self.cluster();
+        const right = left + 1;
+        for (0..rounds) |_| {
+            const node = try self.leader();
+            const records = try node.listProjectedMergeTransitions(fixture.alloc);
+            defer node.freeProjectedMergeTransitions(fixture.alloc, records);
+            const row = records[findMergeTransition(records, transition) orelse return error.PublicScenarioMergeMissing];
+            if (row.phase == .rolled_back or row.phase == .rolling_back) return error.PublicScenarioMergeRolledBack;
+            if (row.phase == .finalized) break;
+            try fixture.runOneControlRound();
+        } else return error.PublicScenarioMergeTimeout;
+
+        // The two-parent publication itself must collapse the cover and
+        // retire the donor. Removing its terminal marker cannot repair it.
+        {
+            var owner = try StatementOwner.open(quorum);
+            defer owner.close();
+            const request = StatementService.statementRound(owner.statementIo(), .none);
+            try owner.ensureLinearizableReadWithContext(request);
+            var snapshot = try owner.node.adminSnapshot();
+            defer owner.node.freeAdminSnapshot(&snapshot);
+            const row = snapshot.merge_transitions[findMergeTransition(snapshot.merge_transitions, transition) orelse return error.PublicScenarioMergeMissing];
+            try std.testing.expect(row.phase == .finalized and row.online == null and row.table_contract.table_id == table);
+            try std.testing.expectEqual(left, row.receiver_group_id);
+            try std.testing.expectEqual(right, row.donor_group_id);
+            const current = api_tables.findTableByName(&snapshot, row.table_contract.table_name) orelse return error.TableNotFound;
+            try std.testing.expect(current.table_id == table and current.requires_statement_timeline and current.statement_timeline != null);
+            try std.testing.expectEqual(@as(usize, 1), snapshot.ranges.len);
+            const merged = snapshot.ranges[0];
+            try std.testing.expect(merged.table_id == table and merged.group_id == left and merged.start_key.len == 0 and merged.end_key == null);
+            const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+            try std.testing.expect(try store.quepaxaPlacementReserved(owner.metadata_group_id, right));
+            try owner.submitStatement(owner.term, .{ .remove_merge_transition = .{ .transition_id = transition } }, request);
+            const remaining = try owner.node.listProjectedMergeTransitions(fixture.alloc);
+            defer owner.node.freeProjectedMergeTransitions(fixture.alloc, remaining);
+            try std.testing.expect(findMergeTransition(remaining, transition) == null);
+        }
+        try self.refreshCatalogs();
+        _ = try self.waitGroupLeaderWithin(left, verify.merged_active_count, verify.leader_rounds);
+        for (0..@max(verify.active_rounds, verify.absent_rounds)) |_| {
+            var absent: usize = 0;
+            var active: usize = 0;
+            for (&fixture.data_servers) |*server| {
+                const raft = server.data_raft orelse return error.MissingDataRaft;
+                if (raft.host.http_host.host.status(right) == .absent) absent += 1;
+                if (raft.host.http_host.host.status(left) == .active) active += 1;
+            }
+            if (absent >= verify.removed_absent_count and active >= verify.merged_active_count) break;
+            try fixture.runOneControlRound();
+        } else return error.PublicScenarioMergePlacementTimeout;
+        try self.maintainAll();
+        for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    }
+
+    fn verifyMergedDocuments(self: *PublicDocumentScenario, server: *data_mod.runtime.DataServer, base: []const u8, name: []const u8, left: u64, verify: MergePublicVerificationConfig) !void {
+        const quorum = self.cluster();
+        var client = self.publicClient();
+        const resolved = try waitForResolvedGroupForKey(quorum, server.read_source.catalog, name, "doc:z", left, verify.route_rounds);
+        try std.testing.expectEqual(left, resolved);
+        // Check the transferred row and search postings before any write
+        // can recreate them on the receiver.
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:a", "\"alpha\"", verify.lookup_rounds));
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:z", "\"zeta\"", verify.lookup_rounds));
+        try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, merge_query_needles[0..2], verify.lookup_rounds));
+        try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 2, 1, false, verify.lookup_rounds));
+    }
+
+    fn automaticMerge(self: *PublicDocumentScenario, cfg: AutomaticMergePublicTrafficScenario) !void {
+        const fixture = self.fixture;
+        const quorum = self.cluster();
+        const left = cfg.table_id * 10 + 1;
+        const right = left + 1;
+        var workflow = metadata_table_workflow.TableWorkflow.init(fixture.alloc);
+        defer workflow.deinit();
+        const source = try self.createMergeSiblings(&workflow, cfg.table_id, left, cfg.description);
+        try std.testing.expect(try waitForNodeProjectedTableFieldContains(quorum, source, "docs", .indexes_json, "\"full_text_index_v0\"", true, cfg.projected_index_rounds));
+        {
+            var client = self.publicClient();
+            const delays = quorum.virtual_network.delayed_count;
+            if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
+            var seed = try client.fetchBatch(fixture.data_api_uris[source], "docs", merge_seed_batch_body);
+            defer seed.deinit(std.heap.page_allocator);
+            try std.testing.expectEqual(@as(u16, 201), seed.status);
+            try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
+            if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > delays);
+            try self.publishAfterBatch();
+            try expectHelloCountProfile(&client, fixture.data_api_uris[source], "docs", 2, 2, true);
+        }
+
+        const transition = try self.nominateMerge(cfg.table_id, left);
+        const owner = (try self.leader()).index;
+        var loss = MergeReplyLoss{ .scenario = self, .receiver = left, .transition = transition };
+        defer if (cfg.failure_mode == .replace_after_lost_reply) {
+            quorum.statements.?.coordinator.split_installer = null;
+            quorum.statements.?.coordinator.observe_merge = null;
+        };
+        switch (cfg.failure_mode) {
+            .none => {},
+            .restart_metadata_leader => {
+                try fixture.restartHostedMetadataNode(owner);
+                _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .restart_donor_group_leader, .restart_receiver_group_leader => {
+                const target = if (cfg.failure_mode == .restart_donor_group_leader) right else left;
+                const live = self.groupLeader(target, 3) orelse return error.PublicScenarioLeaderUnavailable;
+                try fixture.restartPublicScenarioDataServer(live);
+            },
+            .partition_metadata_leader => {
+                try isolateMetadataNode(quorum, owner);
+                _ = (try waitForMetadataLeaderExcluding(quorum, owner, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .replace_after_lost_reply => {
+                quorum.statements.?.coordinator.split_installer = .{ .ptr = &loss, .deliver = MergeReplyLoss.deliver };
+                try loss.replaceLeaders(cfg.table_id);
+            },
+        }
+        if (cfg.failure_mode != .none and cfg.failure_mode != .replace_after_lost_reply) {
+            const proof = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
+            if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
+        }
+        try self.finishMerge(cfg.table_id, left, transition, cfg.finalize_rounds, cfg.verify);
+        if (cfg.failure_mode == .partition_metadata_leader) try self.verifyIsolatedCatalog(owner, 2, 1);
+        const replace = cfg.failure_mode == .replace_after_lost_reply;
+        const writer = if (replace) try loss.verify(cfg.table_id) else source;
+        if (replace and writer == source) return error.MergeWriteCoordinatorUnchanged;
+
+        const base = fixture.data_api_uris[source];
+        try self.verifyMergedDocuments(&fixture.data_servers[source], base, "docs", left, cfg.verify);
+        var client = self.publicClient();
+        // Write once through the replacement and read back through the original
+        // ingress. Committed-pending HTTP 202 also reports the inserted count.
+        if (replace) try loss.verifyRoute(cfg.table_id, writer);
+        var inserted = try client.fetchBatch(fixture.data_api_uris[writer], "docs", merge_post_batch_body);
+        defer inserted.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 201), inserted.status);
+        if (replace) try loss.verifyRoute(cfg.table_id, writer);
+        try expectBodyContainsAll(inserted.body, &.{"\"inserted\":1"});
+        try self.publishAfterBatch();
+        try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &merge_query_needles, cfg.verify.lookup_rounds));
+        try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 3, 1, false, cfg.verify.lookup_rounds));
+    }
+
+    fn verifyIsolatedCatalog(self: *PublicDocumentScenario, isolated: usize, prior_count: usize, published_count: usize) !void {
+        // Exercise the actual endpoint callbacks without changing a DataServer's
+        // read preference or repairing its cache before the public batch.
+        const old = self.fixture.metadata_sources[isolated].iface();
+        var stale = try old.tableRoutingSnapshot("docs", null);
+        defer old.freeRoutingSnapshot(&stale);
+        try std.testing.expectEqual(prior_count, stale.ranges.len);
+        const request = StatementService.statementRound(self.fixture.sim.io(), .none);
+        if (old.linearizableTableRoutingSnapshot("docs", request)) |value| {
+            var borrowed = value;
+            defer old.freeRoutingSnapshot(&borrowed);
+            return error.IsolatedCatalogReadAccepted;
+        } else |err| try std.testing.expectEqual(error.NotLeader, err);
+
+        const active = self.fixture.metadata_sources[(try self.leader()).index].iface();
+        var published = try active.linearizableTableRoutingSnapshot("docs", request);
+        defer active.freeRoutingSnapshot(&published);
+        try std.testing.expectEqual(published_count, published.ranges.len);
+        try std.testing.expect(published.catalog_revision > stale.catalog_revision);
+        try std.testing.expectEqual(@as(usize, 1), stale.tables.len);
+        try std.testing.expectEqual(@as(usize, 1), published.tables.len);
+        try std.testing.expect(stale.tables[0].statement_timeline != null);
+        try std.testing.expectEqualDeep(stale.tables[0].statement_timeline, published.tables[0].statement_timeline);
+    }
+
+    fn finishSplit(self: *PublicDocumentScenario, id: u64, transition: u64) !void {
+        try self.finishSplitWithin(id, transition, 512);
+    }
+
+    // Compare the local Raft truth to the route advertised to the control
+    // plane. No RPCs, extra control rounds or changes to the retry policy.
+    fn traceSplitGroup(self: *PublicDocumentScenario, group: u64) void {
+        const fixture = self.fixture;
+        const current = self.leader() catch return;
+        const stores = current.listProjectedStores(fixture.alloc) catch return;
+        defer current.freeProjectedStores(fixture.alloc, stores);
+        for (&fixture.data_servers, 0..) |*server, i| {
+            if (!fixture.data_server_live[i]) continue;
+            const raft = server.data_raft orelse continue;
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group) orelse continue;
+            var advertised = false;
+            var endpoint_current = false;
+            var reported_term: u64 = 0;
+            for (stores) |store| {
+                if (store.node_id != i + 1) continue;
+                endpoint_current = std.mem.eql(u8, store.api_url, fixture.data_api_uris[i]) and
+                    std.mem.eql(u8, store.raft_url, fixture.data_raft_uris[i]);
+                for (store.group_statuses) |report| {
+                    if (report.group_id != group) continue;
+                    advertised = report.local_leader;
+                    reported_term = report.raft_term;
+                }
+            }
+            std.debug.print("vopr split t={} round={} group={} replica={} role={s} term={} leader={?d} last={} commit={} applied={} advertised_leader={} advertised_term={} endpoint_current={} ticks={}\n", .{
+                fixture.sim.monotonic_ns, fixture.driver_rounds, group,             status.id,                     @tagName(status.soft.role),
+                status.hard.current_term, status.soft.leader_id, status.last_index, status.hard.commit_index,      status.applied_index,
+                advertised,               reported_term,         endpoint_current,  fixture.raft_driver_rounds[i],
+            });
+        }
+    }
+
+    fn traceSplitTransition(self: *PublicDocumentScenario, transition: u64) void {
+        const current = self.leader() catch return;
+        const rows = current.listProjectedSplitTransitions(self.fixture.alloc) catch return;
+        defer current.freeProjectedSplitTransitions(self.fixture.alloc, rows);
+        const row = rows[findSplitTransition(rows, transition) orelse return];
+        std.debug.print("vopr split id={} phase={s} metadata_node={}\n", .{ transition, @tagName(row.phase), current.index });
+        self.traceSplitGroup(row.source_group_id);
+        self.traceSplitGroup(row.destination_group_id);
+    }
+
+    fn finishSplitWithin(self: *PublicDocumentScenario, id: u64, transition: u64, rounds: usize) !void {
+        const metadata = self.fixture.metadata.?;
+        errdefer self.traceSplitTransition(transition);
+        for (0..rounds) |_| {
+            if (try metadata.externalDataSplitFinalized(transition)) break;
+            try self.fixture.runOneControlRound();
+        } else return error.PublicScenarioSplitTimeout;
+        try metadata.retireTableSplit(id, transition);
+        try self.refreshCatalogs();
+    }
+};
+
+test "metadata VOPR http cluster forwards public table io from a non-host node" {
+    try PublicDocumentScenario.run(forwardPublicTableIo, 4830);
+}
+
+fn forwardPublicTableIo(scenario: *PublicDocumentScenario) !void {
+    var workflow = metadata_table_workflow.TableWorkflow.init(scenario.fixture.alloc);
+    defer workflow.deinit();
+    const actual_host_index = try scenario.createRange(&workflow, 483, 4831, "forwarded docs", 1);
+    const client_index: usize = if (actual_host_index == 0) 1 else 0;
+    try scenario.expectNonHost(client_index, 4831);
+    var client = scenario.publicClient();
+    const client_base = scenario.fixture.data_api_uris[client_index];
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello forwarded world","status":"published","created_at":"2026-03-01T00:00:00Z"},"doc:y":{"title":"gamma","body":"hello forwarded extra","status":"published","created_at":"2026-03-20T00:00:00Z"},"doc:x":{"title":"beta","body":"hello hidden","status":"draft","created_at":"2026-03-10T00:00:00Z"},"doc:w":{"title":"alpine","body":"wild forwarded token","status":"published","created_at":"2026-03-12T00:00:00Z"}}}
+        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello forwarded world","status":"published","created_at":"2026-03-01T00:00:00Z"},"doc:y":{"title":"gamma","body":"hello forwarded extra","status":"published","created_at":"2026-03-20T00:00:00Z"},"doc:x":{"title":"beta","body":"hello hidden","status":"draft","created_at":"2026-03-10T00:00:00Z"},"doc:w":{"title":"alpine","body":"wild forwarded token","status":"published","created_at":"2026-03-12T00:00:00Z"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":4") != null);
 
-    try ensureGroupTextIndex(&cluster, roots[actual_host_index], 4831, api_tables.default_full_text_index_name, 40);
+    try scenario.fixture.runManagedIndexMaintenance(actual_host_index);
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
@@ -15902,221 +16980,53 @@ test "metadata VOPR http cluster forwards public table io from a non-host node" 
     defer deleted.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":3") != null);
 
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster forwards public table io across split ranges from a non-host node" {
-    const TestStatusSource = struct {
-        node: MetadataHttpNodeVopr,
-        fn iface(self: *@This()) api_http_server.StatusSource {
-            return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = adminSnapshot, .free_admin_snapshot = freeAdminSnapshot } };
-        }
-        fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.metadataStatus();
-        }
-        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.adminSnapshot();
-        }
-        fn freeAdminSnapshot(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.node.freeAdminSnapshot(snapshot);
-        }
-    };
-    const TestCatalogSource = PublicApiCatalogSource;
-    const TestRouter = struct {
-        node: MetadataHttpNodeVopr,
-        cluster: *MetadataHttpClusterVopr,
-        api_base_uris: *const [3][]const u8,
-        fn iface(self: *@This()) api_table_router.HostedGroupRouter {
-            return .{ .ptr = self, .vtable = &.{ .local_node_id = localNodeId, .local_status = localStatus, .group_leader_node_id = groupLeaderNodeId, .node_status = nodeStatus, .node_base_uri = nodeBaseUri } };
-        }
-        fn localNodeId(ptr: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @as(u64, @intCast(self.node.index + 1));
-        }
-        fn localStatus(ptr: *anyopaque, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.node.status(group_id);
-        }
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: api_table_router.RouteBudget) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.cluster.cluster.nodes) |*sim| {
-                if (sim.leaderId(group_id)) |leader_id| return leader_id;
-            }
-            return null;
-        }
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.cluster.cluster.nodes.len) return .absent;
-            return self.cluster.node(@intCast(node_id - 1)).status(group_id);
-        }
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.api_base_uris.len) return null;
-            return try alloc.dupe(u8, self.api_base_uris[node_id - 1]);
-        }
-    };
+    try PublicDocumentScenario.run(forwardSplitPublicTableIo, 4840);
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4840, root_a, cat_a),
-        makeHostVoprConfig(2, 4840, root_b, cat_b),
-        makeHostVoprConfig(3, 4840, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4840, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
+fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
+    var workflow = metadata_table_workflow.TableWorkflow.init(scenario.fixture.alloc);
     defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 4841,
-        .table_id = 484,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
-        .table_id = 484,
-        .name = "docs",
-        .description = "split forwarded docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 1,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 40);
-    try std.testing.expectEqual(@as(usize, 1), create_summary.placement_upserts);
-    try reportSplitCandidateStatus(&cluster.node(leader_index), 4841, 12, 4096, "doc:m");
-
-    _ = try workflow.requestSplit(&cluster.node(leader_index), .{
+    _ = try scenario.createRange(&workflow, 484, 4841, "split forwarded docs", 1);
+    for (&scenario.fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    const leader = try scenario.leader();
+    const admission = try workflow.requestSplit(&leader, .{
         .transition_id = 48401,
         .table_id = 484,
         .source_group_id = 4841,
         .destination_group_id = 4842,
         .split_key = "doc:m",
     });
+    try std.testing.expectEqual(@as(usize, 1), admission.split_admissions);
+    try scenario.finishSplit(484, 48401);
 
-    try std.testing.expect(try waitForSplitTransitionFinalized(&cluster, 48401, null, leader_index, 40));
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    _ = try retireFinalizedSplitTransition(cluster.node(query_index), workflow.controlLoop());
-
-    var left_host: ?usize = null;
-    var right_host: ?usize = null;
-    for (0..3) |i| {
-        if (cluster.node(i).status(4841) == .active) left_host = i;
-        if (cluster.node(i).status(4842) == .active) right_host = i;
-    }
-    const left = left_host orelse return error.TestExpectedEqual;
-    const right = right_host orelse return error.TestExpectedEqual;
+    const left = try scenario.waitGroupLeader(4841, 1);
+    const right = try scenario.waitGroupLeader(4842, 1);
     try std.testing.expect(left != right);
-    const client_index: usize = for (0..3) |i| {
+    const client_index: usize = for (0..VoprPublicClusterFixture.node_count) |i| {
         if (i != left and i != right) break i;
     } else return error.TestExpectedEqual;
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var listeners: [3]api_http_test_runtime.Runtime = undefined;
-    var servers: [3]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [3]TestStatusSource = undefined;
-    var catalog_sources: [3]TestCatalogSource = undefined;
-    var routers: [3]TestRouter = undefined;
-    var read_sources: [3]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [3]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [3][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-    const http_alloc = leanVoprHttpAllocator();
-    for (0..3) |i| {
-        status_sources[i] = .{ .node = cluster.node(i) };
-        catalog_sources[i] = .{ .node = cluster.node(i) };
-        routers[i] = .{ .node = cluster.node(i), .cluster = &cluster, .api_base_uris = &api_base_uris };
-        read_sources[i] = api_table_reads.HostedProvisionedTableReadSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            read_gate.alreadyReadSafeBarrier(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = read_sources[i].withIo(&http_io);
-        _ = read_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        write_sources[i] = api_table_writes.HostedProvisionedTableWriteSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = write_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        attachHostedSourcesBackendRuntimeForVopr(&read_sources[i], &write_sources[i], cluster.backendRuntime(i));
-        servers[i] = api_http_server.ApiHttpServer.initForTestingWithRequestAllocator(std.testing.allocator, http_alloc, .{ .internal_service_secret = vopr_internal_service_secret, .internal_service_issuer = "metadata-vopr" }, status_sources[i].iface(), read_sources[i].source(), write_sources[i].source());
-        listeners[i] = try api_http_test_runtime.Runtime.startShared(http_alloc, http_io.io(), &servers[i]);
-    }
-    for (0..3) |i| api_base_uris[i] = try listeners[i].baseUri(std.testing.allocator);
-    defer for (api_base_uris) |uri| std.testing.allocator.free(uri);
-    defer deinitPublicApiStack(3, &listeners, &servers, &write_sources);
-
-    const routed_groups = try waitForSplitResolvedGroups(&cluster, catalog_sources[client_index].iface(), "docs", 40);
+    try scenario.expectNonHost(client_index, 4841);
+    try scenario.expectNonHost(client_index, 4842);
+    const catalog = scenario.fixture.data_servers[client_index].read_source.catalog;
+    const routed_groups = try waitForSplitResolvedGroups(scenario.cluster(), catalog, "docs", 40);
     try std.testing.expectEqual(@as(u64, 4841), routed_groups.left_group);
     try std.testing.expectEqual(@as(u64, 4842), routed_groups.right_group);
-
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    const client_base = api_base_uris[client_index];
+    try std.testing.expectEqual(@as(?u64, 4842), try api_table_catalog.resolveGroupForKey(scenario.fixture.alloc, catalog, "docs", "doc:m"));
+    var client = scenario.publicClient();
+    const client_base = scenario.fixture.data_api_uris[client_index];
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left","status":"published","score":10},"doc:b":{"title":"beta","body":"hello draft","status":"draft","score":3},"doc:y":{"title":"gamma","body":"hello extra right","status":"published","score":8},"doc:z":{"title":"zeta","body":"hello right","status":"published","score":9},"doc:m":{"title":"alpine","body":"midpoint hello","status":"published","score":6}}}
+        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left","status":"published","score":10},"doc:b":{"title":"beta","body":"hello draft","status":"draft","score":3},"doc:y":{"title":"gamma","body":"hello extra right","status":"published","score":8},"doc:z":{"title":"zeta","body":"hello right","status":"published","score":9},"doc:m":{"title":"alpine","body":"midpoint hello","status":"published","score":6}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":5") != null);
 
-    try ensureGroupTextIndex(&cluster, roots[left], 4841, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndex(&cluster, roots[right], 4842, api_tables.default_full_text_index_name, 40);
+    try scenario.publishAfterBatch();
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
@@ -16169,241 +17079,192 @@ test "metadata VOPR http cluster forwards public table io across split ranges fr
         \\{"deletes":["doc:y","doc:z","doc:m"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":3") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster forwards public table io after merge finalization from a non-host node" {
-    const TestStatusSource = struct {
-        node: MetadataHttpNodeVopr,
-        fn iface(self: *@This()) api_http_server.StatusSource {
-            return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = adminSnapshot, .free_admin_snapshot = freeAdminSnapshot } };
+    try PublicDocumentScenario.run(forwardMergedPublicTableIo, 4850);
+}
+
+test "metadata VOPR http cluster forwards public table io after independent range merge under a follower link partition" {
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try runIndependentDocumentMerge(scenario, true);
         }
-        fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.metadataStatus();
-        }
-        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.adminSnapshot();
-        }
-        fn freeAdminSnapshot(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.node.freeAdminSnapshot(snapshot);
-        }
-    };
-    const TestCatalogSource = PublicApiCatalogSource;
-    const TestRouter = struct {
-        node: MetadataHttpNodeVopr,
-        cluster: *MetadataHttpClusterVopr,
-        api_base_uris: *const [3][]const u8,
-        fn iface(self: *@This()) api_table_router.HostedGroupRouter {
-            return .{ .ptr = self, .vtable = &.{ .local_node_id = localNodeId, .local_status = localStatus, .group_leader_node_id = groupLeaderNodeId, .node_status = nodeStatus, .node_base_uri = nodeBaseUri } };
-        }
-        fn localNodeId(ptr: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @as(u64, @intCast(self.node.index + 1));
-        }
-        fn localStatus(ptr: *anyopaque, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.node.status(group_id);
-        }
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: api_table_router.RouteBudget) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.cluster.cluster.nodes) |*sim| {
-                if (sim.leaderId(group_id)) |leader_id| return leader_id;
-            }
-            return null;
-        }
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.cluster.cluster.nodes.len) return .absent;
-            return self.cluster.node(@intCast(node_id - 1)).status(group_id);
-        }
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.api_base_uris.len) return null;
-            return try alloc.dupe(u8, self.api_base_uris[node_id - 1]);
+    }.check, 4853);
+}
+
+fn forwardMergedPublicTableIo(scenario: *PublicDocumentScenario) !void {
+    try runIndependentDocumentMerge(scenario, false);
+    try expectMergedControlSnapshotUnderDiagnosticPressure(scenario);
+}
+
+fn expectMergedControlSnapshotUnderDiagnosticPressure(scenario: *PublicDocumentScenario) !void {
+    const Probe = struct {
+        fn released(cache: *@import("snapshot_transfer.zig").Cache) !u64 {
+            cache.mutex.lockUncancelable(std.Options.debug_io);
+            defer cache.mutex.unlock(std.Options.debug_io);
+            try std.testing.expectEqual(@as(usize, 0), cache.reserved);
+            try std.testing.expectEqual(@as(usize, 0), cache.retained);
+            for (&cache.entries) |*entry| try std.testing.expect(entry.* == null);
+            return cache.next_token;
         }
     };
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    const fixture = scenario.fixture;
+    const node = (try scenario.leader()).index;
+    const transfers = &fixture.metadata_servers[node].transfers;
+    const before = try Probe.released(&transfers.control);
+    const diagnostic = &transfers.diagnostic;
+    _ = try Probe.released(diagnostic);
+    {
+        // Hold a real in-progress diagnostic capture. Check that an additional
+        // capture cannot be admitted, without allocating any snapshot bytes.
+        const now = platform_time.monotonicNs();
+        const held = try diagnostic.reserve(fixture.alloc, now);
+        defer diagnostic.cancel(fixture.alloc, held);
+        if (diagnostic.reserve(fixture.alloc, now)) |unexpected| {
+            diagnostic.cancel(fixture.alloc, unexpected);
+            return error.ExpectedDiagnosticSnapshotSaturation;
+        } else |err| {
+            if (err != error.ResourceTemporarilyUnavailable) return err;
+        }
 
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
+        // Match the root refresh's public capture and the fixture's 512 ms
+        // publication window. A diagnostic retry would sleep for a second.
+        var client = metadata_http_client.MetadataHttpClient.init(fixture.alloc, fixture.executor.executor());
+        _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+        var budget: metadata_http_client.RequestBudget = .{ .io = fixture.sim.io(), .deadline_ns = 0 };
+        budget.deadline_ns = budget.nowNs() +| 512 * std.time.ns_per_ms;
+        var snapshot = try client.fetchPagedSnapshot(fixture.metadata_base_uris[node], true, false, budget);
+        defer snapshot.deinit();
+        try std.testing.expect(budget.nowNs() < budget.deadline_ns);
+        const table = findAdminTableByName(&snapshot.value, "docs") orelse return error.TableNotFound;
+        try std.testing.expectEqual(@as(u64, 485), table.table_id);
+        try std.testing.expect(table.requires_statement_timeline and table.statement_timeline != null);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.value.ranges.len);
+        const range = snapshot.value.ranges[0];
+        try std.testing.expect(range.table_id == table.table_id and range.group_id == 4851);
+        try std.testing.expect(range.start_key.len == 0 and range.end_key == null);
 
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
+        // A fallback to the unpaged route cannot satisfy this proof. The
+        // client must release its transfer before the diagnostic slot opens.
+        const issued = try Probe.released(&transfers.control);
+        try std.testing.expect(issued != before and issued & 1 == 0);
+    }
+    _ = try Probe.released(diagnostic);
+}
 
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-merge-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-merge-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-merge-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-merge-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-merge-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-merge-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4850, root_a, cat_a),
-        makeHostVoprConfig(2, 4850, root_b, cat_b),
-        makeHostVoprConfig(3, 4850, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4850, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
+fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: bool) !void {
+    const fixture = scenario.fixture;
+    const quorum = scenario.cluster();
+    const dropped = quorum.virtual_network.dropped_count;
+    var faults: MetadataVoprCampaignState = .{};
+    errdefer if (partition) quorum.cluster.healAll();
+    if (partition) try metadataVoprStartFollowerLinkPartition(quorum, &faults);
+    var workflow = metadata_table_workflow.TableWorkflow.init(fixture.alloc);
     defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{
-        .{
-            .group_id = 4851,
-            .table_id = 485,
-            .start_key = "doc:a",
-            .end_key = "doc:m",
-        },
-        .{
-            .group_id = 4852,
-            .table_id = 485,
-            .start_key = "doc:m",
-            .end_key = null,
-        },
-    };
-    const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
+    const node = try scenario.leader();
+    const summary = try workflow.createTableWithRanges(&node, .{
         .table_id = 485,
         .name = "docs",
         .description = "merge forwarded docs",
+        .schema_json = api_tables.default_schema_json,
         .indexes_json = api_tables.default_indexes_json,
         .desired_replica_count = 1,
-        .min_ranges = 2,
-    }, initial_ranges[0..], 40);
-    try std.testing.expectEqual(@as(usize, 2), create_summary.range_upserts);
-    try std.testing.expectEqual(@as(usize, 2), create_summary.placement_upserts);
-    try reportMergeCandidateStatuses(&cluster.node(leader_index), 4851, 16, 4096, 4852, 12, 3072);
+        .min_ranges = 1,
+        .requires_statement_timeline = true,
+    }, &.{
+        .{ .group_id = 4851, .table_id = 485, .start_key = "", .end_key = "doc:m" },
+        .{ .group_id = 4852, .table_id = 485, .start_key = "doc:m", .end_key = null },
+    });
+    try std.testing.expectEqual(@as(usize, 2), summary.range_upserts);
+    try std.testing.expectEqual(@as(usize, 2), summary.placement_upserts);
+    const left = try scenario.awaitActivation("docs", 485, 4851, 1);
+    const right = try scenario.waitGroupLeader(4852, 1);
+    const client_index: usize = for (0..VoprPublicClusterFixture.node_count) |i| {
+        if (i != left and i != right) break i;
+    } else return error.TestExpectedEqual;
+    try scenario.expectNonHost(client_index, 4851);
+    try scenario.expectNonHost(client_index, 4852);
+    var checkpoint: []const u8 = "activated";
+    errdefer std.debug.print("vopr independent merge stage={s} partition={}\n", .{ checkpoint, partition });
+    try scenario.maintainAll();
+    const base = fixture.data_api_uris[client_index];
+    var client = scenario.publicClient();
+    var seed = try client.fetchBatch(base, "docs", merge_seed_batch_body);
+    defer seed.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), seed.status);
+    try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
+    checkpoint = "seeded";
+    try scenario.publishAfterBatch();
+    try expectHelloCountProfile(&client, base, "docs", 2, 2, true);
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    try scenario.cluster().stepAll();
 
-    _ = try workflow.requestMerge(&cluster.node(leader_index), .{
+    // Independent ranges own different document namespaces. Exercise
+    // explicit reassignment here, in addition to automatic sibling merges.
+    const current = try scenario.leader();
+    const admission = try workflow.requestMerge(&current, .{
         .transition_id = 48501,
         .table_id = 485,
         .donor_group_id = 4852,
         .receiver_group_id = 4851,
         .allow_doc_identity_reassignment = true,
     });
-
-    try std.testing.expect(try waitForMergeTransitionFinalized(&cluster, 48501, null, leader_index, 40));
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    _ = try retireFinalizedMergeTransition(cluster.node(query_index), workflow.controlLoop());
-
-    var receiver_host: ?usize = null;
-    for (0..3) |i| {
-        if (cluster.node(i).status(4851) == .active) receiver_host = i;
+    try std.testing.expectEqual(@as(usize, 1), admission.merge_upserts);
+    const rows = try current.listProjectedMergeTransitions(fixture.alloc);
+    defer current.freeProjectedMergeTransitions(fixture.alloc, rows);
+    const transition = rows[findMergeTransition(rows, 48501) orelse return error.PublicScenarioMergeMissing];
+    try std.testing.expect(transition.phase == .prepare and transition.allow_doc_identity_reassignment);
+    try std.testing.expect(!std.meta.eql(transition.table_contract.source_identity, transition.table_contract.target_identity));
+    if (partition) {
+        try std.testing.expectEqual(@as(usize, 1), faults.active_link_count);
+        const link = faults.active_links[0];
+        try std.testing.expect(quorum.virtual_network.isLinkPartitioned(link));
+        try std.testing.expect(quorum.virtual_network.dropped_count > dropped);
+        try metadataVoprHealAll(quorum, &faults);
+        try std.testing.expect(!quorum.virtual_network.isLinkPartitioned(link));
     }
-    const host = receiver_host orelse return error.TestExpectedEqual;
-    const client_index: usize = if (host == 0) 1 else 0;
-    try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, cluster.node(client_index).status(4851));
-    try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, cluster.node(client_index).status(4852));
+    const verify: MergePublicVerificationConfig = .{
+        .active_rounds = 96,
+        .absent_rounds = 96,
+        .route_rounds = 96,
+        .leader_rounds = 160,
+        .lookup_rounds = 160,
+        .merged_active_count = 1,
+    };
+    checkpoint = "finalized";
+    try scenario.finishMerge(485, 4851, 48501, 160, verify);
+    try scenario.expectNonHost(client_index, 4851);
+    try scenario.expectNonHost(client_index, 4852);
+    try scenario.verifyMergedDocuments(&fixture.data_servers[client_index], base, "docs", 4851, verify);
 
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var listeners: [3]api_http_test_runtime.Runtime = undefined;
-    var servers: [3]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [3]TestStatusSource = undefined;
-    var catalog_sources: [3]TestCatalogSource = undefined;
-    var routers: [3]TestRouter = undefined;
-    var read_sources: [3]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [3]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [3][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-    const http_alloc = leanVoprHttpAllocator();
-    for (0..3) |i| {
-        status_sources[i] = .{ .node = cluster.node(i) };
-        catalog_sources[i] = .{ .node = cluster.node(i) };
-        routers[i] = .{ .node = cluster.node(i), .cluster = &cluster, .api_base_uris = &api_base_uris };
-        read_sources[i] = api_table_reads.HostedProvisionedTableReadSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            read_gate.alreadyReadSafeBarrier(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = read_sources[i].withIo(&http_io);
-        _ = read_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        write_sources[i] = api_table_writes.HostedProvisionedTableWriteSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = write_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        attachHostedSourcesBackendRuntimeForVopr(&read_sources[i], &write_sources[i], cluster.backendRuntime(i));
-        servers[i] = api_http_server.ApiHttpServer.initForTestingWithRequestAllocator(std.testing.allocator, http_alloc, .{ .internal_service_secret = vopr_internal_service_secret, .internal_service_issuer = "metadata-vopr" }, status_sources[i].iface(), read_sources[i].source(), write_sources[i].source());
-        listeners[i] = try api_http_test_runtime.Runtime.startShared(http_alloc, http_io.io(), &servers[i]);
-    }
-    for (0..3) |i| api_base_uris[i] = try listeners[i].baseUri(std.testing.allocator);
-    defer for (api_base_uris) |uri| std.testing.allocator.free(uri);
-    defer deinitPublicApiStack(3, &listeners, &servers, &write_sources);
-
-    _ = try waitForResolvedGroupForKey(&cluster, catalog_sources[client_index].iface(), "docs", "doc:z", 4851, 40);
-
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    const client_base = api_base_uris[client_index];
-
-    var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello merged remote"}}}
+    var batch = try client.fetchBatch(base, "docs",
+        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello merged remote"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":1") != null);
-
-    try ensureGroupTextIndex(&cluster, roots[host], 4851, api_tables.default_full_text_index_name, 40);
-
-    var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
+    try expectBodyContainsAll(batch.body, &.{"\"inserted\":1"});
+    checkpoint = "rewritten";
+    try scenario.publishAfterBatch();
+    var lookup = try client.fetchLookup(base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"zeta\"") != null);
-
-    var query = try client.fetchQuery(client_base, "docs",
+    try expectBodyContainsAll(lookup.body, &.{ "zeta", "hello merged remote" });
+    var query = try client.fetchQuery(base, "docs",
         \\{"full_text_search":{"match":{"field":"body","text":"merged"}},"fields":["title","body"],"limit":10}
     );
     defer query.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, query.body, "\"_id\":\"doc:z\"") != null);
-
-    var deleted = try client.fetchBatch(client_base, "docs",
+    try expectBodyContainsAll(query.body, &.{"\"_id\":\"doc:z\""});
+    var deleted = try client.fetchBatch(base, "docs",
         \\{"deletes":["doc:z"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":1") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
+    try expectBodyContainsAll(deleted.body, &.{"\"deleted\":1"});
+    try expectDeletedDocument(&client, base, "doc:z");
 }
 
 test "metadata VOPR http cluster reconverges placement from committed node membership" {
@@ -17383,6 +18244,7 @@ test "metadata VOPR http cluster load balanced backup retries a real election" {
 
     try cluster.node(initial_leader).upsertTable(.{
         .table_id = 398,
+        .requires_statement_timeline = true,
         .name = "docs",
         .description = "backup election integration",
         .indexes_json = api_tables.default_indexes_json,

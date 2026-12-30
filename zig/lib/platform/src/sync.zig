@@ -88,36 +88,43 @@ pub const BroadcastCondition = struct {
     }
 };
 
-/// Acquire `mutex` (any type exposing `tryLock`), spinning briefly and then
-/// releasing the CPU between attempts via `time.yieldBriefly`. On
-/// freestanding targets there is no scheduler to yield to, so this degrades
-/// to a pure spin.
+/// Use only the initial processor-hint budget of lockYielding. Callers
+/// that already have an admission queue can defer there without making
+/// a scheduler call or extending the wait while holding other resources.
+pub fn tryLockSpinning(mutex: anytype) bool {
+    if (mutex.tryLock()) return true;
+    for (0..spin_limit) |_| {
+        std.atomic.spinLoopHint();
+        // Under fanout, read the busy flag instead of issuing competing
+        // exchanges on every processor. Only tryLock grants ownership.
+        if (comptime @TypeOf(mutex) == *std.atomic.Mutex) {
+            if (@atomicLoad(std.atomic.Mutex, mutex, .monotonic) == .locked) continue;
+        }
+        if (mutex.tryLock()) return true;
+    }
+    return false;
+}
+
+/// Acquire a mutex, spinning briefly and then releasing the CPU between
+/// attempts. On freestanding targets there is no scheduler to yield to.
 pub fn lockYielding(mutex: anytype) void {
-    var spins: u32 = 0;
-    while (!mutex.tryLock()) {
+    if (tryLockSpinning(mutex)) return;
+    while (true) {
         if (comptime builtin.os.tag == .freestanding) {
             std.atomic.spinLoopHint();
-        } else if (spins < spin_limit) {
-            std.atomic.spinLoopHint();
-            spins +%= 1;
         } else {
             time.yieldBriefly();
         }
+        if (mutex.tryLock()) return;
     }
 }
 
-/// Io-aware variant of `lockYielding`: after the spin budget, reschedules
-/// through the Io runtime (`sleep(zero)`) so pool tasks yield cooperatively
-/// instead of calling into the OS scheduler.
+/// Reschedule through the Io runtime after the same initial spin budget.
 pub fn lockYieldingIo(mutex: anytype, io: std.Io) void {
-    var spins: u32 = 0;
-    while (!mutex.tryLock()) {
-        if (spins < spin_limit) {
-            std.atomic.spinLoopHint();
-            spins +%= 1;
-        } else {
-            io.sleep(std.Io.Duration.zero, .awake) catch std.atomic.spinLoopHint();
-        }
+    if (tryLockSpinning(mutex)) return;
+    while (true) {
+        io.sleep(std.Io.Duration.zero, .awake) catch std.atomic.spinLoopHint();
+        if (mutex.tryLock()) return;
     }
 }
 

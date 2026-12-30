@@ -46,6 +46,7 @@ from replication_recovery_workload import assert_workload_state, withhold_batch_
 
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
+    _admit_table_split,
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _create_full_roster_table,
@@ -797,6 +798,8 @@ def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fa
 @pytest.mark.slow
 @both_replication_backends
 def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cluster):
+    from test_hourly_statement import statement_read_time
+
     cluster = three_by_three_backup_cluster
     table = "dag_leader_loss"
     with requests.Session() as session:
@@ -931,7 +934,9 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
         assert result.status_code == 409 and result.json()["code"] == "graph_cycle", (
             result.text
         )
-        result = write({middle: {}, last: {"parents": first}})
+        # This edge also existed before failover. Distinguish the new commit.
+        reparented = {"parents": first, "marker": "after-cycle"}
+        result = write({middle: {}, last: reparented})
         assert result.status_code in (201, 202), result.text
         outcome = result.json()
         assert outcome["inserted"] == 2, result.text
@@ -949,11 +954,43 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
             assert response.status_code == 200, (response.text, cluster.debug_logs())
             return response.json().get("parents") == expected_parent
 
+        # Point reads can succeed while an unresolved vote still caps the
+        # statement time. The whole roster must publish the later commit.
+        expected_groups = {int(shard["group_id"]) for shard in ranges}
+
+        def published_reparent(voter):
+            response = session.post(
+                f"{cluster.data_api_urls[voter - 4]}{path}/query",
+                json={
+                    "query": {"match_all": {}},
+                    "fields": ["parents", "marker"],
+                    "limit": 3,
+                    "profile": True,
+                },
+                timeout=15,
+            )
+            response.raise_for_status()
+            (page,) = response.json()["responses"]
+            assert page["status"] == 200, response.text
+            statement_read_time(page, 3, "published")
+            assert {s["group_id"] for s in page["shard_reads"]} == expected_groups
+            rows = {h["_id"]: h.get("_source") or {} for h in page["hits"]["hits"]}
+            assert not (
+                rows.get(middle, {}).get("parents") == last
+                and rows.get(last, {}).get("parents") == first
+            ), rows
+            if "marker" not in rows.get(last, {}):
+                return False
+            assert rows == {first: {"parents": middle}, middle: {}, last: reparented}
+            return True
+
         # A committed-pending response must converge without resubmitting.
         for voter in live_voters:
             assert wait_until(
                 lambda: (
-                    row_visible(voter, middle, None) and row_visible(voter, last, first)
+                    row_visible(voter, middle, None)
+                    and row_visible(voter, last, first)
+                    and published_reparent(voter)
                 ),
                 timeout_s=90,
             ), cluster.debug_logs()
@@ -1435,6 +1472,53 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             cluster.debug_logs()
         )
 
+        # The DAG contributes only an optimistic read. The ordinary audit
+        # table is the sole mutation source and needs no graph authority.
+        audit = "dag_backfill_audit"
+        _create_cluster_table_when_admitted(cluster, session, audit, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(audit, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster, session, audit, {"accepted": {"n": 0}}
+        )
+
+        def observed(name, key, voter=0):
+            row = session.get(
+                f"{cluster.data_api_urls[voter]}/tables/{name}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            assert row.status_code == 200, row.text
+            return row.json(), row.headers["X-Antfly-Version"]
+
+        original = observed(table, "source")
+
+        def guarded_write(n, additional_reads=()):
+            return session.post(
+                f"{cluster.data_api_urls[0]}/transactions/commit",
+                json={
+                    "sync_level": "write",
+                    "read_set": [
+                        *additional_reads,
+                        {"table": table, "key": "source", "version": original[1]},
+                    ],
+                    "tables": {audit: {"inserts": {"accepted": {"n": n}}}},
+                },
+                timeout=30,
+            )
+
+        committed = guarded_write(1)
+        assert committed.status_code == 200, committed.text
+        result = committed.json()
+        assert result["status"] == "committed", result
+        assert result["tables"][audit]["inserted"] == 1, result
+        assert result["tables"][table]["inserted"] == 0, result
+        assert observed(table, "source") == original
+        accepted = observed(audit, "accepted")
+        assert accepted[0] == {"n": 1}
+
         def mutate(voter, documents, expected_status):
             def attempt():
                 response = session.post(
@@ -1468,12 +1552,44 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             cluster.debug_logs()
         )
 
+        # Reuse the captured version after reparenting. A stale guard must
+        # abort the other table's write without even advancing its version.
+        current = observed(table, "source")
+        assert current[1] != original[1]
+        stale = guarded_write(2)
+        assert stale.status_code == 409, stale.text
+        rejected = stale.json()
+        assert rejected["status"] == "aborted", rejected
+        conflict = rejected["conflict"]
+        assert conflict["kind"] == "version_conflict", conflict
+        assert (conflict["table"], conflict["key"]) == (table, "source")
+        assert str(conflict["expected_version"]) == original[1]
+        assert str(conflict["current_version"]) == current[1]
+        assert observed(audit, "accepted") == accepted
+
+        # HTTP preflight observed the stale second guard directly. Only
+        # a later participant-level rejection lacks a predicate ordinal.
+        target_version = observed(table, "target")[1]
+        multi = guarded_write(
+            3, [{"table": table, "key": "target", "version": target_version}]
+        )
+        assert multi.status_code == 409, multi.text
+        assert multi.json()["status"] == "aborted", multi.text
+        reason = multi.json()["conflict"]
+        assert reason["kind"] == "version_conflict", reason
+        assert (reason["table"], reason["key"]) == (table, "source")
+        assert str(reason["expected_version"]) == original[1]
+        assert str(reason["current_version"]) == current[1]
+        assert reason.get("participant") is None, reason
+        assert observed(audit, "accepted") == accepted
+
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         for voter in (1, 2):
             assert wait_until(
                 lambda: published(voter, {"target", "leaf"}), timeout_s=60
             ), cluster.debug_logs()
+            assert observed(audit, "accepted", voter) == accepted
         mutate(1, reverse, 409)
         for voter in (1, 2):
             target = session.get(
@@ -1485,9 +1601,7 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             assert "parents" not in target.json(), target.text
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
-)
+@both_replication_backends
 def test_identified_batch_replays_across_dag_index_activation(
     three_by_three_backup_cluster,
 ):
@@ -1495,7 +1609,6 @@ def test_identified_batch_replays_across_dag_index_activation(
     table = "identified_dag_activation"
     path = f"/tables/{table}"
     with requests.Session() as session:
-        cluster._enroll_store_roots()
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -1638,11 +1751,7 @@ def test_identified_batch_replays_across_dag_index_activation(
         assert target.status_code == 200 and target.json() == {}, target.text
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
-    indirect=True,
-)
+@both_replication_backends
 @pytest.mark.parametrize("touch_both_ranges", [False, True], ids=["moved", "spanning"])
 def test_identified_dag_receipt_survives_source_shard_split(
     three_by_three_backup_cluster,
@@ -1700,6 +1809,18 @@ def test_identified_dag_receipt_survives_source_shard_split(
                 }
                 for i in range(96)
             },
+        )
+        # The initial DAG and its receipts can already exceed a size trigger.
+        # Start this split only after the original commit and intervening writes.
+        owner = cluster.wait_for_metadata_work_owner()
+        _admit_table_split(
+            session,
+            cluster.metadata_admin_urls,
+            cluster.metadata_snapshot_response,
+            cluster.metadata_snapshot(owner, request_timeout_s=5),
+            table_id,
+            "doc:048",
+            route=owner,
         )
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=2),
@@ -1938,17 +2059,17 @@ def test_identified_dag_receipt_survives_online_merge(
             assert_workload_state(session, base, table, table_id, rows=documents)
 
 
+@both_replication_backends
 @pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+    "owner_link_fault", ["identified_graph_admission"], indirect=True
 )
 def test_identified_dag_reservation_rejects_after_index_removal(
-    three_by_three_backup_cluster,
+    owner_link_fault, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
     table = "unadmitted_identified_dag"
     path = f"/tables/{table}"
     with requests.Session() as session:
-        cluster._enroll_store_roots()
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -1971,20 +2092,40 @@ def test_identified_dag_reservation_rejects_after_index_removal(
                 }
             ],
         }
+        changed = {
+            **batch,
+            "transforms": [
+                {
+                    "key": "source",
+                    "operations": [{"op": "$inc", "path": "counter", "value": 2}],
+                }
+            ],
+        }
 
-        # A live majority can reserve the shard key. Activating the receipt
-        # decoder for the first graph admission requires every metadata voter.
-        offline = cluster.metadata_procs[0]
-        offline.kill()
-        offline.wait(timeout=10)
+        def assert_conflict(origin):
+            conflict = session.post(
+                f"{origin}{path}/batch", headers=headers, json=changed, timeout=20
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+
+        # The shard has accepted the reservation when the coordinator submits
+        # the graph admission. Stop only that submission on every catalog route.
+        assert not owner_link_fault.observed()
         pending = session.post(
             f"{base}{path}/batch", headers=headers, json=batch, timeout=30
         )
-        assert pending.status_code in (409, 503), (pending.text, cluster.debug_logs())
-        if pending.status_code == 409:
-            assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
-            assert pending.json()["retryable"] is True, pending.text
-        cluster.restart_crashed_node(metadata=True, index=0)
+        assert owner_link_fault.observed(), (pending.text, cluster.debug_logs())
+        assert pending.status_code == 409, (pending.text, cluster.debug_logs())
+        assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
+        assert pending.json()["retryable"] is True, pending.text
+        # No registry record can account for this collision. The applied
+        # shard reservation itself must already own the original fingerprint.
+        assert_conflict(base)
+        owner_link_fault.heal()
         _remove_hosted_taxonomy(cluster, session, base, table)
 
         def rejection(origin):
@@ -2007,6 +2148,7 @@ def test_identified_dag_reservation_rejects_after_index_removal(
         cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[2]
         assert rejection(base) == original
+        assert_conflict(base)
         response = session.get(
             f"{base}{path}/documents/source",
             params={"consistency": "read_index"},
@@ -2110,8 +2252,6 @@ def _exercise_hosted_generated_dag_publication(
     table = "generated_dag_publication"
     root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
     survivors = (1, 2)
-    if disjoint:
-        cluster._enroll_store_roots()
 
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)

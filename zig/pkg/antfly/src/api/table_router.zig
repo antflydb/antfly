@@ -14,7 +14,6 @@
 // limitations under the License.
 
 const std = @import("std");
-const metadata_admin = @import("../metadata/admin.zig");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
 const metadata_table_manager = @import("../metadata/table_manager.zig");
@@ -33,8 +32,19 @@ pub const RouteBudget = @import("antfly_local_sources").api_routing_budget.Route
 // through both table and owner discovery, including deadline-only callbacks.
 pub fn catalogBudget(catalog: table_catalog.CatalogSource, route: RouteBudget) table_catalog.RoutingBudget {
     var budget = catalog.budget(catalog.deadlineFrom(route.clock));
-    budget.cancellation = route.cancellation orelse route.clock.cancellation;
+    budget.cancellation = route.clock.cancellation;
+    if (route.cancellation) |token| {
+        if (token.ptr != null) budget.cancellation = token;
+    }
     return budget;
+}
+
+pub fn routingSnapshot(catalog: table_catalog.CatalogSource, budget: RouteBudget) !metadata_api.AdminSnapshot {
+    try budget.check();
+    var snapshot = try catalog.adminSnapshotWithBudget(catalogBudget(catalog, budget));
+    errdefer catalog.freeAdminSnapshot(&snapshot);
+    try budget.check();
+    return snapshot;
 }
 
 pub const HostedGroupRouter = struct {
@@ -50,6 +60,10 @@ pub const HostedGroupRouter = struct {
     pub const VTable = struct {
         local_node_id: *const fn (ptr: *anyopaque) u64,
         local_status: *const fn (ptr: *anyopaque, group_id: u64) raft_host.HostedReplicaStatus,
+        // Pinned views have synchronous accessors. Discovery that can
+        // consult another owner must preserve the request budget and errors.
+        lookup_group_leader: ?*const fn (*anyopaque, u64, RouteBudget) anyerror!?u64 = null,
+        lookup_node_status: ?*const fn (*anyopaque, u64, u64, RouteBudget) anyerror!raft_host.HostedReplicaStatus = null,
         group_leader_node_id: ?*const fn (ptr: *anyopaque, group_id: u64, budget: RouteBudget) ?u64 = null,
         group_node_ids: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: RouteBudget) anyerror![]u64 = null,
         node_status: ?*const fn (ptr: *anyopaque, node_id: u64, group_id: u64, budget: RouteBudget) raft_host.HostedReplicaStatus = null,
@@ -95,6 +109,7 @@ pub const HostedGroupRouter = struct {
 
     pub fn projectionWorkRoute(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?GroupRoute {
         const route = self.vtable.projection_work_route orelse return null;
+        try self.budget.check();
         return Boundary.call("projection_work_route", self.boundary_dispatch, route, .{ self.ptr, alloc, group, self.budget });
     }
 
@@ -107,6 +122,13 @@ pub const HostedGroupRouter = struct {
     }
 
     pub fn groupLeaderNodeId(self: HostedGroupRouter, group_id: u64) ?u64 {
+        return self.groupLeaderNodeIdChecked(group_id) catch null;
+    }
+
+    pub fn groupLeaderNodeIdChecked(self: HostedGroupRouter, group_id: u64) !?u64 {
+        try self.budget.check();
+        if (self.vtable.lookup_group_leader) |lookup|
+            return Boundary.call("lookup_group_leader", self.boundary_dispatch, lookup, .{ self.ptr, group_id, self.budget });
         const fn_ptr = self.vtable.group_leader_node_id orelse return null;
         return fn_ptr(self.ptr, group_id, self.budget);
     }
@@ -118,6 +140,13 @@ pub const HostedGroupRouter = struct {
     }
 
     pub fn nodeStatus(self: HostedGroupRouter, node_id: u64, group_id: u64) ?raft_host.HostedReplicaStatus {
+        return self.nodeStatusChecked(node_id, group_id) catch .absent;
+    }
+
+    pub fn nodeStatusChecked(self: HostedGroupRouter, node_id: u64, group_id: u64) !?raft_host.HostedReplicaStatus {
+        try self.budget.check();
+        if (self.vtable.lookup_node_status) |lookup|
+            return try Boundary.call("lookup_node_status", self.boundary_dispatch, lookup, .{ self.ptr, node_id, group_id, self.budget });
         const fn_ptr = self.vtable.node_status orelse return null;
         return fn_ptr(self.ptr, node_id, group_id, self.budget);
     }
@@ -138,12 +167,10 @@ pub const HostedGroupRouter = struct {
     }
 
     fn nativeOwnerUri(self: HostedGroupRouter, catalog: table_catalog.CatalogSource, alloc: std.mem.Allocator, node_id: u64, store_id: u64) !?[]u8 {
-        try self.budget.check();
         // Node addresses can identify a metadata issuer or another store.
         // Resolve against the same catalog that supplied the native fence.
-        var snapshot = try catalog.adminSnapshotWithBudget(catalogBudget(catalog, self.budget));
+        var snapshot = try routingSnapshot(catalog, self.budget);
         defer catalog.freeAdminSnapshot(&snapshot);
-        try self.budget.check();
         const store = storeForStoreId(snapshot.stores, store_id) orelse return null;
         if (!storeUsableForRemoteWrites(store)) return null;
         return metadata_api.nativeOwnerDataUri(alloc, snapshot.stores, node_id, store_id);
@@ -156,9 +183,9 @@ pub const HostedGroupRouter = struct {
         return try self.nodeBaseUri(alloc, node_id);
     }
 
-    fn eligible(self: HostedGroupRouter, group: u64, node: u64) bool {
+    fn eligible(self: HostedGroupRouter, group: u64, node: u64) !bool {
         if (node == self.localNodeId()) return self.localStatus(group) == .active;
-        return if (self.nodeStatus(node, group)) |status| status == .active else false;
+        return if (try self.nodeStatusChecked(node, group)) |status| status == .active else false;
     }
 
     pub fn orderedEndpoint(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?[]u8 {
@@ -177,12 +204,12 @@ pub const HostedGroupRouter = struct {
 
         // Live host routers expose mutable individual observations. Recheck
         // after resolving the URI, before sending any part of the command.
-        const leader = self.groupLeaderNodeId(group) orelse return null;
-        if (leader == 0 or !self.eligible(group, leader)) return null;
+        const leader = (try self.groupLeaderNodeIdChecked(group)) orelse return null;
+        if (leader == 0 or !(try self.eligible(group, leader))) return null;
         const uri = (try self.nodeBaseUriForGroup(alloc, group, leader)) orelse return null;
         errdefer alloc.free(uri);
         try self.budget.check();
-        if (uri.len == 0 or self.groupLeaderNodeId(group) != leader or !self.eligible(group, leader)) {
+        if (uri.len == 0 or (try self.groupLeaderNodeIdChecked(group)) != leader or !(try self.eligible(group, leader))) {
             alloc.free(uri);
             return null;
         }
@@ -231,6 +258,58 @@ pub const CatalogBackedGroupRouter = struct {
         };
     }
 
+    // The node attached to this router is a metadata issuer. It never
+    // serves a local replica. Choose placement, health and address from
+    // one snapshot for the batch. An assigned projection worker keeps
+    // precedence and doesn't require a second catalog capture.
+    fn discover(self: *CatalogBackedGroupRouter, a: std.mem.Allocator, groups: []const u64, policy: RoutePolicy, budget: RouteBudget, project: @FieldType(HostedGroupRouter.VTable, "projection_work_route")) !?[]GroupRoute {
+        var snapshot: ?metadata_api.AdminSnapshot = null;
+        defer if (snapshot) |*view| self.catalog.freeAdminSnapshot(view);
+        const result = try a.alloc(GroupRoute, groups.len);
+        var used: usize = 0;
+        var delivered = false;
+        defer if (!delivered) {
+            for (result[0..used]) |*route| route.deinit(a);
+            a.free(result);
+        };
+        for (groups, result) |group, *slot| {
+            try budget.check();
+            if (policy == .prefer_leader) {
+                if (project) |lookup| {
+                    if (try lookup(self, a, group, budget)) |worker| {
+                        slot.* = worker;
+                        used += 1;
+                        continue;
+                    }
+                }
+            }
+            if (snapshot == null) snapshot = try routingSnapshot(self.catalog, budget);
+            const view = &snapshot.?;
+            const candidate = choose: {
+                if (policy == .prefer_leader) {
+                    if (catalogLeader(view, group)) |store| {
+                        if (store.node_id != self.local_node_id) break :choose store;
+                    }
+                }
+                const nodes = try catalogNodes(self, a, group, view, budget);
+                defer a.free(nodes);
+                for (nodes) |node| {
+                    if (node == self.local_node_id) continue;
+                    const store = storeForNode(view.stores, node) orelse continue;
+                    if (!storeUsableForRemoteWrites(store)) continue;
+                    if (!nodeHasReadableGroupPlacement(view.placement_intents, group, node)) continue;
+                    break :choose store;
+                }
+                return null;
+            };
+            slot.* = .{ .remote = .{ .node_id = candidate.node_id, .base_uri = try a.dupe(u8, candidate.api_url) } };
+            used += 1;
+        }
+        try budget.check();
+        delivered = true;
+        return result;
+    }
+
     pub fn router(self: *CatalogBackedGroupRouter) HostedGroupRouter {
         return self.routerWithProjectionWork(null);
     }
@@ -251,15 +330,21 @@ pub const CatalogBackedGroupRouter = struct {
             .vtable = &.{
                 .local_node_id = catalogBackedRouterLocalNodeId,
                 .local_status = catalogBackedRouterLocalStatus,
-                .group_leader_node_id = catalogBackedRouterGroupLeaderNodeId,
+                .lookup_group_leader = catalogBackedRouterGroupLeaderNodeId,
                 .group_node_ids = catalogBackedRouterGroupNodeIds,
                 .observe_read_endpoint_failure = catalogBackedReadFailure,
-                .node_status = catalogBackedRouterNodeStatus,
+                .lookup_node_status = catalogBackedRouterNodeStatus,
                 .node_base_uri = node_resolver,
                 .node_base_uri_for_group = catalogBackedRouterNodeBaseUriForGroup,
                 .ordered_endpoint = catalogBackedOrderedEndpoint,
                 .prefer_projection_worker = resolve != null,
                 .projection_work_route = resolve,
+                .resolve_group_routes = struct {
+                    fn routes(ptr: *anyopaque, a: std.mem.Allocator, groups: []const u64, policy: RoutePolicy, budget: RouteBudget) !?[]GroupRoute {
+                        const source: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+                        return source.discover(a, groups, policy, budget, resolve);
+                    }
+                }.routes,
             },
         };
     }
@@ -275,7 +360,10 @@ pub const RoutePolicy = enum {
 /// fallbacks would permit stale TEMP/UNLOGGED generations to serve requests.
 fn nativeGroupRoute(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: HostedGroupRouter, group_id: u64) !?GroupRoute {
     const read = catalog.vtable.route_fence orelse return null;
-    const fence = (try read(catalog.ptr, group_id)) orelse return null;
+    // route_fence is an in-memory lookup on the captured routing session.
+    const captured = try read(catalog.ptr, group_id);
+    try router.budget.check();
+    const fence = captured orelse return null;
     if (fence.route.execution != .native_local) return null;
     try fence.validate();
     const descriptor = fence.route.execution.native_local;
@@ -357,10 +445,10 @@ pub fn resolveGroupRoute(
         if (router.vtable.prefer_projection_worker) {
             if (try router.projectionWorkRoute(alloc, group_id)) |worker| return worker;
         }
-        if (router.groupLeaderNodeId(group_id)) |leader_node_id| {
+        if (try router.groupLeaderNodeIdChecked(group_id)) |leader_node_id| {
             if (leader_node_id == local_node_id and local_status == .active) return .local;
             if (leader_node_id != local_node_id) {
-                const leader_active = if (router.nodeStatus(leader_node_id, group_id)) |leader_status|
+                const leader_active = if (try router.nodeStatusChecked(leader_node_id, group_id)) |leader_status|
                     leader_status == .active
                 else
                     true;
@@ -373,25 +461,42 @@ pub fn resolveGroupRoute(
         }
     }
 
+    return placementRoute(alloc, catalog, router, group_id, null);
+}
+
+/// An acknowledged pre-capture rejection invalidates a leader hint for
+/// this group only. Walk the current placement starting after that owner.
+/// A candidate still has to prove its own prefix under the original fence.
+pub fn placementRoute(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    router: HostedGroupRouter,
+    group_id: u64,
+    after: ?u64,
+) !?GroupRoute {
+    try router.budget.check();
+    const local_node_id = router.localNodeId();
     const maybe_router_node_ids = try router.groupNodeIds(alloc, group_id);
     const placement_node_ids = maybe_router_node_ids orelse blk: {
-        var snapshot = try catalog.adminSnapshotWithBudget(catalogBudget(catalog, router.budget));
+        var snapshot = try routingSnapshot(catalog, router.budget);
         defer catalog.freeAdminSnapshot(&snapshot);
-        const placements = try metadata_admin.listGroupPlacement(alloc, &snapshot, group_id);
-        defer metadata_admin.freePlacementRefs(alloc, placements);
-        var nodes = try std.ArrayListUnmanaged(u64).initCapacity(alloc, placements.len);
-        errdefer nodes.deinit(alloc);
-        for (placements) |intent| {
-            try nodes.append(alloc, intent.record.local_node_id);
-        }
-        break :blk try nodes.toOwnedSlice(alloc);
+        break :blk try catalogNodes(null, alloc, group_id, &snapshot, router.budget);
     };
     defer alloc.free(placement_node_ids);
 
-    for (placement_node_ids) |node_id| {
+    const start = if (after) |previous|
+        if (std.mem.indexOfScalar(u64, placement_node_ids, previous)) |idx| idx + 1 else 0
+    else
+        0;
+    for (0..placement_node_ids.len) |offset| {
         try router.budget.check();
-        if (node_id == local_node_id) continue;
-        if (router.nodeStatus(node_id, group_id)) |status| {
+        const node_id = placement_node_ids[(start + offset) % placement_node_ids.len];
+        if (node_id == after) continue;
+        if (node_id == local_node_id) {
+            if (after != null and router.localStatus(group_id) == .active) return .local;
+            continue;
+        }
+        if (try router.nodeStatusChecked(node_id, group_id)) |status| {
             if (status != .active) continue;
         }
         if (try router.nodeBaseUriForGroup(alloc, group_id, node_id)) |base_uri| {
@@ -400,7 +505,7 @@ pub fn resolveGroupRoute(
     }
 
     try router.budget.check();
-    if (local_status == .active) return .local;
+    if (after == null and router.localStatus(group_id) == .active) return .local;
     return null;
 }
 
@@ -439,6 +544,7 @@ pub fn resolveGroupRoutes(
     var includes_native = false;
     if (catalog.vtable.route_fence) |read| {
         for (group_ids) |group| {
+            try router.budget.check();
             if (try read(catalog.ptr, group)) |fence| {
                 if (fence.route.execution == .native_local) {
                     includes_native = true;
@@ -447,6 +553,7 @@ pub fn resolveGroupRoutes(
             }
         }
     }
+    try router.budget.check();
     if (!includes_native and router.vtable.resolve_group_routes != null)
         return router.snapshotRoutes(alloc, group_ids, policy);
 
@@ -530,15 +637,20 @@ fn catalogBackedRouterLocalStatus(_: *anyopaque, _: u64) raft_host.HostedReplica
     return .absent;
 }
 
-fn catalogBackedRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64, budget: RouteBudget) ?u64 {
+fn catalogBackedRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64, budget: RouteBudget) !?u64 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var snapshot = router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget)) catch return null;
+    var snapshot = try routingSnapshot(router.catalog, budget);
     defer router.catalog.freeAdminSnapshot(&snapshot);
+    const leader = catalogLeader(&snapshot, group_id) orelse return null;
+    return leader.node_id;
+}
+
+fn catalogLeader(snapshot: *const metadata_api.AdminSnapshot, group_id: u64) ?metadata_table_manager.StoreRecord {
     const leader_store_id = groupLeaderStoreId(snapshot.merged_group_statuses, group_id) orelse return null;
     const store = storeForStoreId(snapshot.stores, leader_store_id) orelse return null;
     if (!storeUsableForRemoteWrites(store)) return null;
     if (!nodeHasReadableGroupPlacement(snapshot.placement_intents, group_id, store.node_id)) return null;
-    return store.node_id;
+    return store;
 }
 
 fn catalogBackedReadFailure(ptr: *anyopaque, uri: []const u8) void {
@@ -562,27 +674,34 @@ fn preferReachable(router: *CatalogBackedGroupRouter, ids: []u64, stores: []cons
 
 fn catalogBackedRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: RouteBudget) ![]u64 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var snapshot = try router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget));
+    var snapshot = try routingSnapshot(router.catalog, budget);
     defer router.catalog.freeAdminSnapshot(&snapshot);
 
+    return catalogNodes(router, alloc, group_id, &snapshot, budget);
+}
+
+fn catalogNodes(router: ?*CatalogBackedGroupRouter, alloc: std.mem.Allocator, group_id: u64, snapshot: *const metadata_api.AdminSnapshot, budget: RouteBudget) ![]u64 {
     var node_ids = std.ArrayListUnmanaged(u64).empty;
     errdefer node_ids.deinit(alloc);
     var quepaxa = true;
-    for (snapshot.placement_intents) |intent| {
+    for (snapshot.placement_intents, 0..) |intent, i| {
+        if (i % 64 == 0) try budget.check();
         if (intent.record.group_id != group_id) continue;
         if (!raft_reconciler.placementReadableWithPeers(snapshot.placement_intents, intent)) continue;
         if (intent.record.bootstrap_mode != .quepaxa_genesis) quepaxa = false;
         if (containsNodeId(node_ids.items, intent.record.local_node_id)) continue;
         try node_ids.append(alloc, intent.record.local_node_id);
     }
-    if (quepaxa and node_ids.items.len > 1)
-        preferReachable(router, node_ids.items, snapshot.stores, @import("antfly_platform").time.monotonicNs());
+    if (router) |source| {
+        if (quepaxa and node_ids.items.len > 1)
+            preferReachable(source, node_ids.items, snapshot.stores, @import("antfly_platform").time.monotonicNs());
+    }
     return try node_ids.toOwnedSlice(alloc);
 }
 
-fn catalogBackedRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, budget: RouteBudget) raft_host.HostedReplicaStatus {
+fn catalogBackedRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, budget: RouteBudget) !raft_host.HostedReplicaStatus {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var snapshot = router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget)) catch return .absent;
+    var snapshot = try routingSnapshot(router.catalog, budget);
     defer router.catalog.freeAdminSnapshot(&snapshot);
     const store = storeForNode(snapshot.stores, node_id) orelse return .absent;
     if (!storeUsableForRemoteWrites(store)) return .absent;
@@ -592,7 +711,7 @@ fn catalogBackedRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, b
 
 fn catalogBackedRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: RouteBudget) !?[]u8 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var snapshot = try router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget));
+    var snapshot = try routingSnapshot(router.catalog, budget);
     defer router.catalog.freeAdminSnapshot(&snapshot);
     const store = storeForNode(snapshot.stores, node_id) orelse return null;
     if (!storeUsableForRemoteWrites(store)) return null;
@@ -601,7 +720,7 @@ fn catalogBackedRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, nod
 
 fn catalogBackedRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, node_id: u64, budget: RouteBudget) !?[]u8 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var snapshot = try router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget));
+    var snapshot = try routingSnapshot(router.catalog, budget);
     defer router.catalog.freeAdminSnapshot(&snapshot);
     if (!nodeHasReadableGroupPlacement(snapshot.placement_intents, group_id, node_id)) return null;
     const store = storeForNode(snapshot.stores, node_id) orelse return null;
@@ -615,7 +734,7 @@ fn catalogBackedRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Alloca
 /// publication authority.
 fn catalogBackedOrderedEndpoint(ptr: *anyopaque, a: std.mem.Allocator, group: u64, budget: RouteBudget) !?[]u8 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var snapshot = try router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget));
+    var snapshot = try routingSnapshot(router.catalog, budget);
     defer router.catalog.freeAdminSnapshot(&snapshot);
     const leader = groupLeaderStoreId(snapshot.merged_group_statuses, group);
     var selected: ?metadata_table_manager.StoreRecord = null;
@@ -1114,23 +1233,30 @@ fn consumerTests() type {
 
         test "catalog backed router routes metadata-owned writes to placement leader api url" {
             const FakeCatalog = struct {
-                observations: usize = 0,
-                reject: bool = false,
+                calls: usize = 0,
+                frees: usize = 0,
+                expected: u64,
+                fail: bool = false,
 
                 fn iface(self: *@This()) table_catalog.CatalogSource {
                     return .{
                         .ptr = self,
                         .vtable = &.{
-                            .admin_snapshot = adminSnapshot,
+                            .admin_snapshot = unexpected,
+                            .admin_snapshot_with_budget = adminSnapshot,
                             .free_admin_snapshot = freeAdminSnapshot,
                         },
                     };
                 }
 
-                fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+                fn unexpected(_: *anyopaque) !metadata_api.AdminSnapshot {
+                    return error.MissingBudget;
+                }
+                fn adminSnapshot(ptr: *anyopaque, budget: table_catalog.RoutingBudget) !metadata_api.AdminSnapshot {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    self.observations += 1;
-                    if (self.reject) return error.CatalogRoutingSnapshotTimeout;
+                    self.calls += 1;
+                    try std.testing.expectEqual(self.expected, budget.deadline_ns orelse return error.MissingBudget);
+                    if (self.fail) return error.CatalogRoutingSnapshotTimeout;
                     return .{
                         .status = .{ .metadata_group_id = 1, .metrics = .{} },
                         .tables = @constCast((&[_]metadata_table_manager.TableRecord{})[0..]),
@@ -1151,33 +1277,57 @@ fn consumerTests() type {
                     };
                 }
 
-                fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+                fn freeAdminSnapshot(ptr: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.frees += 1;
+                }
             };
 
-            var fake: FakeCatalog = .{};
-            var catalog_router = CatalogBackedGroupRouter.init(fake.iface(), 0);
-            const router = catalog_router.router();
+            const alloc = std.testing.allocator;
+            const budget = RouteBudget.fromTimeoutMs(30_000);
+            var fixture = FakeCatalog{ .expected = budget.clock.deadline_ns.? };
+            const catalog = fixture.iface();
+            var catalog_router = CatalogBackedGroupRouter.init(catalog, 0);
+            const router = catalog_router.router().withBudget(budget);
             const active = (try router.orderedEndpoint(std.testing.allocator, 77)) orelse return error.TestExpectedRemoteLeaderRoute;
             defer std.testing.allocator.free(active);
             try std.testing.expectEqualStrings("http://node-2", active);
-            try std.testing.expectEqual(1, fake.observations);
-            fake.reject = true;
+            try std.testing.expectEqual(1, fixture.calls);
+            fixture.fail = true;
             try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, router.orderedEndpoint(std.testing.allocator, 77));
-            try std.testing.expectEqual(2, fake.observations);
-            fake.reject = false;
+            try std.testing.expectEqual(2, fixture.calls);
+            fixture.fail = false;
             var stopped = std.atomic.Value(bool).init(true);
             const canceled = router.withBudget(.{ .cancellation = .fromAtomic(&stopped) });
             try std.testing.expectError(error.Cancelled, canceled.orderedEndpoint(std.testing.allocator, 77));
-            try std.testing.expectEqual(2, fake.observations);
-            var route = (try resolveGroupRoute(std.testing.allocator, fake.iface(), catalog_router.router(), 77, .prefer_leader)).?;
-            defer route.deinit(std.testing.allocator);
-            switch (route) {
+            try std.testing.expectEqual(2, fixture.calls);
+            try std.testing.expectEqual(1, fixture.frees);
+            fixture.calls = 0;
+            fixture.frees = 0;
+            const routes = (try resolveGroupRoutes(alloc, catalog, router, &.{ 77, 77 }, .prefer_leader)) orelse return error.MissingRoutes;
+            defer freeGroupRoutes(alloc, routes);
+            try std.testing.expectEqual(2, routes.len);
+            for (routes) |route| switch (route) {
                 .local => return error.TestExpectedRemoteLeaderRoute,
                 .remote => |remote| {
                     try std.testing.expectEqual(@as(u64, 2), remote.node_id);
                     try std.testing.expectEqualStrings("http://node-2", remote.base_uri);
                 },
-            }
+            };
+            try std.testing.expectEqual(1, fixture.calls);
+            try std.testing.expectEqual(1, fixture.frees);
+            // No partial batch on failure. The missing group releases the first URI.
+            try std.testing.expect((try resolveGroupRoutes(alloc, catalog, router, &.{ 77, 999 }, .prefer_leader)) == null);
+            try std.testing.expectEqual(2, fixture.calls);
+            try std.testing.expectEqual(2, fixture.frees);
+            fixture.fail = true;
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, router.groupLeaderNodeIdChecked(77));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, router.nodeStatusChecked(2, 77));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, router.groupNodeIds(alloc, 77));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, router.nodeBaseUriForGroup(alloc, 77, 2));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, resolveGroupRoute(alloc, catalog, router, 77, .prefer_leader));
+            try std.testing.expectEqual(7, fixture.calls);
+            try std.testing.expectEqual(2, fixture.frees);
         }
 
         test "catalog backed router defers only failed origins within the admitted roster" {
@@ -1263,7 +1413,15 @@ fn consumerTests() type {
             const a = std.testing.allocator;
             const routes = catalog_router.router();
             try std.testing.expect(try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, error.ConnectionRefused) == null);
+            // A routing hint can name a follower while the elected leader's
+            // first report is in flight. Never visit a bootstrapping owner.
+            try std.testing.expect(try placementRoute(a, catalog.iface(), routes, 77, 1) == null);
             catalog.ready = true;
+            for ([_]u64{ 1, 2 }) |previous| {
+                var next = (try placementRoute(a, catalog.iface(), routes, 77, previous)) orelse return error.TestExpectedRemoteServingRoute;
+                defer next.deinit(a);
+                try std.testing.expectEqual(3 - previous, next.remote.node_id);
+            }
             for ([_]anyerror{ error.Timeout, error.ConnectionResetByPeer, error.RestoreValidationPending, error.Canceled }) |err|
                 try std.testing.expect(try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, err) == null);
             var replacement = (try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, error.ConnectionRefused)).?;

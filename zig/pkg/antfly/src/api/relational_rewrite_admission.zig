@@ -18,6 +18,7 @@
 //! selected cohort before building and atomically persists plan plus job.
 const std = @import("std");
 const records = @import("antfly_local_sources").common_topology_records;
+const DeploymentMode = @import("antfly_local_sources").common_config.DeploymentMode;
 const tables_api = @import("tables.zig");
 const metadata = @import("../metadata/table_manager.zig");
 const stages = @import("../metadata/restore_staging.zig");
@@ -190,23 +191,23 @@ const SourceSchemas = struct {
 /// `alloc` is a request arena. `observer.readFacts(table, request)` performs a
 /// leader-fenced read only. No source pins, parent schema writes, or hidden
 /// roots may be created until the returned plan is atomically admitted.
-pub fn build(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype) !stages.Plan {
-    return buildWithPolicies(alloc, id, selected, all_ranges, table_name, proposed, observer, .{});
+pub fn build(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, deployment: DeploymentMode) !stages.Plan {
+    return buildWithPolicies(alloc, id, selected, all_ranges, table_name, proposed, observer, .{}, deployment);
 }
 
-pub fn buildWithPolicies(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies) !stages.Plan {
-    return buildWithPoliciesAndConstraintNameGuard(alloc, id, selected, all_ranges, table_name, proposed, observer, policies, null);
+pub fn buildWithPolicies(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, deployment: DeploymentMode) !stages.Plan {
+    return buildWithPoliciesAndConstraintNameGuard(alloc, id, selected, all_ranges, table_name, proposed, observer, policies, null, deployment);
 }
 
-pub fn buildWithPoliciesAndConstraintNameGuard(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard) !stages.Plan {
-    return buildGuarded(alloc, id, selected, all_ranges, table_name, proposed, observer, policies, null, guard);
+pub fn buildWithPoliciesAndConstraintNameGuard(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, deployment: DeploymentMode) !stages.Plan {
+    return buildGuarded(alloc, id, selected, all_ranges, table_name, proposed, observer, policies, null, guard, deployment);
 }
 
-pub fn buildBound(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, expected_incarnation: ?[32]u8) !stages.Plan {
-    return buildGuarded(alloc, id, selected, all_ranges, table_name, proposed, observer, policies, expected_incarnation, null);
+pub fn buildBound(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, expected_incarnation: ?[32]u8, deployment: DeploymentMode) !stages.Plan {
+    return buildGuarded(alloc, id, selected, all_ranges, table_name, proposed, observer, policies, expected_incarnation, null, deployment);
 }
 
-pub fn buildGuarded(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, expected_incarnation: ?[32]u8, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard) !stages.Plan {
+pub fn buildGuarded(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, table_name: []const u8, proposed: []const u8, observer: anytype, policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies, expected_incarnation: ?[32]u8, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, deployment: DeploymentMode) !stages.Plan {
     // Source ownership must stay fixed throughout the rewrite cohort. Check
     // every member before issuing any source reads or admitting a durable job.
     for (selected) |table| if (table.storage_migration != null) return error.TableTransitionActive;
@@ -219,7 +220,7 @@ pub fn buildGuarded(alloc: std.mem.Allocator, id: stages.Id, selected: []const r
     defer alloc.free(replacements);
     replacements[0] = .{ .table_id = current.table_id, .schema_json = owned_support.schema_json, .policies = policies };
     for (owned_support.parents, replacements[1..]) |parent, *replacement| replacement.* = .{ .table_id = parent.before.table_id, .schema_json = parent.after.schema_json, .indexes_json = parent.after.indexes_json };
-    return buildReplacementsBound(alloc, id, selected, all_ranges, replacements, observer, guard, expected_incarnation);
+    return buildReplacements(alloc, id, selected, all_ranges, replacements, observer, guard, expected_incarnation, deployment);
 }
 
 /// Several schema postimages share one source cut, rewrite job and atomic
@@ -262,11 +263,7 @@ pub const Replacement = struct {
     indexes_json: ?[]const u8 = null,
     policies: @import("antfly_local_sources").storage_db_relational_row_transform.Policies = .{},
 };
-pub fn buildReplacements(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, replacements: []const Replacement, observer: anytype, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard) !stages.Plan {
-    return buildReplacementsBound(alloc, id, selected, all_ranges, replacements, observer, guard, null);
-}
-
-fn buildReplacementsBound(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, replacements: []const Replacement, observer: anytype, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, expected_incarnation: ?[32]u8) !stages.Plan {
+pub fn buildReplacements(alloc: std.mem.Allocator, id: stages.Id, selected: []const records.TableRecord, all_ranges: []const records.RangeRecord, replacements: []const Replacement, observer: anytype, guard: ?@import("antfly_local_sources").system_catalog_domain.RelationMutationGuard, expected_incarnation: ?[32]u8, deployment: DeploymentMode) !stages.Plan {
     if (selected.len == 0 or selected.len > 128 or replacements.len == 0 or replacements.len > selected.len) return error.InvalidSchemaUpdateRequest;
     // Validate the complete replacement directory before any source read.
     var directory: std.AutoHashMapUnmanaged(u64, Replacement) = .empty;
@@ -367,6 +364,10 @@ fn buildReplacementsBound(alloc: std.mem.Allocator, id: stages.Id, selected: []c
         table.table_id = table_id;
         table.min_ranges = @intCast(ranges.len);
         target.* = .{ .source_table_id = before.table_id, .table = table, .ranges = ranges, .generation_handoffs = handoffs, .attribute_renames = target_policies.attribute_renames, .rewrite = .{ .version = if (target_policies.default_clock_micros != null) 4 else if (target_policies.column_transforms.len == 0) 2 else 3, .preserve_document = document, .default_columns = target_policies.default_columns, .default_clock_micros = target_policies.default_clock_micros, .allow_column_drops = !document and target_policies.dropped_columns == .allow, .expression_schema = target_policies.expression_schema, .column_transforms = target_policies.column_transforms, .source_schemas = source_schemas, .target_schema = table.schema_json, .target_read_schema = if (document) table.read_schema_json else "", .program_digest = programs.identity }, .rewrite_sources = scopes, .replace = .{ .table = try metadata.cloneTable(alloc, before), .ranges = original_ranges.items, .fences = fences } };
+        // Only the predecessor retains its installed timeline. Bind the
+        // new table's requirement before computing the rewrite identity.
+        target.table.statement_timeline = null;
+        target.table.requires_statement_timeline = !deployment.isStandalone() and try target.documentTimeline(&parsed);
     }
     try stages.prepareEmptyGenerationHandoffMappingsAlloc(alloc, targets);
     var result: stages.Plan = .{ .id = id, .expected_incarnation = expected_incarnation, .cohort_digest = @splat(0), .targets = targets, .preparing_sources = true, .constraint_name_guard = if (guard) |value| try value.clone(alloc) else null };
@@ -431,7 +432,7 @@ test "distributed txn rewrite admission closes current and historical dependenci
         }
     };
     var observer = Observer{ .tables = &tables, .alloc = alloc };
-    const plan = try build(alloc, try stages.idForAttempt(19, 1), cohort, &ranges, "parents", proposed, &observer);
+    const plan = try build(alloc, try stages.idForAttempt(19, 1), cohort, &ranges, "parents", proposed, &observer, .distributed);
     try std.testing.expect(plan.preparing_sources);
 
     try std.testing.expectEqual(@as(usize, 3), observer.calls);
@@ -441,17 +442,17 @@ test "distributed txn rewrite admission closes current and historical dependenci
     } else return error.TestUnexpectedResult;
     const child_after = try std.mem.replaceOwned(u8, alloc, tables[1].schema_json, "\"foreign_keys\":[{\"name\":\"fk\",\"child_columns\":[\"id\"],\"parent_table\":\"parents\",\"parent_columns\":[\"id\"]}]", "\"foreign_keys\":[]");
     const many = [_]Replacement{ .{ .table_id = 10, .schema_json = root_after }, .{ .table_id = 11, .schema_json = child_after } };
-    const coordinated = try buildReplacements(alloc, plan.id, cohort, &ranges, &many, &observer, null);
+    const coordinated = try buildReplacements(alloc, plan.id, cohort, &ranges, &many, &observer, null, null, .distributed);
     for (coordinated.targets) |target| if (target.source_table_id == 11) {
         var child_schema = try schema.parseValidatedTableSchema(alloc, target.table.schema_json);
         defer child_schema.deinit(alloc);
         try std.testing.expect(child_schema.foreign_keys == null or child_schema.foreign_keys.?.value.len == 0);
     };
     const before_invalid = observer.calls;
-    try std.testing.expectError(error.InvalidSchemaUpdateRequest, buildReplacements(alloc, plan.id, cohort, &ranges, &.{ many[0], many[0] }, &observer, null));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, buildReplacements(alloc, plan.id, cohort, &ranges, &.{ many[0], many[0] }, &observer, null, null, .distributed));
     try std.testing.expectEqual(before_invalid, observer.calls);
     const proposed_with_defaults = try std.mem.replaceOwned(u8, alloc, proposed, "\"generated_columns\":", "\"column_defaults\":[{\"column\":\"x\",\"expression\":{\"op\":\"literal\",\"type\":\"integer\",\"value\":9}}],\"generated_columns\":");
-    const with_defaults = try buildWithPolicies(alloc, plan.id, cohort, &ranges, "parents", proposed_with_defaults, &observer, .{ .default_columns = &.{"x"} });
+    const with_defaults = try buildWithPolicies(alloc, plan.id, cohort, &ranges, "parents", proposed_with_defaults, &observer, .{ .default_columns = &.{"x"} }, .distributed);
     for (with_defaults.targets) |target| {
         try std.testing.expectEqual(target.source_table_id == 10, target.rewrite.?.default_columns.len != 0);
         var bound = try @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet.initIntent(alloc, target.rewrite.?);
@@ -460,7 +461,7 @@ test "distributed txn rewrite admission closes current and historical dependenci
     const migrating = try alloc.dupe(records.TableRecord, cohort);
     migrating[migrating.len - 1].storage_migration = .{ .request = .{ .job_id = "vectors", .mode = .online } };
     const calls_before_migration = observer.calls;
-    try std.testing.expectError(error.TableTransitionActive, build(alloc, plan.id, migrating, &ranges, "parents", proposed, &observer));
+    try std.testing.expectError(error.TableTransitionActive, build(alloc, plan.id, migrating, &ranges, "parents", proposed, &observer, .distributed));
     try std.testing.expectEqual(calls_before_migration, observer.calls);
     for (plan.targets) |target| {
         try std.testing.expect(target.replace != null);
@@ -524,10 +525,48 @@ test "distributed txn rewrite admission closes current and historical dependenci
     frozen_targets[0].source_artifacts = unbound;
     try std.testing.expectError(error.InvalidRestoreStaging, frozen.validate(alloc));
     observer.eligible = false;
-    try std.testing.expectError(error.UnsupportedRestoreSource, build(alloc, plan.id, cohort, &ranges, "parents", proposed, &observer));
+    try std.testing.expectError(error.UnsupportedRestoreSource, build(alloc, plan.id, cohort, &ranges, "parents", proposed, &observer, .distributed));
     try std.testing.expectEqual(observer.calls, observer.released);
     tables[3].indexes_json = "{\"graph\":{\"type\":\"graph\"}}";
-    try std.testing.expectEqual(@as(usize, 4), (try select(alloc, &tables, "parents", proposed)).len);
+    // A graph dependency includes an unchanged document table in the same
+    // rewrite as the SQL tables. Only the replacement gets a new identity.
+    observer.eligible = true;
+    const incarnation: [32]u8 = @splat('a');
+    tables[3].schema_json = tables_api.default_schema_json;
+    tables[3].requires_statement_timeline = true;
+    tables[3].statement_timeline = try records.TableRecord.StatementTimeline.derive(incarnation, tables[3].table_id, 1);
+    const expanded = try select(alloc, &tables, "parents", proposed);
+    try std.testing.expectEqual(@as(usize, 4), expanded.len);
+    const mixed = try buildBound(alloc, plan.id, expanded, &ranges, "parents", proposed, &observer, .{}, incarnation, .distributed);
+    try mixed.requireDistributedTimelines(alloc);
+    try std.testing.expectEqualDeep(mixed.cohort_digest, try mixed.rewriteIntentDigest(alloc));
+    var altered = mixed;
+    const copies = try alloc.dupe(stages.Target, mixed.targets);
+    altered.targets = copies;
+    const document = for (copies) |*target| {
+        if (target.rewrite.?.preserve_document) break target;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(document.table.table_id != tables[3].table_id);
+    try std.testing.expectEqualDeep(tables[3].statement_timeline, document.replace.?.table.statement_timeline);
+    try std.testing.expect(document.table.awaitingStatementTimeline());
+    document.table.requires_statement_timeline = false;
+    try std.testing.expectError(error.InvalidRestoreStaging, altered.requireDistributedTimelines(alloc));
+    try std.testing.expect(!std.meta.eql(mixed.cohort_digest, try altered.rewriteIntentDigest(alloc)));
+    document.table.requires_statement_timeline = true;
+    document.table.statement_timeline = tables[3].statement_timeline;
+    try std.testing.expectError(error.InvalidRestoreStaging, altered.requireDistributedTimelines(alloc));
+
+    // An unmarked source cannot choose the policy of its replacement.
+    tables[3].statement_timeline = null;
+    tables[3].requires_statement_timeline = false;
+    for ([_]DeploymentMode{ .distributed, .standalone }) |mode| {
+        const fresh = try build(alloc, plan.id, &tables, &ranges, "parents", proposed, &observer, mode);
+        for (fresh.targets) |target| {
+            try std.testing.expect(target.table.statement_timeline == null);
+            try std.testing.expectEqual(mode == .distributed and target.source_table_id == tables[3].table_id, target.table.requires_statement_timeline);
+        }
+    }
+    try std.testing.expectEqual(observer.calls, observer.released);
     try std.testing.expect(try requested("rewrite=true"));
     try std.testing.expect(!try requested("rewrite=false"));
     try std.testing.expectError(error.InvalidSchemaUpdateRequest, requested("rewrite=true&rewrite=false"));

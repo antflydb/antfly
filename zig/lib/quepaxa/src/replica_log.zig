@@ -216,6 +216,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             slot: qp.SlotId,
             value: u256,
             first_index: u64,
+            /// Verified when the payload enters the log. Exporters need the
+            /// retry lifetime even when two classes use the same numeric ID.
+            request_class: PayloadKind,
             disposition: enum { execute, duplicate, request_conflict, reconfigure },
             content: Content,
 
@@ -1936,6 +1939,12 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 .slot = original,
                 .value = value,
                 .first_index = first,
+                .request_class = switch (payload.identity) {
+                    .command => .command,
+                    .control => .control,
+                    .windowed, .expired_windowed => .windowed,
+                    .slot_bound => .slot_bound,
+                },
                 .disposition = if (control) .reconfigure else if (index == first) .execute else if (self.decisionValue(first).? == value) .duplicate else .request_conflict,
                 .content = content,
             };

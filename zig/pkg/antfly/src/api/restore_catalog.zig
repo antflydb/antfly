@@ -623,6 +623,14 @@ test "distributed txn staged mixed restore rebuilds fresh FK claims with durable
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 try self.dbs[try self.index(name)].resolveTransactionIntents(req.txn_id, req.status, req.commit_version);
             }
+            fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, req: distributed.TxnAcknowledgeManyRequest) !void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try distributed.validateAcknowledgementMany(req);
+                const scope = (try self.catalog.source().restoreScopeForGroup(name, group)) orelse return error.InvalidTxnRequest;
+                try std.testing.expectEqual(scope, req.restore_staging_scope.?);
+                try std.testing.expectEqual(self.catalog.owners[0].scope.plan_id, req.restore_staging_plan_id.?);
+                try self.dbs[try self.index(name)].markTransactionParticipantsResolved(req.txn_id, req.participants);
+            }
             fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, name: []const u8, id: types.TxnId) !types.TxnStatus {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 return self.dbs[try self.index(name)].getTransactionStatus(id);
@@ -631,7 +639,7 @@ test "distributed txn staged mixed restore rebuilds fresh FK claims with durable
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 try cancellation.check();
                 const sequence = self.sequence.fetchAdd(1, .monotonic) + 1;
-                return try distributed.executeMultiTableCommit(allocator, self.catalog.source(), .{ .ptr = self, .vtable = &.{ .begin_group = begin, .prepare_group = prepare, .resolve_group = resolve, .status_group = status } }, @splat(sequence), @as(u64, sequence) * 1000, @as(u64, sequence) * 1000 + 1, requests, sync, null);
+                return try distributed.executeMultiTableCommit(allocator, self.catalog.source(), .{ .ptr = self, .vtable = &.{ .begin_group = begin, .prepare_group = prepare, .resolve_group = resolve, .status_group = status, .acknowledge_many_group = acknowledge } }, @splat(sequence), @as(u64, sequence) * 1000, @as(u64, sequence) * 1000 + 1, requests, sync, null);
             }
         };
         var private_catalog: Catalog = undefined;

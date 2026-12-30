@@ -397,16 +397,33 @@ pub fn contributeProgressDeferred(alloc: Allocator, store: anytype, updates: []c
     return contributeProgressWithOptions(alloc, store, updates, status_writes, .{ .defer_commit_flush = true, .durability = .ride_along });
 }
 
+/// Only refusal to open may be deferred. Once the batch owns resources,
+/// propagate every staging and commit error with its original semantics.
+pub fn tryContributeProgressDeferred(alloc: Allocator, store: anytype, updates: []const Progress, status_writes: []const StatusWrite) !void {
+    return contributeProgressWithOptions(alloc, store, updates, status_writes, .{
+        .try_write_gate = true,
+        .defer_commit_flush = true,
+        .durability = .ride_along,
+    });
+}
+
 fn contributeProgressWithOptions(alloc: Allocator, store: anytype, updates: []const Progress, status_writes: []const StatusWrite, options: backend_erased.types.BatchOptions) !void {
     if (updates.len == 0 and status_writes.len == 0) return;
+    const trace = @import("../write_stall_trace.zig");
+    trace.sourcePhase("progress_runtime");
     var runtime = try initRuntimeStore(alloc, store);
     defer runtime.deinit();
-    var batch = try runtime.store.beginBatchWithOptions(options);
+    trace.sourcePhase("progress_open");
+    var batch = runtime.store.beginBatchWithOptions(options) catch |err| {
+        if (options.try_write_gate and err == error.WriterLocked) return error.ProgressWriterBusy;
+        return err;
+    };
     errdefer batch.abort();
     // `status_writes` are explicit, caller-requested writes piggybacked
     // onto this commit (not merge-checked the way `Progress` is) -- their
     // mere presence means this call must commit regardless of whether any
     // `Progress` update turns out to be a no-op.
+    trace.sourcePhase("progress_merge");
     var any_write = status_writes.len != 0;
     for (updates) |progress| any_write = try contributeProgressTxn(&batch, progress) or any_write;
     for (status_writes) |write| try batch.put(write.key, write.value);
@@ -423,7 +440,9 @@ fn contributeProgressWithOptions(alloc: Allocator, store: anytype, updates: []co
         batch.abort();
         return;
     }
+    trace.sourcePhase("progress_commit");
     try batch.commit();
+    trace.sourcePhase("progress_committed");
     _ = progress_commit_count.fetchAdd(1, .monotonic);
 }
 

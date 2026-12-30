@@ -19,6 +19,9 @@ const callbacks = @import("../runtime_callback_abi.zig");
 const types = @import("db/types.zig");
 
 pub const View = struct {
+    /// Coordinated scans report the number of owner cursors actually opened.
+    /// Do not infer it from matching rows or reopen the catalog for profiling.
+    groups_queried: usize = 0,
     /// Acknowledgement of an exact unranked text selection. Missing proof is
     /// never permission to run a primary scan for a requested text predicate.
     text_filter_digest: ?[32]u8 = null,

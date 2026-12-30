@@ -136,6 +136,21 @@ func TestWorkspaceDriveDownloadPreservesGoogleCooldown(t *testing.T) {
 	}
 }
 
+func TestWorkspaceQuotaAuditsRespectCallerDeadline(t *testing.T) {
+	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"calendar"}, APIBase: "https://fixture.test"}
+	c.HTTPClient = &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{"650"}}, Request: r, Body: io.NopCloser(strings.NewReader(googleQuotaBody("rateLimitExceeded")))}, nil
+	})}
+	c.accessWait = func(context.Context, time.Duration) error { return context.DeadlineExceeded }
+	ctx, cancel := context.WithTimeout(t.Context(), 600*time.Second)
+	defer cancel()
+	err := c.AuthorizeInventory(ctx, Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"calendar","calendar_ids":["one"],"permission_ttl_seconds":900}`)}, Inventory{})
+	require.True(t, IsRateLimited(err), "%v", err)
+	var cooldown interface{ AntflyRetryAfter() time.Time }
+	require.ErrorAs(t, err, &cooldown)
+	require.Greater(t, time.Until(cooldown.AntflyRetryAfter()), 600*time.Second)
+}
+
 func TestWorkspaceQuotaAuditsResumeSuccessfulScopeChecks(t *testing.T) {
 	for _, resource := range []string{"gmail", "calendar", "drive"} {
 		for _, status := range []int{403, 429} {

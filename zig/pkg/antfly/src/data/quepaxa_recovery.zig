@@ -56,14 +56,14 @@ pub fn runPage(alloc: std.mem.Allocator, peer: anytype, sink: anytype, source: *
         table: []const u8,
         random: std.Random,
         page: Page,
-        prefix: u64 = 0,
+        prefix: @TypeOf(peer.*).AppliedPrefix = undefined,
 
         fn owns(ptr: *anyopaque, group: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return group == self.replica.log.config.group and self.host.ownership.isLocalLeader(group);
         }
         pub fn open(self: *@This(), prefix: u64) !void {
-            self.prefix = prefix;
+            self.prefix = try self.replica.appliedPrefixLocked(prefix);
         }
         fn local(ptr: *anyopaque, a: std.mem.Allocator, group: u64, name: []const u8, req: types.BatchRequest) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -89,6 +89,7 @@ pub fn runPage(alloc: std.mem.Allocator, peer: anytype, sink: anytype, source: *
                     .status = resolve.status,
                     .commit_version = resolve.commit_version,
                     .external_decision_owner = resolve.external_decision_owner,
+                    .statement_time = resolve.statement_time,
                     .restore_staging_scope = req.restore_staging_scope,
                     .restore_staging_plan_id = req.restore_staging_plan_id,
                     .sync_level = .write,
@@ -97,7 +98,7 @@ pub fn runPage(alloc: std.mem.Allocator, peer: anytype, sink: anytype, source: *
             const bytes = try batch.encode(a, name, req);
             defer a.free(bytes);
             const id = recoveryRequestId(group, bytes);
-            self.prefix = try self.replica.submitResultAfter(self.prefix, id, bytes, self.random, self.page.max_rounds, self.application, self.page.max_entries);
+            self.prefix = try self.replica.submitAtPrefix(self.prefix, id, bytes, self.random, self.page.max_rounds, self.application, self.page.max_entries);
         }
     };
     var session = Session{ .replica = peer, .application = sink, .host = host, .table = table, .random = random, .page = page };

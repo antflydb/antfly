@@ -21,6 +21,7 @@ const catalog = @import("antfly_local_sources").sql_catalog;
 const ast = @import("antfly_local_sources").sql_ast;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const records = @import("antfly_local_sources").common_topology_records;
+const DeploymentMode = @import("antfly_local_sources").common_config.DeploymentMode;
 const metadata = @import("../../../metadata/table_manager.zig");
 const stages = @import("../../../metadata/restore_staging.zig");
 const jobs = @import("../../restore_jobs.zig");
@@ -249,6 +250,14 @@ test "SQL TRUNCATE planned child FK generation is table-incarnation bound" {
     try std.testing.expect(!std.mem.eql(u8, &first_generation, &replacement.catalog.find(.foreign_key, "fk").?.generation));
 }
 
+fn prepareTruncateTimeline(alloc: std.mem.Allocator, target: *stages.Target, deployment: DeploymentMode) !void {
+    // Only the predecessor pinned in replace retains the installed timeline.
+    var parsed = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, @import("../../tables.zig").effectiveSchemaJson(target.table.schema_json));
+    defer parsed.deinit(alloc);
+    target.table.statement_timeline = null;
+    target.table.requires_statement_timeline = !deployment.isStandalone() and try target.documentTimeline(&parsed);
+}
+
 fn generation(id: stages.Id, original: u64, ordinal: u64, label: []const u8) u64 {
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("antfly truncate generation v1");
@@ -419,6 +428,7 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
         }
         binding = try binding.withPhysicalRelationId(table.table_id);
         target.* = .{ .source_table_id = before.table_id, .table = table, .catalog_binding = binding, .ranges = ranges, .empty_generation = true, .graph_retirement_digest = try stages.graphRetirementDigest(a, before.table_id, table.table_id, table.indexes_json), .generation_handoffs = handoffs, .replace = .{ .table = before, .ranges = old_ranges.items, .fences = fences } };
+        try prepareTruncateTimeline(a, target, server.cfg.deployment_mode);
     }
     var sequence_context = context;
     sequence_context.setting_admin = true;
@@ -532,6 +542,48 @@ pub fn executeWithAdapterBound(root: *@import("../execution/execution.zig").Adap
         notices_transferred = true;
     }
     return .{ .mutation_outcome = if (unknown_admission) null else .committed_pending, .receipt = result };
+}
+
+test "SQL TRUNCATE derives fresh document timelines and preserves predecessor identities in a mixed cohort" {
+    const alloc = std.testing.allocator;
+    const document = @import("../../tables.zig").default_schema_json;
+    const relational =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const incarnation: [32]u8 = @splat('a');
+    const sources = [_]records.TableRecord{
+        .{ .table_id = 7, .name = "active", .schema_json = document, .requires_statement_timeline = true, .statement_timeline = try records.TableRecord.StatementTimeline.derive(incarnation, 7, 1) },
+        .{ .table_id = 8, .name = "legacy", .schema_json = document },
+        .{ .table_id = 9, .name = "rows", .schema_json = relational },
+    };
+    for ([_]DeploymentMode{ .distributed, .standalone }) |mode| {
+        var targets: [sources.len]stages.Target = undefined;
+        for (sources, &targets) |before, *target| {
+            target.* = .{
+                .source_table_id = before.table_id,
+                .empty_generation = true,
+                .table = before,
+                .ranges = &.{},
+                .replace = .{ .table = before, .ranges = &.{} },
+            };
+            target.table.table_id += 100;
+            try prepareTruncateTimeline(alloc, target, mode);
+            try std.testing.expect(target.table.statement_timeline == null);
+            try std.testing.expect(metadata.tableDefinitionsEqual(before, target.replace.?.table));
+        }
+        try std.testing.expectEqual(mode == .distributed, targets[0].table.awaitingStatementTimeline());
+        try std.testing.expectEqual(mode == .distributed, targets[1].table.awaitingStatementTimeline());
+        try std.testing.expect(!targets[2].table.requires_statement_timeline);
+        if (mode == .distributed) {
+            const plan: stages.Plan = .{ .id = @splat(1), .expected_incarnation = incarnation, .cohort_digest = @splat(2), .targets = &targets };
+            try plan.requireDistributedTimelines(alloc);
+            targets[1].table.requires_statement_timeline = false;
+            try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(alloc));
+            targets[1].table.requires_statement_timeline = true;
+            targets[0].table.statement_timeline = sources[0].statement_timeline;
+            try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(alloc));
+        }
+    }
 }
 
 test "SQL TRUNCATE closure follows incoming FKs without emptying an untouched parent" {

@@ -140,6 +140,12 @@ pub fn recoverDurableOutbox(
     outbox: durable_outbox.DurableReplicationOutbox,
     kind: durable_outbox.Kind,
 ) !void {
+    // Check before finding or appending a record. Every drain path (open,
+    // background, and receipt replay) must leave an unmet obligation intact.
+    if (outbox.acknowledgement) |minimum| {
+        if (!mirror.requirements.durable_outbox or !mirror.requirements.synchronous or
+            !minimum.satisfiedBy(mirror.requirements.acknowledgement)) return error.SyncPolicyUnsatisfied;
+    }
     var deferred = ReplicationDeferredCommitGates.begin(context.transition_mutex);
     defer deferred.releaseTransition();
 

@@ -21,7 +21,6 @@ const plan_mod = @import("completion_plan.zig");
 const completion = plan_mod.completion;
 const catalog_api = @import("table_catalog.zig");
 const metadata = @import("../metadata/api.zig");
-const manager = @import("../metadata/table_manager.zig");
 const Context = local.api_operation.RequestContext;
 const A = std.mem.Allocator;
 const HistoryOwners = @import("history_owner_operations.zig");
@@ -60,8 +59,37 @@ pub const Prepared = struct {
         self.* = undefined;
     }
 };
+
+// Only the data service opts into concurrent, read-only owner checks.
+// RoutingSession and the caller's allocator remain on the submitting task.
+// Reply is a value (owner identity and publication cut), with no arena loans.
+const HistoryPreflight = local.api_query_contract.operation_trace.HistoryPreflight;
+const OwnerCheck = struct {
+    wave_start: ?u64 = null,
+    sample: ?HistoryPreflight.Sample = null,
+    fence: metadata.CatalogRouteFence,
+    request: HistoryOwners.Request,
+    reply: anyerror!HistoryOwners.Reply = error.StorageReadTemporarilyUnavailable,
+
+    fn run(check: *OwnerCheck, port: HistoryOwners.Port, table: []const u8, context: Context) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        check.read(port, arena.allocator(), table, context);
+    }
+
+    fn read(check: *OwnerCheck, port: HistoryOwners.Port, a: A, table: []const u8, context: Context) void {
+        const watch = if (check.wave_start != null) HistoryPreflight.Watch.begin() else null;
+        defer if (watch) |timer| {
+            check.sample = timer.finish(check.wave_start.?, check.fence.route.group_id);
+        };
+        check.reply = port.read(a, check.fence, table, check.request, context);
+    }
+};
+
 pub const Coordinator = struct {
     owners: HistoryOwners.Port,
+    // Leave null for callbacks with side effects (including policy provisioning).
+    owner_io: ?std.Io = null,
     recovery: @import("completion_recovery.zig").Recovery,
     policy_controls: ?HistoryControls.Port = null,
 
@@ -70,6 +98,10 @@ pub const Coordinator = struct {
     /// installation can qualify the remaining roots before any BEGIN. The
     /// resulting frozen admission still binds every participant's owner.
     pub fn prepare(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, inputs: []const Input, original: Context) !?Prepared {
+        return self.prepareProfiled(a, transaction_id, begin_timestamp, inputs, original, null);
+    }
+
+    fn prepareProfiled(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, inputs: []const Input, original: Context, clocks: ?*HistoryPreflight) !?Prepared {
         if (inputs.len == 0) return null;
         var context = try original.platformDeadline();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
@@ -77,7 +109,14 @@ pub const Coordinator = struct {
         var budget = self.recovery.catalog.budget(null);
         budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
         budget.cancellation = context.cancellation;
-        var session = try catalog_api.RoutingSession.initWithBudget(a, self.recovery.catalog, budget);
+        const clock = @import("antfly_platform").time;
+        const started = if (clocks != null) clock.monotonicNs() else 0;
+        var session = timed_session: {
+            defer if (clocks) |profile| {
+                profile.session_ns = clock.monotonicNs() -| started;
+            };
+            break :timed_session try catalog_api.RoutingSession.initWithBudget(a, self.recovery.catalog, budget);
+        };
         defer session.deinit();
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
@@ -85,37 +124,53 @@ pub const Coordinator = struct {
         var captured: std.ArrayList(Captured) = .empty;
         const Unqualified = struct { input: *const Input, fence: metadata.CatalogRouteFence, query: HistoryOwners.Request };
         var unqualified: std.ArrayList(Unqualified) = .empty;
-        for (inputs) |*input| {
+        const width = if (self.owner_io == null) 1 else @min(inputs.len, 8);
+        const slots = try scratch.alloc(OwnerCheck, width);
+        var offset: usize = 0;
+        while (offset < inputs.len) : (offset += width) {
+            const window = inputs[offset..][0..@min(width, inputs.len - offset)];
+            const checks = slots[0..window.len];
+            for (window, checks) |input, *check| {
+                try context.ensureActive();
+                const view = try session.tableRoutingView(input.table_name, budget);
+                if (view.topology_epoch != input.topology_epoch) return error.TopologyChanged;
+                const table = session.snapshot.value.tables[session.table_id_indexes.get(view.table_id) orelse return error.TableNotFound];
+                var fence = try session.fenceForGroup(view.table_id, input.group_id, budget);
+                fence.admission_deadline_ns = context.deadline_ns;
+                fence.admission_deadline_io = context.deadline_io;
+                fence.admission_cancellation = context.cancellation;
+                check.* = .{ .fence = fence, .request = .{ .version = 1, .expected_table_binding = @import("../metadata/changefeed_control.zig").tableBinding(table) } };
+            }
+            const submitted = if (clocks != null) clock.monotonicNs() else null;
+            if (submitted) |stamp| {
+                for (checks) |*check| check.wave_start = stamp;
+            }
+            if (window.len == 1) {
+                const check = &checks[0];
+                check.read(self.owners, scratch, window[0].table_name, context);
+            } else {
+                const io = self.owner_io.?;
+                var group: std.Io.Group = .init;
+                for (window, checks) |input, *check| {
+                    group.concurrent(io, OwnerCheck.run, .{ check, self.owners, input.table_name, context }) catch
+                        OwnerCheck.run(check, self.owners, input.table_name, context);
+                }
+                // Join even on a failed read before releasing any borrowed inputs.
+                try group.await(io);
+            }
+            if (clocks) |profile| profile.observe(clock.monotonicNs() -| submitted.?, checks);
             try context.ensureActive();
-            const view = try session.tableRoutingView(input.table_name, budget);
-            if (view.topology_epoch != input.topology_epoch) return error.TopologyChanged;
-            const table = session.snapshot.value.tables[session.table_id_indexes.get(view.table_id) orelse return error.TableNotFound];
-            const range = try session.rangeForGroup(view.table_id, input.group_id, budget);
-            const shard_id = manager.rangeDocIdentityShardId(range.*);
-            const range_id = manager.rangeDocIdentityRangeId(range.*);
-            const fence: metadata.CatalogRouteFence = .{
-                .metadata_group_id = session.snapshot.value.metadata_group_id,
-                .metadata_incarnation = session.snapshot.value.metadata_incarnation,
-                .catalog_revision = session.snapshot.value.catalog_revision,
-                .table_id = view.table_id,
-                .topology_epoch = view.topology_epoch,
-                .route = .{ .group_id = input.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = view.table_id, .shard_id = shard_id, .range_id = range_id } },
-                .admission_deadline_ns = context.deadline_ns,
-                .admission_deadline_io = context.deadline_io,
-                .admission_cancellation = context.cancellation,
-            };
-            const query: HistoryOwners.Request = .{
-                .version = 1,
-                .expected_table_binding = @import("../metadata/changefeed_control.zig").tableBinding(table),
-            };
-            const qualified = self.owners.read(scratch, fence, input.table_name, query, context) catch |err| switch (err) {
-                error.ChangefeedCapabilityUnsupported => {
-                    try unqualified.append(scratch, .{ .input = input, .fence = fence, .query = query });
-                    continue;
-                },
-                else => return err,
-            };
-            try captured.append(scratch, try captureInput(scratch, input.*, fence, qualified, transaction_id, begin_timestamp));
+            for (window, checks) |*input, *check| {
+                const fence = check.fence;
+                const qualified = check.reply catch |err| switch (err) {
+                    error.ChangefeedCapabilityUnsupported => {
+                        try unqualified.append(scratch, .{ .input = input, .fence = fence, .query = check.request });
+                        continue;
+                    },
+                    else => return err,
+                };
+                try captured.append(scratch, try captureInput(scratch, input.*, fence, qualified, transaction_id, begin_timestamp));
+            }
         }
         if (unqualified.items.len == inputs.len) {
             // Ordinary producer identity can travel through the non-history
@@ -237,8 +292,21 @@ pub const Coordinator = struct {
     }
 
     pub fn commit(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, commit_version: u64, inputs: []const Input, sync_level: types.SyncLevel, retain_terminal: bool, original: Context) !?Result {
+        return self.commitProfiled(a, transaction_id, begin_timestamp, commit_version, inputs, sync_level, retain_terminal, original, null);
+    }
+
+    pub fn commitProfiled(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, commit_version: u64, inputs: []const Input, sync_level: types.SyncLevel, retain_terminal: bool, original: Context, clocks: ?*HistoryPreflight) !?Result {
         if (commit_version <= begin_timestamp) return error.InvalidTxnRecord;
-        var prepared = (try self.prepare(a, transaction_id, begin_timestamp, inputs, original)) orelse return null;
+        // Only owner discovery is read-only. Once commitPrepared starts, a
+        // deadline may hide a durable decision. A retained identity could
+        // also have been submitted by an earlier attempt.
+        var prepared = (self.prepareProfiled(a, transaction_id, begin_timestamp, inputs, original, clocks) catch |err| switch (err) {
+            error.DeadlineExceeded, error.Timeout, error.CatalogRoutingSnapshotTimeout => {
+                if (retain_terminal) return error.StorageReadTemporarilyUnavailable;
+                return error.PreDispatchDecisionAdmissionUnavailable;
+            },
+            else => return err,
+        }) orelse return null;
         defer prepared.deinit();
         prepared.plan.retain_terminal = retain_terminal;
         var result = try self.commitPrepared(a, &prepared, commit_version, sync_level, original);

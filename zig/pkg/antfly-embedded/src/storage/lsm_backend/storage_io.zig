@@ -3379,45 +3379,65 @@ fn listNamesWithIo(allocator: Allocator, io: anytype, path: []const u8, kind: st
     return try names.toOwnedSlice(allocator);
 }
 
-var append_sync_demand: @import("../wal_io_policy.zig").Demand = .{};
-
 fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
     const trace = @import("../db/write_stall_trace.zig");
+    const AppendTimer = @import("../db/operation_trace.zig").IoTimer;
+    // Keep failure time in the actual syscall phase. A stalled write or
+    // open must not be reported as fsync time or subsumed by retention.
+    var phase = AppendTimer.begin();
     trace.sourcePhase("lsm_append_open");
     var file = openFilePathForWriteWithIo(io, path, .{ .truncate = false }) catch |err| {
+        phase.end(.append_open_ns);
         std.log.err("lsm appendFileAbsolute create failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
         return err;
     };
-    defer file.close(io);
+    phase.advance(.append_open_ns);
+    defer {
+        const closing = AppendTimer.begin();
+        file.close(io);
+        closing.end(.append_close_ns);
+    }
 
     trace.sourcePhase("lsm_append_stat");
-    const size = (try file.stat(io)).size;
+    const size = (file.stat(io) catch |err| {
+        phase.end(.append_position_ns);
+        return err;
+    }).size;
     trace.sourcePhase("lsm_append_seek");
     var file_buf: [4096]u8 = undefined;
     var writer = file.writer(io, &file_buf);
     writer.seekTo(size) catch |err| {
+        phase.end(.append_position_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute seek failed path={s} offset={} err={s}", .{ path, size, @errorName(actual) });
         return actual;
     };
+    phase.advance(.append_position_ns);
     trace.sourcePhase("lsm_append_write");
     if (may_have_appended) |outcome| outcome.* = true;
     writer.interface.writeAll(contents) catch |err| {
+        phase.end(.append_write_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute write failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
+    // Ending a file writer can flush and truncate after writeAll.
+    // Keep this cost separate from buffered copying and from fsync.
+    phase.advance(.append_write_ns);
     writer.end() catch |err| {
+        phase.end(.append_end_ns);
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute finish failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
+    phase.end(.append_end_ns);
     trace.sourcePhase("lsm_append_written");
     if (sync) {
-        append_sync_demand.enter();
-        defer append_sync_demand.leave();
         trace.sourcePhase("lsm_append_fsync");
-        trace.syncAppend(file, io) catch |err| {
+        const timer = AppendTimer.begin();
+        const synced = trace.syncAppend(file, io);
+        timer.end(.append_fsync_ns);
+        synced catch |err| {
             std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
             return err;
         };
@@ -4611,11 +4631,10 @@ const NativeAtomicWriteSink = struct {
 
         const retained = try state.retain();
         errdefer retained.release();
-        const fd = try createAtomicWriteFdPosix(tmp_path);
-        errdefer closeFd(fd);
-
+        // Complete fallible allocations before creating the staging file.
         const self = try allocator.create(NativeAtomicWriteSink);
         errdefer allocator.destroy(self);
+        const fd = try createAtomicWriteFdPosix(tmp_path);
         self.* = .{
             .allocator = allocator,
             .state = retained,
@@ -4794,13 +4813,6 @@ const NativeAtomicWriteSink = struct {
         std.debug.assert(self.file_sync == null);
         // Only this inode's fsync and close leave the owner thread. Keep sink
         // allocation, rename, and all writer/manifest state on the builder.
-        // Under foreground pressure stop launching additional background
-        // workers. Complete this shard inline so even sustained arrivals
-        // cannot starve the checkpoint. Already started syncs still join.
-        if (append_sync_demand.serializeBuilder() and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SYNC_PRIORITY")) {
-            self.file_sync = .{ .any_future = null, .result = self.syncCheckpointFile() };
-            return;
-        }
         if (checkpoint_sync_workers.fetchAdd(1, .acquire) < 8) {
             if (self.state.threaded.io().concurrent(syncOnWorker, .{self})) |future| {
                 self.file_sync = future;

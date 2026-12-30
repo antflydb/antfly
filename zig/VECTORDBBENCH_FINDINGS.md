@@ -322,8 +322,8 @@ Most are resolved into `ResourceManager` fields in `resource_manager.zig`.
 | `ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE` | Probe-then-widen vector-read workers per batch; 0 disables and 1 enables across read types | mapped float32 exact batches | qualification override |
 | `ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE` | Export exact-read batch, helper and timing counters | off | diagnostic |
 | `ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH` | Resolve member bindings and missing metadata in one bounded rerank wave before one native payload batch | off | experiment |
-| `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT` | Capture catalog, identity, primary metadata, ANN and source generations at one sequence, then release the apply fence | on for eligible document-scoped requests | 0 disables all snapshot reads; 1 also enables unfiltered requests |
-| `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY` | With the snapshot flag, skip the full primary metadata snapshot and use a short sequence probe | off | experiment |
+| `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT` | Tune optional dense snapshot capture | on for eligible document-scoped requests | Setting 0 leaves native statement capture enabled on local and Lite tables |
+| `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY` | Use a short sequence probe when the read proof permits skipping a full primary snapshot | off | experiment |
 | `ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD` | Let empty-index bulk ingestion honor the persisted `bulk_build_algo` | off | experiment |
 | `ANTFLY_EXPERIMENT_AGGREGATE_ADMISSION` | CPU-count aggregate slot pool shared by query drivers and optional read helpers | off | experiment |
 | `ANTFLY_EXPERIMENT_PHASE_ADMISSION` | Release scan bandwidth after candidate scanning; acquire a FIFO rerank lane | off | experiment |
@@ -344,7 +344,6 @@ Most are resolved into `ResourceManager` fields in `resource_manager.zig`.
 | `ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE` | Vector-block write cache intent: `all` (normal caching) or `wal` (WAL output only) | cold sequential | experiment |
 | `ANTFLY_EXPERIMENT_INLINE_NATIVE_RESIDUAL_READS` | Skip helper scheduling for native residual completion | off | experiment |
 | `ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE` | Acquire replay source capture after window collection, before apply | off | experiment |
-| `ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES` | One ordered, deduplicated union of replay deletes and replacements per capture | off | experiment |
 | `ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS` | Load each surviving leaf's transformed vectors once during eager batch deletion | off | experiment |
 | `ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS` | Keep surviving rows' codes and scoring origin on delete instead of re-encoding | off | experiment |
 | `ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS` | Native posting row-delta mutation path (native-authoritative indexes only) | off | experiment |

@@ -836,6 +836,10 @@ fn openRelationalReadSessionAtSnapshot(self: *DB, alloc: std.mem.Allocator, from
     return .{ .value = read_sessions.openRelational(self, alloc, from_key, to_key, opts, statement) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn tryRankedStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {
+    return .{ .value = read_sessions.tryRankedFence(self) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn tryStatementReadFence(self: *DB) engine.Outcome(?session_contract.Handle) {
     return .{ .value = read_sessions.tryFence(self, false) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -949,6 +953,11 @@ fn catchUpPendingDerivedReplayWithProgress(self: *DB, context: *anyopaque, hook:
     var proxy: Proxy = .{ .context = context, .hook = hook, .dispatch = dispatch };
     return .{ .value = self.catchUpPendingDerivedReplayWithProgress(&proxy, Proxy.progress) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
+fn captureRankedReadAtFence(self: *DB, alloc: std.mem.Allocator, handle: session_contract.Handle, input: @import("statement_read_fence.zig").RankedInput) engine.Outcome(@import("statement_read_fence.zig").RankedRead) {
+    const fence = @import("read_session_provider.zig").resolveRankedFence(handle, self) catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = self.captureRankedReadAtFence(alloc, fence, input) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn statementFenceSequence(self: *DB, fence: session_contract.Handle) engine.Outcome(u64) {
     return .{ .value = read_sessions.fenceSequence(self, fence) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -990,8 +999,8 @@ fn resolveOrderedClosedLegacyTerminal(self: *DB, owner: @import("transaction_com
     return .{ .value = self.resolveOrderedClosedLegacyTerminal(owner, proof, entry) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn applyOrderedSourceProducerClosure(self: *DB, owner: @import("transaction_completion.zig").RoutedOwner, entry: db.OrderedApplyReceipt, bypass: bool) engine.Outcome(@import("source_producer_policy.zig").Closure) {
-    return .{ .value = self.applyOrderedSourceProducerClosure(owner, entry, bypass) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourceProducerClosure(self: *DB, owner: @import("transaction_completion.zig").RoutedOwner, entry: db.OrderedApplyReceipt, bypass: bool, lineage: ?[16]u8) engine.Outcome(@import("source_producer_policy.zig").Closure) {
+    return .{ .value = self.applyOrderedSourceProducerClosureAt(owner, entry, bypass, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn applyOrderedCommittedMutation(self: *DB, request: types.BatchRequest, identity: db.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(void) {
     return .{ .value = self.applyOrderedCommittedMutation(request, identity, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
@@ -1191,6 +1200,23 @@ fn exportBackupCohortPortable(self: *DB, handle: @import("db/native_backup_seal.
     return .{ .value = {} };
 }
 
+fn checkTimelineMergeVectors(self: *DB, alloc: Allocator, group: u64, rows: []const @import("db/merge_contract.zig").TimelineDocument) engine.Outcome(void) {
+    self.checkTimelineMergeVectors(alloc, group, rows) catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = {} };
+}
+
+fn timelineMergeDigest(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64, publication_mode: @import("db/merge_contract.zig").VectorPublication, deadline_ns: u64) engine.Outcome([32]u8) {
+    return .{ .value = self.timelineMergeDigest(alloc, group, range, version_floor, publication_mode, deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, after_key: ?[]const u8) engine.Outcome(@import("db/merge_contract.zig").TimelinePage) {
+    return .{ .value = self.timelineMergeDocumentsPage(alloc, group, range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) engine.Outcome(?@import("db/merge_contract.zig").TimelineCopy) {
+    return .{ .value = self.timelineMergeProgress(alloc, group) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn mergeDocumentsPage(self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]types.BatchWrite) {
     return .{ .value = self.mergeDocumentsPage(alloc, byte_range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1306,8 +1332,8 @@ fn beginReplicatedTransactionScoped(self: *DB, txn_id: @import("transactions.zig
     return .{ .value = self.beginReplicatedTransactionScoped(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn beginReplicatedProducerTransactionScoped(self: *DB, txn_id: @import("transactions.zig").TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: db.OrderedApplyReceipt, scope: ?[32]u8, producer: @import("source_producer_policy.zig").Producer) engine.Outcome(@import("transactions.zig").TxnId) {
-    return .{ .value = self.beginReplicatedProducerTransactionScoped(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn beginReplicatedProducerTransactionScoped(self: *DB, txn_id: @import("transactions.zig").TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: db.OrderedApplyReceipt, scope: ?[32]u8, producer: @import("source_producer_policy.zig").Producer, worker: bool) engine.Outcome(@import("transactions.zig").TxnId) {
+    return .{ .value = self.beginReplicatedProducerWithAdmission(txn_id, timestamp_ns, created_at_ns, participants, coordinator, retain_terminal, identity, scope, producer, worker) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn writeIntents(self: *DB, txn_id: @import("transactions.zig").TxnId, intents: []const @import("transactions.zig").WriteIntent, predicates: []const @import("transactions.zig").VersionPredicate) engine.Outcome(void) {
@@ -1331,14 +1357,14 @@ fn beginSourceTransaction(self: *DB, command: @import("source_admission.zig").Co
 fn nativeSourcePlanControl(self: *DB, request: @import("source_plan_control.zig").Request) engine.Outcome(@import("source_plan_storage.zig").Status) {
     return .{ .value = self.nativeSourcePlanControl(request) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn applyOrderedSourcePlanControl(self: *DB, request: @import("source_plan_control.zig").Request, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("source_plan_control.zig").Outcome) {
-    return .{ .value = self.applyOrderedSourcePlanControl(request, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourcePlanControl(self: *DB, request: @import("source_plan_control.zig").Request, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("source_plan_control.zig").Outcome) {
+    return .{ .value = self.applyOrderedSourcePlanControlAt(request, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn applyOrderedSourceScopeControl(self: *DB, command: @import("source_scope_control.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("source_scope_ordered.zig").Outcome) {
-    return .{ .value = self.applyOrderedSourceScopeControl(command, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourceScopeControl(self: *DB, command: @import("source_scope_control.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("source_scope_ordered.zig").Outcome) {
+    return .{ .value = self.applyOrderedSourceScopeControlAt(command, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
-fn applyOrderedSourceRetirement(self: *DB, command: @import("source_scope_retirement.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("source_scope_retirement_ordered.zig").Recovery) {
-    return .{ .value = self.applyOrderedSourceRetirement(command, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedSourceRetirement(self: *DB, command: @import("source_scope_retirement.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("source_scope_retirement_ordered.zig").Recovery) {
+    return .{ .value = self.applyOrderedSourceRetirementAt(command, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn orderedSourceRetirementOutcome(self: *DB, query: @import("source_scope_retirement_ordered.zig").Query) engine.Outcome(@import("source_scope_retirement_ordered.zig").Recovery) {
     return .{ .value = self.orderedSourceRetirementOutcome(query) catch |err| return .{ .failure = .init(@errorName(err)) } };
@@ -1378,8 +1404,8 @@ fn provisionNativeHistoryAuthority(self: *DB, expected_namespace: [24]u8) engine
     self.provisionNativeHistoryAuthority(expected_namespace) catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = {} };
 }
-fn applyOrderedHistoryConsumerControl(self: *DB, command: @import("history_consumer.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool) engine.Outcome(@import("history_ordered.zig").Outcome) {
-    return .{ .value = self.applyOrderedHistoryConsumerControl(command, entry, bypass_write_gate) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn applyOrderedHistoryConsumerControl(self: *DB, command: @import("history_consumer.zig").Command, entry: types.OrderedApplyReceipt, bypass_write_gate: bool, lineage: ?[16]u8) engine.Outcome(@import("history_ordered.zig").Outcome) {
+    return .{ .value = self.applyOrderedHistoryConsumerControlAt(command, entry, bypass_write_gate, lineage) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn nativeHistoryGrant(self: *DB, requested: @import("history_consumer.zig").GrantIdentity) engine.Outcome(@import("history_consumer.zig").GrantObservation) {
     return .{ .value = self.nativeHistoryGrant(requested) catch |err| return .{ .failure = .init(@errorName(err)) } };
@@ -2134,6 +2160,15 @@ fn search(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.
     return .{ .value = self.search(alloc, received) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn tryStatementAggregation(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.Outcome(?db.SearchWithCapturedRequestResult) {
+    var source = req.native_key_predicate;
+    var received = req;
+    if (source) |*predicate| received.native_key_predicate = predicate.receiver();
+    var result = self.tryStatementAggregation(alloc, received) catch |err| return .{ .failure = .init(@errorName(err)) };
+    if (result) |*captured| captured.request.native_key_predicate = req.native_key_predicate;
+    return .{ .value = result };
+}
+
 fn searchWithCapturedRequest(self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) engine.Outcome(db.SearchWithCapturedRequestResult) {
     var source = req.native_key_predicate;
     var received = req;
@@ -2536,6 +2571,7 @@ const descriptor: engine.Descriptor = .{
     .resource_manager_layout = engine.resource_manager_layout,
     .prepared_owner_layout = engine.prepared_owner_layout,
     .prepared_allocator_layout = engine.prepared_allocator_layout,
+    .batch_execution_options_layout = engine.batch_execution_options_layout,
     .checked_native_atomic_layout = engine.checked_native_atomic_layout,
     .lookup_options_layout = engine.lookup_options_layout,
     .row_policy_installed_layout = engine.row_policy_installed_layout,

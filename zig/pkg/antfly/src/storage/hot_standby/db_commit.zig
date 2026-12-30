@@ -44,14 +44,43 @@ pub const Options = struct {
     sync_degraded_count: ?*@import("antfly_platform").atomic.Value(u64) = null,
 };
 
+/// A different selection rule or ordered set of eligible names is not
+/// evidence about an earlier quorum. Both blocking policies require actual
+/// remote progress. A publisher allowed to degrade cannot discharge them.
+fn recoveryRequirement(policy: hot_standby_primary_mod.SyncPolicy) ?outbox.Acknowledgement {
+    if (policy.mode == .async or policy.failure_policy == .degrade_to_async) return null;
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly:acknowledgement:selection:v1");
+    hash.update(@tagName(policy.selection));
+    var length: [8]u8 = undefined;
+    for (policy.standby_names) |name| {
+        std.mem.writeInt(u64, &length, name.len, .little);
+        hash.update(&length);
+        hash.update(name);
+    }
+    var electorate: [16]u8 = undefined;
+    hash.final(&electorate);
+    return .{
+        .level = switch (policy.mode) {
+            .async => unreachable,
+            .remote_write => .received,
+            .remote_apply => .applied,
+        },
+        .required = policy.required,
+        .electorate = electorate,
+    };
+}
+
 pub fn bindMirror(primary: *hot_standby_primary_mod.Primary, configuration: Options) ReplicationAsyncEffectMirror {
+    const minimum = recoveryRequirement(configuration.sync_policy);
     return .{
         .publisher = bind(primary),
         .mutation_barrier = configuration.mutation_barrier,
         .transition_mutex = configuration.transition_mutex,
         .requirements = .{
             .synchronous = configuration.sync_policy.mode != .async,
-            .durable_outbox = configuration.sync_policy.mode != .async and configuration.sync_policy.failure_policy != .degrade_to_async,
+            .durable_outbox = minimum != null,
+            .acknowledgement = minimum,
             .preflight = configuration.sync_policy.mode != .async and configuration.sync_policy.failure_policy == .fail_closed,
         },
         .capture = replication_contract.BorrowedCapture.init(Options, configuration),
@@ -155,6 +184,9 @@ fn publish(mirror: ReplicationAsyncEffectMirror, kind: outbox.Kind, payload: []c
 fn recover(mirror: ReplicationAsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, namespace: Namespace) !u64 {
     if (kind == .metadata_control) try validateMetadataControl(pending.payload, namespace);
     const primary = try runtimePrimary(mirror);
+    // A crash before append leaves nextLsn exactly at the recorded fence.
+    // A younger or truncated log cannot reproduce the acknowledged prefix.
+    if (pending.from_lsn > primary.nextLsn()) return error.WalNoLongerRetained;
     if (try primary.findMatchingRecordFromWithCodec(pending.from_lsn, switch (kind) {
         .batch, .restore_batch => .batch_mutation,
         .replay, .primary_effect => .derived_effect,
@@ -273,4 +305,22 @@ test "storage.hot_standby adapter maps durability policy to local commit require
             try std.testing.expectEqual(mode != .async and failure == .fail_closed, binding.requirements.preflight);
         }
     }
+}
+
+test "storage.hot_standby recovered writes cannot acknowledge weaker or different voters" {
+    const t = std.testing;
+    var policy = hot_standby_primary_mod.SyncPolicy{ .mode = .remote_apply, .standby_names = &.{ "a", "bc" } };
+    const pending = recoveryRequirement(policy).?;
+    policy.mode = .remote_write;
+    try t.expect(!pending.satisfiedBy(recoveryRequirement(policy)));
+    policy.mode = .remote_apply;
+    policy.failure_policy = .degrade_to_async;
+    try t.expect(!pending.satisfiedBy(recoveryRequirement(policy)));
+    policy.failure_policy = .fail_closed;
+    try t.expect(pending.satisfiedBy(recoveryRequirement(policy)));
+    policy.standby_names = &.{ "ab", "c" };
+    try t.expect(!pending.satisfiedBy(recoveryRequirement(policy)));
+    policy.standby_names = &.{ "a", "bc" };
+    policy.selection = .first;
+    try t.expect(!pending.satisfiedBy(recoveryRequirement(policy)));
 }
