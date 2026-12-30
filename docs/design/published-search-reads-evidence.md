@@ -184,6 +184,53 @@ stable patch ID before and after merging that commit. The test root on
 c05aa09e80 also imports the availability checks directly, so their
 discovery does not depend on instantiating a particular transport.
 
+The merged c05aa09e80 debug build passed the following checks without
+skips or reported leaks. The read suite explicitly ran the truncation
+and endpoint classification tests. Both consensus engines handled
+the lost commit reply and blocked delivery across unequal replica sets.
+The QuePaxa lost-reply case also dropped the sealed vote observation.
+
+| Build step | Tests passed |
+| --- | ---: |
+| `antfly-api-transactions-test` | 236 |
+| `antfly-sql-transaction-lifecycle-test` | 30 |
+| `lib-api-distributed-query-availability-test` | 21 |
+
+#### Busy graph binding after cycle rejection
+
+On c05aa09e80 Raft rejected a cycle with HTTP 409. The next valid
+reparent returned 503 `graph_constraint_not_ready` in 47 ms. Its gateway
+logged `StorageReadTemporarilyUnavailable` on the remote binding read.
+That error identifies a transient refusal. It does not identify which
+storage operation held the owner. The old diagnostic classifier also
+missed the short single-table error body.
+
+Run `test_hosted_dag_source_rejects_stale_activation_fences` in
+`test_graph.py`. With the test fixture from f9a43ac8cf and the same
+c05aa09e80 binary, both Raft and QuePaxa returned 503 instead of 201.
+The proxy rejects the first `dag_bound_domains` read for the child
+after the cycle. Require one public POST, matching read controls and
+catalog fences, a successful owner reply, and a committed batch. Keep
+the earlier checks for an unknown activation, a stale acquire and a cycle.
+
+### Resolving a decision during DAG installation
+
+On c05aa09e80 the extended fresh-process suite passed 77 of 79
+cases, including all 16 common adapter cases. Two Raft runs failed.
+One saw the binding refusal above. In the other, the preexisting-cycle
+test waited 120 seconds for a terminal status. The retained tail had
+30,984 apply deferrals at one position (7). The other participant kept
+advancing from 364 through 1185.
+
+With `ANTFLY_BENCH_WRITE_STALL_TRACE=1` one rerun passed and the next
+stalled. On the second run the durable coordinator was committed.
+Delivery of the outstanding resolution timed out at position 8.
+Historical owner acquisition for that same position repeatedly reported
+`StorageBusy` while opening uncovered graph indexes. The diagnostic recorded
+no owner, concurrent reservation or contended owner mutex.
+The proposal had already been accepted. Waiting for the new DAG at
+resolution can block the very intent drain needed for certification.
+
 ## Main runs 2127m93 onward
 
 Use the bounded wrapper in the Zig directory. Each build uses

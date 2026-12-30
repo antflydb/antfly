@@ -59,6 +59,18 @@ reproduced HTTP 500 after a dropped response. The corrected gateway
 recovered the identical vote from a surviving voter in both trials on
 fb8fee26a3. Each trial required only one client submission.
 
+The [binding pressure control](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection)
+requires one valid write after a rejected cycle on disjoint rosters.
+A temporary storage refusal during discovery may repeat only the
+evidence read. Require an unchanged catalog fence and one client POST
+on both Raft and QuePaxa.
+
+The [activation race](published-search-reads-evidence.md#resolving-a-decision-during-dag-installation)
+requires an acknowledged transaction to finish on its original prepared
+catalog even when a new DAG is declared before follower delivery.
+Activation must then report the preexisting cycle and never expose a
+queryable graph or disclose row keys.
+
 The public suite passed the common receipt cases, the four schema cases
 and both predicate-only guards. The cold-quorum search check uses the
 same verified `at_least` floor before and after quorum loss. Ordinary
@@ -156,9 +168,11 @@ The following checks must pass together on one candidate.
   first decision and none for a covered successor. Require an unchanged
   visible cut during unresolved delivery. Count actual proposals, repeats,
   repins and the latency of minimum revision admission.
-- [ ] Compare optimized main, disabled and activated builds. Measure
-  acquisition, index execution, exact scan and write completion separately.
-  Require all scheduled and completed work to be accounted for.
+- [ ] Compare current main and the candidate with native visibility,
+  identical optimized builds and local inference disabled. Record
+  acquisition, materialized reads, exact scans and indexed commits
+  separately. Account for every scheduled slot, including missed offers.
+  Keep the historical activation control separate from this comparison.
 - [ ] Qualify the default main build on both distributed engines. Run the
   two-account application checks and staged rollout only after qualification.
 
@@ -247,7 +261,12 @@ scripts/ci/zig-statement-ladder.sh release
 ### Native timing on main
 
 For revisions containing #2166, run the `fresh` fixture on each native
-binary. The historical `upstream` arm assumes a server without native
+binary. Build both servers without local inference. The hourly fixture
+writes documents, waits for `full_index` and queries temporal indexes
+and primary rows. It needs no model runtime or inference service. Keep
+the default build for tests that exercise local models.
+
+The historical `upstream` arm assumes a server without native
 visibility and does not verify the same proofs. A single native run
 measures absolute latency. It cannot establish a speedup over main.
 
@@ -261,7 +280,7 @@ free of other builds and database workloads for the whole measurement.
   cd zig
   ulimit -Sn 2048
   python3 tools/run_bounded_zig_build.py -- build antfly --release=fast \
-    -Dstatement-terminal-trace=false -Dstrip=true -j1
+    -Dlocal-inference=false -Dstatement-terminal-trace=false -Dstrip=true -j1
   out="$PWD/.zig-cache/hourly-$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir "$out"
   git rev-parse HEAD > "$out/revision"
