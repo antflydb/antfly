@@ -46,9 +46,25 @@ Erase any plaintext copies you retain.
 
 The trusted host can stage and publish verified plaintext copies, rewrap
 keys, resume field rekeying and reclaim verified retired files.
+For bounded copies, use `stage_plaintext_page_json` with a final JSON argument
+such as `{"operation_id":"1234567890abcdef1234567890abcdef","after_rows":0,"max_rows":128}`.
+Generate a fresh nonzero 16-byte ID per import and encode it as lowercase hex.
+Use the same ID for every page, with `max_rows` from 1 to 256. Advance
+`after_rows` to the last acknowledged `rows`. Retry the same window after a
+lost reply. Keep the source mounted until `verified` is true and then publish
+with `migrate_plaintext_json` using the original schema, path and digest.
 `pending_protected_migrations_json` returns the private directory identifier
 `stage_id` and the candidate `file_id`. Use `file_id` with `cancel_plaintext_copy`
 for a copying or cancelling job.
+
+For retryable `rekey_field_json` staging, keep the operation and source file
+IDs stable. Set `stage_only` to true and start with `after_rows` at zero.
+Advance `after_rows` to the last acknowledged `rows_copied`. After a lost
+reply, resend the same `after_rows` and `max_rows`, even after reopening
+the database. Once `staged_file_id` appears, omit `after_rows`.
+Pass that ID as `verified_successor.file_id` and the same receipt's
+`rows_copied` as `verified_successor.rows_copied`. Keep `stage_only` true
+to recheck the candidate or omit it to publish.
 
 Use `key_dependencies_json` for the active generation. For each retained file
 listed by `file_inventory_json`, pass its version to

@@ -94,9 +94,12 @@ export type {
   ProtectedEnrollment,
   ProtectedFileInventory,
   ProtectedKeyDependencies,
+  ProtectedMigrationPageReceipt,
   ProtectedMigrationReceipt,
+  ProtectedMigrationWindow,
   ProtectedProof,
   ProtectedRekeyProgress,
+  ProtectedRekeyRequest,
   ProtectedSelectResult,
   ProtectedTable,
 } from "./protected.js";

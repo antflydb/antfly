@@ -336,11 +336,22 @@ class ProtectedTable:
         operator_secret: bytes,
         max_rows: int = 128,
         cancel: bool = False,
+        stage_only: bool = False,
+        after_rows: int | None = None,
+        verified_successor: dict | None = None,
     ) -> dict:
-        """Advance one bounded page. Retry with the same IDs until complete, or cancel before publication."""
+        """Copy a bounded page, verify a staged generation, or publish it.
+
+        With stage_only, the active file stays unchanged. Set after_rows to
+        the previous rows_copied (zero initially) and keep max_rows stable
+        to make a lost copy reply safe to repeat. After a cold
+        reopen the response includes staged_file_id. Use that ID and the
+        returned rows_copied as the verified_successor for another verification
+        or publication. A missing or rolled-back copy then fails closed.
+        """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
-        request = dict(
+        request: dict[str, object] = dict(
             operation_id=operation_id,
             expected_file_id=expected_file_id,
             file_key_id=file_key_id,
@@ -348,6 +359,29 @@ class ProtectedTable:
             max_rows=max_rows,
             cancel=cancel,
         )
+        if type(stage_only) is not bool or (cancel and (stage_only or verified_successor is not None)):
+            raise ValueError("invalid staged rekey action")
+        if stage_only:
+            request["stage_only"] = True
+        if after_rows is not None:
+            if (
+                not stage_only
+                or verified_successor is not None
+                or type(after_rows) is not int
+                or not 0 <= after_rows < 2**64
+            ):
+                raise ValueError("after_rows requires a stage-only copy turn")
+            request["after_rows"] = after_rows
+        if verified_successor is not None:
+            if (
+                type(verified_successor) is not dict
+                or set(verified_successor) != {"file_id", "rows_copied"}
+                or type(verified_successor["file_id"]) is not str
+                or type(verified_successor["rows_copied"]) is not int
+                or not 0 <= verified_successor["rows_copied"] < 2**64
+            ):
+                raise ValueError("expected a staged file_id and rows_copied")
+            request["verified_successor"] = dict(verified_successor)
         (result,) = protected_call(
             self._root,
             "protected_rekey_field",

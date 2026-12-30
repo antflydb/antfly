@@ -326,6 +326,12 @@ reopen. Table references retain the root DB and name only.
 Operators can stage a detached plaintext copy with `StagePlaintextJSON`,
 list pending copies with `PendingProtectedMigrationsJSON` and resume publication
 with `MigratePlaintextJSON` using the same schema and trusted source digest.
+For bounded staging, pass `StagePlaintextPageJSON` a final JSON argument like
+`{"operation_id":"1234567890abcdef1234567890abcdef","after_rows":0,"max_rows":128}`.
+Generate a fresh nonzero 16-byte ID per import and encode it as lowercase hex.
+Keep the ID fixed, limit each call to 1–256 rows, and advance `after_rows` to
+the last acknowledged `rows`. Retry the exact window after a lost reply.
+Keep the source mounted until `verified` is true, then publish separately.
 Each reservation identifies the private staging directory with `stage_id`.
 Pass its `file_id` to `CancelPlaintextCopy` for a copying or cancelling job.
 
@@ -335,6 +341,13 @@ its version suffix (`""` for the original file). This authenticates both
 historical envelopes and reports the keys needed to recover that generation.
 `RewrapKeyJSON` changes a wrapping key. For data-key replacement, repeat
 `RekeyFieldJSON` with stable operation and source file IDs until complete.
+For retryable staging, set `stage_only` to true and start with `after_rows`
+at zero. Advance `after_rows` to the last acknowledged `rows_copied`.
+After a lost reply, resend the same `after_rows` and `max_rows`, even after
+reopening the database. Once `staged_file_id` appears, omit `after_rows`.
+Pass that ID as `verified_successor.file_id`
+and the same receipt's `rows_copied` as `verified_successor.rows_copied`.
+Keep `stage_only` true to recheck the candidate or omit it to publish.
 Verify retained files before cleanup. Reclaim an idle predecessor only after
 recovery and retention checks, using its raw 32-byte envelope digest. Local
 reclamation cannot establish whether external backups still depend on a key.

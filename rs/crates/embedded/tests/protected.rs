@@ -336,14 +336,18 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
             "next"
         );
         assert!(table.retired_key_dependencies_json(SECRET, "").is_err());
-        let request = json!({
+        let mut request = json!({
             "operation_id":"1234567890abcdef1234567890abcdef", "expected_file_id":id,
-            "file_key_id":"next","field_key_id":"next","max_rows":1
-        })
-        .to_string();
-        let step = parse(&table.rekey_field_json(SECRET, request.as_bytes()).unwrap());
-        assert_eq!(step["rows_copied"], 1);
-        assert_eq!(step["complete"], false);
+            "file_key_id":"next","field_key_id":"next","max_rows":1,
+            "stage_only":true,"after_rows":0
+        });
+        let advance = |db: &Database, request: &Value| {
+            db.protected_table("reports")
+                .rekey_field_json(SECRET, request.to_string().as_bytes())
+                .map(|out| parse(&out))
+        };
+        // Discard the reply before learning which rows were durable.
+        drop(advance(&db, &request).unwrap());
         let inventory = parse(&table.file_inventory_json(SECRET).unwrap());
         assert!(
             inventory["file_generations"]
@@ -355,11 +359,49 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
         db.close().unwrap();
 
         let db = open(root);
+        let mut changed = request.clone();
+        changed["max_rows"] = 2.into();
+        assert!(advance(&db, &changed).is_err());
+        let mut staged = advance(&db, &request).unwrap();
+        for rows in 1..=3 {
+            assert_eq!(staged["rows_copied"], rows);
+            assert_eq!(staged["complete"], false);
+            assert_eq!(staged["file_id"], id);
+            if rows < 3 {
+                assert!(staged.get("staged_file_id").is_none());
+                request["after_rows"] = staged["rows_copied"].clone();
+                staged = advance(&db, &request).unwrap();
+            }
+        }
+        assert_eq!(staged["staged_file_id"].as_str().unwrap().len(), 32);
+        assert_ne!(staged["staged_file_id"], id);
+        db.close().unwrap();
+
+        let db = open(root);
         let table = db.protected_table("reports");
-        let completed = (0..4)
-            .map(|_| parse(&table.rekey_field_json(SECRET, request.as_bytes()).unwrap()))
-            .find(|step| step["complete"] == true)
-            .expect("bounded rotation did not finish");
+        assert_eq!(advance(&db, &request).unwrap(), staged);
+        assert_eq!(
+            parse(&table.key_dependencies_json(SECRET).unwrap()),
+            predecessor
+        );
+        request["stage_only"] = false.into();
+        assert!(advance(&db, &request).is_err());
+        assert_eq!(
+            request.as_object_mut().unwrap().remove("after_rows"),
+            Some(json!(2))
+        );
+        request["verified_successor"] = json!({"file_id": id, "rows_copied": 3});
+        assert!(advance(&db, &request).is_err());
+        request["verified_successor"] = json!({
+            "file_id": staged["staged_file_id"], "rows_copied": staged["rows_copied"]
+        });
+        request["stage_only"] = true.into();
+        assert_eq!(advance(&db, &request).unwrap(), staged);
+        request["stage_only"] = false.into();
+        let completed = advance(&db, &request).unwrap();
+        assert_eq!(completed["complete"], true);
+        assert_eq!(completed["file_id"], staged["staged_file_id"]);
+        assert_eq!(advance(&db, &request).unwrap(), completed);
         assert_eq!(completed["rows_copied"], 3);
         assert_ne!(completed["file_id"].as_str().unwrap(), id);
         assert!(table.retired_key_dependencies_json(&[0; 32], "").is_err());
@@ -481,6 +523,101 @@ fn retired_dependencies_follow_the_physical_version_across_file_rewraps() {
             table
                 .retired_key_dependencies_json(SECRET, "invalid")
                 .is_err()
+        );
+    });
+}
+
+#[test]
+fn bounded_plaintext_staging_retries_the_acknowledged_window_after_reopen() {
+    fixture(|root| {
+        let source = root.join("source.aflite");
+        let input = Database::create(&source, &OpenOptions::new()).unwrap();
+        input
+            .batch(
+                &[
+                    WriteIntent::put("a", r#"{"notes":"first","n":1}"#),
+                    WriteIntent::put("b", r#"{"notes":"second","n":2}"#),
+                    WriteIntent::put("c", r#"{"notes":"last","n":3}"#),
+                ],
+                1,
+            )
+            .unwrap();
+        input.close().unwrap();
+        let pin = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+        let operation = "1234567890abcdef1234567890abcdef";
+        let page = |db: &Database, id: &str, after: u64, limit: u32| {
+            let window = json!({"operation_id":id,"after_rows":after,"max_rows":limit});
+            db.protected_table("reports")
+                .stage_plaintext_page_json(
+                    SECRET,
+                    SCHEMA,
+                    &source,
+                    &pin,
+                    window.to_string().as_bytes(),
+                )
+                .map(|out| parse(&out))
+        };
+        let db = open(root);
+        assert!(page(&db, &operation.to_uppercase(), 0, 1).is_err());
+        assert!(page(&db, &"0".repeat(32), 0, 1).is_err());
+        assert!(page(&db, operation, 0, 0).is_err());
+        assert!(page(&db, operation, 0, 257).is_err());
+        assert!(page(&db, operation, 1, 1).is_err());
+        let first = page(&db, operation, 0, 1).unwrap();
+        let id = first["file_id"].as_str().unwrap();
+        assert_eq!(first["source_sha256"], pin);
+        assert_eq!(first["rows"], 1);
+        assert_eq!(first["resumed_rows"], 0);
+        assert_eq!(first["verified"], false);
+        db.close().unwrap();
+
+        let db = open(root);
+        let table = db.protected_table("reports");
+        let jobs = parse(&db.pending_protected_migrations_json(SECRET).unwrap());
+        assert_eq!(jobs[0]["state"], "copying");
+        assert_eq!(jobs[0]["operation_id"], operation);
+        assert_eq!(jobs[0]["file_id"], id);
+        assert!(
+            table
+                .migrate_plaintext_json(SECRET, SCHEMA, &source, &pin)
+                .is_err()
+        );
+        assert!(page(&db, &"f".repeat(32), 1, 1).is_err());
+        let replay = page(&db, operation, 0, 1).unwrap();
+        assert_eq!(replay["rows"], 1);
+        assert_eq!(replay["resumed_rows"], 1);
+        assert_eq!(replay["file_id"], id);
+        assert_eq!(replay["verified"], false);
+        let verified = page(&db, operation, 1, 2).unwrap();
+        assert_eq!(verified["rows"], 3);
+        assert_eq!(verified["resumed_rows"], 1);
+        assert_eq!(verified["file_id"], id);
+        assert_eq!(verified["verified"], true);
+        fs::remove_file(&source).unwrap();
+        assert_eq!(page(&db, operation, 1, 2).unwrap(), verified);
+        let published = parse(
+            &table
+                .migrate_plaintext_json(SECRET, SCHEMA, &source, &pin)
+                .unwrap(),
+        );
+        assert_eq!(published["file_id"], id);
+        assert_eq!(published["rows"], 3);
+        let doctor = grant(
+            &parse(&table.policy_json().unwrap()),
+            "read",
+            &["reader", "doctor"],
+            false,
+            None,
+        );
+        for (key, expected) in [("a", "first"), ("b", "second"), ("c", "last")] {
+            assert_eq!(
+                parse(&table.get(&doctor, key, true).unwrap().0)["notes"],
+                expected
+            );
+        }
+        assert_eq!(
+            parse(&db.pending_protected_migrations_json(SECRET).unwrap()),
+            json!([])
         );
     });
 }

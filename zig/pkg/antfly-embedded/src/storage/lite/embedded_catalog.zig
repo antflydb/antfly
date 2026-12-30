@@ -174,6 +174,9 @@ pub const Record = struct {
 };
 pub const Migration = struct {
     stage: [16]u8,
+    /// Bounded imports name the controller intent separately from the
+    /// random physical stage. Both are authenticated by migrationTag.
+    operation_id: ?[16]u8 = null,
     source_sha256: [32]u8,
     /// Null while the encrypted candidate still needs a source comparison.
     file_sha256: ?[32]u8,

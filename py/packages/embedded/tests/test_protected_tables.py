@@ -1860,12 +1860,25 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         copied = 2
         bulk: _RekeyRequest = {**request, "max_rows": 128}
         while True:
-            result = table.rekey_field(**bulk)
+            result = table.rekey_field(**bulk, stage_only=True)
             assert copied <= result["rows_copied"] <= min(copied + 128, row_count)
-            if result["complete"]:
+            assert result["file_id"] == original["file_id"] and not result["complete"]
+            if "staged_file_id" in result:
                 break
             assert result["rows_copied"] > copied
             copied = result["rows_copied"]
+        assert result["rows_copied"] == row_count
+        claim = dict(file_id=result["staged_file_id"], rows_copied=row_count)
+        assert claim["file_id"] != original["file_id"]
+        with pytest.raises(ValueError):
+            table.rekey_field(**request, stage_only=True, cancel=True)
+        for wrong in (dict(claim, file_id=original["file_id"]), dict(claim, rows_copied=row_count + 1)):
+            with pytest.raises(af.errors.AntflyError):
+                table.rekey_field(**request, verified_successor=wrong)
+        assert table.rekey_field(**bulk, stage_only=True, verified_successor=claim) == result
+        result = table.rekey_field(**request, verified_successor=claim)
+        assert result["complete"] and result["file_id"] == claim["file_id"]
+        assert table.rekey_field(**request, verified_successor=claim) == result
         assert result["rows_copied"] == row_count and result["file_id"] != original["file_id"]
         assert table.rekey_field(**request) == result
         cleanup_retry = table.rekey_field(**cancelled_request, cancel=True)

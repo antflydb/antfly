@@ -94,6 +94,11 @@ func (t *ProtectedTable) RewrapKeyJSON(operatorSecret, requestJSON []byte) ([]by
 // RekeyFieldJSON advances a bounded field data-key replacement. Supply
 // operation_id, expected_file_id, file_key_id and field_key_id. Keep these
 // identities stable across calls. Use max_rows to bound each copy step.
+// For retryable staging, set stage_only and after_rows (zero initially,
+// then the last acknowledged rows_copied). Retry with unchanged max_rows
+// and after_rows. Once staged_file_id appears, omit after_rows and pass
+// that ID and rows_copied in verified_successor. Keep stage_only for
+// verification or omit it to publish.
 func (t *ProtectedTable) RekeyFieldJSON(operatorSecret, requestJSON []byte) ([]byte, error) {
 	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
 		return C.antfly_db_protected_rekey_field(db, name, secret, borrowInput(requestJSON), out)
@@ -107,9 +112,23 @@ func (t *ProtectedTable) StagePlaintextJSON(operatorSecret, schemaJSON []byte, s
 	return t.importPlaintextJSON(operatorSecret, schemaJSON, sourcePath, sourceSHA256, true)
 }
 
+// StagePlaintextPageJSON copies one bounded page without publishing. Use a
+// fresh nonzero 32-digit lowercase hex operation_id per import, max_rows
+// from 1 to 256 and after_rows from the last receipt's rows (zero initially).
+// Retry the same window after a lost reply. Only verified=true permits
+// publication with MigratePlaintextJSON.
+func (t *ProtectedTable) StagePlaintextPageJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string, windowJSON []byte) ([]byte, error) {
+	if len(windowJSON) == 0 || strings.IndexByte(sourcePath, 0) >= 0 {
+		return nil, InvalidArgument
+	}
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_stage_plaintext_page(db, name, secret, borrowInput(schemaJSON), borrowInput([]byte(sourcePath)), borrowInput([]byte(sourceSHA256)), borrowInput(windowJSON), out)
+	})
+}
+
 // MigratePlaintextJSON imports and publishes a new table, preserving the
-// plaintext source. To resume an interrupted or staged import, supply the
-// same schema, path and trusted SHA-256 hex digest.
+// plaintext source. Use the original schema, path and trusted SHA-256 hex
+// digest. Finish any bounded copy with StagePlaintextPageJSON first.
 func (t *ProtectedTable) MigratePlaintextJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string) ([]byte, error) {
 	return t.importPlaintextJSON(operatorSecret, schemaJSON, sourcePath, sourceSHA256, false)
 }

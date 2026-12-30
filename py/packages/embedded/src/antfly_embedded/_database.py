@@ -34,6 +34,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import os
+import re
 import struct
 import threading
 from collections.abc import Iterator, Sequence
@@ -415,6 +416,9 @@ class Database:
         source_sha256: str,
         operator_secret: bytes,
         stage_only: bool = False,
+        max_rows: int | None = None,
+        after_rows: int = 0,
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Import a single-table Lite file or .afb export into a new protected table.
 
@@ -425,17 +429,41 @@ class Database:
         same schema and digest after an interruption. A copying job requires
         the unchanged source. A verified job can publish with it unmounted.
         The receipt includes resumed_rows from the last saved copy cursor.
+        For a bounded stage, use a fresh random 32-character lowercase hex
+        operation_id, max_rows and the last acknowledged after_rows.
+        Retry the same window after a lost reply. Only verified=True confirms
+        the closed candidate passed the complete source comparison.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
+        operation = "protected_stage_plaintext" if stage_only else "protected_migrate_plaintext"
+        window = ()
+        if type(after_rows) is not int or not 0 <= after_rows < 2**64:
+            raise ValueError("invalid after_rows")
+        if max_rows is not None:
+            if stage_only is not True or type(max_rows) is not int or not 1 <= max_rows <= 256:
+                raise ValueError("max_rows requires a bounded stage of 1 to 256 rows")
+            operation = "protected_stage_plaintext_page"
+            if (
+                not isinstance(operation_id, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+                or int(operation_id, 16) == 0
+            ):
+                raise ValueError("invalid bounded migration operation_id")
+            window = (
+                encode_json_input({"operation_id": operation_id, "max_rows": max_rows, "after_rows": after_rows}),
+            )
+        elif after_rows or operation_id is not None:
+            raise ValueError("after_rows and operation_id require max_rows")
         (receipt,) = protected_call(
             self,
-            "protected_stage_plaintext" if stage_only else "protected_migrate_plaintext",
+            operation,
             encode_text(name),
             operator_secret,
             encode_json_input(schema),
             encode_text(source),
             encode_text(source_sha256),
+            *window,
             outputs=1,
         )
         return decode_protected_response(receipt)

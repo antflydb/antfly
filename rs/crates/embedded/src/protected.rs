@@ -358,6 +358,11 @@ impl ProtectedTable<'_> {
     }
 
     /// Advance a bounded field rekey with stable operation and source IDs.
+    /// For retryable staging, set `stage_only` and `after_rows` (zero initially,
+    /// then the last acknowledged `rows_copied`). Retry with unchanged `max_rows`
+    /// and `after_rows`. Once `staged_file_id` appears, omit `after_rows` and
+    /// pass that ID and `rows_copied` in `verified_successor`.
+    /// Keep `stage_only` for verification or omit it to publish.
     pub fn rekey_field_json(&self, secret: &[u8], request: &[u8]) -> Result<Vec<u8>> {
         self.db.read_buffer(|h, out| unsafe {
             sys::antfly_db_protected_rekey_field(h, self.name(), slice(secret), slice(request), out)
@@ -375,7 +380,38 @@ impl ProtectedTable<'_> {
         self.copy_plaintext(secret, schema, path.as_ref(), pin, true)
     }
 
-    /// Publish a migration or resume a staged copy with the original SHA-256 hex pin.
+    /// Stage one page using a fresh nonzero 32-digit lowercase hex `operation_id`
+    /// per import, `max_rows` from 1 to 256 and `after_rows` from the previous
+    /// receipt's `rows` (zero initially). Repeat a window after a lost reply.
+    /// Only `verified=true` permits publication with `migrate_plaintext_json`.
+    pub fn stage_plaintext_page_json(
+        &self,
+        secret: &[u8],
+        schema: &[u8],
+        path: impl AsRef<Path>,
+        pin: &str,
+        window: &[u8],
+    ) -> Result<Vec<u8>> {
+        let path = path_to_bytes(path.as_ref());
+        if window.is_empty() || path.contains(&0) {
+            return Err(Error::InvalidArgument);
+        }
+        self.db.read_buffer(|h, out| unsafe {
+            sys::antfly_db_protected_stage_plaintext_page(
+                h,
+                self.name(),
+                slice(secret),
+                slice(schema),
+                slice(&path),
+                slice(pin.as_bytes()),
+                slice(window),
+                out,
+            )
+        })
+    }
+
+    /// Publish a migration using the original schema, path and SHA-256 hex pin.
+    /// Finish any bounded copy with `stage_plaintext_page_json` first.
     pub fn migrate_plaintext_json(
         &self,
         secret: &[u8],

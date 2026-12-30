@@ -1168,6 +1168,15 @@ const protectedSignatures = signatures({
     AntflySlice,
     PAntflyBufferOut,
   ],
+  protected_stage_plaintext_page: [
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    AntflySlice,
+    PAntflyBufferOut,
+  ],
   protected_pending_migrations: [AntflySlice, PAntflyBufferOut],
   protected_cancel_plaintext_copy: [AntflySlice, AntflySlice, AntflySlice],
 });

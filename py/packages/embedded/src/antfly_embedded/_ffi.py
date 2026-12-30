@@ -421,6 +421,11 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
         _ERR,
     ),
     (
+        "antfly_db_protected_stage_plaintext_page",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
+    (
         "antfly_db_protected_migrate_plaintext",
         [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
         _ERR,
@@ -519,6 +524,7 @@ _OPTIONAL_FUNCTIONS = frozenset(
         "antfly_db_protected_rewrap_key",
         "antfly_db_protected_migrate_plaintext",
         "antfly_db_protected_stage_plaintext",
+        "antfly_db_protected_stage_plaintext_page",
         "antfly_db_protected_cancel_plaintext_copy",
         "antfly_db_protected_pending_migrations",
         "antfly_db_protected_rekey_field",

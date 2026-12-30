@@ -24,9 +24,20 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
-import { type Database, openWithOptions } from "../src/database.js";
-import { InvalidArgumentError, NotFoundError, VersionConflictError } from "../src/errors.js";
+import koffi from "koffi";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { create, Database, openWithOptions } from "../src/database.js";
+import {
+  ErrorCode,
+  InternalError,
+  InvalidArgumentError,
+  NotFoundError,
+  UnsupportedError,
+  VersionConflictError,
+} from "../src/errors.js";
+import type { SliceArg } from "../src/marshal.js";
+import type { NativeLibrary } from "../src/native.js";
+import type { ProtectedMigrationWindow, ProtectedRekeyRequest } from "../src/protected.js";
 import { Profile, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
 import { bytes, issuer } from "./protected-issuer.js";
@@ -71,6 +82,74 @@ function fixture() {
   }
   return { dir, secret, open, ring };
 }
+
+it("never falls back to an unbounded import when the page symbol is absent", async () => {
+  const func = vi.fn(() => {
+    throw new Error("missing symbol");
+  });
+  const db = new Database(
+    { handle: { func }, bufferFreeZero: vi.fn() } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    const table = db.protectedTable("reports");
+    expect(func).not.toHaveBeenCalled();
+    await expect(
+      table.stagePlaintextPage(randomBytes(32), schema, "source.aflite", "a".repeat(64), {
+        operation_id: "1".repeat(32),
+        after_rows: 0,
+        max_rows: 1,
+      })
+    ).rejects.toThrow(UnsupportedError);
+    expect(func.mock.calls).toEqual([
+      ["antfly_db_protected_stage_plaintext_page", "uint32_t", expect.any(Array)],
+    ]);
+  } finally {
+    await db.close();
+  }
+});
+
+it("preserves uint64 migration cursors and rejects a missing verification result", async () => {
+  const pin = "a".repeat(64);
+  const operation_id = "1".repeat(32);
+  const window = { operation_id, after_rows: 9007199254740993n, max_rows: 1 };
+  const secret = Buffer.alloc(32, 42);
+  const inputs: Buffer[] = [];
+  const reply = Buffer.from(
+    `{"file_id":"${operation_id}","source_sha256":"${pin}","rows":9007199254740994,"resumed_rows":9007199254740993,"verified":false}`
+  );
+  const incomplete = Buffer.from("{}");
+  let output = reply;
+  const invoke = vi.fn((...args: unknown[]) => {
+    const owned = (args.slice(2, 7) as SliceArg[]).map((slice) => slice.ptr as Buffer);
+    expect(owned[4]?.toString()).toContain('"after_rows":9007199254740993');
+    inputs.push(...owned);
+    Object.assign(args[7] as object, { ptr: koffi.address(output), len: output.length });
+    const done = args.at(-1) as (error: null, result: number) => void;
+    done(null, ErrorCode.OK);
+  });
+  const func = vi.fn(() => ({ async: invoke }));
+  const bufferFreeZero = vi.fn();
+  const db = new Database({ handle: { func }, bufferFreeZero } as unknown as NativeLibrary, null);
+  try {
+    const table = db.protectedTable("reports");
+    const stage = () => table.stagePlaintextPage(secret, schema, "source.aflite", pin, window);
+    expect(await stage()).toMatchObject({
+      rows: 9007199254740994n,
+      resumed_rows: window.after_rows,
+      verified: false,
+    });
+    output = incomplete;
+    await expect(stage()).rejects.toThrow(InternalError);
+    expect(func).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(bufferFreeZero).toHaveBeenCalledTimes(2);
+    for (const input of inputs) expect(input).toEqual(Buffer.alloc(input.length));
+    expect(secret).toEqual(Buffer.alloc(32, 42));
+  } finally {
+    await db.close();
+  }
+});
 
 describeWithLibrary("protected tables", () => {
   it("enforces document grants and preserves atomic batch and version checks", async () => {
@@ -207,6 +286,36 @@ describeWithLibrary("protected tables", () => {
     await expect(table.getColumns(notesOnly, "item", true)).rejects.toThrow();
   });
 
+  it("resumes direct field rotation after restart without a staged successor", async () => {
+    const { open, secret } = fixture();
+    let db = await open();
+    await db.createTable("reports", schema);
+    let table = db.protectedTable("reports");
+    const write = (await issuer(table, secret))("write", ["writer"]);
+    for (const key of ["a", "b", "c"]) await table.put(write, key, { visits: 1, notes: key });
+    const request = {
+      operation_id: randomBytes(16).toString("hex"),
+      expected_file_id: (await table.keyDependencies(secret)).file_id,
+      file_key_id: "next",
+      field_key_id: "next",
+      max_rows: 1,
+    } satisfies ProtectedRekeyRequest;
+    expect(await table.rekeyField(secret, request)).toMatchObject({
+      rows_copied: 1,
+      complete: false,
+    });
+    await db.close();
+    db = await open();
+    table = db.protectedTable("reports");
+    let progress = await table.rekeyField(secret, request);
+    for (let step = 2; !progress.complete && step < 5; step++) {
+      progress = await table.rekeyField(secret, request);
+    }
+    expect(progress).toMatchObject({ complete: true, rows_copied: 3 });
+    expect(progress.file_id).toBeTruthy();
+    expect(progress.file_id).not.toBe(request.expected_file_id);
+  });
+
   it("resumes bounded field rotation after restart and pins predecessor reclamation", async () => {
     const { open, secret } = fixture();
     let db = await open();
@@ -233,10 +342,9 @@ describeWithLibrary("protected tables", () => {
       field_key_id: "next",
       max_rows: 1,
     };
-    expect(await table.rekeyField(secret, request)).toMatchObject({
-      rows_copied: 1,
-      complete: false,
-    });
+    const first = { ...request, stage_only: true, after_rows: 0n } satisfies ProtectedRekeyRequest;
+    // Lose the first reply and resume with only the original window.
+    await table.rekeyField(secret, first);
     expect(await table.fileInventory(secret)).toMatchObject({
       file_generations: expect.arrayContaining([
         expect.objectContaining({ role: "pending", presence: "file" }),
@@ -245,13 +353,38 @@ describeWithLibrary("protected tables", () => {
     await db.close();
     db = await open();
     table = db.protectedTable("reports");
-    let progress = await table.rekeyField(secret, request);
-    for (let step = 2; !progress.complete && step < 5; step++) {
-      progress = await table.rekeyField(secret, request);
-    }
-    expect(progress).toMatchObject({ complete: true, rows_copied: 3 });
-    expect(progress.file_id).toBeTruthy();
-    expect(progress.file_id).not.toBe(before.file_id);
+    await expect(table.rekeyField(secret, { ...first, max_rows: 2 })).rejects.toThrow();
+    const replay = await table.rekeyField(secret, first);
+    expect(replay).toMatchObject({ rows_copied: 1, complete: false, file_id: before.file_id });
+    expect(replay.staged_file_id).toBeUndefined();
+    const next = await table.rekeyField(secret, { ...first, after_rows: replay.rows_copied });
+    expect(next).toMatchObject({ rows_copied: 2, complete: false, file_id: before.file_id });
+    const last = { ...first, after_rows: next.rows_copied };
+    const staged = await table.rekeyField(secret, last);
+    expect(staged).toMatchObject({ rows_copied: 3, complete: false, file_id: before.file_id });
+    if (!staged.staged_file_id) throw new Error("Missing verified successor");
+    expect(staged.staged_file_id).not.toBe(before.file_id);
+    await db.close();
+    db = await open();
+    table = db.protectedTable("reports");
+    expect(await table.rekeyField(secret, last)).toEqual(staged);
+    expect(await table.keyDependencies(secret)).toEqual(wrapped);
+    const verified_successor = {
+      file_id: staged.staged_file_id,
+      rows_copied: staged.rows_copied,
+    };
+    const publish = { ...request, verified_successor } satisfies ProtectedRekeyRequest;
+    await expect(table.rekeyField(secret, { ...last, verified_successor })).rejects.toThrow();
+    await expect(
+      table.rekeyField(secret, {
+        ...request,
+        verified_successor: { ...verified_successor, rows_copied: 4 },
+      })
+    ).rejects.toThrow();
+    expect(await table.rekeyField(secret, { ...publish, stage_only: true })).toEqual(staged);
+    const progress = await table.rekeyField(secret, publish);
+    expect(progress).toMatchObject({ complete: true, ...verified_successor });
+    expect(await table.rekeyField(secret, publish)).toEqual(progress);
     await table.verifyRetiredFile(secret, "");
     await expect(table.reclaimRetiredFile(secret, "", Buffer.alloc(32))).rejects.toThrow();
     await table.verifyRetiredFile(secret, "");
@@ -271,6 +404,59 @@ describeWithLibrary("protected tables", () => {
     table = (await open()).protectedTable("reports");
     const read = (await issuer(table, secret))("read", ["reader", "doctor"]);
     expect((await table.get(read, "c", true)).value).toEqual(doc);
+  });
+
+  it("replays bounded plaintext staging across reopen and publishes only a verified file", async () => {
+    const { dir, open, secret } = fixture();
+    const source = join(dir, "input.aflite");
+    const input = await create(source);
+    const keys = ["a", "b", "c"];
+    try {
+      await input.batch(
+        keys.map((key) => ({ key, value: { notes: key, visits: 1 } })),
+        1
+      );
+    } finally {
+      await input.close();
+    }
+    const pin = createHash("sha256").update(readFileSync(source)).digest("hex");
+    let db = await open();
+    let table = db.protectedTable("reports");
+    const stage = (window: ProtectedMigrationWindow) =>
+      table.stagePlaintextPage(secret, schema, source, pin, window);
+    const window = {
+      operation_id: randomBytes(16).toString("hex"),
+      after_rows: 0n,
+      max_rows: 1,
+    };
+    await expect(stage({ ...window, max_rows: 257 })).rejects.toThrow();
+    await expect(stage({ ...window, after_rows: 1n })).rejects.toThrow();
+    const first = await stage(window);
+    expect(first).toMatchObject({ rows: 1, resumed_rows: 0, source_sha256: pin, verified: false });
+    await db.close();
+    db = await open();
+    table = db.protectedTable("reports");
+    expect(await db.pendingProtectedMigrations(secret)).toMatchObject([
+      { operation_id: window.operation_id, state: "copying", file_id: first.file_id },
+    ]);
+    await expect(table.migratePlaintext(secret, schema, source, pin)).rejects.toThrow();
+    await expect(stage({ ...window, operation_id: "f".repeat(32) })).rejects.toThrow();
+    const replay = await stage(window);
+    expect(replay).toEqual({ ...first, resumed_rows: 1 });
+    const second = await stage({ ...window, after_rows: replay.rows });
+    expect(second).toEqual({ ...first, rows: 2, resumed_rows: 1 });
+    const finalWindow = { ...window, after_rows: second.rows };
+    const verified = await stage(finalWindow);
+    expect(verified).toEqual({ ...first, rows: 3, resumed_rows: 2, verified: true });
+    rmSync(source);
+    expect(await stage(finalWindow)).toEqual(verified);
+    expect(await table.migratePlaintext(secret, schema, source, pin)).toMatchObject({
+      file_id: first.file_id,
+      rows: 3,
+    });
+    expect(await db.pendingProtectedMigrations(secret)).toEqual([]);
+    const read = (await issuer(table, secret))("read", ["reader", "doctor"]);
+    for (const key of keys) expect((await table.get(read, key, true)).value.notes).toBe(key);
   });
 
   it("recovers a staged v0.3.10 plaintext migration and restores a pinned hosted backup", async () => {

@@ -562,6 +562,12 @@ pub const Table = struct {
     managed_relational: ?@import("../system_catalog/domain.zig").ManagedRelationalVersion = null,
     /// The managed owner checked implicit NATURAL keys against the full peer schema.
     managed_natural_peer_id: ?u64 = null,
+    /// Physical salt and tag bytes per opened cell. Structural metadata
+    /// supplied by the owner, independent of keys and logical read identity.
+    managed_frame_bytes: u16 = 0,
+    /// The distributed managed reader admits equality joins. In-memory
+    /// and other backends may also implement residual-only joins.
+    requires_join_equality: bool = false,
     managed_private_projections: []const []const u8 = &.{},
     managed_private_columns: []const []const u8 = &.{},
     private_generation: ?struct { transaction: [16]u8, nonce: [16]u8 } = null,
@@ -883,10 +889,43 @@ test "SQL document root null provenance marks only explicit declared JSON member
 }
 
 pub const Scan = struct {
+    pub const max_managed_primary_keys = 256;
+    pub const max_managed_key_bytes = 64 * 1024;
     pub const ManagedPrimaryBounds = struct {
         pub const Bound = @import("../storage/read_reader_values.zig").PrimaryBound;
         lower: ?Bound = null,
         upper: ?Bound = null,
+        /// A necessary set of public _id alternatives for this invocation.
+        /// Empty declines this optimization. The interval still applies.
+        alternatives: []const []const u8 = &.{},
+
+        pub fn sortedAlternatives(keys: [][]const u8) []const []const u8 {
+            if (keys.len > max_managed_primary_keys) return &.{};
+            std.mem.sortUnstable([]const u8, keys, {}, struct {
+                fn less(_: void, left: []const u8, right: []const u8) bool {
+                    return std.mem.order(u8, left, right) == .lt;
+                }
+            }.less);
+            var count: usize = 0;
+            var bytes: usize = 0;
+            for (keys) |key| {
+                if (count != 0 and std.mem.eql(u8, keys[count - 1], key)) continue;
+                if (key.len == 0 or key.len > 1024 or std.mem.indexOfScalar(u8, key, 0) != null or
+                    !std.unicode.utf8ValidateSlice(key)) return &.{};
+                bytes += key.len;
+                if (bytes > max_managed_key_bytes) return &.{};
+                keys[count] = key;
+                count += 1;
+            }
+            return keys[0..count];
+        }
+
+        pub fn restrict(self: *ManagedPrimaryBounds, keys: []const []const u8) void {
+            // Each conjunct supplies a necessary set. Use the smallest
+            // without materializing intersections across a join chain.
+            if (keys.len != 0 and (self.alternatives.len == 0 or keys.len < self.alternatives.len))
+                self.alternatives = keys;
+        }
 
         /// Keys borrow the pattern or allocator. Null selects a literal
         /// prefix, and SQL ESCAPE '' disables quoting in a LIKE pattern.
@@ -1642,7 +1681,32 @@ pub const DistributedJoin = struct {
     /// relation nodes and captured cursor pointers never cross the transport.
     open: *const fn (*anyopaque, std.mem.Allocator, *const @import("relation_binding.zig").Node, []const StatementScan, []const Cursor, []const std.json.Value, @import("../api/operation.zig").RequestContext) anyerror!?RelationCursor,
 };
+/// Structural observations from a captured managed scan. Operand values,
+/// private names, generation identities and policy material stay with storage.
+pub const ManagedAccess = struct {
+    path: enum { point, sparse, range, scan, empty },
+    public_conditions: u32,
+    private_cells_per_row: u32,
+};
+
 pub const Cursor = struct {
+    /// A transparent owner may preserve the physical scan's facts, never
+    /// its raw callbacks. The wrapper still gates each operation and owns
+    /// the inner cursor for the lifetime of borrowed statistics.
+    pub fn wrappedBy(self: Cursor, guarded: Cursor) Cursor {
+        var result = guarded;
+        result.managed_access = self.managed_access;
+        result.row_upper_bound = self.row_upper_bound;
+        result.column_statistics = self.column_statistics;
+        result.estimated_filtered_rows = self.estimated_filtered_rows;
+        result.estimated_rows = self.estimated_rows;
+        result.estimated_bytes = self.estimated_bytes;
+        result.order_satisfied = self.order_satisfied;
+        result.ordered_split_bytes = self.ordered_split_bytes;
+        return result;
+    }
+
+    managed_access: ?ManagedAccess = null,
     export_snapshot: ?struct { ptr: *anyopaque, export_cut: *const fn (*anyopaque, std.mem.Allocator) anyerror!?ReadCapability } = null,
     /// True only when this cursor preserves every requested Scan.order key.
     order_satisfied: bool = false,
@@ -1652,6 +1716,8 @@ pub const Cursor = struct {
     estimated_filtered_rows: ?u64 = null,
     estimated_rows: ?u64 = null,
     estimated_bytes: ?u64 = null,
+    /// Proven maximum for this captured cursor, independent of estimates.
+    row_upper_bound: ?u64 = null,
     ptr: *anyopaque,
     next: *const fn (*anyopaque, std.mem.Allocator, u32) anyerror!Page,
     close: *const fn (*anyopaque) void,

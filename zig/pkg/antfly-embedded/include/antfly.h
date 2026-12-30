@@ -777,13 +777,23 @@ antfly_error_code antfly_db_protected_reclaim_retired_file(antfly_db *db, antfly
  * rotation with the same key ID, or pass cancel=true before catalog
  * cutover. Returns a JSON boolean indicating a change. */
 antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_changed_json);
-/* Advance a bounded, restartable managed field data-key replacement. */
+/* Advance a bounded, restartable managed field data-key replacement.
+ * With stage_only=true, use after_rows=0 on the first copy, then the last
+ * acknowledged rows_copied. Keep max_rows (1..256) fixed across retries.
+ * A completed stage reports staged_file_id without publishing. To verify
+ * the sealed copy or publish it, replace after_rows with verified_successor
+ * containing that file_id and rows_copied. Omit stage_only to publish. */
 antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_progress_json);
 /* Offline import from a detached single-table Lite file. Requires the operator
  * secret, a new protected table name and the source SHA-256 in hexadecimal. */
 antfly_error_code antfly_db_protected_migrate_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
 /* Verify and reserve the same import without publishing it. */
 antfly_error_code antfly_db_protected_stage_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
+/* Pass a fresh 32-character lowercase hex operation_id per bounded import.
+ * Copy up to max_rows (1..256) after the last acknowledged after_rows.
+ * An exact retry observes the already durable cursor. Only verified=true
+ * identifies a closed, checked candidate eligible for publication. */
+antfly_error_code antfly_db_protected_stage_plaintext_page(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_slice window_json, antfly_buffer *out_receipt_json);
 /* Authenticated migration reservations, including entries awaiting keys. */
 antfly_error_code antfly_db_protected_pending_migrations(antfly_db *db, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Cancel an incomplete copy by the 32-character hexadecimal candidate ID. Verified jobs cannot be cancelled. */

@@ -172,6 +172,118 @@ func TestProtectedPlaintextMigrationAndHostedRestore(t *testing.T) {
 	}
 }
 
+func TestProtectedPlaintextPagesResumeAfterReopen(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "input.aflite")
+	writer, err := Create(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { writer.Close() })
+	if _, err := writer.BatchJSON([]byte(`{"inserts":{"a":{"notes":"first","n":1},"b":{"notes":"second","n":2},"c":{"notes":"last","n":3}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(raw)
+	pin := hex.EncodeToString(digest[:])
+	cfg, secret := protectedAuthority(t, dir)
+	open := func() (*DB, *ProtectedTable) {
+		t.Helper()
+		db, err := OpenWithOptions(filepath.Join(dir, "target"), OpenOptions{Storage: StorageDirectory})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if err := db.ConfigureProtectedTables(cfg, secret); err != nil {
+			t.Fatal(err)
+		}
+		return db, db.ProtectedTable("reports")
+	}
+	db, table := open()
+	schema := []byte(`{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"writer","decrypt_role":"doctor"}}`)
+	const operation = "1234567890abcdef1234567890abcdef"
+	window := func(id string, after, limit int) []byte {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"operation_id": id, "after_rows": after, "max_rows": limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	for _, invalid := range [][]byte{
+		nil, window(strings.Repeat("0", 32), 0, 1), window(strings.ToUpper(operation), 0, 1),
+		window(operation, 0, 257), window(operation, 1, 1),
+	} {
+		if _, err := table.StagePlaintextPageJSON(secret, schema, source, pin, invalid); err == nil {
+			t.Fatal("accepted an invalid initial window")
+		}
+	}
+	if _, err := table.StagePlaintextPageJSON(make([]byte, 32), schema, source, pin, window(operation, 0, 1)); err == nil {
+		t.Fatal("accepted wrong operator")
+	}
+	stage := func(after, resumed, rows int, verified bool) string {
+		t.Helper()
+		receipt, err := table.StagePlaintextPageJSON(secret, schema, source, pin, window(operation, after, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page struct {
+			ID       string `json:"file_id"`
+			Source   string `json:"source_sha256"`
+			Rows     int    `json:"rows"`
+			Resumed  int    `json:"resumed_rows"`
+			Verified *bool  `json:"verified"`
+		}
+		if json.Unmarshal(receipt, &page) != nil || len(page.ID) != 32 || page.Source != pin ||
+			page.Rows != rows || page.Resumed != resumed || page.Verified == nil || *page.Verified != verified {
+			t.Fatalf("unexpected migration progress after %d", after)
+		}
+		return page.ID
+	}
+	id := stage(0, 0, 1, false)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, table = open()
+	jobs, err := db.PendingProtectedMigrationsJSON(secret)
+	if err != nil || !bytes.Contains(jobs, []byte(operation)) || !bytes.Contains(jobs, []byte(`"copying"`)) {
+		t.Fatalf("lost bounded migration on reopen: %v", err)
+	}
+	if _, err := table.MigratePlaintextJSON(secret, schema, source, pin); err == nil {
+		t.Fatal("published an unverified prefix")
+	}
+	if _, err := table.StagePlaintextPageJSON(secret, schema, source, pin, window(strings.Repeat("f", 32), 1, 1)); err == nil {
+		t.Fatal("resumed another operation")
+	}
+	if stage(0, 1, 1, false) != id || stage(1, 1, 2, false) != id || stage(2, 2, 3, true) != id {
+		t.Fatal("bounded migration changed candidate")
+	}
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	if stage(2, 2, 3, true) != id {
+		t.Fatal("verified retry changed candidate")
+	}
+	published, err := table.MigratePlaintextJSON(secret, schema, source, pin)
+	if err != nil || !bytes.Contains(published, []byte(id)) {
+		t.Fatalf("failed to publish the verified candidate: %v", err)
+	}
+	proof := protectedProof(t, table, secret, "read", false, "reader", "doctor")
+	for key, expected := range map[string]string{"a": "first", "b": "second", "c": "last"} {
+		row, _, err := table.Get(proof, key, true)
+		var doc struct{ Notes string }
+		if err != nil || json.Unmarshal(row, &doc) != nil || doc.Notes != expected {
+			t.Fatalf("wrong protected row after retry for %s: %v", key, err)
+		}
+	}
+}
+
 // This fixture was written by the released v0.3.10 arm64 CLI using lite
 // export on a closed v7 Lite database. Pin the release bytes independently
 // of the package being tested.

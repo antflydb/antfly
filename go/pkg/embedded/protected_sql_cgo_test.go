@@ -191,36 +191,93 @@ func TestProtectedFieldRotation(t *testing.T) {
 			t.Fatalf("field rewrap: %v, changed=%s", err, changed)
 		}
 	}
-	req := []byte(fmt.Sprintf(`{"operation_id":"1234567890abcdef1234567890abcdef","expected_file_id":"%s","file_key_id":"next","field_key_id":"next","max_rows":1}`, current.ID))
-	var progress struct {
-		Copied   int `json:"rows_copied"`
-		Complete bool
-		ID       string `json:"file_id"`
+	request := map[string]any{
+		"operation_id": "1234567890abcdef1234567890abcdef", "expected_file_id": current.ID,
+		"file_key_id": "next", "field_key_id": "next", "max_rows": 1, "stage_only": true, "after_rows": 0,
 	}
-	for step := 0; step < 5; step++ {
-		out, err := table.RekeyFieldJSON(secret, req)
-		if err != nil || json.Unmarshal(out, &progress) != nil {
-			t.Fatalf("step %d: %v", step, err)
+	type receipt struct {
+		Copied   int    `json:"rows_copied"`
+		Complete bool   `json:"complete"`
+		ID       string `json:"file_id"`
+		StagedID string `json:"staged_file_id"`
+	}
+	advance := func() (receipt, error) {
+		t.Helper()
+		body, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := table.RekeyFieldJSON(secret, body)
+		var result receipt
+		if err == nil {
+			if err := json.Unmarshal(out, &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result, err
+	}
+	// Lose the first reply and reopen with only the original request.
+	if _, err := advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, table = open()
+	request["max_rows"] = 2
+	if _, err := advance(); err == nil {
+		t.Fatal("accepted a changed page size on an incomplete retry")
+	}
+	request["max_rows"] = 1
+	var progress receipt
+	for step := range 3 {
+		request["after_rows"] = progress.Copied
+		progress, err = advance()
+		if err != nil || progress.Copied != step+1 || progress.Complete || progress.ID != current.ID {
+			t.Fatalf("step %d copied %d rows: %v", step, progress.Copied, err)
 		}
 		if step == 0 {
-			if progress.Copied != 1 || progress.Complete {
-				t.Fatal("unbounded copy")
-			}
 			inventory, err := table.FileInventoryJSON(secret)
 			if err != nil || !bytes.Contains(inventory, []byte(`"pending"`)) {
 				t.Fatalf("pending generation: %v", err)
 			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			db, table = open()
 		}
-		if progress.Complete {
-			break
+		if step < 2 && progress.StagedID != "" {
+			t.Fatal("incomplete successor was staged")
 		}
 	}
-	if !progress.Complete || progress.Copied != 3 || progress.ID == current.ID {
-		t.Fatal("rotation incomplete")
+	if progress.Copied != 3 || len(progress.StagedID) != 32 || progress.StagedID == current.ID {
+		t.Fatal("missing staged successor")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, table = open()
+	if replay, err := advance(); err != nil || replay != progress {
+		t.Fatalf("final copy retry changed the staged receipt: %v", err)
+	}
+	claim := map[string]any{"file_id": progress.StagedID, "rows_copied": progress.Copied}
+	request["verified_successor"] = claim
+	if _, err := advance(); err == nil {
+		t.Fatal("accepted a copy cursor during verification")
+	}
+	delete(request, "after_rows")
+	delete(request, "stage_only")
+	claim["rows_copied"] = progress.Copied + 1
+	if _, err := advance(); err == nil {
+		t.Fatal("published successor with wrong row count")
+	}
+	claim["rows_copied"] = progress.Copied
+	request["stage_only"] = true
+	if checked, err := advance(); err != nil || checked != progress {
+		t.Fatalf("staged verification changed the receipt: %v", err)
+	}
+	delete(request, "stage_only")
+	for range 2 {
+		published, err := advance()
+		if err != nil || !published.Complete || published.Copied != 3 || published.ID != progress.StagedID {
+			t.Fatalf("verified rotation did not publish exactly once: %v", err)
+		}
 	}
 	if err := table.VerifyRetiredFile(secret, ""); err != nil {
 		t.Fatal(err)

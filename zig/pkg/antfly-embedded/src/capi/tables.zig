@@ -438,11 +438,12 @@ const MigrationCopy = struct {
     handle: *h.Handle,
     reservation: catalog.Reservation,
     source_sha256: [32]u8,
+    operation_id: ?[16]u8 = null,
 
     fn reserve(raw: *anyopaque, stage: [16]u8) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         var entry = self.reservation;
-        entry.migration = .{ .stage = stage, .source_sha256 = self.source_sha256, .file_sha256 = null, .rows = 0 };
+        entry.migration = .{ .stage = stage, .operation_id = self.operation_id, .source_sha256 = self.source_sha256, .file_sha256 = null, .rows = 0 };
         entry.reservation.tag = try entry.migrationTag(self.handle.alloc, self.handle.protected_authority.?.secret);
         try reserveProtected(self.handle, entry);
     }
@@ -462,6 +463,7 @@ const MigrationCopy = struct {
         const before = entry.*;
         errdefer entry.* = before;
         entry.migration = job;
+        entry.migration.?.operation_id = before.migration.?.operation_id;
         entry.reservation.tag = try entry.migrationTag(handle.alloc, handle.protected_authority.?.secret);
         try persist(handle);
     }
@@ -527,7 +529,7 @@ pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const 
     try MigrationCopy.discard(&copy);
 }
 
-pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
+pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool, window: ?@import("../storage/lite/protected_documents.zig").Table.CopyWindow) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
     const values = @import("../storage/lite/protected_documents.zig");
     const authority = handle.protected_authority orelse return error.Forbidden;
     try values.requireOperator(authority.secret, secret);
@@ -553,15 +555,28 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     if (pending) |entry| {
         const job = entry.value.migration orelse return error.TableAlreadyExists;
         if (job.cancelling) return error.Forbidden;
+        if (window) |request| {
+            if (job.operation_id == null or !std.mem.eql(u8, &job.operation_id.?, &request.operation_id))
+                return error.SourceFileChanged;
+        } else if (job.operation_id != null and job.file_sha256 == null) return error.Forbidden;
         if (!entry.value.matches(desc) or !std.mem.eql(u8, &job.source_sha256, &digest)) return error.SourceFileChanged;
+    }
+    if (window) |request| {
+        if (!stage_only or request.max_rows == 0 or request.max_rows > 256 or std.mem.allEqual(u8, &request.operation_id, 0)) return error.InvalidArgument;
+        if (pending) |entry| {
+            const job = entry.value.migration.?;
+            if (job.file_sha256 != null and (job.rows < request.after_rows or job.rows - request.after_rows > request.max_rows))
+                return error.SourceFileChanged;
+        } else if (request.after_rows != 0) return error.SourceFileChanged;
     }
     if (pending == null or pending.?.value.migration.?.file_sha256 == null) {
         var copy: MigrationCopy = .{
             .handle = handle,
             .reservation = if (pending) |entry| entry.value else try protected.reserve(handle, desc),
             .source_sha256 = digest,
+            .operation_id = if (window) |request| request.operation_id else null,
         };
-        var session: values.Table.CopySession = .{ .context = &copy, .reserve = MigrationCopy.reserve, .discard = MigrationCopy.discard };
+        var session: values.Table.CopySession = .{ .context = &copy, .reserve = MigrationCopy.reserve, .discard = MigrationCopy.discard, .window = window };
         const cfg = if (pending) |entry| blk: {
             const confirmed = try protected.authenticateMigration(handle, a, entry.value);
             session.resume_stage = entry.value.migration.?.stage;
@@ -577,6 +592,9 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
         };
         const candidate = try values.Table.preparePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema, &session);
         defer candidate.retain();
+        // A private prefix only advances the cursor inside the encrypted
+        // file. The signed catalog gets its digest after full cold verification.
+        if (!candidate.receipt.copy_complete) return candidate.receipt;
         try copy.update(try candidate.checkpoint());
         if (stage_only) return candidate.receipt;
     }

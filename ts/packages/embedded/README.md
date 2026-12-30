@@ -374,12 +374,27 @@ The original file has an empty suffix. Supply the raw 32-byte envelope digest
 from the cutover record for a retired generation. Reconcile retained backups
 separately before retiring keys.
 
+For staged rotation, set `stage_only: true`, `after_rows: 0n` and a fixed
+`max_rows` on the rekey request. Advance `after_rows` to the last acknowledged
+`rows_copied`. When `staged_file_id` appears the original file is still active.
+Replace the cursor with `verified_successor: { file_id: staged_file_id, rows_copied }`
+and keep `stage_only: true` to check the successor. Omit `stage_only` to
+publish that same successor. Replay the identical request after a lost reply.
+
 To migrate a plaintext store, call `stagePlaintext(secret, schema, path, sha256)`
 with a trusted hexadecimal source digest. Use `db.pendingProtectedMigrations(secret)`
 to discover pending work, then `migratePlaintext` with the same arguments to
 publish the verified copy. Each job reports a `stage_id` for its private
 staging directory. For a copying or cancelling job, use
 `cancelPlaintextCopy(secret, job.file_id)`. See [managed table recovery](../../../zig/ENCRYPTION.md#named-managed-tables-in-an-embedded-directory).
+
+For bounded copies use `stagePlaintextPage(secret, schema, path, sha256, window)`.
+Start with a fresh nonzero 16-byte `operation_id` in lowercase hex,
+`after_rows: 0n` and `max_rows` from 1 to 256. Keep the operation ID and page
+size fixed. Advance `after_rows` to the last acknowledged `rows` and retry
+the same window after a lost reply. Keep large row counts as `bigint`.
+Call `migratePlaintext` with the original arguments only after `verified`
+is true. A library without the page API raises `UnsupportedError`.
 
 ## JSON conventions
 
