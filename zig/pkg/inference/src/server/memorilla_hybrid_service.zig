@@ -64,7 +64,7 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
 const A = std.mem.Allocator;
 const BackendType = @import("../backends/backends.zig").BackendType;
 
-pub const Profile = common.Profile;
+pub const ResolvedModule = common.ResolvedModule;
 /// `encoder` is the stock managed encoder (both passes), `decoder` the
 /// managed decoder.
 pub const Paths = common.Paths;
@@ -497,11 +497,11 @@ pub fn chunkDocument(a: A, tokenizer: tok.Tokenizer, text: []const u8, max_token
 /// Validate before model admission. Only policy and
 /// shape; no model, reader or GPU state is consulted. The identity is the
 /// stock encoder's: both passes run on it.
-pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
+pub fn validateInputs(profile: ResolvedModule, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
     return validateInputsWithCount(profile, question, documents, documents.len, identity, max_new_tokens);
 }
 
-pub fn validateInputsWithCount(profile: Profile, question: []const u8, documents: []const []const u8, document_count: usize, identity: []const u8, max_new_tokens: usize) !void {
+pub fn validateInputsWithCount(profile: ResolvedModule, question: []const u8, documents: []const []const u8, document_count: usize, identity: []const u8, max_new_tokens: usize) !void {
     try profile.validate();
     if (profile.reader_kind != .hybrid_research or profile.released_memory_module_path == null) return error.UnsupportedMemorillaProfile;
     if (question.len > common.max_document_bytes) return error.MemorillaTextLimitExceeded;
@@ -594,7 +594,7 @@ fn preflightEncoder(a: A, io: std.Io, manager: *manager_mod.ModelManager, select
 
 // --- service --------------------------------------------------------------------
 
-pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
+pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
     var options = options_in;
     options.request_limits = request_limits;
     if (options.trace) |trace| trace.last = std.Io.Timestamp.now(io, .awake);
@@ -605,7 +605,7 @@ pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     return result;
 }
 
-fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
+fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
     try control.check();
     const document_count = if (options.span_soft_only and documents.len == 0 and options.stored_documents != null)
         options.stored_documents.?.len
@@ -1108,7 +1108,7 @@ const AdapterPins = struct { adapter: [64]u8, candidate: [64]u8 };
 
 /// The span features of one read set: the stock encoder with the bundle's
 /// encoder LoRA (verified on a miss and cached per encoder) at run time.
-fn spanPassFeatures(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_handle: *const manager_mod.ModelHandle, profile: Profile, paths: Paths, documents: []const []const u8, canonical: []const u8, span_rows: usize, prefix: ?encoder.SpanPrefix, limits: memory.Limits, control: Control, encoder_control: Control, pins: *?AdapterPins) !encoder.SpanTokenFeatures {
+fn spanPassFeatures(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_handle: *const manager_mod.ModelHandle, profile: ResolvedModule, paths: Paths, documents: []const []const u8, canonical: []const u8, span_rows: usize, prefix: ?encoder.SpanPrefix, limits: memory.Limits, control: Control, encoder_control: Control, pins: *?AdapterPins) !encoder.SpanTokenFeatures {
     const encoder_model = encoder_handle.get();
     var adapter_handle = try encoder_model.memorilla_adapter_cache.acquire(encoder_model.allocator, a, io, manager, profile.memory_module_path, encoder_lora.qwen3_embedding_4b, limits, control);
     const seen = AdapterPins{ .adapter = adapter_handle.adapter().sha256, .candidate = adapter_handle.adapter().candidate_sha256 };
@@ -1128,7 +1128,7 @@ fn spanPassFeatures(a: A, io: std.Io, manager: *manager_mod.ModelManager, encode
 }
 
 /// Run one pass on the decoder’s device-resident span head.
-fn spanPassHead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: Profile, protocol: span_window.Protocol, features: *const encoder.SpanTokenFeatures, bounds: []const span_window.Bound, limits: memory.Limits, control: Control, head_sha256: *[64]u8) !span_window.Span {
+fn spanPassHead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: ResolvedModule, protocol: span_window.Protocol, features: *const encoder.SpanTokenFeatures, bounds: []const span_window.Bound, limits: memory.Limits, control: Control, head_sha256: *[64]u8) !span_window.Span {
     var head_handle = try decoder_model.memorilla_span_head_device_cache.acquireForBackend(decoder_model.allocator, io, manager, profile.memory_module_path, limits, control, decoder_model.session.backend());
     defer head_handle.deinit();
     const owner = head_handle.owner();
@@ -1158,7 +1158,7 @@ const SpanRead = struct {
 
 /// Runs `option`'s span features into `slot` (owned there from the moment
 /// they exist, so every later error path releases their lease).
-fn startSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_handle: *const manager_mod.ModelHandle, profile: Profile, paths: Paths, documents: []const []const u8, canonical: []const u8, option: ReadOption, prefix: ?encoder.SpanPrefix, limits: memory.Limits, control: Control, encoder_control: Control, pins: *?AdapterPins, slot: *?SpanRead) !void {
+fn startSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_handle: *const manager_mod.ModelHandle, profile: ResolvedModule, paths: Paths, documents: []const []const u8, canonical: []const u8, option: ReadOption, prefix: ?encoder.SpanPrefix, limits: memory.Limits, control: Control, encoder_control: Control, pins: *?AdapterPins, slot: *?SpanRead) !void {
     var features = try spanPassFeatures(a, io, manager, encoder_handle, profile, paths, documents[0..option.plan.documents], canonical, option.span_rows, prefix, limits, control, encoder_control, pins);
     const bounds = span_window.docBounds(a, features.counts) catch |err| {
         features.deinit();
@@ -1168,12 +1168,12 @@ fn startSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_h
 }
 
 /// The span head over `read`'s features: its best span and gate margin.
-fn finishSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: Profile, protocol: span_window.Protocol, limits: memory.Limits, control: Control, head_sha256: *[64]u8, read: *SpanRead) !void {
+fn finishSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: ResolvedModule, protocol: span_window.Protocol, limits: memory.Limits, control: Control, head_sha256: *[64]u8, read: *SpanRead) !void {
     read.best = try spanPassHead(a, io, manager, decoder_model, profile, protocol, &read.features, read.bounds, limits, control, head_sha256);
     read.margin = read.best.score - read.best.null_score - protocol.gate_threshold;
 }
 
-fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
+fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
     const encoder_control = paths.encoder.bind(control);
     const decoder_control = paths.decoder.bind(control);
     const policy = options.span_gate_policy orelse protocol.gate_policy;
@@ -1626,7 +1626,7 @@ fn bundlePins(a: A, directory: []const u8) !BundlePins {
 /// a draft. It is stock Memorilla over the same pooled vectors, for
 /// side-by-side comparison with the hybrid. Only the closed plan is
 /// admitted; nothing of the record half (adapters, span head) is touched.
-fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
+fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
     if (options.span_read_mode != null or options.stored_question != null) return error.UnsupportedMemorillaReadMode;
     const encoder_control = paths.encoder.bind(control);
     const decoder_control = paths.decoder.bind(control);
@@ -1954,7 +1954,7 @@ test "Memorilla hybrid admission covers either decoder plan" {
 }
 
 test "Memorilla hybrid validation rejects kind identity bounds and texts before models" {
-    const research_kind = Profile{ .name = "copy17", .encoder = "encoder", .decoder = "decoder", .memory_module_path = "bundle", .reader_kind = .encoder_lora_research };
+    const research_kind = ResolvedModule{ .encoder = "encoder", .decoder = "decoder", .memory_module_path = "bundle", .reader_kind = .encoder_lora_research };
     var p = research_kind;
     p.reader_kind = .hybrid_research;
     p.released_memory_module_path = "stage3";

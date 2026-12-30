@@ -186,6 +186,7 @@ pub const LinearMergePageStatus = types.LinearMergePageStatus;
 pub const LinearMergeRequest = types.LinearMergeRequest;
 pub const LinearMergeResult = types.LinearMergeResult;
 pub const LsmStorageStatus = types.LsmStorageStatus;
+pub const MemoryModuleCitation = types.MemoryModuleCitation;
 pub const MergeProfile = types.MergeProfile;
 pub const MetadataCapabilityUnavailableError = types.MetadataCapabilityUnavailableError;
 pub const MetadataLeaderUnavailableError = types.MetadataLeaderUnavailableError;

@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from ..models.inference_generate_choice import InferenceGenerateChoice
     from ..models.inference_generate_speculation_status import InferenceGenerateSpeculationStatus
     from ..models.inference_generate_usage import InferenceGenerateUsage
+    from ..models.inference_memory_module_diagnostics import InferenceMemoryModuleDiagnostics
+    from ..models.inference_memory_module_span import InferenceMemoryModuleSpan
 
 
 T = TypeVar("T", bound="InferenceGenerateResponse")
@@ -32,6 +34,9 @@ class InferenceGenerateResponse:
         choices (list[InferenceGenerateChoice]): List of completion choices (currently always 1)
         usage (InferenceGenerateUsage | None | Unset): Provider-reported token usage, or null when the provider does not
             supply it.
+        citations (list[InferenceMemoryModuleSpan] | Unset): Supporting spans in the original passages for memory-
+            assisted generation.
+        memory_diagnostics (InferenceMemoryModuleDiagnostics | Unset):
         speculation (InferenceGenerateSpeculationStatus | None | Unset):
         context (InferenceContextDiagnostics | Unset):
         checkpoint (InferenceContextCheckpoint | Unset): Structured memory bound to the exact model, tokenizer and chat-
@@ -48,6 +53,8 @@ class InferenceGenerateResponse:
     model: str
     choices: list[InferenceGenerateChoice]
     usage: InferenceGenerateUsage | None | Unset = UNSET
+    citations: list[InferenceMemoryModuleSpan] | Unset = _attrs_field(default=UNSET, kw_only=True)
+    memory_diagnostics: InferenceMemoryModuleDiagnostics | Unset = _attrs_field(default=UNSET, kw_only=True)
     speculation: InferenceGenerateSpeculationStatus | None | Unset = UNSET
     context: InferenceContextDiagnostics | Unset = UNSET
     checkpoint: InferenceContextCheckpoint | Unset = UNSET
@@ -78,6 +85,17 @@ class InferenceGenerateResponse:
         else:
             usage = self.usage
 
+        citations: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.citations, Unset):
+            citations = []
+            for citations_item_data in self.citations:
+                citations_item = citations_item_data.to_dict()
+                citations.append(citations_item)
+
+        memory_diagnostics: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.memory_diagnostics, Unset):
+            memory_diagnostics = self.memory_diagnostics.to_dict()
+
         speculation: dict[str, Any] | None | Unset
         if isinstance(self.speculation, Unset):
             speculation = UNSET
@@ -107,6 +125,10 @@ class InferenceGenerateResponse:
         )
         if usage is not UNSET:
             field_dict["usage"] = usage
+        if citations is not UNSET:
+            field_dict["citations"] = citations
+        if memory_diagnostics is not UNSET:
+            field_dict["memory_diagnostics"] = memory_diagnostics
         if speculation is not UNSET:
             field_dict["speculation"] = speculation
         if context is not UNSET:
@@ -123,6 +145,8 @@ class InferenceGenerateResponse:
         from ..models.inference_generate_choice import InferenceGenerateChoice
         from ..models.inference_generate_speculation_status import InferenceGenerateSpeculationStatus
         from ..models.inference_generate_usage import InferenceGenerateUsage
+        from ..models.inference_memory_module_diagnostics import InferenceMemoryModuleDiagnostics
+        from ..models.inference_memory_module_span import InferenceMemoryModuleSpan
 
         d = dict(src_dict)
         id = d.pop("id")
@@ -156,6 +180,22 @@ class InferenceGenerateResponse:
             return cast(InferenceGenerateUsage | None | Unset, data)
 
         usage = _parse_usage(d.pop("usage", UNSET))
+
+        _citations = d.pop("citations", UNSET)
+        citations: list[InferenceMemoryModuleSpan] | Unset = UNSET
+        if _citations is not UNSET:
+            citations = []
+            for citations_item_data in _citations:
+                citations_item = InferenceMemoryModuleSpan.from_dict(citations_item_data)
+
+                citations.append(citations_item)
+
+        _memory_diagnostics = d.pop("memory_diagnostics", UNSET)
+        memory_diagnostics: InferenceMemoryModuleDiagnostics | Unset
+        if isinstance(_memory_diagnostics, Unset):
+            memory_diagnostics = UNSET
+        else:
+            memory_diagnostics = InferenceMemoryModuleDiagnostics.from_dict(_memory_diagnostics)
 
         def _parse_speculation(data: object) -> InferenceGenerateSpeculationStatus | None | Unset:
             if data is None:
@@ -195,6 +235,8 @@ class InferenceGenerateResponse:
             model=model,
             choices=choices,
             usage=usage,
+            citations=citations,
+            memory_diagnostics=memory_diagnostics,
             speculation=speculation,
             context=context,
             checkpoint=checkpoint,

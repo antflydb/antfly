@@ -37,6 +37,7 @@ pub const default_max_artifact_bytes: u64 = 64 * 1024 * 1024 * 1024;
 pub const default_max_model_bytes: u64 = 128 * 1024 * 1024 * 1024;
 
 pub const HubConfig = struct {
+    memory_module: bool = false,
     /// HuggingFace Hub API token (optional, for private/gated models).
     token: ?[]const u8 = null,
     /// Base URL for the Hub API.
@@ -2391,7 +2392,7 @@ pub fn downloadModel(
 
     // Always-download files (config, tokenizer, etc.) unless explicitly only
     // fetching the external multimodal projector.
-    if (!want_mmproj) {
+    if (!want_mmproj and !config.memory_module) {
         for (&always_files) |candidate| {
             for (files) |f| {
                 if (std.mem.eql(u8, f.name, candidate)) {
@@ -2422,9 +2423,15 @@ pub fn downloadModel(
     // `native` predates format-specific selection and was accepted as auto.
     // Keep that exact compatibility alias; it is not an artifact format or
     // an execution-backend requirement. Unknown variants remain errors.
-    const auto_detect = std.mem.eql(u8, payload_variant, "auto") or
-        std.mem.eql(u8, payload_variant, "native");
-    if (!auto_detect and !want_gguf and !want_onnx and !want_safetensors and !want_hybrid and !want_mmproj and !want_named_onnx)
+    const auto_detect = !config.memory_module and (std.mem.eql(u8, payload_variant, "auto") or
+        std.mem.eql(u8, payload_variant, "native"));
+    if (config.memory_module) {
+        for (files) |file| {
+            if (!@import("memory_module.zig").artifact(file.name)) continue;
+            try to_download.append(allocator, file);
+            if (std.mem.endsWith(u8, file.name, ".safetensors")) found_model_payload = true;
+        }
+    } else if (!auto_detect and !want_gguf and !want_onnx and !want_safetensors and !want_hybrid and !want_mmproj and !want_named_onnx)
         return error.InvalidModelVariant;
 
     if (want_named_onnx) {

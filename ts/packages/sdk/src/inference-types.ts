@@ -74,6 +74,9 @@ export type RewriteResponse = components["schemas"]["InferenceRewriteResponse"];
 export type ModelsResponse = components["schemas"]["InferenceModelsResponse"];
 
 export type InferenceChatMessage = components["schemas"]["InferenceChatMessage"];
+export type MemoryModuleOptions = components["schemas"]["InferenceMemoryModuleOptions"];
+export type MemoryModuleDiagnostics = components["schemas"]["InferenceMemoryModuleDiagnostics"];
+export type MemoryModuleSpan = components["schemas"]["InferenceMemoryModuleSpan"];
 export type GenerateRequest = components["schemas"]["InferenceGenerateRequest"];
 export type GenerateResponse = components["schemas"]["InferenceGenerateResponse"];
 export type GenerateChunk = components["schemas"]["InferenceGenerateChunk"];

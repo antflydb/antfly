@@ -797,11 +797,42 @@ fn managedTaskTarget(a: std.mem.Allocator, named: gateway.View, task: gateway.Ta
     };
 }
 
+// Keep the native completion envelope, including citations. Generic chat
+// adapters inject sampling defaults and a different completion token budget.
+fn memoryGenerationBody(a: std.mem.Allocator, cfg: generating.GeneratorConfig, request: Json) ![]u8 {
+    if (cfg.provider != .antfly or cfg.max_completion_tokens != null) return error.UnsupportedInferenceFeature;
+    var forwarded = request;
+    forwarded.object = try request.object.clone(a);
+    try forwarded.object.put(a, "model", .{ .string = cfg.model });
+    return std.json.Stringify.valueAlloc(a, forwarded, .{});
+}
+
+test "httpx inference gateway preserves memory module options and the native token budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = try std.json.parseFromSliceLeaky(Json, a,
+        \\{"model":"configured","messages":[{"role":"user","content":"Where?"}],"memory_module":{"model":"lab/m","embedder":"lab/e","passages":[{"id":"p","text":"Berlin"}]}}
+    , .{});
+    const cfg = generating.GeneratorConfig{ .provider = .antfly, .model = "lab/g", .url = "", .max_tokens = 512 };
+    const body = try memoryGenerationBody(a, cfg, request);
+    const parsed = try std.json.parseFromSliceLeaky(@import("inference_api").GenerateRequest, a, body, .{});
+    try std.testing.expectEqualStrings("lab/g", parsed.model);
+    try std.testing.expectEqualStrings("Berlin", parsed.memory_module.?.passages[0].text.?);
+    try std.testing.expect(parsed.max_tokens == null);
+    try std.testing.expectEqualStrings("configured", request.object.get("model").?.string);
+    try std.testing.expectError(error.UnsupportedInferenceFeature, memoryGenerationBody(a, .{ .provider = .openai, .model = "other", .url = "" }, request));
+}
+
 fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task, a: std.mem.Allocator, raw_request: Json, named: gateway.View, target: gateway.Target, generator_override: ?generating.GeneratorConfig, fallback: bool, observation: *tasks.Observation, execution_options: ExecutionOptions) anyerror!httpx.Response {
     var request = raw_request;
     const model = try string(request.object.get("model") orelse return error.ModelRequired);
+    const module = task == .generate and (request.object.get("memory_module") orelse .null) != .null;
+    if (module and (execution_options.attachments != null or !std.mem.eql(u8, execution_options.operation orelse "generate", "generate")))
+        return error.UnsupportedInferenceFeature;
     if (task == .generate and target == .configured) {
         const cfg = generator_override orelse try named.providers.getGeneratorConfig(target.configured.name);
+        if (module and cfg.provider != .antfly) return error.UnsupportedInferenceFeature;
         if (try managedGeneratorTarget(named, cfg, .generate)) |physical| {
             const prepared = try prepareGeneration(a, cfg, request, execution_options.operation orelse "generate");
             try named.capabilities(target).require(prepared.requirements);
@@ -812,7 +843,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
             observation.executor = "connection";
             if (cfg.provider == .antfly) {
                 if (cfg.rate_limit != null or cfg.max_completion_tokens != null) return error.UnsupportedInferenceFeature;
-                try applyManagedGenerationDefaults(a, cfg, &request);
+                if (!module) try applyManagedGenerationDefaults(a, cfg, &request);
             }
             return executeResolvedImpl(server, ctx, task, a, request, named, physical, null, fallback, observation, options);
         }
@@ -881,6 +912,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
     if (target == .connection) if (server.cfg.node_config) |config| if (config.connections.get(target.connection.connection)) |connection| {
         if (connection.kind != .inference) return error.ConnectionNotInference;
         const cfg = connection.inference orelse return error.InvalidInferenceRequest;
+        if (module and !std.mem.eql(u8, cfg.provider, "antfly")) return error.UnsupportedInferenceFeature;
         if (task == .rewrite and execution_options.managed_generator_defaults != null and std.mem.eql(u8, cfg.provider, "antfly") and cfg.url == null)
             return error.ConnectionURLMissing;
         if (!std.mem.eql(u8, cfg.provider, "antfly") or (task == .rewrite and execution_options.managed_generator_defaults != null)) return executeVendorConnection(server, ctx, task, a, request, named, target, connection, fallback, observation, execution_options);
@@ -961,7 +993,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
         const cfg = try named.providers.getEmbedderConfig(target.configured.name);
         if (cfg.provider == .antfly) return executeNativeEmbedding(server, ctx, a, request, named, target.configured.name, observation, execution_options);
     }
-    if (task == .generate and execution_options.attachments != null) {
+    if (task == .generate and (module or execution_options.attachments != null)) {
         var cfg = generator_override orelse try named.providers.getGeneratorConfig(target.configured.name);
         if (cfg.provider == .antfly) {
             if (cfg.url.len == 0 and server.cfg.local_inference_connection_target == null) {
@@ -973,7 +1005,10 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
             if (cfg.rate_limit != null) return error.UnsupportedLocalRateLimit;
             _ = std.json.parseFromValue(@import("inference_api").GenerateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
             try named.capabilities(target).require(try tasks.chatRequirements(request));
-            const body = try tasks.chatBody(a, try tasks.withGenerationOptions(cfg, try generationOptions(a, request)), request);
+            const body = if (module)
+                try memoryGenerationBody(a, cfg, request)
+            else
+                try tasks.chatBody(a, try tasks.withGenerationOptions(cfg, try generationOptions(a, request)), request);
             if (cfg.url.len != 0) return forwardEndpoint(server, ctx, cfg.url, cfg.api_key, execution_options.operation orelse "generate", body, fallback, observation, execution_options);
             return forward(server, ctx, if (server.cfg.local_inference_connection_target != null) sources.common_config.local_inference_connection_id else sources.common_config.default_inference_connection_id, execution_options.operation orelse "generate", body, fallback, observation, execution_options);
         }

@@ -198,7 +198,12 @@ const Registry = struct {
     /// Add or merge a hit; returns its evidence ID or null when the registry
     /// is full.
     fn addHit(self: *Registry, arena: std.mem.Allocator, hit: QueryHit, table: ?[]const u8, sub_question_id: []const u8) !?[]const u8 {
-        const candidate = try evidenceFromHit(arena, hit, table);
+        return self.addHitWithSpan(arena, hit, table, sub_question_id, null);
+    }
+
+    fn addHitWithSpan(self: *Registry, arena: std.mem.Allocator, hit: QueryHit, table: ?[]const u8, sub_question_id: []const u8, span: ?[]const u8) !?[]const u8 {
+        var candidate = try evidenceFromHit(arena, hit, table);
+        if (span) |text| candidate.snippet = try arena.dupe(u8, boundedUtf8(text, max_snippet_bytes));
         const key = try dedupKey(arena, candidate);
         if (self.by_key.get(key)) |i| {
             var existing = &self.items.items[i];
@@ -835,7 +840,11 @@ const Run = struct {
         if (self.raw.get("context_management")) |config| try body.put(self.arena, "context_management", config);
         var generation = std.json.ObjectMap.empty;
         const instructions = if (self.request.steps) |steps| if (steps.research) |r| r.instructions else null else null;
-        try generation.put(self.arena, "system_prompt", .{ .string = if (instructions) |extra| try std.fmt.allocPrint(self.arena, "{s}\nAdditional instructions: {s}", .{ researcher_prompt, extra }) else researcher_prompt });
+        const module = if (raw_research) |r| r.get("memory_module") else null;
+        if (module) |value| {
+            try generation.put(self.arena, "memory_module", value);
+        }
+        if (module == null or !pipeline) try generation.put(self.arena, "system_prompt", .{ .string = if (instructions) |extra| try std.fmt.allocPrint(self.arena, "{s}\nAdditional instructions: {s}", .{ researcher_prompt, extra }) else researcher_prompt });
         var steps = std.json.ObjectMap.empty;
         if (retrieval.count() > 0) try steps.put(self.arena, "retrieval", .{ .object = retrieval });
         try steps.put(self.arena, "generation", .{ .object = generation });
@@ -987,11 +996,15 @@ const Run = struct {
         const parsed = std.json.parseFromSliceLeaky(metadata.RetrievalAgentResult, self.arena, encoded, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
         const llm_used = outcome.llm_calls;
 
+        const use_module = if (self.stepConfig("research")) |step| step.memory_module != null else false;
         var evidence_ids = std.ArrayListUnmanaged([]const u8).empty;
         for (parsed.hits, 0..) |hit, hit_index| {
             // Retrieval reports each hit's table; web and fetched pages have none.
             const table: ?[]const u8 = if (hit_index < outcome.tables.len) outcome.tables[hit_index] else self.single_table;
-            if (try self.registry.addHit(self.arena, hit, table, sub.id)) |id| {
+            const cited = if (use_module) for (parsed.memory_citations orelse &.{}) |citation| {
+                if (citation.hit_index == hit_index) break citation.text;
+            } else continue else null;
+            if (try self.registry.addHitWithSpan(self.arena, hit, table, sub.id, cited)) |id| {
                 var dup = false;
                 for (evidence_ids.items) |existing| if (std.mem.eql(u8, existing, id)) {
                     dup = true;
@@ -1004,7 +1017,14 @@ const Run = struct {
         var summary: []const u8 = boundedUtf8(std.mem.trim(u8, text, " \t\r\n"), 6000);
         var claims = std.ArrayListUnmanaged(Claim).empty;
         var open_questions: []const []const u8 = &.{};
-        if (parseJsonObject(self.arena, text)) |obj| {
+        if (use_module) {
+            if (evidence_ids.items.len == 0 or summary.len == 0) {
+                summary = "No supporting passage was found for this sub-question.";
+                open_questions = try self.arena.dupe([]const u8, &.{sub.question});
+            } else {
+                try claims.append(self.arena, .{ .text = summary, .evidence_ids = evidence_ids.items });
+            }
+        } else if (parseJsonObject(self.arena, text)) |obj| {
             if (jsonString(obj, "summary")) |value| summary = boundedUtf8(value, 6000);
             open_questions = try jsonStrings(self.arena, obj, "open_questions", 10);
             if (obj.get("claims")) |items| if (items == .array) for (items.array.items) |item| {
@@ -1926,10 +1946,21 @@ const TestFake = struct {
         return .{ .allocator = a, .content = try a.dupe(u8, reply) };
     }
 
+    fn module(_: *anyopaque, _: std.mem.Allocator, body: []const u8) ![]const u8 {
+        try std.testing.expect(std.mem.indexOf(u8, body, "Reciprocal rank fusion") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "my-module") != null);
+        if (std.mem.indexOf(u8, body, "When does reranking") != null) return
+        \\{"choices":[{"message":{"content":"Unsupported"}}],"memory_diagnostics":{"model":"my-module","embedder":"e","abstained":false},"citations":[]}
+        ;
+        return
+        \\{"choices":[{"message":{"content":"Reciprocal rank fusion"}}],"memory_diagnostics":{"model":"my-module","embedder":"e","abstained":false},"citations":[{"passage_id":"0","start_byte":0,"end_byte":22,"text":"Reciprocal rank fusion"}]}
+        ;
+    }
+
     fn runners(self: *TestFake, io: ?std.Io) struct { QueryRunner, GenerationRunner } {
         return .{
             .{ .ptr = self, .vtable = &.{ .run_query = query }, .io = io },
-            .{ .ptr = self, .vtable = &.{ .execute_chain = generate } },
+            .{ .ptr = self, .vtable = &.{ .execute_chain = generate, .memory_module = module } },
         };
     }
 };
@@ -1944,6 +1975,22 @@ fn runJson(fake: *TestFake, io: ?std.Io, body: []const u8, options: Options) !st
     defer std.testing.allocator.free(encoded.body);
     try std.testing.expectEqualStrings("application/json", encoded.content_type);
     return std.json.parseFromSlice(Result, std.testing.allocator, encoded.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+}
+
+test "research agent memory module registers only supported hits and marks gaps" {
+    var fake = TestFake{};
+    const a = std.testing.allocator;
+    const body = try std.mem.replaceOwned(u8, a, test_request, "\"verify\":",
+        \\"research":{"memory_module":{"model":"my-module","embedder":"e","field":"body"}},"verify":
+    );
+    defer a.free(body);
+    const parsed = try runJson(&fake, null, body, .{});
+    defer parsed.deinit();
+    const findings = parsed.value.findings.?;
+    try std.testing.expectEqualStrings("Reciprocal rank fusion", findings[0].summary);
+    try std.testing.expectEqualStrings("E1", findings[0].evidence_ids.?[0]);
+    try std.testing.expectEqual(@as(usize, 0), findings[1].evidence_ids.?.len);
+    try std.testing.expectEqual(@as(usize, 1), findings[1].open_questions.?.len);
 }
 
 test "research agent plans, researches, reflects, writes a cited report and verifies it" {

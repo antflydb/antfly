@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from attrs import Factory as _attrs_factory
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from ..models.inference_generate_response_format import InferenceGenerateResponseFormat
     from ..models.inference_generate_stream_options import InferenceGenerateStreamOptions
     from ..models.inference_kv_cache_policy import InferenceKvCachePolicy
+    from ..models.inference_memory_module_options import InferenceMemoryModuleOptions
     from ..models.inference_tool import InferenceTool
     from ..models.inference_tool_choice_type_1 import InferenceToolChoiceType1
 
@@ -37,6 +39,13 @@ class InferenceGenerateRequest:
         messages (list[InferenceChatMessage]): Conversation messages (OpenAI-compatible format). When
             `context_management.checkpoint` is supplied, this array is the active suffix;
             the archived prefix represented by the checkpoint is not resent.
+        memory_module (InferenceMemoryModuleOptions | Unset): Select a trained checkpoint and the installed embedder it
+            was trained with.
+            The outer model selects the compatible generator. Supply exactly one user
+            message containing the question, with no tools, streaming, or sampling.
+            Supply text on every passage or none, and embeddings on every passage or
+            none. Stored vectors require their exact encoder execution identity.
+            Span reads require the original texts in the same order.
         logprobs (bool | Unset): Return actual token log-probabilities for non-streaming native grammar decoding.
             Incompatible routes reject the request. Default: False.
         top_logprobs (int | Unset): Bounded alternatives per decoded token; retained evidence also has a hard byte
@@ -127,21 +136,38 @@ class InferenceGenerateRequest:
 
     model: str
     messages: list[InferenceChatMessage]
+    memory_module: InferenceMemoryModuleOptions | Unset = _attrs_field(default=UNSET, kw_only=True)
     logprobs: bool | Unset = False
-    top_logprobs: int | Unset = 64
-    max_tokens: int | Unset = 256
+    top_logprobs: int | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 64 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
+    max_tokens: int | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 256 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
     temperature: float | Unset = 0.0
-    top_p: float | Unset = 0.0
-    top_k: int | Unset = 0
+    top_p: float | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 0.0 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
+    top_k: int | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 0 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
     stream: bool | Unset = False
     stream_options: InferenceGenerateStreamOptions | Unset = UNSET
     chat_template_kwargs: InferenceGenerateChatTemplateKwargs | Unset = UNSET
     ignore_eos: bool | Unset = False
     tools: list[InferenceTool] | Unset = UNSET
-    min_p: float | Unset = 0.0
-    repetition_penalty: float | Unset = 1.0
-    frequency_penalty: float | Unset = 0.0
-    presence_penalty: float | Unset = 0.0
+    min_p: float | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 0.0 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
+    repetition_penalty: float | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 1.0 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
+    frequency_penalty: float | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 0.0 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
+    presence_penalty: float | Unset = _attrs_field(
+        default=_attrs_factory(lambda self: 0.0 if self.memory_module is UNSET else UNSET, takes_self=True)
+    )
     response_format: InferenceGenerateResponseFormat | Unset = UNSET
     grammar: str | Unset = UNSET
     draft_model: str | Unset = UNSET
@@ -168,6 +194,10 @@ class InferenceGenerateRequest:
         for messages_item_data in self.messages:
             messages_item = messages_item_data.to_dict()
             messages.append(messages_item)
+
+        memory_module: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.memory_module, Unset):
+            memory_module = self.memory_module.to_dict()
 
         logprobs = self.logprobs
 
@@ -278,6 +308,8 @@ class InferenceGenerateRequest:
                 "messages": messages,
             }
         )
+        if memory_module is not UNSET:
+            field_dict["memory_module"] = memory_module
         if logprobs is not UNSET:
             field_dict["logprobs"] = logprobs
         if top_logprobs is not UNSET:
@@ -353,6 +385,7 @@ class InferenceGenerateRequest:
         from ..models.inference_generate_response_format import InferenceGenerateResponseFormat
         from ..models.inference_generate_stream_options import InferenceGenerateStreamOptions
         from ..models.inference_kv_cache_policy import InferenceKvCachePolicy
+        from ..models.inference_memory_module_options import InferenceMemoryModuleOptions
         from ..models.inference_tool import InferenceTool
         from ..models.inference_tool_choice_type_1 import InferenceToolChoiceType1
 
@@ -365,6 +398,13 @@ class InferenceGenerateRequest:
             messages_item = InferenceChatMessage.from_dict(messages_item_data)
 
             messages.append(messages_item)
+
+        _memory_module = d.pop("memory_module", UNSET)
+        memory_module: InferenceMemoryModuleOptions | Unset
+        if isinstance(_memory_module, Unset):
+            memory_module = UNSET
+        else:
+            memory_module = InferenceMemoryModuleOptions.from_dict(_memory_module)
 
         logprobs = d.pop("logprobs", UNSET)
 
@@ -517,6 +557,7 @@ class InferenceGenerateRequest:
         inference_generate_request = cls(
             model=model,
             messages=messages,
+            memory_module=memory_module,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             max_tokens=max_tokens,
