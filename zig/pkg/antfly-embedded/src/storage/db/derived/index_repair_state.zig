@@ -1168,6 +1168,26 @@ test "index repair state preserves the graph rollback cursor only during a repla
     const cleared = try encode(alloc, &state);
     defer alloc.free(cleared);
     try std.testing.expectEqualSlices(u8, base, cleared);
+
+    // With an active canonical predecessor, null is a captured value.
+    // It can have generation zero and lag the build snapshot.
+    alloc.free(intent.previous_active_relative_path.?);
+    intent.previous_active_relative_path = null;
+    intent.previous_graph = .{ .generation = 0, .applied_sequence = 4 };
+    intent.build_floor_sequence = 10;
+    state.entries.items[0].pin.?.retain_after_sequence = 10;
+    const canonical = try encode(alloc, &state);
+    defer alloc.free(canonical);
+    var recovered = try decode(alloc, canonical);
+    defer recovered.deinit(alloc);
+    try std.testing.expectEqualDeep(intent.previous_graph, recovered.entries.items[0].intent.previous_graph);
+    try std.testing.expectEqual(@as(?u64, 4), recovered.minimumRetainAfterSequence());
+    recovered.entries.items[0].intent.phase = .rolling_back;
+    try std.testing.expectEqual(@as(?u64, 4), recovered.minimumRetainAfterSequence());
+    recovered.entries.items[0].pin.?.retain_after_sequence = 0;
+    try std.testing.expectEqual(@as(?u64, 0), recovered.minimumRetainAfterSequence());
+    intent.previous_pointer_captured = false;
+    try std.testing.expectError(error.InvalidIndexRepairState, encode(alloc, &state));
 }
 
 test "index repair state reads inherited v7 and v12 checkpoints" {

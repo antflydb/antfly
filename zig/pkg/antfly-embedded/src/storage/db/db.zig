@@ -221469,9 +221469,13 @@ test "db DAG catalog activation promotes an adopted graph generation without los
     try testDagFieldActivation(.repaired);
 }
 
-fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }) !void {
+test "db DAG catalog activation retains the lagging canonical graph during successor cleanup" {
+    try testDagFieldActivation(.canonical_rollback);
+}
+
+fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_rollback, repaired }) !void {
     const populated = origin != .empty;
-    const promote = origin == .promotion or origin == .repaired;
+    const promote = origin == .promotion or origin == .canonical_rollback or origin == .repaired;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -221640,7 +221644,8 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         try std.testing.expect(!try inventory.awaitingDagProjection(&read));
         try std.testing.expect((try inventory.activationCandidate(a, &read, candidate)) == null);
     }
-    if (adopted) |pointer| {
+    var next_position = offset + 6;
+    if (origin == .canonical_rollback or origin == .repaired) {
         // A successor can publish its checkpoint before the repair owner
         // certifies and retires the intent. Losing just its READY identity
         // must leave the exact promoted predecessor available for rollback.
@@ -221650,7 +221655,16 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
                 return error.TestCrashAfterCleanCheckpoint;
             }
         };
+        // Leave an unapplied graph edge between the old cursor and the
+        // new build floor. The new root will contain it, the old one
+        // will need that journal entry after a rollback.
+        try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "child", .value =
+            \\{"parents":"ancestor"}
+        }}, .timestamp_ns = 99 }, .{ .term = 2, .index = next_position }, false);
+        next_position += 1;
         const predecessor = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
+        const target = db.core.store.lastReplaySequence(0);
+        try std.testing.expect(predecessor.applied_sequence < target);
         var hook: u8 = 0;
         db.shadow_index_repair_hook = .{ .ptr = &hook, .after_snapshot_build = Crash.snapshot, .after_clean_checkpoint = Crash.checkpoint };
         try std.testing.expectError(error.TestCrashAfterCleanCheckpoint, db.repairArtifactIssuesWithRequest(alloc, .{
@@ -221666,12 +221680,24 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
             var interrupted = try db.loadIndexRepairEntryById(alloc, id);
             defer interrupted.deinit(alloc);
             try std.testing.expectEqual(.validating, interrupted.intent.phase);
-            try std.testing.expectEqualStrings(pointer, interrupted.intent.previous_active_relative_path.?);
+            try std.testing.expect(interrupted.intent.previous_pointer_captured);
+            try std.testing.expectEqualDeep(adopted, interrupted.intent.previous_active_relative_path);
             const prior = interrupted.intent.previous_graph orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(predecessor.applied_sequence, prior.applied_sequence);
             try std.testing.expectEqual(predecessor.generation, prior.generation);
             try std.testing.expect((try db.core.loadProjectionCheckpoint(alloc, cfg.name)).generation > prior.generation);
             const manager = db.core.index_manager;
+            // A previous repair may already have queued a cleanup pass.
+            // Its ownership must be checked again when it actually runs.
+            while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+            db.core.store.requestRetirement(target + 1);
+            _ = try db.core.store.serviceRetirement(alloc, true, .{});
+            const replay = try db.core.store.iterateReplayFrom(alloc, predecessor.applied_sequence + 1);
+            defer {
+                for (replay) |*record| record.deinit(alloc);
+                alloc.free(replay);
+            }
+            try std.testing.expect(replay.len != 0);
             const path = try manager.activeIndexPath(cfg.name);
             defer alloc.free(path);
             const context = manager.generationContext();
@@ -221688,9 +221714,9 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         const result = try db.advanceIndexRepairIntent(alloc, id, .{});
         try std.testing.expect(!result.terminal);
         try std.testing.expect(result.attempted and result.deferred);
-        const previous = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
-        defer alloc.free(previous);
-        try std.testing.expectEqualStrings(pointer, previous);
+        const previous = try db.core.index_manager.captureActiveIndexRootPointer(cfg.name);
+        defer if (previous) |path| alloc.free(path);
+        try std.testing.expectEqualDeep(adopted, previous);
         const restored = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
         try std.testing.expectEqual(predecessor.applied_sequence, restored.applied_sequence);
         try std.testing.expectEqual(predecessor.generation, restored.generation);
@@ -221701,6 +221727,7 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         db = try DB.open(alloc, source_path, options);
         open = true;
         try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+        try std.testing.expectEqual(target, (try db.core.loadProjectionCheckpoint(alloc, cfg.name)).applied_sequence);
         const completed = try db.advanceIndexRepairIntent(alloc, id, repair_completion_test_options);
         try std.testing.expect(completed.repaired);
         try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
@@ -221714,16 +221741,16 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
     try std.testing.expectEqualStrings("\"active\"", observed.json);
     try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "a", .value =
         \\{"parents":["b","c"]}
-    }}, .timestamp_ns = 100 }, .{ .term = 2, .index = offset + 6 }, false);
+    }}, .timestamp_ns = 100 }, .{ .term = 2, .index = next_position }, false);
     try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "b", .value =
         \\{"parents":"a"}
-    }}, .timestamp_ns = 101 }, .{ .term = 2, .index = offset + 7 }, false));
+    }}, .timestamp_ns = 101 }, .{ .term = 2, .index = next_position + 1 }, false));
     if (populated) {
         const opposite: types.BatchWrite = .{ .key = "n", .value =
             \\{"parents":"m"}
         };
-        try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 102 }, .{ .term = 2, .index = offset + 8 }, false));
-        try db.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "m", .value = "{}" } }, .timestamp_ns = 103 }, .{ .term = 2, .index = offset + 9 }, false);
+        try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 102 }, .{ .term = 2, .index = next_position + 2 }, false));
+        try db.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "m", .value = "{}" } }, .timestamp_ns = 103 }, .{ .term = 2, .index = next_position + 3 }, false);
     }
     if (promote) {
         _ = try db.snapshotNative("dag");
@@ -221742,8 +221769,8 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         try std.testing.expectEqualDeep(try db.orderedApplyReceipt(), try replica.orderedApplyReceipt());
         try std.testing.expectError(error.CoordinatedConstraintTopologyUnsupported, replica.finalizeSplit(.{ .start = "", .end = "m" }));
         const opposite: types.BatchWrite = .{ .key = "m", .value = "{\"parents\":\"n\"}" };
-        try std.testing.expectError(error.GraphCycle, replica.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 104 }, .{ .term = 3, .index = offset + 10 }, false));
-        try replica.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "n", .value = "{}" } }, .timestamp_ns = 105 }, .{ .term = 3, .index = offset + 11 }, false);
+        try std.testing.expectError(error.GraphCycle, replica.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 104 }, .{ .term = 3, .index = next_position + 4 }, false));
+        try replica.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "n", .value = "{}" } }, .timestamp_ns = 105 }, .{ .term = 3, .index = next_position + 5 }, false);
     }
 }
 
