@@ -15534,7 +15534,19 @@ pub const ProvisionedKernelOwnerSource = struct {
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                self.source.read_safety_barrier.validateRetainedPosition(self.group, proof, deadline, request.cancellation orelse .none, position) catch |err| {
+                // Only this concrete snapshot owns an independently pinned
+                // statement image. Shared ranked and interval checks continue
+                // to require the exact mount that issued their proof.
+                const barrier = self.source.read_safety_barrier;
+                const retained_statement: @TypeOf(barrier.vtable.validate_retained_statement) = if (@TypeOf(self) == *RoutedStatementSnapshot and position == .prefix and proof.quepaxa != null)
+                    barrier.vtable.validate_retained_statement
+                else
+                    null;
+                const checked = if (retained_statement) |validate|
+                    validate(barrier.ptr, self.group, proof, deadline, request.cancellation orelse .none)
+                else
+                    barrier.validateRetainedPosition(self.group, proof, deadline, request.cancellation orelse .none, position);
+                checked catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;

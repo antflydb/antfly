@@ -1484,7 +1484,7 @@ pub const Owned = struct {
             .publish, .retire => true,
             else => false,
         };
-        return req.dag_source_fence == null and req.artifact_catalog == null and
+        return !req.activate_range_tracking and req.dag_source_fence == null and req.artifact_catalog == null and
             req.context_dependency == null and req.leann_record == null and req.row_policy_publication == null;
     }
 
@@ -3997,6 +3997,27 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, public_req));
     try std.testing.expect(looksLikeEntry(encoded));
     const identities = @import("../replication/request_identity.zig");
+    {
+        // SQL may need to enroll range tracking before capturing its first
+        // statement on a restored document table. It is a stamped control,
+        // without an ordinary producer, row time or client identity.
+        var marker: Request = .{ .activate_range_tracking = true };
+        const command = try encode(a, target, payload, marker);
+        defer a.free(command);
+        var decoded = try decode(a, target, command);
+        defer decoded.deinit(a);
+        try std.testing.expect(decoded.rows.?.req.activate_range_tracking);
+        try std.testing.expect(!decoded.needsGraphReplayIndexes());
+        try std.testing.expect(decoded.independentStorageApply());
+        marker.timestamp_ns = 1;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, marker));
+        marker.timestamp_ns = 0;
+        marker.schema_version = 1;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, marker));
+        marker.schema_version = null;
+        marker.deletes = &.{"x"};
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, marker));
+    }
     {
         var install: Request = .{
             .row_policy_publication = .{

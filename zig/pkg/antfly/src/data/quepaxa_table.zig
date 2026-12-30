@@ -478,9 +478,35 @@ pub const TableHost = struct {
     // ReadSafetyBarrier carries a group number. Keep a compact identity for
     // every admitted group so a delayed read cannot borrow another table's
     // quorum proof if a numeric group ID is recycled during this host's life.
-    const Slot = struct { table_id: u64, application: u64, generation: u64 = 0, entry: ?*Entry = null };
+    const Anchor = @import("quepaxa").membership.Anchor;
+    // A receipt lives only on the surviving host. A regular remount,
+    // process restart or second voter change cannot reuse it. The host slot
+    // already binds the group, table, application, node and catalog realm.
+    const SealedMount = struct {
+        generation: u64,
+        epoch: u64,
+        incarnation: [32]u8,
+        floor: u64,
+        seal: Anchor,
+
+        fn admits(self: @This(), generation: u64, proof: ReadSafetyBarrier.FrozenProof) bool {
+            const cut = proof.quepaxa orelse return false;
+            return generation > 1 and self.generation == generation - 1 and cut.mount_generation == self.generation and
+                cut.configuration == self.epoch and std.meta.eql(cut.incarnation, self.incarnation) and
+                proof.applied_index >= self.floor and proof.applied_index < self.seal.index;
+        }
+    };
+    const Slot = struct {
+        table_id: u64,
+        application: u64,
+        generation: u64 = 0,
+        entry: ?*Entry = null,
+        sealed: ?SealedMount = null,
+    };
     const Entry = struct {
         generation: u64,
+        predecessor: ?SealedMount,
+        validate_predecessor: *const fn (*anyopaque, u64, ReadSafetyBarrier.FrozenProof, Anchor, ?u64, types.CancellationToken) anyerror!void,
         reads: ReadSafetyBarrier,
         writes: writes.ReplicatedBatcher,
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
@@ -996,7 +1022,22 @@ pub const TableHost = struct {
         /// Stop admitting new calls, then join any call that borrowed the mount.
         pub fn unmount(reg: Registration) !void {
             const entry = try reg.beginRetirement();
-            reg.finishRetirement(entry);
+            reg.finishRetirement(entry, null);
+        }
+
+        /// Only the ordered membership path calls this after validating
+        /// the sealed decision and its hash against the predecessor log.
+        pub fn unmountSealed(reg: Registration, cfg: anytype, seal: Anchor) !void {
+            if (cfg.group != reg.group or cfg.node != reg.host.node) return error.WrongPredecessorHistory;
+            const entry = try reg.beginRetirement();
+            const receipt: ?SealedMount = if (cfg.ordered_membership and cfg.incarnation != null) .{
+                .generation = reg.generation,
+                .epoch = cfg.epoch,
+                .incarnation = cfg.incarnation.?,
+                .floor = if (cfg.parent orelse cfg.snapshot_base) |base| base.index else 1,
+                .seal = seal,
+            } else null;
+            reg.finishRetirement(entry, receipt);
         }
 
         fn beginRetirement(reg: Registration) !*Entry {
@@ -1012,7 +1053,7 @@ pub const TableHost = struct {
             return entry;
         }
 
-        fn finishRetirement(reg: Registration, entry: *Entry) void {
+        fn finishRetirement(reg: Registration, entry: *Entry, sealed: ?SealedMount) void {
             const host = reg.host;
             host.mutex.lockUncancelable(host.io);
             defer host.mutex.unlock(host.io);
@@ -1020,6 +1061,7 @@ pub const TableHost = struct {
             const slot = host.groups.getPtr(reg.group).?;
             std.debug.assert(slot.generation == reg.generation and slot.entry == entry and entry.retiring);
             slot.entry = null;
+            slot.sealed = sealed;
             host.alloc.destroy(entry);
         }
     };
@@ -1039,7 +1081,7 @@ pub const TableHost = struct {
             /// traffic, then drain inbound peer calls before returning.
             pub fn unmount(reg: @This()) !void {
                 const entry = try reg.application.beginRetirement();
-                defer reg.application.finishRetirement(entry);
+                defer reg.application.finishRetirement(entry, null);
                 try reg.peer.unmount();
             }
         };
@@ -1102,6 +1144,8 @@ pub const TableHost = struct {
         const generation = try std.math.add(u64, slot.value_ptr.generation, 1);
         entry.* = .{
             .generation = generation,
+            .predecessor = slot.value_ptr.sealed,
+            .validate_predecessor = @TypeOf(table.*).validatePredecessorStatement,
             .reads = table.readSafetyBarrier(),
             .writes = table.batcher(),
             .identified_batch = @TypeOf(table.*).batchIdentified,
@@ -1118,6 +1162,7 @@ pub const TableHost = struct {
             .return_source_control = if (@hasDecl(@TypeOf(table.*), "controlReturnSource")) @TypeOf(table.*).controlReturnSource else null,
         };
         slot.value_ptr.generation = generation;
+        slot.value_ptr.sealed = null;
         slot.value_ptr.entry = entry;
         return .{ .host = self, .group = cfg.group, .generation = generation };
     }
@@ -1545,6 +1590,17 @@ pub const TableHost = struct {
         defer self.release(entry);
         if (cut.mount_generation != entry.generation) return error.SqlRelationOwnerChanged;
         try entry.reads.validateRetainedProof(group, proof, deadline, cancellation);
+    }
+
+    pub fn validateRetainedStatement(self: *TableHost, group: u64, proof: ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: types.CancellationToken) !void {
+        const cut = proof.quepaxa orelse return error.SqlRelationOwnerChanged;
+        const entry = (try self.acquire(group)) orelse return error.SqlRelationOwnerChanged;
+        defer self.release(entry);
+        if (cut.mount_generation == entry.generation)
+            return entry.reads.validateRetainedProof(group, proof, deadline, cancellation);
+        const predecessor = entry.predecessor orelse return error.SqlRelationOwnerChanged;
+        if (!predecessor.admits(entry.generation, proof)) return error.SqlRelationOwnerChanged;
+        return entry.validate_predecessor(entry.reads.ptr, group, proof, predecessor.seal, deadline, cancellation);
     }
 
     fn wait(ptr: *anyopaque, group: u64, context: []const u8) anyerror!void {
@@ -3035,7 +3091,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const identity = write.client;
             const requirements = required: {
                 const rows = action.mutation.rows;
-                if (rows.relational_topology != null) {
+                if (rows.activate_range_tracking) {
+                    if (self.binding.native_first or identity != null or write.decision != null or read.participant != null or
+                        read.sql_predecessor or read.fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                        return error.UnsupportedTableCommand;
+                    try local.storage_range_protection.requireStatementActivation(rows);
+                } else if (rows.relational_topology != null) {
                     if (self.binding.native_first or action.mutation.client != null or action.mutation.decision != null or read.participant != null)
                         return error.UnsupportedTableCommand;
                     if (read.sql_predecessor)
@@ -3606,12 +3667,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn validateRetained(ptr: *anyopaque, group: u64, proof: ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: types.CancellationToken) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.validateRetainedAt(group, proof, null, deadline, cancellation);
+        }
+
+        fn validatePredecessorStatement(ptr: *anyopaque, group: u64, proof: ReadSafetyBarrier.FrozenProof, seal: TableHost.Anchor, deadline: ?u64, cancellation: types.CancellationToken) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.validateRetainedAt(group, proof, seal, deadline, cancellation);
+        }
+
+        fn validateRetainedAt(self: *Self, group: u64, proof: ReadSafetyBarrier.FrozenProof, seal: ?TableHost.Anchor, deadline: ?u64, cancellation: types.CancellationToken) !void {
             if (!self.publicServing()) return error.SqlRelationOwnerChanged;
             const config = self.peer.log.config;
             const cut = proof.quepaxa orelse return error.SqlRelationOwnerChanged;
             if (group != config.group or proof.native != null or proof.incarnation != 0 or proof.term != 0 or
-                cut.configuration != config.epoch or
                 !std.meta.eql(config.incarnation, @as(?[32]u8, cut.incarnation))) return error.SqlRelationOwnerChanged;
+            if (seal != null) {
+                if (!config.ordered_membership or config.epoch <= 1 or cut.configuration != config.epoch - 1 or
+                    !std.meta.eql(config.parent, seal)) return error.SqlRelationOwnerChanged;
+            } else if (cut.configuration != config.epoch) return error.SqlRelationOwnerChanged;
 
             try cancellation.check();
             const io = self.peer.io;
@@ -3622,7 +3695,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const wait: ConsensusWait = .{ .io = io, .clock = clock, .cancellation = cancellation };
             const prefix: Peer.FrozenPrefix = .{ .index = proof.applied_index, .hash = cut.prefix };
             const entropy: std.Random.IoSource = .{ .io = io };
-            wait.run(.admission, Peer.validateRetainedPrefix, .{ self.peer, self.sink, prefix, entropy.interface(), self.max_entries, self.max_rounds }) catch |err| switch (err) {
+            wait.run(.admission, Peer.validateRetainedPrefixAt, .{ self.peer, self.sink, prefix, seal, entropy.interface(), self.max_entries, self.max_rounds }) catch |err| switch (err) {
                 error.QuorumUnavailable, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable, error.PayloadUnavailable, error.ReadSlotUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted => return error.ReadUnavailable,
                 error.ConfigurationSealed => return error.SqlRelationOwnerChanged,
                 else => return replicaStorageAvailabilityError(err),
@@ -6231,6 +6304,109 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
 // These checks use the catalog contract and queue logic without a physical DB.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" {
+        const qp = @import("quepaxa");
+        const Config = qp.ReplicaLog(1, @import("../storage/wal_runtime.zig").WAL).Config;
+        const Time = local.storage_statement_timeline.Time;
+        const realm: [32]u8 = @splat(9);
+        const target: [32]u8 = @splat(6);
+        const parent = qp.membership.Anchor{ .index = 19, .hash = @splat(12) };
+        const prefix = struct { config: Config, cut: qp.membership.Anchor }{ .config = .{
+            .group = 7,
+            .node = 2,
+            .application = 91,
+            .members = .{2},
+            .ordered_membership = true,
+            .incarnation = realm,
+            .epoch = 4,
+            .parent = parent,
+        }, .cut = parent };
+        const prior = shard_work.Assignment{ .generation = 14, .configuration = 3, .claim = .{ .node = 1, .previous = 8, .context_ready = true } };
+        try std.testing.expect(prior.token(prefix.config, 123) == null);
+        const claim = shard_work.Claim{ .node = 2, .previous = prior.generation, .context_ready = prior.contextReady(4) };
+        const native = TableHost.CloseObserver.Progress{
+            .owner = .{ .lineage = @splat(2), .incarnation = @splat(4) },
+            .position = .{ .term = 3, .index = 18 },
+            .last = Time.tick(20),
+            .closed = Time.tick(11),
+        };
+        const projected = @import("merge_membership_admission.zig").Observation{
+            .applied_index = parent.index,
+            .statement_head = .{ .position = native.position, .seal = null },
+            .statement_target = target,
+        };
+        try std.testing.expectEqual(native.closed, try successorClaimClose(prefix, claim, realm, target, projected, native));
+        var consecutive = native;
+        consecutive.position = .{ .term = 2, .index = 17 };
+        var older = projected;
+        older.statement_head.?.position = consecutive.position;
+        try std.testing.expectEqual(native.closed, try successorClaimClose(prefix, claim, realm, target, older, consecutive));
+        consecutive.position.index -= 1;
+        older.statement_head.?.position = consecutive.position;
+        try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, older, consecutive));
+        const next = shard_work.Assignment{ .claim = claim, .generation = 20, .configuration = 4 };
+        try std.testing.expectEqual(@as(u64, 2), next.token(prefix.config, 456).?.node);
+        try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, prior.claim, realm, target, projected, native));
+        var stale = claim;
+        stale.context_ready = true;
+        try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, stale, realm, target, projected, native));
+        try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, claim, @splat(8), target, projected, native));
+        var changed = prefix;
+        changed.cut.hash[0] ^= 1;
+        try std.testing.expectError(error.PrefixChanged, successorClaimClose(changed, claim, realm, target, projected, native));
+        changed = prefix;
+        changed.cut.index += 1;
+        try std.testing.expectError(error.PrefixChanged, successorClaimClose(changed, claim, realm, target, projected, native));
+        changed = prefix;
+        changed.config.epoch += 1;
+        try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(changed, claim, realm, target, projected, native));
+        try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, @splat(5), projected, native));
+        var raw = projected;
+        raw.statement_head.?.position.index -= 1;
+        try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, raw, native));
+        var lag = native;
+        lag.position.index -= 1;
+        try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, raw, lag));
+        lag = native;
+        lag.seal = .{ .plan = @splat(5), .bounds = @splat(6) };
+        try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, target, projected, lag));
+        raw = projected;
+        raw.statement_head.?.seal = lag.seal;
+        try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, target, raw, native));
+    }
+
+    test "QuePaxa accepts replicated initial parent loss only as a private generation control" {
+        const admission = local.storage_db_relational_integrity_generation_admission;
+        const transition: admission.Transition = .{
+            .child_table_id = 7,
+            .child_table_name = "private",
+            .constraint_name = "fk",
+            .expected_generation = null,
+            .next_generation = @splat(2),
+            .plan_id = @splat(1),
+            .decision_digest = @splat(3),
+        };
+        var command: TopologyCommand = .{
+            .action = .cancel,
+            .fence = .{
+                .role = .child_generation_parent,
+                .transition_id = std.mem.readInt(u64, transition.plan_id[0..8], .little),
+                .attempt = std.mem.readInt(u64, transition.plan_id[8..16], .little),
+                .owner_group_id = 11,
+                .peer_group_id = 11,
+                .namespace = .{ .table_id = 13, .shard_id = 14, .range_id = 15 },
+                .catalog_digest = @splat(4),
+            },
+            .child_generations = &.{transition},
+            .replicated_parent_loss = true,
+        };
+        try validateGenerationControl(command);
+        try std.testing.expect(!TableHost.routedTopology(.{ .relational_topology = command }));
+        try std.testing.expectError(error.InvalidBatchRequest, validateRetirementControl(.{ .relational_topology = command }));
+        command.sql_drop_control = true;
+        try std.testing.expectError(error.InvalidBatchRequest, validateGenerationControl(command));
+    }
+
     test "QuePaxa slot admission distinguishes guarded vectors from catalog readers" {
         const t = std.testing;
         const Capability = struct {
@@ -6826,77 +7002,6 @@ test "QuePaxa mounted control admission binds a captured prefix to the pinned ho
     try std.testing.expectEqual(@as(u64, 19), admitted.completed);
     try std.testing.expectError(error.PrefixChanged, cut.bindMount(74));
     try std.testing.expectEqualDeep(admitted.mounted, cut.proof.quepaxa);
-}
-
-test "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" {
-    const qp = @import("quepaxa");
-    const Config = qp.ReplicaLog(1, @import("../storage/wal_runtime.zig").WAL).Config;
-    const Time = local.storage_statement_timeline.Time;
-    const realm: [32]u8 = @splat(9);
-    const target: [32]u8 = @splat(6);
-    const parent = qp.membership.Anchor{ .index = 19, .hash = @splat(12) };
-    const prefix = struct { config: Config, cut: qp.membership.Anchor }{ .config = .{
-        .group = 7,
-        .node = 2,
-        .application = 91,
-        .members = .{2},
-        .ordered_membership = true,
-        .incarnation = realm,
-        .epoch = 4,
-        .parent = parent,
-    }, .cut = parent };
-    const prior = shard_work.Assignment{ .generation = 14, .configuration = 3, .claim = .{ .node = 1, .previous = 8, .context_ready = true } };
-    try std.testing.expect(prior.token(prefix.config, 123) == null);
-    const claim = shard_work.Claim{ .node = 2, .previous = prior.generation, .context_ready = prior.contextReady(4) };
-    const native = TableHost.CloseObserver.Progress{
-        .owner = .{ .lineage = @splat(2), .incarnation = @splat(4) },
-        .position = .{ .term = 3, .index = 18 },
-        .last = Time.tick(20),
-        .closed = Time.tick(11),
-    };
-    const projected = @import("merge_membership_admission.zig").Observation{
-        .applied_index = parent.index,
-        .statement_head = .{ .position = native.position, .seal = null },
-        .statement_target = target,
-    };
-    try std.testing.expectEqual(native.closed, try successorClaimClose(prefix, claim, realm, target, projected, native));
-    var consecutive = native;
-    consecutive.position = .{ .term = 2, .index = 17 };
-    var older = projected;
-    older.statement_head.?.position = consecutive.position;
-    try std.testing.expectEqual(native.closed, try successorClaimClose(prefix, claim, realm, target, older, consecutive));
-    consecutive.position.index -= 1;
-    older.statement_head.?.position = consecutive.position;
-    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, older, consecutive));
-    const next = shard_work.Assignment{ .claim = claim, .generation = 20, .configuration = 4 };
-    try std.testing.expectEqual(@as(u64, 2), next.token(prefix.config, 456).?.node);
-    try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, prior.claim, realm, target, projected, native));
-    var stale = claim;
-    stale.context_ready = true;
-    try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, stale, realm, target, projected, native));
-    try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, claim, @splat(8), target, projected, native));
-    var changed = prefix;
-    changed.cut.hash[0] ^= 1;
-    try std.testing.expectError(error.PrefixChanged, successorClaimClose(changed, claim, realm, target, projected, native));
-    changed = prefix;
-    changed.cut.index += 1;
-    try std.testing.expectError(error.PrefixChanged, successorClaimClose(changed, claim, realm, target, projected, native));
-    changed = prefix;
-    changed.config.epoch += 1;
-    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(changed, claim, realm, target, projected, native));
-    try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, @splat(5), projected, native));
-    var raw = projected;
-    raw.statement_head.?.position.index -= 1;
-    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, raw, native));
-    var lag = native;
-    lag.position.index -= 1;
-    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, raw, lag));
-    lag = native;
-    lag.seal = .{ .plan = @splat(5), .bounds = @splat(6) };
-    try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, target, projected, lag));
-    raw = projected;
-    raw.statement_head.?.seal = lag.seal;
-    try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, target, raw, native));
 }
 
 test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" {
@@ -7769,38 +7874,6 @@ fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFe
     const command = req.row_policy_publication orelse return error.InvalidBatchRequest;
     if (command.table_id != fence.table_id or command.owner_group_id != fence.route.group_id or
         fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
-}
-
-test "QuePaxa accepts replicated initial parent loss only as a private generation control" {
-    const admission = local.storage_db_relational_integrity_generation_admission;
-    const transition: admission.Transition = .{
-        .child_table_id = 7,
-        .child_table_name = "private",
-        .constraint_name = "fk",
-        .expected_generation = null,
-        .next_generation = @splat(2),
-        .plan_id = @splat(1),
-        .decision_digest = @splat(3),
-    };
-    var command: TopologyCommand = .{
-        .action = .cancel,
-        .fence = .{
-            .role = .child_generation_parent,
-            .transition_id = std.mem.readInt(u64, transition.plan_id[0..8], .little),
-            .attempt = std.mem.readInt(u64, transition.plan_id[8..16], .little),
-            .owner_group_id = 11,
-            .peer_group_id = 11,
-            .namespace = .{ .table_id = 13, .shard_id = 14, .range_id = 15 },
-            .catalog_digest = @splat(4),
-        },
-        .child_generations = &.{transition},
-        .replicated_parent_loss = true,
-    };
-    try validateGenerationControl(command);
-    try std.testing.expect(!TableHost.routedTopology(.{ .relational_topology = command }));
-    try std.testing.expectError(error.InvalidBatchRequest, validateRetirementControl(.{ .relational_topology = command }));
-    command.sql_drop_control = true;
-    try std.testing.expectError(error.InvalidBatchRequest, validateGenerationControl(command));
 }
 
 test "QuePaxa installed maintenance binds grouped work to its receiving range and current topology" {

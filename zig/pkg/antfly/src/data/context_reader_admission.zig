@@ -164,100 +164,106 @@ pub const Pin = struct {
     }
 };
 
-test "raft model protocol preflight checks the artifact reader independently of the batch floor after cold voter loss" {
-    const t = std.testing;
-    const a = t.allocator;
-    const floor = protocol.batch_context_inherited_rows_protocol_version;
-    const effect = protocol.statement_audience_protocol;
-    const key = try dependencies.intentKeyAlloc(a, "doc", "summary");
-    defer a.free(key);
-    const encoded = try std.fmt.allocPrint(a, "{x}", .{key});
-    defer a.free(encoded);
-    const value = std.fmt.bytesToHex("{\"statement_coverage\":true}", .lower);
-    const intent = try batch.encode(a, "docs", .{ .context_dependency = .{
-        .puts = &.{.{ .key = encoded, .value = &value }},
-        .carries_statement_audience = true,
-    } });
-    defer a.free(intent);
-    var entries = [_]raft.Entry{
-        .{ .term = 1, .index = 1 },
-        .{ .term = 1, .index = 2, .data = intent },
-        .{ .term = 2, .index = 3 },
-        .{ .term = 2, .index = 4 },
-    };
-    var history = History{
-        .status = .{
-            .id = 2,
-            .group_id = 7,
-            .soft = .{ .leader_id = 2, .role = .leader },
-            .hard = .{ .current_term = 2, .commit_index = 3 },
-            .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) },
-            .last_index = 4,
-            .applied_index = 3,
-        },
-        .incarnation = 8,
-        .pending_conf = 2,
-        .stable = 3,
-        .entries = &entries,
-    };
-    const scope = history.scope().?;
-    const pin = history.candidate(scope).?;
-    try t.expect(scope.eligible(floor, effect, 1));
-    try t.expect(!scope.eligible(floor, effect, 0));
-    try t.expect(!scope.eligible(floor + 1, effect, 1));
-    try t.expect(!scope.eligible(floor, effect + 1, 1));
-    try t.expect(pin.matches(history));
-    try t.expect(try pin.verify(a, floor, intent));
-    try t.expect(!try pin.verify(a, floor - 1, intent));
-    try t.expect(!try pin.verify(a, floor, intent[1..]));
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "raft model protocol preflight checks the artifact reader independently of the batch floor after cold voter loss" {
+        const t = std.testing;
+        const a = t.allocator;
+        const floor = protocol.batch_context_inherited_rows_protocol_version;
+        const effect = protocol.statement_audience_protocol;
+        const key = try dependencies.intentKeyAlloc(a, "doc", "summary");
+        defer a.free(key);
+        const encoded = try std.fmt.allocPrint(a, "{x}", .{key});
+        defer a.free(encoded);
+        const value = std.fmt.bytesToHex("{\"statement_coverage\":true}", .lower);
+        const intent = try batch.encode(a, "docs", .{ .context_dependency = .{
+            .puts = &.{.{ .key = encoded, .value = &value }},
+            .carries_statement_audience = true,
+        } });
+        defer a.free(intent);
+        var entries = [_]raft.Entry{
+            .{ .term = 1, .index = 1 },
+            .{ .term = 1, .index = 2, .data = intent },
+            .{ .term = 2, .index = 3 },
+            .{ .term = 2, .index = 4 },
+        };
+        var history = History{
+            .status = .{
+                .id = 2,
+                .group_id = 7,
+                .soft = .{ .leader_id = 2, .role = .leader },
+                .hard = .{ .current_term = 2, .commit_index = 3 },
+                .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) },
+                .last_index = 4,
+                .applied_index = 3,
+            },
+            .incarnation = 8,
+            .pending_conf = 2,
+            .stable = 3,
+            .entries = &entries,
+        };
+        const scope = history.scope().?;
+        const pin = history.candidate(scope).?;
+        try t.expect(scope.eligible(floor, effect, 1));
+        try t.expect(!scope.eligible(floor, effect, 0));
+        try t.expect(!scope.eligible(floor + 1, effect, 1));
+        try t.expect(!scope.eligible(floor, effect + 1, 1));
+        try t.expect(pin.matches(history));
+        try t.expect(try pin.verify(a, floor, intent));
+        try t.expect(!try pin.verify(a, floor - 1, intent));
+        try t.expect(!try pin.verify(a, floor, intent[1..]));
 
-    // Even a valid command and literal field must identify a real intent.
-    const other = try batch.encode(a, "docs", .{ .context_dependency = .{
-        .puts = &.{.{ .key = "01", .value = "02" }},
-        .carries_statement_audience = true,
-    } });
-    defer a.free(other);
-    entries[1].data = other;
-    try t.expect(!pin.matches(history));
-    try t.expect(!try history.candidate(scope).?.verify(a, floor, other));
-    entries[1].data = intent;
+        // Even a valid command and literal field must identify a real intent.
+        const other = try batch.encode(a, "docs", .{ .context_dependency = .{
+            .puts = &.{.{ .key = "01", .value = "02" }},
+            .carries_statement_audience = true,
+        } });
+        defer a.free(other);
+        entries[1].data = other;
+        try t.expect(!pin.matches(history));
+        try t.expect(!try history.candidate(scope).?.verify(a, floor, other));
+        entries[1].data = intent;
 
-    inline for (.{ "learners", "learners_next", "voters_outgoing" }) |field| {
-        var changed = history;
-        @field(changed.status.conf_state, field) = @constCast(&[_]u64{4});
-        try t.expect(changed.candidate(scope) == null);
+        inline for (.{ "learners", "learners_next", "voters_outgoing" }) |field| {
+            var changed = history;
+            @field(changed.status.conf_state, field) = @constCast(&[_]u64{4});
+            try t.expect(changed.candidate(scope) == null);
+        }
+        var replaced = history;
+        replaced.status.conf_state.voters = @constCast(&[_]u64{ 4, 2, 3 });
+        try t.expect(!pin.matches(replaced));
+        replaced = history;
+        replaced.incarnation += 1;
+        try t.expect(!pin.matches(replaced));
+        replaced = history;
+        replaced.status.hard.current_term += 1;
+        try t.expect(!pin.matches(replaced));
+        replaced = history;
+        replaced.pending_conf = 4;
+        try t.expect(!pin.matches(replaced));
+        replaced = history;
+        replaced.entries = entries[1..];
+        try t.expect(!pin.matches(replaced));
+        entries[0].index = 2;
+        try t.expect(history.candidate(scope) == null);
+        entries[0].index = 1;
+        entries[0].entry_type = .conf_change;
+        try t.expect(!pin.matches(history));
+        entries[0].entry_type = .normal;
+        entries[3].entry_type = .conf_change_v2;
+        try t.expect(!pin.matches(history));
+        entries[3].entry_type = .normal;
+        history.stable = 1;
+        try t.expect(history.candidate(scope) == null);
+        history.stable = 3;
+        history.pending_conf = 1;
+        history.status.applied_index = 1;
+        try t.expect(history.candidate(scope) == null);
+        history.status.applied_index = 3;
+        history.status.hard.commit_index = 1;
+        try t.expect(history.candidate(scope) == null);
     }
-    var replaced = history;
-    replaced.status.conf_state.voters = @constCast(&[_]u64{ 4, 2, 3 });
-    try t.expect(!pin.matches(replaced));
-    replaced = history;
-    replaced.incarnation += 1;
-    try t.expect(!pin.matches(replaced));
-    replaced = history;
-    replaced.status.hard.current_term += 1;
-    try t.expect(!pin.matches(replaced));
-    replaced = history;
-    replaced.pending_conf = 4;
-    try t.expect(!pin.matches(replaced));
-    replaced = history;
-    replaced.entries = entries[1..];
-    try t.expect(!pin.matches(replaced));
-    entries[0].index = 2;
-    try t.expect(history.candidate(scope) == null);
-    entries[0].index = 1;
-    entries[0].entry_type = .conf_change;
-    try t.expect(!pin.matches(history));
-    entries[0].entry_type = .normal;
-    entries[3].entry_type = .conf_change_v2;
-    try t.expect(!pin.matches(history));
-    entries[3].entry_type = .normal;
-    history.stable = 1;
-    try t.expect(history.candidate(scope) == null);
-    history.stable = 3;
-    history.pending_conf = 1;
-    history.status.applied_index = 1;
-    try t.expect(history.candidate(scope) == null);
-    history.status.applied_index = 3;
-    history.status.hard.commit_index = 1;
-    try t.expect(history.candidate(scope) == null);
+};
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
 }

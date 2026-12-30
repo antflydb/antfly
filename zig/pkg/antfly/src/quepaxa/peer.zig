@@ -2224,20 +2224,38 @@ pub fn Peer(comptime Log: type) type {
         /// A retained snapshot no longer freezes the owner. Complete a fresh
         /// read quorum, then check the historical hash in the applied history.
         pub fn validateRetainedPrefix(self: *Self, sink: anytype, expected: FrozenPrefix, random: std.Random, max_entries: usize, max_rounds: usize) !void {
+            return self.validateRetainedPrefixAt(sink, expected, null, random, max_entries, max_rounds);
+        }
+
+        /// For a surviving statement owner, prove the sealed handoff and
+        /// the original position under the same fresh successor quorum.
+        pub fn validateRetainedPrefixAt(self: *Self, sink: anytype, expected: FrozenPrefix, seal: ?@import("quepaxa").membership.Anchor, random: std.Random, max_entries: usize, max_rounds: usize) !void {
             const Capture = struct {
                 log: *Log,
                 expected: FrozenPrefix,
+                seal: ?@import("quepaxa").membership.Anchor,
 
-                pub fn open(capture: *@This(), applied: u64) !void {
-                    if (applied < capture.expected.index) return error.ReadUnavailable;
-                    const hash = capture.log.prefixHash(capture.expected.index) catch |err| switch (err) {
+                fn requireHash(capture: *@This(), index: u64, expected_hash: [32]u8) !void {
+                    const hash = capture.log.prefixHash(index) catch |err| switch (err) {
                         error.SnapshotRequired => return error.SqlRelationOwnerChanged,
                         else => return err,
                     };
-                    if (!std.mem.eql(u8, &hash, &capture.expected.hash)) return error.SqlRelationOwnerChanged;
+                    if (!std.mem.eql(u8, &hash, &expected_hash)) return error.SqlRelationOwnerChanged;
+                }
+
+                pub fn open(capture: *@This(), applied: u64) !void {
+                    if (applied < capture.expected.index) return error.ReadUnavailable;
+                    if (capture.seal) |parent| {
+                        if (!std.meta.eql(capture.log.config.parent, capture.seal) or
+                            capture.expected.index == 0 or capture.expected.index >= parent.index)
+                            return error.SqlRelationOwnerChanged;
+                        if (applied < parent.index) return error.ReadUnavailable;
+                        try capture.requireHash(parent.index, parent.hash);
+                    }
+                    try capture.requireHash(capture.expected.index, capture.expected.hash);
                 }
             };
-            var capture: Capture = .{ .log = self.log, .expected = expected };
+            var capture: Capture = .{ .log = self.log, .expected = expected, .seal = seal };
             // A fresh quorum may force application of a newer entry. A
             // busy writer cannot certify the prefix yet. Leave the old pin
             // in place for the caller's bounded authority check, without

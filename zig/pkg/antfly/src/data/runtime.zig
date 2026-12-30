@@ -39,6 +39,7 @@ const antfly = @import("runtime_root.zig");
 const QuePaxaCheckpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 const indexes_api = @import("../api/indexes.zig");
 const json_helpers = @import("antfly_local_sources").api_json_helpers;
+const permissionFailure = @import("antfly_local_sources").api_query_response.permissionFailure;
 const internal_service_auth = @import("../api/internal_service_auth.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const seed_files = @import("../storage/hot_standby/seed_files.zig");
@@ -14887,6 +14888,7 @@ pub const DataServer = struct {
                     break :blk deadline;
                 } else self.deadline;
                 const value = rpc.fetch(url, try self.nameFor(peer), peer, id, until, self.cancellation) catch |err| {
+                    if (permissionFailure(err)) return err;
                     try self.cancellation.check();
                     if (err == error.ReadUnavailable) {
                         busy = true;
@@ -26952,7 +26954,7 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .try_capture_raft = tryCaptureAppliedRaft, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .wait_published_progress = waitPublishedPrefixProgress, .ranked_progress = rankedReadProgress, .try_capture_raft = tryCaptureAppliedRaft, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .validate_retained_statement = validateRetainedStatement, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -27606,6 +27608,19 @@ pub const DataServer = struct {
 
     const ActivationControl = @import("../metadata/storage/statement_activation.zig");
 
+    // A grant rejected by the authority must never be retried against a
+    // different metadata voter, even when an earlier read cached the plan.
+    fn terminalStatementAuthorityFailure(failure: anyerror) bool {
+        if (@import("../api/distributed_txn.zig").terminalStatementDeliveryFailure(failure)) return true;
+        return switch (failure) {
+            error.InvalidTableTransitionFence,
+            error.InvalidTimelineOwner,
+            error.TransitionOperationBusy,
+            => true,
+            else => false,
+        };
+    }
+
     // A forwarded install never conveys authority. Read the preparation
     // independently, including after the data-group protocol preflight.
     const RemoteInstallation = struct {
@@ -27641,12 +27656,10 @@ pub const DataServer = struct {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = remote.metadataClient(alloc);
-                var response = self.read(&client, remote.base_uris[index], table_id, cached, budget) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
-                    else => {
-                        last_error = err;
-                        continue;
-                    },
+                var response = self.read(&client, remote.base_uris[index], table_id, cached, budget) catch |err| {
+                    if (terminalStatementAuthorityFailure(err)) return err;
+                    last_error = err;
+                    continue;
                 };
                 defer if (response) |*full| full.deinit();
                 // A compact response is useful only after a successful
@@ -27965,13 +27978,11 @@ pub const DataServer = struct {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
-                const checked = client.fetchStatementSplitDeliveryInArena(a, source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence, error.InvalidTimelineOwner, error.InvalidTimelineRecord => return err,
-                    else => {
-                        // A follower cannot explain a failed authority read.
-                        if (err != error.NotLeader or last_error == error.MissingMetadataApi) last_error = err;
-                        continue;
-                    },
+                const checked = client.fetchStatementSplitDeliveryInArena(a, source.base_uris[index], table_id, table, group, expected, budget) catch |err| {
+                    if (terminalStatementAuthorityFailure(err)) return err;
+                    // A follower cannot explain a failed authority read.
+                    if (err != error.NotLeader or last_error == error.MissingMetadataApi) last_error = err;
+                    continue;
                 };
                 const prior = checked.decision.prior;
                 try source.acceptMetadataIdentityWithBudget(prior.metadata_group, prior.incarnation, budget);
@@ -28585,12 +28596,10 @@ pub const DataServer = struct {
             try request.ensureActive();
             const index = endpoints.index(attempt);
             var client = source.metadataClient(a);
-            const grant = client.fetchStatementBarrier(source.base_uris[index], input, budget) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
-                else => {
-                    last_error = err;
-                    continue;
-                },
+            const grant = client.fetchStatementBarrier(source.base_uris[index], input, budget) catch |err| {
+                if (terminalStatementAuthorityFailure(err)) return err;
+                last_error = err;
+                continue;
             };
             try source.acceptMetadataIdentityWithBudget(grant.metadata_group, grant.incarnation, budget);
             try request.ensureActive();
@@ -28621,12 +28630,10 @@ pub const DataServer = struct {
             try request.ensureActive();
             const index = endpoints.index(attempt);
             var client = source.metadataClient(a);
-            const grant = client.fetchStatementSource(source.base_uris[index], input, budget) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence, error.TransitionOperationBusy => return err,
-                else => {
-                    last_error = err;
-                    continue;
-                },
+            const grant = client.fetchStatementSource(source.base_uris[index], input, budget) catch |err| {
+                if (terminalStatementAuthorityFailure(err)) return err;
+                last_error = err;
+                continue;
             };
             try source.acceptMetadataIdentityWithBudget(grant.metadata_group, grant.incarnation, budget);
             try request.ensureActive();
@@ -28747,12 +28754,10 @@ pub const DataServer = struct {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
-                const grant = client.fetchStatementParent(a, source.base_uris[index], self.table_id, self.table, group, self.digest, self.retire, budget) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
-                    else => {
-                        last_error = err;
-                        continue;
-                    },
+                const grant = client.fetchStatementParent(a, source.base_uris[index], self.table_id, self.table, group, self.digest, self.retire, budget) catch |err| {
+                    if (terminalStatementAuthorityFailure(err)) return err;
+                    last_error = err;
+                    continue;
                 };
                 const prior = grant.descriptor.cover();
                 try source.acceptMetadataIdentityWithBudget(prior.metadata_group, prior.incarnation, budget);
@@ -29443,6 +29448,15 @@ pub const DataServer = struct {
         const host = self.quepaxa_shards orelse return error.SqlRelationOwnerChanged;
         switch (host.route(group_id)) {
             .mounted => |mounted| try mounted.readSafetyBarrier().validateRetainedProof(group_id, proof, deadline, cancellation),
+            .unavailable, .raft => return error.SqlRelationOwnerChanged,
+        }
+    }
+
+    fn validateRetainedStatement(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const host = self.quepaxa_shards orelse return error.SqlRelationOwnerChanged;
+        switch (host.route(group_id)) {
+            .mounted => |mounted| try mounted.validateRetainedStatement(group_id, proof, deadline, cancellation),
             .unavailable, .raft => return error.SqlRelationOwnerChanged,
         }
     }
@@ -36314,6 +36328,7 @@ pub const DataServer = struct {
         }
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+        const retryStatus = antfly.public_api.distributed_txn.decisionStatusRouteUnavailable;
         var previous_target_node_id: ?u64 = null;
         var last_metadata_refresh_ns: u64 = 0;
         const body = try antfly.public_api.distributed_txn.encodeTxnStatusRequest(alloc, txn_id);
@@ -36335,7 +36350,9 @@ pub const DataServer = struct {
 
             const now_ns = platform_time.monotonicNs();
             if (now_ns -| last_metadata_refresh_ns >= data_raft_metadata_resync_interval_ns) {
-                self.refreshDataRaftMetadataForBatchWithBudget(deadline_ns, null) catch {};
+                self.refreshDataRaftMetadataForBatchWithBudget(deadline_ns, null) catch |err| {
+                    if (!retryStatus(err)) return err;
+                };
                 last_metadata_refresh_ns = now_ns;
             }
             var target = self.localRaftTxnStatusTargetUri(
@@ -36345,7 +36362,7 @@ pub const DataServer = struct {
                 leader_node_id,
                 previous_target_node_id,
                 deadline_ns,
-            ) catch null;
+            ) catch |err| if (retryStatus(err)) null else return err;
             if (target) |*remote| {
                 defer alloc.free(remote.base_uri);
                 previous_target_node_id = remote.node_id;
@@ -36360,7 +36377,8 @@ pub const DataServer = struct {
                     table_name,
                     body,
                     self.dataRaftBatchHttpTimeoutMs(deadline_ns),
-                ) catch {
+                ) catch |err| {
+                    if (!retryStatus(err)) return err;
                     try self.sleepDataRaftBatchLeaderRetry();
                     continue;
                 };
@@ -36772,7 +36790,11 @@ pub const DataServer = struct {
         // The receiver adopts a proof for an existing source cut. The
         // isolated control rejects any authored or injected row timestamp.
         if (proposal_req.merge_proof_adoption != null) return proposal_req;
-        if (proposal_req.dag_source_fence != null or proposal_req.merge_page != null or proposal_req.online_source != null or proposal_req.artifact_catalog != null or proposal_req.artifact_publication != null or proposal_req.artifact_publication_transport != null or proposal_req.row_policy_publication != null or proposal_req.group_source != null or proposal_req.sql_lock != null or proposal_req.resolver_review != null or proposal_req.leann_record != null or proposal_req.context_dependency != null) return proposal_req;
+        // Admission, ordered encoding and replay agree on which controls
+        // carry no row time, including SQL range activation after restore.
+        const effects = @import("antfly_local_sources").storage_db_apply_receipts.visibility.ArtifactEffect;
+        if (effects.isControl(proposal_req) or proposal_req.merge_page != null or proposal_req.online_source != null or
+            proposal_req.sql_lock != null or proposal_req.resolver_review != null) return proposal_req;
         // DB.batch treats zero as "read realtime now". Materialize that value
         // once before any forwarding or Raft encoding so every replica applies
         // identical document versions and TTL deadlines. Preserve zero as the
@@ -39479,7 +39501,9 @@ pub const DataServer = struct {
                     var admission: MountedAdmission = .ordinary;
                     if (incoming_req.transaction == null) {
                         const commands = @import("statement_entry.zig");
-                        if (topology_control and incoming_req.relational_topology.?.fence.role == .rewrite_source) {
+                        if (incoming_req.activate_range_tracking) {
+                            try @import("antfly_local_sources").storage_range_protection.requireStatementActivation(incoming_req);
+                        } else if (topology_control and incoming_req.relational_topology.?.fence.role == .rewrite_source) {
                             if (route.write_route_fence != null or incoming_req.timestamp_ns != 0) return error.InvalidBatchRequest;
                             try commands.validateSqlPredecessor(incoming_req, &bounded);
                             admission = .sql_predecessor;
@@ -56800,23 +56824,6 @@ pub const DataServer = struct {
     }
 };
 
-test "data runtime initial FK retirement ACK keeps the original round deadline and shutdown fence" {
-    const server = try std.testing.allocator.create(DataServer);
-    defer std.testing.allocator.destroy(server);
-    server.background_jobs_shutdown = .init(false);
-    server.initial_fk_retirement_deadline_ns = std.math.maxInt(u64);
-    var remote: RemoteMetadataSource = undefined;
-    remote.io = std.testing.io;
-    const active = server.initialFkRetirementContext(&remote);
-    try std.testing.expectEqual(server.initial_fk_retirement_deadline_ns, active.deadline_ns.?);
-    try active.ensureActive();
-    server.background_jobs_shutdown.store(true, .release);
-    try std.testing.expectError(error.Canceled, active.ensureActive());
-    server.background_jobs_shutdown.store(false, .release);
-    server.initial_fk_retirement_deadline_ns = 0;
-    try std.testing.expectError(error.DeadlineExceeded, server.initialFkRetirementContext(&remote).ensureActive());
-}
-
 fn checkManagedSourceWorkerGrant() !void {
     const outbox = @import("../metadata/schema_validation/source_outbox.zig");
     const MetadataLedger = @import("../metadata/schema_validation/ledger.zig").ManagedSourceWorkerLedger;
@@ -59535,7 +59542,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             const head = metadata_client.fetchHeadWithBudget(self.base_uris[index], attempt_budget) catch |err| {
-                if (err == error.Forbidden) return err;
+                if (permissionFailure(err)) return err;
                 last_err = err;
                 continue;
             };
@@ -59635,7 +59642,7 @@ const RemoteMetadataSource = struct {
                 defer arena.deinit();
                 var metadata_client = self.metadataClient(arena.allocator());
                 var parsed = metadata_client.fetchPagedSnapshot(self.base_uris[index], true, true, budget) catch |err| {
-                    if (err == error.Forbidden) return err;
+                    if (permissionFailure(err)) return err;
                     if (err == error.UnsupportedOperation) {
                         self.noteLinearizableSnapshotUnsupported(index, self.awakeNs());
                         unsupported_count += 1;
@@ -59710,7 +59717,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             const head = metadata_client.fetchHeadWithBudget(self.base_uris[index], budget) catch |err| {
-                if (err == error.Forbidden or err == error.Cancelled or err == error.Timeout) return err;
+                if (permissionFailure(err) or err == error.Cancelled or err == error.Canceled or err == error.Timeout) return err;
                 last_err = err;
                 continue;
             };
@@ -59858,7 +59865,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             var parsed = self.fetchControlView(&metadata_client, index, budget, view) catch |err| {
-                if (err == error.Forbidden or err == error.Cancelled or err == error.Timeout) return err;
+                if (permissionFailure(err) or err == error.Cancelled or err == error.Canceled or err == error.Timeout) return err;
                 last_err = err;
                 continue;
             };
@@ -60938,7 +60945,7 @@ const RemoteMetadataSource = struct {
                 metadata_client.fetchLinearizableTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)
             else
                 metadata_client.fetchTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)) catch |err| {
-                if (err == error.Forbidden) return err;
+                if (permissionFailure(err)) return err;
                 if (err == error.UnsupportedOperation) {
                     if (minimum != null) {
                         last_err = error.StorageReadTemporarilyUnavailable;
@@ -60987,7 +60994,7 @@ const RemoteMetadataSource = struct {
             defer arena.deinit();
             var metadata_client = self.metadataClient(arena.allocator());
             var legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
-                if (err == error.Forbidden) return err;
+                if (permissionFailure(err)) return err;
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
@@ -61081,8 +61088,8 @@ const RemoteMetadataSource = struct {
                         metadata_client.fetchLinearizableRoutingSnapshot(self.base_uris[index], attempt_budget)
                     else
                         metadata_client.fetchRoutingSnapshotWithBudget(self.base_uris[index], attempt_budget)) catch |err| {
+                        if (permissionFailure(err)) return err;
                         try routing_budget.checkpoint();
-                        if (err == error.Forbidden) return err;
                         if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                         if (err == error.UnsupportedOperation) {
                             // Capability advertisements can outlive a rolling
@@ -61142,8 +61149,8 @@ const RemoteMetadataSource = struct {
                         linearizable,
                         routing_budget,
                     ) catch |err| {
+                        if (permissionFailure(err)) return err;
                         try routing_budget.checkpoint();
-                        if (err == error.Forbidden) return err;
                         if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                         if (isCatalogRoutingTimeout(err)) {
                             last_err = error.CatalogRoutingSnapshotTimeout;
@@ -67751,6 +67758,23 @@ pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
+        test "data runtime initial FK retirement ACK keeps the original round deadline and shutdown fence" {
+            const server = try std.testing.allocator.create(DataServer);
+            defer std.testing.allocator.destroy(server);
+            server.background_jobs_shutdown = .init(false);
+            server.initial_fk_retirement_deadline_ns = std.math.maxInt(u64);
+            var remote: RemoteMetadataSource = undefined;
+            remote.io = std.testing.io;
+            const active = server.initialFkRetirementContext(&remote);
+            try std.testing.expectEqual(server.initial_fk_retirement_deadline_ns, active.deadline_ns.?);
+            try active.ensureActive();
+            server.background_jobs_shutdown.store(true, .release);
+            try std.testing.expectError(error.Canceled, active.ensureActive());
+            server.background_jobs_shutdown.store(false, .release);
+            server.initial_fk_retirement_deadline_ns = 0;
+            try std.testing.expectError(error.DeadlineExceeded, server.initialFkRetirementContext(&remote).ensureActive());
+        }
+
         test "raft relational writes prepare SQL locks before loss of a voter" {
             if (comptime !linked_storage) return;
             const t = std.testing;
@@ -83122,7 +83146,7 @@ fn consumerTests() type {
             const Reader = struct {
                 calls: usize = 0,
                 visited: [3]u8 = @splat(0),
-                mode: enum { success, busy, conflict, lost, stalled } = .success,
+                mode: enum { success, busy, conflict, lost, stalled, denied } = .success,
                 expected: Fence,
                 until: u64,
                 previous: u64 = 0,
@@ -83134,6 +83158,7 @@ fn consumerTests() type {
                     try std.testing.expect(self.calls < self.visited.len);
                     self.visited[self.calls] = url[0];
                     self.calls += 1;
+                    if (self.mode == .denied) return error.RowPolicyDenied;
                     if (self.mode == .stalled and self.calls < self.visited.len) {
                         try std.testing.expect(self.previous < deadline and deadline < self.until);
                         self.previous = deadline;
@@ -83182,6 +83207,10 @@ fn consumerTests() type {
             try std.testing.expectError(error.LeaderUnavailable, peers.readVoters(&roster, 4, .{ .raft = 2 }, fence, @splat(7), &reader));
             try std.testing.expectEqual(3, reader.calls);
             reader.calls = 0;
+            reader.mode = .denied;
+            try std.testing.expectError(error.RowPolicyDenied, peers.readVoters(&roster, 4, .{ .raft = 1 }, fence, @splat(7), &reader));
+            try std.testing.expectEqual(1, reader.calls);
+            reader.calls = 0;
             reader.mode = .conflict;
             try std.testing.expectError(error.TopologyChanged, peers.readVoters(&roster, 4, .{ .raft = 1 }, fence, @splat(7), &reader));
             try std.testing.expectEqual(1, reader.calls);
@@ -83213,6 +83242,10 @@ fn consumerTests() type {
             try moved.appendSlice(a, &.{ 5, 6, 9 });
             placement.nodes = moved;
             placement.quepaxa_readable_count = 3;
+            reader.calls = 0;
+            reader.mode = .denied;
+            try std.testing.expectError(error.RowPolicyDenied, peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader));
+            try std.testing.expectEqual(1, reader.calls);
             reader.calls = 0;
             reader.mode = .stalled;
             const vote = try peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader);
@@ -84156,6 +84189,8 @@ fn consumerTests() type {
 
         test "raft proposal materializes a default batch timestamp exactly once" {
             const alloc = std.testing.allocator;
+            const marker = DataServer.materializeRaftBatchTimestamp(.{ .activate_range_tracking = true }, 456);
+            try @import("antfly_local_sources").storage_range_protection.requireStatementActivation(marker);
             const policy = DataServer.materializeRaftBatchTimestamp(.{
                 .row_policy_publication = .{
                     .table_id = 7,
@@ -88431,6 +88466,7 @@ fn consumerTests() type {
             const Fake = struct {
                 const Http = antfly.common.http;
                 status: u16,
+                denial: ?anyerror = null,
                 legacy: bool = false,
                 grant_head: bool = false,
                 probes: usize = 0,
@@ -88446,9 +88482,20 @@ fn consumerTests() type {
                         return .{ .status = 404 };
                     }
                     self.refusals += 1;
+                    if (self.denial) |err| return err;
                     return .{ .status = self.status };
                 }
             };
+            for ([_]anyerror{ error.RowPolicyDenied, error.Unauthorized, error.AccessDenied }) |denied| {
+                var fake = Fake{ .status = 200, .denial = denied };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+                defer source.deinit();
+                try std.testing.expectError(denied, source.fetchRemoteHead(null));
+                try std.testing.expectEqual(1, fake.refusals);
+                const head = RemoteMetadataSource.snapshotHead(&SnapshotDeadlineTest.snapshot(8));
+                try std.testing.expectError(denied, source.fetchSnapshotRemoteViewWithBudget(head, null, .catalog));
+                try std.testing.expectEqual(2, fake.refusals);
+            }
             for ([_]u16{ 401, 403 }) |status| {
                 var fake = Fake{ .status = status };
                 var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
@@ -88854,7 +88901,7 @@ fn consumerTests() type {
             const a = t.allocator;
             const Plan = DataServer.ActivationControl;
             const Grant = antfly.metadata_http_routes.StatementPreparationGrant;
-            const Failure = enum { none, changed, group, incarnation, table, digest, oversized };
+            const Failure = enum { none, changed, group, incarnation, table, digest, oversized, transport_limit, unknown, forbidden, transient };
             const Stub = struct {
                 source: *RemoteMetadataSource = undefined,
                 plan: Plan.Intent,
@@ -88893,6 +88940,14 @@ fn consumerTests() type {
                         .incarnation => grant.incarnation = @splat('2'),
                         .table => grant.table += 1,
                         .digest => grant.prepared_digest[0] ^= 1,
+                        .forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "forbidden") },
+                        .transport_limit => return error.ResponseTooLarge,
+                        .transient => if (std.mem.startsWith(u8, req.uri, "http://metadata.invalid/")) return .{ .status = 503 },
+                        .unknown => {
+                            const bytes = try @import("antfly-json").internal.valueAlloc(alloc, grant, .{});
+                            defer alloc.free(bytes);
+                            return .{ .status = 200, .body = try std.mem.concat(alloc, u8, &.{ "{\"plan\":{},", bytes[1..] }) };
+                        },
                         .oversized => return .{ .status = 200, .body = try alloc.dupe(u8, &@as([Grant.wire_limit + 1]u8, @splat(' '))) },
                     }
                     return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, grant, .{}) };
@@ -88907,7 +88962,7 @@ fn consumerTests() type {
             var stub: Stub = .{ .plan = .{ .metadata_group = 17, .incarnation = @splat('1'), .table = 7, .generation = 1, .definition = @splat(2), .baseline = 1, .ranges = ranges } };
             var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
             defer clock.deinit();
-            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.invalid"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, clock.io());
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://metadata.invalid", "http://other.invalid" }, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, clock.io());
             defer source.deinit();
             stub.source = &source;
             _ = source.withInternalServiceAuth("test-secret", "test-issuer");
@@ -88922,9 +88977,18 @@ fn consumerTests() type {
                 try t.expectEqual(1, stub.full);
                 try t.expectEqual(i, stub.checks);
             }
-            for ([_]Failure{ .changed, .group, .incarnation, .table, .digest, .oversized }) |failure| {
+            // Only an actual availability miss may use the other voter.
+            stub.failure = .transient;
+            const retried = try load(&reader, a, 7, budget);
+            defer a.free(retried.ranges);
+            try t.expectEqual(4, stub.checks);
+            const rejections = [_]Failure{ .changed, .group, .incarnation, .table, .digest, .oversized, .transport_limit, .unknown, .forbidden };
+            for (rejections) |failure| {
                 stub.failure = failure;
-                try t.expectError(error.InvalidTableTransitionFence, load(&reader, a, 7, budget));
+                const before = stub.checks;
+                const expected = if (failure == .forbidden) error.Forbidden else error.InvalidTableTransitionFence;
+                try t.expectError(expected, load(&reader, a, 7, budget));
+                try t.expectEqual(before + 1, stub.checks);
             }
             var stopped: std.atomic.Value(bool) = .init(true);
             var canceled = budget;
@@ -88933,7 +88997,7 @@ fn consumerTests() type {
             clock.monotonic_ns += std.time.ns_per_s;
             try t.expectError(error.DeadlineExceeded, load(&reader, a, 7, budget));
             try t.expectEqual(1, stub.full);
-            try t.expectEqual(8, stub.checks);
+            try t.expectEqual(4 + rejections.len, stub.checks);
         }
 
         test "remote metadata source pins one cluster incarnation across cache invalidation" {
