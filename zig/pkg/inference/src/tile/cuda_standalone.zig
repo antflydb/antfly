@@ -192,6 +192,7 @@ pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "ro
 pub const routed_block_scaled_projection_entries = .{
     .nvfp4 = "antfly_routed_e2m1_e4m3_projection_bf16",
     .mxfp8 = "antfly_routed_e4m3_e8m0_projection_bf16",
+    .q8_0 = "antfly_routed_q8_0_projection_bf16",
     .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3",
     .quantize_nvfp4_calibrated = "antfly_quantize_bf16_rows_e2m1_e4m3_calibrated",
     .quantize_mxfp8 = "antfly_quantize_bf16_rows_e4m3_e8m0",

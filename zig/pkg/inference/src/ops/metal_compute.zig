@@ -9188,6 +9188,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .format = switch (format) {
                 .nvfp4 => .nvfp4,
                 .mxfp8 => .mxfp8,
+                .q8_0 => .q8_0,
             },
             .route_scale = 1,
             .gate_cap = request.gate_cap,

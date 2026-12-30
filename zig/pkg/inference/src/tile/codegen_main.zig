@@ -60,6 +60,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/kernels/routed_block_scaled_quantize.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_quantize_entries_header },
     .{ .path = "src/ops/cuda/kernels/routed_block_scaled_combine.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_combine_header },
     .{ .path = "src/ops/cuda/kernels/routed_block_scaled_activate.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_routed_activate_header },
+    .{ .path = "src/ops/cuda/kernels/routed_q8_0_projection.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled.cuda_routed_q8_header },
     .{ .path = "src/ops/cuda/prototypes/residual_block_mix_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").residual.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/softcapped_cross_entropy_f32.cu", .data = gpu.license_header ++ @import("antfly_tile").cross_entropy.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/paged_causal_prefill_f16_m128n64.cu", .data = gpu.license_header ++ @import("antfly_tile").prefill_attention.renderCudaPagedCausalSource(&.{ .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d128, .head_dim = 128 }, .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d256, .head_dim = 256 } }) },

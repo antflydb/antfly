@@ -31225,6 +31225,7 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         .format = switch (format) {
             .nvfp4 => .nvfp4,
             .mxfp8 => .mxfp8,
+            .q8_0 => .q8_0,
         },
         .input = input.buffer,
         .logits = .{},
@@ -31532,7 +31533,8 @@ fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlock
     const values = tensorFromCt(request.values);
     const scales = tensorFromCt(request.scales);
     if (values.block_scaled_interleaved) return true;
-    if (self.ctx.info.compute_major != 12) return false;
+    // Q8_0 banks keep the checkpoint order (`runQ8Ffn`).
+    if (self.ctx.info.compute_major != 12 or request.format == .q8_0) return false;
     var copy: block.PackedWeights = .{
         .values = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, values.buffer.len, .model_cache),
         .scales = undefined,
@@ -31545,6 +31547,7 @@ fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlock
     try self.block_scaled_experts.interleaveWeights(&self.ctx, &copy, switch (request.format) {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
+        .q8_0 => unreachable,
     }, request.in_width, request.out_width, request.experts);
     defer {
         copy.values.free(&self.ctx);
