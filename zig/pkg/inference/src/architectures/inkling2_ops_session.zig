@@ -517,11 +517,22 @@ pub const Pipeline = struct {
                 if (attempt.admitRetainedStateWithWorkspace(host, state, workspace)) |permit| {
                     return .{ .permit = permit, .append_rows = rows };
                 } else |err| {
-                    if (narrow or (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded)) return err;
+                    if (narrow or (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded)) {
+                        logRefusal(session, err, rows, host, state, workspace);
+                        return err;
+                    }
                 }
             }
             rows = @max(step_rows, fallback_rows);
         }
+    }
+
+    /// What a refused request asked for against the session's limits and
+    /// residency, for budgeting a host.
+    fn logRefusal(session: backends.Session, err: anyerror, rows: u32, host: usize, state: usize, workspace: usize) void {
+        const admission = session.run_admission orelse return;
+        const resident = admission.requiredResidency().total() catch return;
+        std.log.warn("inkling2 ops admission refused: {s} append_rows={d} host={d} state={d} workspace={d} limits={any} resident={any}", .{ @errorName(err), rows, host, state, workspace, admission.limits, resident });
     }
 
     /// One DSpark round: the drafter proposes `count` tokens after `last`,
