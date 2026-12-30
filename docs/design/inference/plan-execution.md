@@ -2684,8 +2684,8 @@ is chunk64 against eager.
 
 On the long prompt, row-of-eight on falls outside vLLM's drift and is
 further from vLLM than off against both references. That is why it stays
-off. The vLLM default and chunk-256 references failed on vLLM's
-memory-profiling check and are being rerun.
+off. vLLM's default schedule gives the same distribution as eager (TVD 0
+on all four prompts), so the eager rows are also the default rows.
 
 **Open, separate from row-of-eight:** on doc2, off-2304 is also outside
 vLLM's drift against eager (0.157 against 0.104). This is an open Inkling 2
