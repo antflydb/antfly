@@ -124,12 +124,11 @@ fn namedTableCreate(bytes: []const u8) bool {
     };
 }
 
-/// A generated PRIMARY KEY or FK on a partitioned table needs the name
-/// decoder above the partition floor. The authority preflight validates
-/// the schema and reservations. Project only the bound replicated parent
-/// here, leaving native owners, command fences and child births to their
-/// own admission paths.
-fn namedPartitionParent(bytes: []const u8) bool {
+/// Both FK children and partition parents reserve generated constraint
+/// names. The shared preflight checks the schema, transitions and support
+/// reservations. Classify their bound replicated plans here, leaving native
+/// owners, command fences and partition births to their own admission paths.
+fn namedInitialCreate(bytes: []const u8) bool {
     const publication = @import("fk_generation_publication.zig");
     if (bytes.len > publication.max_bytes) return false;
     const Shape = struct {
@@ -145,7 +144,9 @@ fn namedPartitionParent(bytes: []const u8) bool {
             expected_incarnation: [32]u8,
             namespace_id: u64,
             child: struct { table_id: u64, sql_persistence: ?struct {} = null },
-            partition_parent: bool,
+            parents: []const struct {},
+            self_transitions: []const struct {} = &.{},
+            partition_parent: bool = false,
             partition_birth: ?struct {} = null,
             command_fence: ?struct {} = null,
             support_pending: bool = false,
@@ -157,7 +158,8 @@ fn namedPartitionParent(bytes: []const u8) bool {
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     const header = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
     const plan = header.plan;
-    if (!plan.partition_parent or plan.partition_birth != null or plan.command_fence != null or
+    if (!plan.partition_parent and plan.parents.len == 0 and plan.self_transitions.len == 0) return false;
+    if (plan.partition_birth != null or plan.command_fence != null or
         plan.child.sql_persistence != null or plan.track_native_lifetime or !incarnation.isValid(plan.expected_incarnation)) return false;
     if (header.child_table_id == 0 or header.child_table_id != plan.child.table_id or
         std.mem.allEqual(u8, &header.plan_id, 0) or !std.meta.eql(header.plan_id, plan.id)) return false;
@@ -181,7 +183,7 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
         .reserve_sql_catalog_restore => topology_protocol.sql_catalog_reservation_version,
         .accept_sql_catalog_progress => topology_protocol.sql_catalog_progress_version,
         .update_sql_selinux_authority => topology_protocol.sql_selinux_approval_version,
-        .apply_fk_initial_create => |bytes| if (namedPartitionParent(bytes)) topology_protocol.constraint_occupancy_decoder_version else null,
+        .apply_fk_initial_create => |bytes| if (namedInitialCreate(bytes)) topology_protocol.constraint_occupancy_decoder_version else null,
         .apply_system_catalog => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
@@ -644,7 +646,7 @@ test "QuePaxa native relation decoder activation checks naming evidence on guard
     try std.testing.expectEqual(@as(?u16, floor), catalogDecoderVersion(floor));
 }
 
-test "QuePaxa native relation decoder activation scopes generated partition names to the replicated parent" {
+test "QuePaxa native relation decoder activation binds generated names to replicated partition and FK plans" {
     const publication = @import("fk_generation_publication.zig");
     const Probe = struct {
         fn expect(command: *const publication.InitialCommand, expected: ?u16) !void {
@@ -691,6 +693,33 @@ test "QuePaxa native relation decoder activation scopes generated partition name
     try Probe.expect(&changed, floor);
     changed = begin;
     changed.plan.?.partition_parent = false;
+    try Probe.expect(&changed, null);
+    const link = publication.Transition{
+        .child_table_id = 103,
+        .child_table_name = "table:3",
+        .constraint_name = "events_parent_fkey",
+        .expected_generation = null,
+        .next_generation = @splat(2),
+    };
+    changed.plan.?.constraint_name_admission.?.names = &.{.{ .name = link.constraint_name, .kind = .foreign_key }};
+    changed.plan.?.self_transitions = &.{link};
+    try Probe.expect(&changed, floor);
+    changed.plan.?.self_transitions = &.{};
+    changed.plan.?.parents = &.{.{
+        .table = .{ .table_id = 102, .name = "table:2" },
+        .ranges = &.{.{ .table_id = 102, .group_id = 12, .range_id = 12, .start_key = "" }},
+        .fences = &.{},
+        .transitions = &.{link},
+    }};
+    try Probe.expect(&changed, floor);
+    changed.plan.?.support_pending = true;
+    try Probe.expect(&changed, floor);
+    changed.action = .seal_support;
+    changed.expected_revision = 1;
+    try Probe.expect(&changed, null);
+    changed.plan.?.support_pending = false;
+    try Probe.expect(&changed, floor);
+    changed.plan.?.expected_incarnation = null;
     try Probe.expect(&changed, null);
     changed = begin;
     changed.plan.?.constraint_name_admission.?.namespace_id = 3;
