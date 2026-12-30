@@ -4277,11 +4277,7 @@ pub const DB = struct {
         errdefer if (row_policy_lease) |*lease| lease.release();
         const policy_generation = self.local_execution.row_policy_gate.generation.load(.acquire);
         const policy_epoch = self.local_execution.row_policy_gate.catalog_epoch.load(.acquire);
-        if (names.len != 0) {
-            try self.requireGraphEndpointCleanupReady();
-            if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
-        }
-        try self.lockApplySharedForPortableRuntime();
+        if (names.len != 0) try self.lockApplySharedForGraphRead() else try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         var view = self.core.acquireSchemaView();
         defer if (view) |*schema| schema.release();
@@ -4296,7 +4292,7 @@ pub const DB = struct {
         const graphs = try self.alloc.alloc(GraphStatementSnapshot, names.len);
         var captured_graphs: usize = 0;
         errdefer {
-            for (graphs[0..captured_graphs]) |*graph| graph.read.deinit();
+            for (graphs[0..captured_graphs]) |*graph| graph.deinit();
             self.alloc.free(graphs);
         }
         const source_sequence = if (names.len == 0) 0 else try self.core.store.lastReplaySequenceFromTxn(&read, 0);
@@ -4314,6 +4310,10 @@ pub const DB = struct {
         for (names, 0..) |name, index| {
             for (names[0..index]) |prior| if (std.mem.eql(u8, name, prior)) return error.InvalidQueryRequest;
             try self.failIfIndexQuarantined(name);
+            // Retain the directory before acquiring an entry mutex. Backing
+            // transactions alone cannot prevent reuse of a retired root.
+            const owner = try self.core.index_manager.retainGraphReadOwner(name);
+            errdefer owner.release();
             const entry = self.core.index_manager.graphIndex(name) orelse return error.IndexNotFound;
             // Never wait for a replay worker while holding a cohort fence.
             if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
@@ -4322,7 +4322,7 @@ pub const DB = struct {
             if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config) or checkpoint.applied_sequence < source_graph_sequence or checkpoint.applied_sequence > source_sequence) return error.ReadUnavailable;
             var pinned = try entry.index.retainEdgeReadWithProof(.both);
             errdefer pinned.deinit();
-            graphs[index] = .{ .read = pinned, .proof = .{
+            graphs[index] = .{ .owner = owner, .read = pinned, .proof = .{
                 .source_sequence = source_sequence,
                 .source_graph_sequence = source_graph_sequence,
                 .applied_sequence = checkpoint.applied_sequence,
@@ -45600,6 +45600,35 @@ pub const DB = struct {
 
     /// Physical graph reads retain the same admission, identity fence, and
     /// scan budget through selection and the owned result.
+    pub const GraphColumnRead = struct {
+        owner: *index_manager_mod.IndexManager.GraphReadOwner,
+        session: graph_mod.GraphIndex.GraphMetricReadSession,
+
+        pub fn deinit(self: *@This()) void {
+            self.session.deinit();
+            self.owner.release();
+        }
+    };
+
+    pub fn retainGraphMetricColumnsForInternalRead(
+        self: *DB,
+        alloc: Allocator,
+        request: @import("../../api/graph.zig").GraphHydrateRequest,
+        names: []const []const u8,
+        policies: []const graph_mod.GraphIndex.GraphMetricColumnReadPolicy,
+    ) !GraphColumnRead {
+        const binding = try request.metric_index_identity.fence(request.metric_index_name) orelse return error.IndexGenerationMismatch;
+        try self.lockApplySharedForGraphRead();
+        defer self.core.unlockApplyShared();
+        _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
+        try self.validateIndexFence(binding);
+        try self.requireGraphProjectionReady(binding.name);
+        const owner = try self.core.index_manager.retainGraphReadOwner(binding.name);
+        errdefer owner.release();
+        const entry = self.core.graphIndex(binding.name) orelse return error.IndexNotFound;
+        return .{ .owner = owner, .session = try entry.index.retainGraphMetricColumns(alloc, names, policies) };
+    }
+
     pub fn graphEdgesForInternalRead(
         self: *DB,
         alloc: Allocator,
@@ -45607,33 +45636,42 @@ pub const DB = struct {
     ) !@import("../../api/graph.zig").GraphEdgesResponse {
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
         defer row_policy_lease.release();
-        try self.lockApplySharedForGraphRead();
-        defer self.core.unlockApplyShared();
-        // Read the recorded producer audience and the canonical edge winner
-        // under one apply lease, including batch continuations.
-        if (request.artifact_scope) |scope| {
-            try scope.validate();
-            const active = self.core.index_manager.coverageGenerationForIndex(request.index_name) orelse return error.CatalogGenerationChanged;
-            if (active != scope.incarnation) return error.CatalogGenerationChanged;
-            try self.requireRecordedContextAudience(scope.audience);
-        }
-        _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
-        if (hierarchy_graph.isIndex(request.index_name)) {
-            var result = try self.hierarchyEdgesForInternalRead(alloc, request);
-            errdefer result.deinit(alloc);
-            try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
-            return result;
-        }
-        try self.requireGraphProjectionReady(request.index_name);
-        const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
-        // Preserve batched key prefixes and generation-fenced continuation
-        // cursors through the storage owner, just as direct native readers do.
-        var result = try @import("../../api/graph.zig").readGraphEdgesRequest(
-            alloc,
-            &entry.index,
-            request,
-            if (request.ttl_now_ns == 0) entry.index.clock.nowRealtimeNs() else request.ttl_now_ns,
-        );
+        // Only hold apply until the native readers own their definition and
+        // stores. The policy lease stays live until delivery.
+        var now_ns = request.ttl_now_ns;
+        var owner: ?*index_manager_mod.IndexManager.GraphReadOwner = null;
+        defer if (owner) |handle| handle.release();
+        var pinned = capture: {
+            try self.lockApplySharedForGraphRead();
+            defer self.core.unlockApplyShared();
+            // The document generation can remain unchanged across graph
+            // replacement. Bind the producer and audience to the edge winner
+            // under one apply lease, including batch continuations.
+            if (try request.index_identity.fence(request.index_name)) |binding| try self.validateIndexFence(binding);
+            if (request.artifact_scope) |scope| {
+                try scope.validate();
+                const active = self.core.index_manager.coverageGenerationForIndex(request.index_name) orelse return error.CatalogGenerationChanged;
+                if (active != scope.incarnation) return error.CatalogGenerationChanged;
+                try self.requireRecordedContextAudience(scope.audience);
+            }
+            _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
+            if (hierarchy_graph.isIndex(request.index_name)) {
+                var result = try self.hierarchyEdgesForInternalRead(alloc, request);
+                errdefer result.deinit(alloc);
+                try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+                return result;
+            }
+            try self.requireGraphProjectionReady(request.index_name);
+            owner = try self.core.index_manager.retainGraphReadOwner(request.index_name);
+            const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
+            if (now_ns == 0) now_ns = entry.index.clock.nowRealtimeNs();
+            break :capture if (request.allow_partial_keys and request.keys.len != 0)
+                try entry.index.beginEdgeReadContextWithProof(request.direction)
+            else
+                try entry.index.beginEdgeReadContext(request.direction);
+        };
+        defer pinned.deinit();
+        var result = try @import("../../api/graph.zig").readGraphEdgesInContext(alloc, &pinned, request, now_ns);
         errdefer result.deinit(alloc);
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return result;
@@ -62982,14 +63020,19 @@ pub const DB = struct {
         return try self.searchLockedWithExecutionContext(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), .{});
     }
 
+    fn validateIndexFence(self: *DB, binding: types.IndexAliasFence) !void {
+        if (self.core.index_manager.coverageIdentityForIndex(binding.name)) |actual| {
+            if (binding.matches(actual.generation, actual.config_fingerprint)) return;
+        }
+        if (binding.config_hash != null) return error.IndexGenerationMismatch;
+        return error.CatalogGenerationChanged;
+    }
+
     pub fn searchRequestAtCurrentIdentityGeneration(self: *DB, req: types.SearchRequest) !types.SearchRequest {
         if (comptime storage_engine.enabled) return storage_engine.call("searchRequestAtCurrentIdentityGeneration", .{ self, req });
         // Caller owns apply-shared or a published catalog lease. Validation
         // and lookup therefore observe the same incarnation as execution.
-        for (req.index_alias_fences) |fence| {
-            const incarnation = self.core.index_manager.coverageGenerationForIndex(fence.name) orelse return error.CatalogGenerationChanged;
-            if (incarnation != fence.incarnation) return error.CatalogGenerationChanged;
-        }
+        for (req.index_alias_fences) |fence| try self.validateIndexFence(fence);
         if (req.recorded_context_audience) |audience| try self.requireRecordedContextAudience(audience);
         // A failed disk reservation is recoverable, but an incomplete text
         // index must not answer a search as though replay were current.
@@ -174273,10 +174316,20 @@ test "db enrichment graph ttl replay honors source tombstone" {
 }
 
 test "db storage kernel graph edges retain typed filters and physical scan budgets" {
+    const graph = @import("antfly_server_test_sources").local_test_sources.api_distributed_graph;
+    try checkGraphEdgeOwner(graph, false);
+    try checkGraphEdgeOwner(graph, true);
+}
+
+fn checkGraphEdgeOwner(comptime graph: type, comptime lite: bool) !void {
     const alloc = std.testing.allocator;
-    var directory = try TestDirectory.init("db-kernel-graph-edge-budgets");
+    var directory = try TestDirectory.init(if (lite) "kernel-edges.aflite" else "db-kernel-graph-edge-budgets");
     defer directory.cleanup();
-    var db = try DB.open(alloc, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(alloc, directory.path(), .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(alloc, directory.path(), opts);
     defer db.close();
     try db.addEnrichment(.{ .name = "relations", .kind = .asset, .field = "relations", .content_type = "application/json" });
     try db.addIndex(.{ .name = "relations_graph", .kind = .graph, .config_json =
@@ -174286,7 +174339,6 @@ test "db storage kernel graph edges retain typed filters and physical scan budge
         \\{"relations":[{"type":"links","target":{"document_id":"doc:b"},"weight":2},{"type":"mentions","target":{"document_id":"doc:c"},"weight":3}]}
     }}, .sync_level = .enrichments });
     try db.runUntilIdle();
-    const graph = @import("antfly_server_test_sources").local_test_sources.api_distributed_graph;
     const access = algebraic_mod.ir.graphEdgeAccessPath("relations_graph");
     var request = graph.GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "relations_graph"),
@@ -174306,6 +174358,34 @@ test "db storage kernel graph edges retain typed filters and physical scan budge
     };
     defer request.deinit(alloc);
     const local = @import("../query.zig");
+    const current = (try db.cypherGraphIndexIdentity(alloc, request.index_name)).?;
+    request.index_identity = .{ .incarnation = current.incarnation, .config_hash = current.config_hash };
+    {
+        var expansion = try graph.makeGraphExpandRequest(alloc, .{
+            .name = "walk",
+            .query = .{ .query_type = .neighbors, .index_name = request.index_name, .start_nodes = .{ .keys = &.{"doc:a"} } },
+        }, &.{.{ .key = @constCast("doc:a") }}, &.{0}, &.{}, &.{}, false);
+        defer expansion.deinit(alloc);
+        expansion.index_identity = request.index_identity;
+        expansion.ttl_now_ns = 1;
+        var result = try local.executeStorageKernelGraphExpand(alloc, &db, "docs", expansion);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), result.expansions.len);
+
+        // Leave the rows untouched. Losing either producer component must
+        // invalidate every path, including an empty first key on a batch.
+        inline for (.{ "incarnation", "config_hash" }) |field| {
+            var stale = request;
+            @field(stale.index_identity, field) = if (@field(current, field) == 1) 2 else 1;
+            expansion.index_identity = stale.index_identity;
+            try std.testing.expectError(error.IndexGenerationMismatch, local.executeStorageKernelGraphExpand(alloc, &db, "docs", expansion));
+            try std.testing.expectError(error.IndexGenerationMismatch, local.executeStorageKernelGraphEdges(alloc, &db, stale));
+            stale.key = @constCast("missing");
+            stale.keys = @constCast(&[_][]const u8{ "missing", "doc:a" });
+            stale.allow_partial_keys = true;
+            try std.testing.expectError(error.IndexGenerationMismatch, local.executeStorageKernelGraphEdges(alloc, &db, stale));
+        }
+    }
     {
         // The storage-owner bridge must preserve complete key prefixes,
         // including an empty first key; a scalar read silently drops both

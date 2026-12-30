@@ -78,8 +78,7 @@ const tensorFragmentSlicesEqual = contract.tensorFragmentSlicesEqual;
 const validateAlgebraicPartialsAccessPaths = contract.validateAlgebraicPartialsAccessPaths;
 const validateAlgebraicProgramPartialsProof = contract.validateAlgebraicProgramPartialsProof;
 
-pub fn validateGraphHydrateResolvedDocFilterForDb(req: local_graph.GraphHydrateRequest, db: *db_mod.DB) !void {
-    if (comptime storage_engine.enabled) return storage_engine.call("queryValidateGraphHydrateResolvedDocFilterForDb", .{ req, db });
+fn validateGraphHydrateResolvedDocFilterForDb(req: local_graph.GraphHydrateRequest, db: *db_mod.DB) !void {
     if (!graphHydrateRequestHasResolvedDocFilter(req)) return;
     const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
     if (!ctx.namespace.eql(db.core.identity_namespace)) return error.DocIdentityNamespaceMismatch;
@@ -147,7 +146,10 @@ pub fn executeStorageKernelGraphHydrate(
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
     try validateGraphHydrateResolvedDocFilterForDb(req, db);
-    try validateGraphHydrateIncomingIndexIdentity(req, db);
+    try req.validateRecordedAudience();
+    // The reverse probe verifies the producer under the same acquisition
+    // lease as its reader. Never look up the mutable catalog before that.
+    if (req.incoming_index_name.len > 0 and !req.incoming_index_identity.valid()) return error.IndexGenerationMismatch;
     const search_req = graphHydrateSearchRequest(req);
     try checkQueryDeadline(search_req);
     const hits = if (req.include_hits)
@@ -173,13 +175,6 @@ pub fn executeStorageKernelGraphHydrate(
     if (req.metric_reads.len > 0) {
         try local_graph.validateGraphMetricReadsForDistributedTransport(req.metric_reads);
         if (!req.metric_index_identity.valid()) return error.IndexGenerationMismatch;
-        const identity = db.core.index_manager.coverageIdentityForIndex(req.metric_index_name) orelse
-            return error.IndexGenerationMismatch;
-        if (identity.generation != req.metric_index_identity.incarnation or
-            identity.config_fingerprint == null or
-            identity.config_fingerprint.? != req.metric_index_identity.config_hash)
-            return error.IndexGenerationMismatch;
-        const entry = db.core.graphIndex(req.metric_index_name) orelse return error.IndexNotFound;
         const names = try alloc.alloc([]const u8, req.metric_reads.len);
         defer alloc.free(names);
         const policies = try alloc.alloc(graph_mod.GraphIndex.GraphMetricColumnReadPolicy, req.metric_reads.len);
@@ -188,8 +183,9 @@ pub fn executeStorageKernelGraphHydrate(
             name.* = read.name;
             policy.* = .{ .require_fresh = read.freshness == .fresh };
         }
-        var session = try entry.index.openGraphMetricReadSessionAlloc(alloc, names, policies);
-        defer session.deinit();
+        var columns_read = try db.retainGraphMetricColumnsForInternalRead(alloc, req, names, policies);
+        defer columns_read.deinit();
+        const session = &columns_read.session;
         const score_count = std.math.mul(usize, req.keys.len, req.metric_reads.len) catch return error.GraphWorkBudgetExceeded;
         metric_scores = if (score_count > 0)
             try alloc.alloc(?f64, score_count)
@@ -246,35 +242,6 @@ pub fn executeStorageKernelGraphEdges(
     try checkQueryDeadline(control_req);
     try raw_graph.check();
     return result;
-}
-
-pub fn validateGraphHydrateIncomingIndexIdentity(
-    req: local_graph.GraphHydrateRequest,
-    db: *db_mod.DB,
-) !void {
-    if (comptime storage_engine.enabled) return storage_engine.call("queryValidateGraphHydrateIncomingIndexIdentity", .{ req, db });
-    try req.validateRecordedAudience();
-    if (req.incoming_index_name.len > 0) {
-        if (!req.incoming_index_identity.valid()) return error.IndexGenerationMismatch;
-        const actual = db.core.index_manager.coverageIdentityForIndex(req.incoming_index_name) orelse
-            return error.IndexGenerationMismatch;
-        if (actual.generation != req.incoming_index_identity.incarnation or
-            actual.config_fingerprint == null or
-            actual.config_fingerprint.? != req.incoming_index_identity.config_hash)
-        {
-            std.log.warn(
-                "graph incoming index identity mismatch index={s} expected_incarnation={d} actual_generation={d} expected_config_hash={d} actual_config_hash={?d}",
-                .{
-                    req.incoming_index_name,
-                    req.incoming_index_identity.incarnation,
-                    actual.generation,
-                    req.incoming_index_identity.config_hash,
-                    actual.config_fingerprint,
-                },
-            );
-            return error.IndexGenerationMismatch;
-        }
-    }
 }
 
 pub fn currentIdentityReadGenerationForDb(requested: ?u64, db: *db_mod.DB) !u64 {

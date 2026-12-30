@@ -10257,6 +10257,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db rewriteEntityEdges",
 
         "db storage kernel graph edges retain typed filters and physical scan budgets",
+        "graph rerank read pins apply across retirement seal admission",
+        "db graph indexed admission reuses compressed membership",
+        "db graph analyzed admission intersects resolved row permissions",
+        "retained graph adjacency owns immutable stores",
+        "retained graph metric columns survive publication",
+        "retained graph policy producers use actual paired member rows",
         "graph artifact rebuild lease drains scheduler pins",
         "db direct merge import",
         "db paged merge",

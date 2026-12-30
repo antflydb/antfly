@@ -1513,18 +1513,18 @@ pub const GraphIndex = struct {
     /// paging requires neither the live index nor its catalog entry.
     pub const RetainedEdgeRead = struct {
         alloc: Allocator,
-        definition: ReadDefinition,
         stores: *RetainedStores,
         context: EdgeReadContext,
 
         pub fn deinit(self: *@This()) void {
+            const name = self.context.definition.index_name;
             self.context.deinit();
-            self.alloc.free(self.definition.index_name);
+            self.alloc.free(name);
             self.stores.release();
             self.* = undefined;
         }
         pub fn indexName(self: *const @This()) []const u8 {
-            return self.definition.index_name;
+            return self.context.definition.index_name;
         }
         pub const PolicyOwners = struct {
             documents: [][][]u8,
@@ -1608,19 +1608,17 @@ pub const GraphIndex = struct {
         }
         pub fn getPageDirected(self: *@This(), alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: EdgeDirection, cursor: ?EdgeScanCursor, limits: EdgePageLimits, now_ns: u64) !EdgePage {
             if (cursor) |continuation| try self.context.validateContinuation(continuation);
-            var page = try getEdgesByTypesPageInRead(&self.definition, alloc, key, edge_types, direction, cursor, limits, now_ns, null, &self.context.reads, true);
+            var page = try getEdgesByTypesPageInRead(&self.context.definition, alloc, key, edge_types, direction, cursor, limits, now_ns, null, &self.context.reads, true);
             if (page.next_cursor) |*continuation| self.context.bindContinuation(continuation);
             return page;
         }
     };
 
-    pub fn retainEdgeReadWithProof(self: *GraphIndex, direction: EdgeDirection) !RetainedEdgeRead {
-        if (self.borrowed_owner != null) return error.SqlStatementSnapshotRequired;
-        var context = try self.beginEdgeReadContextWithProof(direction);
-        errdefer context.deinit();
-        if (context.read_generation == null) return error.SqlStatementReadUnavailable;
-        const name = try self.alloc.dupe(u8, self.index_name);
-        errdefer self.alloc.free(name);
+    // The catalog is stable under a shared acquisition lease. Multiple
+    // readers can install its first backing-store reference concurrently.
+    fn retainStores(self: *GraphIndex) !*RetainedStores {
+        @import("antfly_platform").sync.lockYielding(&self.ownership_mutex);
+        defer self.ownership_mutex.unlock();
         const stores = self.retained_stores orelse blk: {
             const owned = try self.alloc.create(RetainedStores);
             owned.* = .{ .alloc = self.alloc };
@@ -1628,14 +1626,26 @@ pub const GraphIndex = struct {
             break :blk owned;
         };
         _ = stores.references.fetchAdd(1, .monotonic);
-        // Retained readers never use the raw pointer. Make accidental use
-        // detectable in Debug even if the logical entry still happens to live.
-        context.index = undefined;
-        return .{ .alloc = self.alloc, .definition = .{
-            .index_name = name,
-            .ttl_duration_ns = self.ttl_duration_ns,
-            .contributor_ordering_enabled = .init(self.contributor_ordering_enabled.load(.acquire)),
-        }, .stores = stores, .context = context };
+        return stores;
+    }
+
+    /// Pin the native readers and copy the small immutable definition before
+    /// releasing apply. Old stores without epochs still serve whole keys, but
+    /// cannot issue continuation cursors or certify a statement publication.
+    pub fn retainEdgeRead(self: *GraphIndex, direction: EdgeDirection, continuations: bool) !RetainedEdgeRead {
+        if (self.borrowed_owner != null) return error.SqlStatementSnapshotRequired;
+        var context = if (continuations) try self.beginEdgeReadContextWithProof(direction) else try self.beginEdgeReadContext(direction);
+        errdefer context.deinit();
+        context.definition.index_name = try self.alloc.dupe(u8, self.index_name);
+        errdefer self.alloc.free(context.definition.index_name);
+        return .{ .alloc = self.alloc, .stores = try self.retainStores(), .context = context };
+    }
+
+    pub fn retainEdgeReadWithProof(self: *GraphIndex, direction: EdgeDirection) !RetainedEdgeRead {
+        var result = try self.retainEdgeRead(direction, true);
+        errdefer result.deinit();
+        if (result.context.read_generation == null) return error.SqlStatementReadUnavailable;
+        return result;
     }
 
     /// Empty physical stores need an epoch just as nonempty mutation batches
@@ -1718,7 +1728,7 @@ pub const GraphIndex = struct {
     /// A bounded adjacency batch pins one outgoing/reverse ownership pair.
     /// The context must be retired before its index or ownership handoff.
     pub const EdgeReadContext = struct {
-        index: *GraphIndex,
+        definition: ReadDefinition,
         direction: EdgeDirection,
         reads: OwnershipReads,
 
@@ -1749,22 +1759,30 @@ pub const GraphIndex = struct {
             return result;
         }
         pub fn getPage(self: *@This(), alloc: Allocator, key: []const u8, edge_types: []const []const u8, cursor: ?EdgeScanCursor, limits: EdgePageLimits, now_ns: u64, scanned_out: ?*usize) !EdgePage {
-            return self.index.getEdgesByTypesPageInRead(alloc, key, edge_types, self.direction, cursor, limits, now_ns, scanned_out, &self.reads, true);
+            return getEdgesByTypesPageInRead(&self.definition, alloc, key, edge_types, self.direction, cursor, limits, now_ns, scanned_out, &self.reads, true);
         }
         pub fn getBounded(self: *@This(), alloc: Allocator, key: []const u8, edge_types: []const []const u8, max_edges: usize, max_owned_bytes: usize, max_physical_rows: usize, now_ns: u64, scanned_out: ?*usize) !BoundedEdgeResult {
-            return self.index.getEdgesByTypesBoundedInRead(alloc, key, edge_types, self.direction, max_edges, max_owned_bytes, max_physical_rows, now_ns, scanned_out, &self.reads);
+            return getEdgesByTypesBoundedInRead(&self.definition, alloc, key, edge_types, self.direction, max_edges, max_owned_bytes, max_physical_rows, now_ns, scanned_out, &self.reads);
         }
     };
 
+    fn readDefinition(self: *GraphIndex) ReadDefinition {
+        return .{
+            .index_name = self.index_name,
+            .ttl_duration_ns = self.ttl_duration_ns,
+            .contributor_ordering_enabled = .init(self.contributor_ordering_enabled.load(.acquire)),
+        };
+    }
+
     pub fn beginEdgeReadContext(self: *GraphIndex, direction: EdgeDirection) !EdgeReadContext {
-        return .{ .index = self, .direction = direction, .reads = try self.beginReadEdgeTxns(direction) };
+        return .{ .definition = self.readDefinition(), .direction = direction, .reads = try self.beginReadEdgeTxns(direction) };
     }
 
     /// A pair whose mutation epochs agree certifies one completed graph apply.
     /// Older outgoing stores have no fence; keep their complete-key reads until
     /// a normal writer batch stamps the fence. Reads never migrate storage.
     pub fn beginEdgeReadContextWithProof(self: *GraphIndex, direction: EdgeDirection) !EdgeReadContext {
-        var context: EdgeReadContext = .{ .index = self, .direction = direction, .reads = try self.beginReadEdgeTxns(.both), .owner_generation = self.rebuild_owner_generation };
+        var context: EdgeReadContext = .{ .definition = self.readDefinition(), .direction = direction, .reads = try self.beginReadEdgeTxns(.both), .owner_generation = self.rebuild_owner_generation };
         errdefer context.deinit();
         const key = try outgoingReadGenerationKeyAlloc(self.alloc, self.index_name);
         defer self.alloc.free(key);
@@ -9804,7 +9822,7 @@ pub const GraphIndex = struct {
     }
 
     fn getEdgesByTypesBoundedInRead(
-        self: *GraphIndex,
+        definition: *ReadDefinition,
         alloc: Allocator,
         key: []const u8,
         edge_types: []const []const u8,
@@ -9836,7 +9854,8 @@ pub const GraphIndex = struct {
             const byte_room = if (total_bytes < max_owned_bytes) max_owned_bytes - total_bytes else 0;
             const scan_room = if (total_scanned < max_physical_rows) max_physical_rows - total_scanned else 0;
             var page_scanned: usize = 0;
-            var page = self.getEdgesByTypesPageInRead(
+            var page = getEdgesByTypesPageInRead(
+                definition,
                 alloc,
                 key,
                 edge_types,
@@ -21482,7 +21501,8 @@ pub const GraphIndex = struct {
     /// eventual row selection is empty. Never reopen between query stages.
     pub const GraphMetricReadSession = struct {
         alloc: Allocator,
-        graph_index: *GraphIndex,
+        graph_index: ?*GraphIndex,
+        stores: ?*RetainedStores = null,
         txn: backend_erased.ReadTxn,
         statuses: []GraphMetricStatus,
         prefixes: []?[]const u8,
@@ -21604,6 +21624,7 @@ pub const GraphIndex = struct {
         pub fn deinit(self: *@This()) void {
             if (self.prepared_request) |*request| request.deinit();
             self.txn.abort();
+            if (self.stores) |stores| stores.release();
             for (self.statuses) |*status| status.deinit(self.alloc);
             self.alloc.free(self.statuses);
             for (self.prefixes) |prefix| if (prefix) |value| self.alloc.free(value);
@@ -21678,9 +21699,21 @@ pub const GraphIndex = struct {
             for (self.statuses) |status| {
                 if (std.mem.eql(u8, status.name, metric_name)) break;
             } else return error.InvalidQueryRequest;
-            _ = try self.graph_index.personalizedPageRankColumnInto(alloc, metric_name, seed_nodes, damping, nodes, column);
+            const index = self.graph_index orelse return error.InvalidQueryRequest;
+            _ = try index.personalizedPageRankColumnInto(alloc, metric_name, seed_nodes, damping, nodes, column);
         }
     };
+
+    /// Distributed column reads use the pinned reverse transaction only.
+    /// Personalized traversal requires a live owner and is not admitted here.
+    pub fn retainGraphMetricColumns(self: *GraphIndex, alloc: Allocator, names: []const []const u8, policies: []const GraphMetricColumnReadPolicy) !GraphMetricReadSession {
+        if (self.borrowed_owner != null) return error.SqlStatementSnapshotRequired;
+        var session = try self.openGraphMetricReadSessionAlloc(alloc, names, policies);
+        errdefer session.deinit();
+        session.stores = try self.retainStores();
+        session.graph_index = null;
+        return session;
+    }
 
     pub fn openGraphMetricReadSession(self: *GraphIndex, metric_names: []const []const u8, policies: []const GraphMetricColumnReadPolicy) !GraphMetricReadSession {
         return self.openGraphMetricReadSessionAlloc(self.alloc, metric_names, policies);
@@ -41535,11 +41568,17 @@ test "retained graph adjacency owns immutable stores across index close and muta
     try index.addEdge("root", "old", "cites", 2.5, 0, 0, "{}");
     var pinned = try index.retainEdgeReadWithProof(.out);
     defer pinned.deinit();
+    var whole = try index.retainEdgeRead(.out, false);
+    defer whole.deinit();
     try index.addEdge("root", "new", "cites", 9, 0, 0, "{}");
     var newer = try index.retainEdgeReadWithProof(.out);
     defer newer.deinit();
     index.close();
     active = false;
+    const scalar = try whole.context.getBounded(a, "root", &.{"cites"}, 8, 4096, 64, 0, null);
+    defer GraphIndex.freeEdges(a, scalar.edges);
+    try std.testing.expectEqual(@as(usize, 1), scalar.edges.len);
+    try std.testing.expectEqualStrings("old", scalar.edges[0].target);
     var page = try pinned.getPage(a, "root", &.{"cites"}, null, .{ .max_edges = 8, .max_owned_bytes = 4096 }, 0);
     defer page.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), page.edges.len);
@@ -41552,6 +41591,32 @@ test "retained graph adjacency owns immutable stores across index close and muta
     defer first.deinit(a);
     try std.testing.expect(first.next_cursor != null);
     try std.testing.expectError(error.TopologyChanged, newer.getPage(a, "root", &.{"cites"}, first.next_cursor, .{ .max_edges = 8, .max_owned_bytes = 4096 }, 0));
+}
+
+test "retained graph metric columns survive publication and owner retirement" {
+    const a = std.testing.allocator;
+    var graph = try GraphIndex.openWithPrivateStores(a, "unused-columns-out", "unused-columns-in", "links", .{
+        .reverse_backend = .mem,
+        .metric_configs = &.{.{ .name = "degree", .kind = .degree, .refresh = .manual }},
+    });
+    var active = true;
+    defer if (active) graph.close();
+    try graph.addEdge("root", "first", "cites", 1, 0, 0, "{}");
+    var initial = try graph.runGraphMetric("degree");
+    defer initial.deinit(a);
+    const names = [_][]const u8{"degree"};
+    var session = try graph.retainGraphMetricColumns(a, &names, &.{.{ .require_fresh = true }});
+    defer session.deinit();
+    try graph.addEdge("root", "second", "cites", 1, 0, 0, "{}");
+    var updated = try graph.runGraphMetric("degree");
+    defer updated.deinit(a);
+    try std.testing.expect(initial.published_generation != updated.published_generation);
+    graph.close();
+    active = false;
+
+    var scores: [3]?f64 = undefined;
+    try session.readColumns(a, &names, &.{ "root", "first", "second" }, &.{&scores});
+    try std.testing.expectEqualSlices(?f64, &.{ 1.0, 1.0, null }, &scores);
 }
 
 test "retained graph policy producers use actual paired member rows across mutation index close and allocation failure" {

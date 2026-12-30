@@ -3432,7 +3432,6 @@ pub const BoundTableReadSource = struct {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (req.topology_epoch != 0) return error.TopologyChanged;
-        try validateGraphHydrateResolvedDocFilterForDb(req, self.db);
         return try graphHydrateOnOpenDb(
             alloc,
             self.reads,
@@ -3453,15 +3452,7 @@ pub const BoundTableReadSource = struct {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (req.topology_epoch != 0) return error.TopologyChanged;
-        try distributed_graph.validateGraphEdgesTensorAccessPath(alloc, req);
-        if (req.artifact_scope != null) return try scopedGraphEdges(alloc, self.db, req);
-        var raw_graph = try self.db.beginRawGraphReadLease();
-        defer raw_graph.release();
-        const graph_entry = self.db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
-        var result = try @import("antfly_local_sources").api_local_graph.readGraphEdgesRequest(alloc, &graph_entry.index, req, if (req.ttl_now_ns != 0) req.ttl_now_ns else platform_time.realtimeNs());
-        errdefer result.deinit(alloc);
-        try raw_graph.check();
-        return result;
+        return try graphEdgesOnPreparedDb(alloc, self.db, req);
     }
 };
 
@@ -11201,7 +11192,6 @@ pub const HostedProvisionedTableReadSource = struct {
         });
         defer db.close();
         try validateOpenedProvisionedDbIdentityNamespace(&db, identity_namespace);
-        try validateGraphHydrateResolvedDocFilterForDb(req, &db);
 
         const reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
         return try graphHydrateOnOpenDb(alloc, reads, &db, req, consistency);
@@ -15750,8 +15740,6 @@ fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {
     return std.mem.indexOf(u8, req.aggregations_json, "\"algebraic_join\"") != null;
 }
 
-const validateGraphHydrateResolvedDocFilterForDb = physical_local_query.validateGraphHydrateResolvedDocFilterForDb;
-
 pub const graphHydrateSearchRequest = local_query_contract.graphHydrateSearchRequest;
 
 pub const executeStorageKernelGraphExpand = physical_local_query.executeStorageKernelGraphExpand;
@@ -15769,50 +15757,20 @@ fn graphHydrateOnOpenDb(
 ) !distributed_graph.GraphHydrateResponse {
     const search_req = graphHydrateSearchRequest(req);
     try reads.reads.prepareSearchWithConsistency(reads.group_id, search_req, consistency);
-    return try graphHydrateOnPreparedDb(alloc, db, req, search_req);
+    return try graphHydrateOnPreparedDb(alloc, db, req);
 }
 
 fn graphHydrateOnPreparedDb(
     alloc: std.mem.Allocator,
     db: *db_mod.DB,
     req: distributed_graph.GraphHydrateRequest,
-    search_req: db_mod.types.SearchRequest,
 ) !distributed_graph.GraphHydrateResponse {
-    var raw_graph = try db.beginRawGraphReadLease();
-    defer raw_graph.release();
-    try validateGraphHydrateIncomingIndexIdentity(req, db);
-    const hits = if (req.include_hits)
-        try db.graphHydrateKeysForInternalRead(alloc, search_req, req.keys)
-    else
-        @constCast((&[_]db_mod.types.SearchHit{})[0..]);
-    errdefer {
-        for (hits) |*hit| hit.deinit(alloc);
-        if (hits.len > 0) alloc.free(hits);
-    }
-    const incoming = if (req.incoming_index_name.len > 0)
-        try db.graphHasIncomingEdgesForInternalReadBoundedAt(
-            alloc,
-            req.incoming_index_name,
-            req.keys,
-            .{ .generation = req.incoming_index_identity.incarnation, .config_fingerprint = req.incoming_index_identity.config_hash },
-            req.identity_read_generation,
-            req.incoming_ttl_now_ns,
-            @min(req.incoming_max_scanned_rows, graph_pattern_mod.default_max_explored_edges),
-            req.recorded_context_audience,
-        )
-    else
-        null;
-    return .{
-        .hits = hits,
-        .has_incoming = if (incoming) |probe| probe.has_incoming else @constCast((&[_]bool{})[0..]),
-        .has_physical_incoming = if (incoming) |probe| probe.has_physical_incoming else @constCast((&[_]bool{})[0..]),
-        .incoming_ttl_now_ns = if (incoming != null) req.incoming_ttl_now_ns else null,
-        .incoming_scanned_rows = if (incoming) |probe| @intCast(probe.scanned_rows) else null,
-        .incoming_index_identity = req.incoming_index_identity,
-    };
+    // Topology is a routing concern. The owner supplies the same document,
+    // reverse-probe and metric semantics for every execution mode.
+    var local = req;
+    local.topology_epoch = 0;
+    return executeStorageKernelGraphHydrate(alloc, db, local);
 }
-
-const validateGraphHydrateIncomingIndexIdentity = physical_local_query.validateGraphHydrateIncomingIndexIdentity;
 
 const GroupedMatchExpansion = struct {
     request: db_mod.types.SearchRequest,
@@ -17441,13 +17399,12 @@ fn executeProvisionedGraphExpandAttempt(
 ) !distributed_graph.GraphExpandResponse {
     const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
     const self = ctx.source;
-    var gate_request: ?ProvisionedConsistencyRequest = null;
-    var gate_req: db_mod.types.SearchRequest = undefined;
-    if (req.frontier.len > 0) {
-        gate_req = try distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]);
-        defer distributed_graph.freeExpandSearchRequest(alloc, gate_req);
-        gate_request = .{ .search = gate_req };
-    }
+    // Admission borrows the manufactured graph query through the read.
+    const gate_request: ?ProvisionedConsistencyRequest = if (req.frontier.len > 0)
+        .{ .search = try distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]) }
+    else
+        null;
+    defer if (gate_request) |gate| distributed_graph.freeExpandSearchRequest(alloc, gate.search);
     var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, gate_request, consistency, .general, req.topology_epoch);
     defer if (read_activity) |*activity| activity.deinit();
     var db_owner = try provisionedLocalQueryDbOwner(
@@ -17594,8 +17551,7 @@ fn executeProvisionedGraphHydrateAttempt(
         read_activity != null,
     );
     defer db_owner.deinit();
-    try validateGraphHydrateResolvedDocFilterForDb(req, db_owner.db());
-    return try graphHydrateOnPreparedDb(alloc, db_owner.db(), req, search_req);
+    return try graphHydrateOnPreparedDb(alloc, db_owner.db(), req);
 }
 
 fn executeHostedGraphExpand(
@@ -17704,7 +17660,6 @@ fn executeProvisionedGraphGetEdgesAttempt(
 ) anyerror!distributed_graph.GraphEdgesResponse {
     const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
     const self = ctx.source;
-    try distributed_graph.validateGraphEdgesTensorAccessPath(alloc, req);
     var read_activity = try self.prepareKnownGroupReadStrict(
         alloc,
         group_id,
@@ -17730,15 +17685,7 @@ fn executeProvisionedGraphGetEdgesAttempt(
         read_activity != null,
     );
     defer db_owner.deinit();
-    _ = try currentIdentityReadGenerationForDb(req.identity_read_generation, db_owner.db());
-    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, db_owner.db(), req);
-    var raw_graph = try db_owner.db().beginRawGraphReadLease();
-    defer raw_graph.release();
-    const graph_entry = db_owner.db().core.graphIndex(req.index_name) orelse return error.IndexNotFound;
-    var result = try @import("antfly_local_sources").api_local_graph.readGraphEdgesRequest(alloc, &graph_entry.index, req, if (req.ttl_now_ns != 0) req.ttl_now_ns else platform_time.realtimeNs());
-    errdefer result.deinit(alloc);
-    try raw_graph.check();
-    return result;
+    return try graphEdgesOnPreparedDb(alloc, db_owner.db(), req);
 }
 
 fn executeHostedGraphGetEdges(
@@ -17760,9 +17707,9 @@ fn executeHostedGraphGetEdges(
     };
 }
 
-// Routing and the Raft barrier have already validated topology. Use the
+// Routing and read admission have already validated topology. Use the
 // owner path to bind producer admission to the same lease as the edge read.
-fn scopedGraphEdges(alloc: std.mem.Allocator, db: *db_mod.DB, req: distributed_graph.GraphEdgesRequest) !distributed_graph.GraphEdgesResponse {
+fn graphEdgesOnPreparedDb(alloc: std.mem.Allocator, db: *db_mod.DB, req: distributed_graph.GraphEdgesRequest) !distributed_graph.GraphEdgesResponse {
     var local = req;
     local.topology_epoch = 0;
     return executeStorageKernelGraphEdges(alloc, db, local);
@@ -17781,25 +17728,16 @@ fn graphGetEdgesLocal(
     consistency: raft_mod.ReadConsistency,
 ) anyerror!distributed_graph.GraphEdgesResponse {
     try table_catalog.validateTopologyEpoch(alloc, catalog, table_name, req.topology_epoch);
-    try distributed_graph.validateGraphEdgesTensorAccessPath(alloc, req);
 
     const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, replica_root_dir, group_id);
     defer alloc.free(path);
     var db = try openProvisionedQueryDbForTableWithRuntime(alloc, path, catalog, table_name, group_id, lsm_root_generation, backend_runtime);
     defer db.close();
-    _ = try currentIdentityReadGenerationForDb(req.identity_read_generation, &db);
 
     const reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
     try reads.reads.prepareLookupWithConsistency(group_id, req.key, .{}, consistency);
 
-    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, &db, req);
-    var raw_graph = try db.beginRawGraphReadLease();
-    defer raw_graph.release();
-    const graph_entry = db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
-    var result = try @import("antfly_local_sources").api_local_graph.readGraphEdgesRequest(alloc, &graph_entry.index, req, if (req.ttl_now_ns != 0) req.ttl_now_ns else platform_time.realtimeNs());
-    errdefer result.deinit(alloc);
-    try raw_graph.check();
-    return result;
+    return try graphEdgesOnPreparedDb(alloc, &db, req);
 }
 
 fn lookupLocal(
