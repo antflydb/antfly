@@ -18815,6 +18815,23 @@ pair-activation mm kernel on E4B's gated FFN shape (2560 → 10240) gave
 9261/9255/9265 against 9539/9313/9307 without it, with the same ids, so
 0e78580016 makes it E4B's default as it is E2B's.
 
+**The default route** (bin9 = a8dde95cc6, wolfspider, no environment
+switches, three interleaved rounds, medians; plan = the new default,
+executor = `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1`, the old default;
+prefill ms, decode tok/s at 256 tokens, peak MiB; ids identical):
+
+| | plan | executor |
+|---|---|---|
+| E2B 4k | 556, 136.3, 830 | 562, 134.9, 1129 |
+| E2B 18k | 2970, 129.0, 921 | 3039, 126.4, 1249 |
+| E4B 4k | 1809, 82.4, 1185 | 1807, 82.4, 1673 |
+| E4B 18k | 9265, 80.0, 1443 | 9286, 77.4, 2022 |
+
+Gemma 4 E2B and E4B take planned steps on Metal without
+`ANTFLY_GPT_PLAIN_KV=1`; other Gemma models still ask with it. In the same
+session Qwen3-0.6B (2382d64a) and SmolLM2-135M (f4df9fae) kept their token
+ids, and LightOnOCR-3's output kept its md5 (76f030eb).
+
 Decode is unchanged by this work: E2B 4k 139.0/144.3 against
 144.1/143.6 tok/s, E4B 18k 81.2/81.3 against 80.9/77.8.
 
