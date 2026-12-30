@@ -380,6 +380,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
+    -Dtest-filter="remote metadata source statement preparation" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="statement proof decoder cannot be inferred" \
@@ -427,6 +428,7 @@ for required in \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     "remote graph cold snapshot affinity wait honors cancellation and deadline" \
     "remote metadata source pins read affinity for a whole pass" \
+    "remote metadata source statement preparation downloads one full plan and rechecks every read" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
     "membership reducer rejects acquire plus configuration in either batch order" \
@@ -461,6 +463,7 @@ for required in \
     "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint" \
     "metadata raft apply store statement frontier carries owner evidence through the native projection encoder" \
     "statement recovery fences every staged hybrid page on term, request and decoder" \
+    "statement recovery confirmations bind only an exact pending plan" \
     "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges" \
     "metadata raft apply store statement frontier keeps split receipt encodings disjoint" \
     "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term" \
@@ -795,6 +798,7 @@ for required in \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "returned statements require a local matching identity, unused key and exact owner permit" \
     "storage.hot_standby client marker binds both outbox identities and rejects damaged links" \
+    "protected owner-local statement pins across storage.hot_standby replay and promotion" \
     "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen" \
     "mutation admission binds replay to the recorded digest and applied result" \
     "identified forwarding escapes a literal table and requires one acknowledged claim independent of intent" \

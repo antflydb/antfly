@@ -3077,6 +3077,36 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("for(rows,at..)|*row,i|", attach)
         self.assertIn("trysig.attach(frame.witness(i));", attach)
 
+    def test_statement_retry_hints_require_fresh_authority_and_exact_pages(self):
+        root = ROOT / "antfly/src"
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        check = function_flow(store, "validateStatementPreparationTxn")
+        for required in (
+            "tryintent.digest(",
+            "check.incarnation,intent.incarnation",
+            "check.digest,digest",
+            "record.name,check.name",
+            "tryself.statementRouteAtFenceTxn(",
+        ):
+            self.assertIn(required, check)
+        probe = function_flow(store, "statementPageMatchesProbe")
+        self.assertIn("tryprobe.validate()", probe)
+        self.assertIn("probe.matches(saved)", probe)
+        self.assertNotIn(".put(", probe)
+        runtime = (
+            (root / "data/runtime.zig")
+            .read_text()
+            .split("const RemoteInstallation = struct", 1)[1]
+        )
+        cached = function_flow(runtime, "read")
+        self.assertLess(
+            cached.index("tryclient.confirmStatementPreparation("),
+            cached.index("returnnull;"),
+        )
+        load = function_flow(runtime, "load")
+        self.assertLess(load.index("self.read("), load.index("cached.?.intent"))
+        self.assertIn("tryremote.acceptMetadataIdentityWithBudget(", load)
+
     def test_statement_pages_never_stand_in_for_committed_proofs(self):
         root = ROOT / "antfly/src/metadata"
         service = (root / "service.zig").read_text()
@@ -11284,14 +11314,34 @@ class StorageKeyPolicy(unittest.TestCase):
             edges.rindex("beginEdgeReadContextWithProof("),
         )
         source = db.split("const GraphSourceCut = struct", 1)[1]
+        head = function_flow(source, "capture")
+        self.assertIn("lastReplaySequenceFromTxn(read,0)", head)
+        self.assertLess(
+            head.index(
+                "sharedReplayLane())return.{.sequence=sequence,"
+                ".graph_sequence=sequence,.shared_lane=true}"
+            ),
+            head.index("replayLatestSequenceKey("),
+        )
         checkpoint = function_flow(source, "requireProjection")
         for check in (
+            "loadProjectionCheckpointTxn(read,entry.config.name)",
+            "self.shared_laneandcheckpoint.applied_sequence<self.sequenceand"
+            "trydocstore_mod.DocStore.replayHintRecordBetweenAtCut(read,.graph,"
+            "checkpoint.applied_sequence,self.sequence)==false)"
+            "checkpoint.applied_sequenceelseself.graph_sequence",
             "checkpoint.status!=.clean",
             "checkpoint.config_hash!=types.indexConfigHash(entry.config)",
-            "checkpoint.applied_sequence<self.graph_sequence",
+            "checkpoint.applied_sequence<graph_sequence",
             "checkpoint.applied_sequence>self.sequence",
+            ".graph_sequence=graph_sequence",
         ):
             self.assertIn(check, checkpoint)
+        statement = function_flow(db, "captureRelationalStatementSnapshotLocal")
+        self.assertLess(
+            statement.index("source.?.requireProjection(&read,entry)"),
+            statement.index(".source_graph_sequence=checkpoint.graph_sequence"),
+        )
         for method, operation in (
             ("graphEdgesForInternalRead", "readGraphEdgesInContext("),
             (
@@ -11496,6 +11546,38 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertLess(
             close.index("self.key_pin.deinit()"), close.index("self.handle.deinit()")
         )
+
+    def test_standby_reader_and_collector_share_the_generation_lease(self):
+        root = ROOT / "antfly/src"
+        startup = function_flow(
+            (root / "standalone/runtime.zig").read_text(), "runFromIterator"
+        )
+        self.assertLess(
+            startup.index("constgeneration_pin="),
+            startup.index("hotStandbySeedValidateActivatedGeneration("),
+        )
+        self.assertIn("deferif(generation_pin)|file|file.close(", startup)
+        standby = root / "storage/hot_standby"
+        lock = function_flow((standby / "activation_pin.zig").read_text(), "lock")
+        for required in (
+            "generation_receipt_name",
+            ".lock=if(exclusive).exclusiveelse.shared",
+            ".follow_symlinks=false",
+        ):
+            self.assertIn(required, lock)
+        prune = function_flow(
+            (standby / "local_generation_gc.zig").read_text(), "pruneWithOptions"
+        ).split("for(candidates.items,0..)", 1)[1]
+        held = prune.index("activation_pin.tryReclaim(io,source_path))orelsecontinue")
+        for operation in ("deletePairedGenerationIfPresent(", ".rename("):
+            self.assertLess(held, prune.index(operation))
+        reads = (root / "api/table_reads.zig").read_text()
+        reader = reads.split("const RetainedSingleOwnerRead = struct", 1)[1]
+        for method in ("next", "countRows", "normalize"):
+            issued = function_flow(reader, method)
+            checks = issued.split("tryproof.validate()")
+            self.assertEqual(3, len(checks))
+            self.assertIn("self.view.", checks[1])
 
     def test_embedded_sql_and_graph_share_pins_for_physical_statement_owners(self):
         local = ROOT / "antfly-embedded/src"

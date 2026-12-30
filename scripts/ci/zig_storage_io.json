@@ -728,6 +728,9 @@
     ["releaseLease", "openFile"],
     ["writeTestFile", "createFilePortable", "writePositionalAll"]
   ],
+  "antfly/src/storage/hot_standby/activation_pin.zig": [
+    ["lock", "openFile"]
+  ],
   "antfly/src/storage/hot_standby/admin_exec.zig": [
     ["writeTestFile", "writeFile"]
   ],
@@ -800,6 +803,7 @@
     ["init", "IoStorage"]
   ],
   "antfly/src/storage/kernel_owner_test.zig": [
+    ["checkQuePaxaEnrollment", "writeFile", "writeFile", "writeFile"],
     ["exerciseNativePrimaryReopen", "writeFile"]
   ],
   "antfly/src/storage/quepaxa_metadata_migration.zig": [
