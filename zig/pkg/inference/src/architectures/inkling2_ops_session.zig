@@ -109,7 +109,6 @@ pub const Runtime = struct {
     active_greedy: std.atomic.Value(u32) = .init(0),
 
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest, kind: opener.Backend) !backends.Session {
-        if (manifest.inkling2_adapter_config_path != null) return error.UnsupportedInkling2AdapterBackend;
         const config_path = manifest.config_path orelse return error.NoModelFileFound;
         const shard_path = manifest.inkling2_shard_path orelse return error.NoModelFileFound;
         var source = try checkpoint.Checkpoint.openFiles(allocator, config_path, shard_path);
@@ -130,7 +129,12 @@ pub const Runtime = struct {
         errdefer allocator.free(self.shard_path);
         self.opened = try opener.open(allocator, std.Io.Threaded.global_single_threaded.io(), kind);
         errdefer self.opened.close(allocator);
-        self.model = try inkling2.Model.load(&self.opened.cb, allocator, &source);
+        var adapter: ?@import("inkling2_lora_merge.zig").Adapter = if (manifest.inkling2_adapter_config_path) |config|
+            try .open(allocator, config, manifest.inkling2_adapter_weights_path orelse return error.IncompleteInkling2Adapter)
+        else
+            null;
+        defer if (adapter) |*a| a.deinit();
+        self.model = try inkling2.Model.loadWithAdapter(&self.opened.cb, allocator, &source, if (adapter) |*a| a else null);
         errdefer self.model.deinit(&self.opened.cb);
         self.resident_bytes = source.reader.file_bytes.len -| vision_ops.weightBytes();
         if (source.config.value.mtp_config) |draft_config| if (manifest.inkling2_draft_path) |draft_path| {

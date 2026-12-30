@@ -204,6 +204,12 @@ pub const Model = struct {
     loaded: usize = 0,
 
     pub fn load(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !Model {
+        return loadWithAdapter(cb, allocator, source, null);
+    }
+
+    /// `load` with a LoRA adapter merged into the attention projections and
+    /// the vocabulary head it targets (`inkling2_lora_merge.zig`).
+    pub fn loadWithAdapter(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, adapter: ?*lora.Adapter) !Model {
         const text = source.config.value.text_config;
         const hidden: usize = text.hidden_size;
         const reader = &source.reader;
@@ -227,7 +233,16 @@ pub const Model = struct {
         self.embed_host = try allocator.alignedAlloc(u8, .@"16", embed_bytes.len);
         errdefer allocator.free(self.embed_host);
         @memcpy(self.embed_host, embed_bytes);
-        self.unembed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.unembed.weight"), text.vocab_size, hidden);
+        var merged = adapter_merge.init(adapter);
+        {
+            const head_bytes = try reader.rawTensorBytes("model.llm.unembed.weight");
+            const head_copy = try merged.copy(allocator, head_bytes);
+            defer if (head_copy) |bytes| allocator.free(bytes);
+            if (head_copy) |bytes| {
+                if (try adapter.?.mergeHead(text, bytes)) merged.count += 1;
+            }
+            self.unembed = try uploadBf16(cb, head_copy orelse head_bytes, text.vocab_size, hidden);
+        }
         errdefer cb.free(self.unembed);
         self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
         self.embed_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed_norm.weight"), 1, hidden);
@@ -243,7 +258,8 @@ pub const Model = struct {
         errdefer cb.free(self.cross_kv_queries);
         errdefer for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, allocator);
         while (self.loaded < layer_count) : (self.loaded += 1)
-            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded);
+            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded, &merged);
+        if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
         return self;
     }
 
@@ -270,7 +286,25 @@ pub const Model = struct {
     }
 };
 
-fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize) !Layer {
+const lora = @import("inkling2_lora_merge.zig");
+
+/// The adapter a load merges and how many of its projections it merged.
+const adapter_merge = struct {
+    adapter: ?*lora.Adapter,
+    count: usize = 0,
+
+    fn init(adapter: ?*lora.Adapter) adapter_merge {
+        return .{ .adapter = adapter };
+    }
+
+    /// A host copy of `bytes` to merge into when there is an adapter.
+    fn copy(self: *const adapter_merge, allocator: std.mem.Allocator, bytes: []const u8) !?[]u8 {
+        if (self.adapter == null) return null;
+        return try allocator.dupe(u8, bytes);
+    }
+};
+
+fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize, merged: *adapter_merge) !Layer {
     const text = source.config.value.text_config;
     const hidden: usize = text.hidden_size;
     const local = try weights.isLocal(text, index);
@@ -307,6 +341,12 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
             const bytes = try attn.bytes(source, index, key, local);
             if (bytes.len != width(text, key) * hidden * 2) return error.InvalidInkling2Layer;
             @memcpy(stacked[offset..][0..bytes.len], bytes);
+            if (merged.adapter) |a| switch (key) {
+                .q, .k, .v => if (try a.mergeLayer(text, index, key, stacked[offset..][0..bytes.len])) {
+                    merged.count += 1;
+                },
+                else => {},
+            };
             offset += bytes.len;
         }
         layer.projections = try S.keep(&owned, allocator, try uploadBf16(cb, stacked, rows, hidden));
@@ -321,7 +361,15 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     }
     const q_width = width(text, .q);
     const kv_width = width(text, .k);
-    layer.out = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .out, local), hidden, q_width));
+    {
+        const out_bytes = try attn.bytes(source, index, .out, local);
+        const out_copy = try merged.copy(allocator, out_bytes);
+        defer if (out_copy) |bytes| allocator.free(bytes);
+        if (out_copy) |bytes| {
+            if (try merged.adapter.?.mergeLayer(text, index, .out, bytes)) merged.count += 1;
+        }
+        layer.out = try S.keep(&owned, allocator, try uploadBf16(cb, out_copy orelse out_bytes, hidden, q_width));
+    }
     layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .q_scale, local), 1, q_width));
     layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .r_scale, local), 1, width(text, .r)));
     // Local taps are channel-major `[channel][4]`, global static taps
