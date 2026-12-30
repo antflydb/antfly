@@ -345,6 +345,16 @@ fn completionEnvelopeVersion(a: @import("std").mem.Allocator, bytes: []const u8,
 }
 /// Version 43 preserves ordinary/legacy origin on the private row envelope.
 pub const batch_row_producer_protocol_version: u16 = 43;
+
+/// These are the released v0.3.x Raft decoders, not minimum versions.
+/// 31 through 34 meant different operations in the released protocol.
+/// Never use this evidence to satisfy a labelled producer barrier.
+pub const released_scalar_window_decoder: u16 = 31;
+pub const released_caption_selection_decoder: u16 = 34;
+pub fn releasedRowDecoder(version: u16) bool {
+    return version == released_scalar_window_decoder or version == released_caption_selection_decoder;
+}
+
 /// Version 45 preserves labelled BEGIN/PREPARE without history completion.
 pub const batch_nonhistory_producer_protocol_version: u16 = 45;
 fn isNonhistoryProducer(value: anytype) bool {
@@ -579,7 +589,9 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
     test "data raft protocol requires labelled rows before history activation" {
         const expect = @import("std").testing.expect;
+        for ([_]u16{ 0, 30, 32, 33, 35, batch_row_producer_protocol_version, batch_protocol_version, statement_version }) |version| try expect(!releasedRowDecoder(version));
         for ([_]u16{ 31, 34 }) |version| {
+            try expect(releasedRowDecoder(version));
             try expect(version < batch_row_producer_protocol_version);
             try expect(version < batch_history_control_protocol_version);
             try expect(version < batch_history_policy_protocol_version);

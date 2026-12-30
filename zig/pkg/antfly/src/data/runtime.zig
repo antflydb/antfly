@@ -550,7 +550,29 @@ const RowDispatch = enum {
     }
 };
 
+/// Request-local proof for the legacy Raft wire format. Never serialized,
+/// cached across requests, or used as a decoder activation barrier.
+const ReleasedRowRoster = struct {
+    incarnation: u64,
+    term: u64,
+    fingerprint: u64,
+    ceiling: u16,
+
+    fn stable(conf: raft_engine.core.ConfState, node: u64) bool {
+        return conf.voters.len >= 2 and std.mem.indexOfScalar(u64, conf.voters, node) != null and
+            conf.voters_outgoing.len == 0 and conf.learners.len == 0 and
+            conf.learners_next.len == 0 and !conf.auto_leave;
+    }
+
+    fn accepts(self: @This(), conf: raft_engine.core.ConfState, node: u64, incarnation: ?u64, term: u64, active: u16, pending: u16) bool {
+        return self.incarnation == incarnation and self.term == term and
+            active <= self.ceiling and pending <= self.ceiling and
+            stable(conf, node) and self.fingerprint == DataServer.dataRaftConfStateFingerprint(conf);
+    }
+};
+
 const DataRaftBatchRoute = struct {
+    released_rows: ?ReleasedRowRoster = null,
     test_cold_merge_probe: if (@import("builtin").is_test) ?*bool else void = if (@import("builtin").is_test) null else {},
     row_dispatch: ?*RowDispatch = null,
     local_write: ?*LocalWriteObservation = null,
@@ -35475,6 +35497,72 @@ pub const DataServer = struct {
         try self.finishAppliedVisibility(alloc, group, table, req.sync_level, @import("visibility_wait.zig").VisibilityWait.afterApply(owner.catalog.budget(until), cancellation), visibility_target);
     }
 
+    /// Only fresh inserts and deletes on pre-timeline Raft tables can use
+    /// the released row command. The ordinary decoder checks stay strict for
+    /// any operation that carries an application identity or additional effects.
+    fn releasedRowCandidate(fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest) bool {
+        if (fence.route.execution != .replicated or fence.protocol != antfly.metadata_api.catalog_route_fence_protocol_current or
+            fence.requires_statement_timeline or fence.statement_timeline != null or fence.native_participant != null or
+            fence.admission_sql_relation_owner != null or fence.admission_trigger_grant.len != 0 or
+            fence.admission_relation_grant.len != 0 or fence.admission_delivered_projection) return false;
+        if (req.source_producer != .ordinary or req.sync_level != .write or req.timestamp_ns != 0 or
+            req.document_version_scheme != .admit_current or req.transforms.len != 0 or !RowDispatch.ordinary(req)) return false;
+        for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
+        return true;
+    }
+
+    fn releasedRowPeers(self: *DataServer, a: std.mem.Allocator, plan: DataRaftProtocolProbePlan, deadline: u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) ?u16 {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (!plan.routes_complete) return null;
+        var released: ?u16 = null;
+        for (plan.peers) |peer| {
+            const version = self.probeDataRaftCapabilities(a, peer.node_id, peer.raft_url, deadline, signal).data_raft_batch_protocol_version;
+            if (protocol.releasedRowDecoder(version)) {
+                released = @min(released orelse version, version);
+            } else if (version < protocol.batch_row_producer_protocol_version) return null;
+        }
+        return released;
+    }
+
+    fn releasedRowRoster(self: *DataServer, a: std.mem.Allocator, group: u64, limit: ?u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) !?ReleasedRowRoster {
+        const raft = self.data_raft orelse return null;
+        if (raft.host.http_host.server.cfg.raft_directory_transfer) return null;
+        const entry = try self.dataRaftProtocolActivationEntry(group);
+        defer entry.release(self.alloc);
+        const newest = @import("../common/data_raft_protocol.zig").released_caption_selection_decoder;
+        if (entry.protocol_version.load(.acquire) > newest or entry.pending_version.load(.acquire) > newest) return null;
+        const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        if (durable > newest) return null;
+        const host = raft.host.http_host.host;
+        const node = host.cfg.local_node_id;
+        var proof: ReleasedRowRoster = undefined;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = host.raftStatus(group) orelse return null;
+            if (!ReleasedRowRoster.stable(status.conf_state, node)) return null;
+            proof = .{
+                .incarnation = host.runtime_host.group_incarnations.get(group) orelse return null,
+                .term = status.hard.current_term,
+                .fingerprint = dataRaftConfStateFingerprint(status.conf_state),
+                .ceiling = 0,
+            };
+            break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, status.conf_state, node);
+        };
+        defer plan.deinit(a);
+        const deadline = @min(limit orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| std.time.ns_per_s);
+        proof.ceiling = self.releasedRowPeers(a, plan, deadline, signal) orelse return null;
+        if (durable > proof.ceiling) return null;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        const current = host.raftStatus(group) orelse return null;
+        if (!proof.accepts(current.conf_state, node, host.runtime_host.group_incarnations.get(group), current.hard.current_term, entry.protocol_version.load(.acquire), entry.pending_version.load(.acquire))) return null;
+        return proof;
+    }
+
     fn transactionProtocolReady(ptr: *anyopaque, a: std.mem.Allocator, group: u64, cancellation: antfly.db.types.CancellationToken) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
@@ -35578,12 +35666,25 @@ pub const DataServer = struct {
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
         const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
-        // Preserve producer identity through preflight and application. A
-        // decoder unable to apply this command cannot accept a weaker one.
         try cancellation.check();
         var dispatch: RowDispatch = .preparing;
         const fresh_rows = local_work == null and RowDispatch.ordinary(req);
-        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
+        // Negotiate once, before any possible submission. A failed or
+        // ambiguous labelled write can never initiate a legacy retry.
+        const cancel = if (fence.admission_cancellation.ptr != null) &signal else null;
+        var released: ?ReleasedRowRoster = null;
+        var wire = req;
+        if (fresh_rows and releasedRowCandidate(admitted_fence, req)) {
+            if (try self.releasedRowRoster(alloc, fence.route.group_id, deadline, cancel)) |proof| {
+                if (!try hasExplicitSeedMembers(alloc, req)) {
+                    released = proof;
+                    wire.source_producer = .unlabelled;
+                }
+            }
+            try cancellation.check();
+        }
+        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, wire, .{
+            .released_rows = released,
             .admission_deadline_ns = deadline,
             .row_dispatch = if (fresh_rows) &dispatch else null,
             .decision_receipt = decision_receipt,
@@ -35591,7 +35692,7 @@ pub const DataServer = struct {
             .discovery = .catalog,
             .required_local_work = local_work,
             .allow_remote_forward = local_work == null,
-            .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
+            .cancellation = cancel,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
         }) catch |err| return if (fresh_rows) dispatch.failure(err) else err;
@@ -40375,6 +40476,18 @@ pub const DataServer = struct {
                     try admission.authority.requireCurrent(self.localRaftWorkLocked(group_id));
                 }
                 if (seal_authority) |authority| try authority.requireCurrent(self.localRaftWorkLocked(group_id));
+                if (route.released_rows) |proof| {
+                    // The roster can move during catalog admission or during
+                    // preflight. Recheck before either forwarding or proposing.
+                    const host = raft.host.http_host.host;
+                    const status = host.raftStatus(group_id) orelse return error.TopologyChanged;
+                    const entry = try self.dataRaftProtocolActivationEntry(group_id);
+                    defer entry.release(self.alloc);
+                    if (!proof.accepts(status.conf_state, local_node_id, host.runtime_host.group_incarnations.get(group_id), status.hard.current_term, entry.protocol_version.load(.acquire), entry.pending_version.load(.acquire)) or
+                        required_protocol_version > proof.ceiling or (proposal_fence != null and
+                        (proposal_fence.?.requires_statement_timeline or proposal_fence.?.statement_timeline != null)))
+                        return error.TopologyChanged;
+                }
                 if (raft.host.http_host.host.isLocalLeader(group_id)) {
                     if (!preflighted_local_leader) {
                         // Leadership changed after the lock-free admission
@@ -84062,11 +84175,61 @@ fn consumerTests() type {
                 while (entries.next()) |entry| entry.*.checked_at_ns = 0;
                 const result = server.dataRaftBatchProtocolPreflight(a, plan, row_version, server.dataRaftMonotonicNs() + std.time.ns_per_s, null);
                 try std.testing.expectEqual(if (version < row_version) @as(u16, 0) else row_version, result.activatable_version);
+                entries = server.data_raft_protocol_capabilities.valueIterator();
+                while (entries.next()) |entry| entry.*.checked_at_ns = 0;
+                const ceiling: ?u16 = if (version == 31 or version == 34) version else null;
+                try std.testing.expectEqual(ceiling, server.releasedRowPeers(a, plan, server.dataRaftMonotonicNs() + std.time.ns_per_s, null));
             }
             var request: antfly.db.types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }}, .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
             try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
             request.transaction = null;
             try std.testing.expect(try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request) < @import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version);
+        }
+
+        test "data raft row protocol preflight limits released negotiation to fresh pre-timeline rows" {
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .catalog_revision = 2,
+                .table_id = 3,
+                .topology_epoch = 4,
+                .route = .{ .group_id = 5, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 6 } },
+            };
+            var row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "k", .value = "{}" }} };
+            try std.testing.expect(DataServer.releasedRowCandidate(fence, row));
+            try std.testing.expect(DataServer.releasedRowCandidate(fence, .{ .source_producer = .ordinary, .deletes = &.{"k"} }));
+            fence.requires_statement_timeline = true;
+            try std.testing.expect(!DataServer.releasedRowCandidate(fence, row));
+            fence.requires_statement_timeline = false;
+            fence.protocol = antfly.metadata_api.CatalogRouteFence.decision_protocol;
+            try std.testing.expect(!DataServer.releasedRowCandidate(fence, row));
+            fence.protocol = antfly.metadata_api.catalog_route_fence_protocol_current;
+            row.seed_report = .{ .ptr = &fence, .report = struct {
+                fn receive(_: *anyopaque, _: []const u8) void {}
+            }.receive };
+            try std.testing.expect(DataServer.releasedRowCandidate(fence, row));
+            row.source_producer = .legacy_cdc;
+            try std.testing.expect(!DataServer.releasedRowCandidate(fence, row));
+            row.source_producer = .ordinary;
+            row.row_policy_principal_proof = "proof";
+            try std.testing.expect(!DataServer.releasedRowCandidate(fence, row));
+            row.row_policy_principal_proof = "";
+            row.writes = &.{.{ .key = "k", .value = "{\"n\":null}", .json_null_fields = &.{"n"} }};
+            try std.testing.expect(!DataServer.releasedRowCandidate(fence, row));
+
+            var voters = [_]u64{ 1, 2, 3 };
+            var conf: raft_engine.core.ConfState = .{ .voters = &voters };
+            const proof: ReleasedRowRoster = .{ .incarnation = 5, .term = 7, .fingerprint = DataServer.dataRaftConfStateFingerprint(conf), .ceiling = 31 };
+            try std.testing.expect(proof.accepts(conf, 1, 5, 7, 31, 0));
+            try std.testing.expect(!proof.accepts(conf, 1, 5, 8, 31, 0));
+            try std.testing.expect(!proof.accepts(conf, 1, 6, 7, 31, 0));
+            try std.testing.expect(!proof.accepts(conf, 1, 5, 7, 31, 43));
+            try std.testing.expect(!proof.accepts(conf, 1, 5, 7, 34, 0));
+            try std.testing.expect(!proof.accepts(conf, 4, 5, 7, 31, 0));
+            conf.auto_leave = true;
+            try std.testing.expect(!proof.accepts(conf, 1, 5, 7, 31, 0));
+            conf.auto_leave = false;
+            voters[2] = 4;
+            try std.testing.expect(!proof.accepts(conf, 1, 5, 7, 31, 0));
         }
 
         test "time series raft batch protocol preflight fingerprint fences every applying replica set" {
