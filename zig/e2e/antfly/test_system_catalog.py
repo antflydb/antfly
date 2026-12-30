@@ -3523,7 +3523,20 @@ def test_catalog_literal_table_names(stateful_api, name):
 def test_catalog_scoped_join_keeps_literal_lookalikes_separate(
     stateful_api, num_shards
 ):
-    api = stateful_api
+    _assert_scoped_joins(stateful_api, num_shards)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("num_shards", [1, 8])
+def test_distributed_scoped_join_keeps_literal_lookalikes_separate(
+    three_by_three_backup_cluster, replicated_api, num_shards
+):
+    _assert_scoped_joins(
+        replicated_api, num_shards, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_scoped_joins(api, num_shards, *, cluster=None):
     database = "joins_" + uuid.uuid4().hex[:12]
     root = f"/databases/{database}"
     api.post(root, {})
@@ -3538,8 +3551,14 @@ def test_catalog_scoped_join_keeps_literal_lookalikes_separate(
         "/tablespaces/" + tablespace,
         {"placement_policy_json": json.dumps({"desired_replica_count": 1})},
     )
+    groups = set()
     for path in (scoped, literal_path, docs):
-        api.post(path, {"num_shards": num_shards, "tablespace_name": tablespace})
+        created = _create_scoped_table(
+            api, path, {"num_shards": num_shards, "tablespace_name": tablespace}
+        )
+        assert len(created["shards"]) == num_shards
+        groups.update(map(int, created["shards"]))
+    assert len(groups) == 3 * num_shards
     try:
         for path, name in ((scoped, "scoped"), (literal_path, "literal")):
             api.post(
@@ -3553,6 +3572,39 @@ def test_catalog_scoped_join_keeps_literal_lookalikes_separate(
                 "sync_level": "full_index",
             },
         )
+        if cluster is not None:
+            # The tablespace asks for one actual voter per range. Restart
+            # every store because no other replica can serve these rows.
+            def single_voters():
+                for view in cluster.metadata_snapshots(annotate_names=False):
+                    if not view:
+                        continue
+                    voters = [
+                        (
+                            int(row["record"]["group_id"]),
+                            int(row["record"]["local_node_id"]),
+                        )
+                        for row in view["placement_intents"]
+                        if int(row["record"]["group_id"]) in groups
+                    ]
+                    if {group for group, _ in voters} == groups:
+                        assert len(voters) == len(groups), voters
+                        return sorted(voters)
+                return None
+
+            before = wait_until(single_voters, timeout_s=30)
+            assert before, cluster.debug_logs()
+            cluster.restart_cold_majority(
+                metadata=False, voters=range(len(cluster.data_procs))
+            )
+            for path, name in ((scoped, "scoped"), (literal_path, "literal")):
+                assert read_committed_document(api, path + "/documents/customer") == {
+                    "name": name
+                }
+            assert read_committed_document(api, docs + "/documents/doc") == {
+                "customer_id": "customer"
+            }
+            assert wait_until(single_voters, timeout_s=30) == before
         for target, expected in (
             ({"right_table": literal}, "literal"),
             ({"right_target": {"database": database, "table": "customers"}}, "scoped"),

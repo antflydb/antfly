@@ -4701,6 +4701,10 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         const registration = try voter.mount(&genesis, &router);
         defer registration.unmount() catch unreachable;
         try std.testing.expect(!genesis.pending);
+        // No other quorum can serve if this sole voter drains. A failed
+        // attempt must clear its mark, including after a cold reopen.
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.peer.checkMaintenanceQuorum());
+        for (0..2) |_| try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.peer.beginMaintenanceDrain());
         if (mode == .provision) {
             try voter.catalog.activate();
             receipt = try proposeFirstDocumentUpsert(&voter.catalog, 1, table);

@@ -53,6 +53,8 @@ test_system_catalog.py::test_distributed_graph_metric_actions_follow_identity_af
 test_system_catalog.py::test_distributed_relational_rows_keep_scope_and_identity_after_rename[{engine}]
 test_system_catalog.py::test_distributed_schema_validation_across_gateways[{engine}]
 test_system_catalog.py::test_distributed_scope_indexes_and_placement_overrides[{engine}]
+test_system_catalog.py::test_distributed_scoped_join_keeps_literal_lookalikes_separate[1-{engine}]
+test_system_catalog.py::test_distributed_scoped_join_keeps_literal_lookalikes_separate[8-{engine}]
 test_system_catalog.py::test_distributed_sql_login_defaults_survive_cold_catalog[{engine}]
 test_system_catalog.py::test_distributed_table_restore_preserves_destination_identity[False-{engine}]
 test_system_catalog.py::test_distributed_table_restore_preserves_destination_identity[True-{engine}]

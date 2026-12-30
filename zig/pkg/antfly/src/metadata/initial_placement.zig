@@ -318,10 +318,23 @@ pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager
     };
 }
 
-pub const max_hosted_voters = 5;
+/// The same widths select the data host, recovery reader and successor.
+/// A single replica is explicitly requested by placement policy. It still
+/// commits to the local WAL and has no availability if that voter is down.
+pub const HostedRoster = enum(usize) {
+    one = 1,
+    three = 3,
+    five = 5,
+
+    pub fn fromCount(count: usize) ?HostedRoster {
+        return std.enums.fromInt(HostedRoster, count);
+    }
+};
+
+pub const max_hosted_voters = @backingInt(HostedRoster.five);
 
 pub fn supportsHostedVoterCount(count: usize) bool {
-    return count == 3 or count == max_hosted_voters;
+    return HostedRoster.fromCount(count) != null;
 }
 
 pub fn eligibleRestore(table: manager.TableRecord, backend: Backend) bool {

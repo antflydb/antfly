@@ -49509,10 +49509,11 @@ pub const DataServer = struct {
                 if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
             else
                 null;
-            const mount = if (successor) |active| switch (active.plan.successor.len) {
-                3 => openActiveQuePaxaReplica(local_host.Host.Replica, a, host, table_host, options, active, layout.root_dir, predecessor_path.?, remote, snapshot),
-                5 => openActiveQuePaxaReplica(local_host.Host.FiveVoterReplica, a, host, table_host, host.replicaOptions(local_host.Host.FiveVoterReplica, options), active, layout.root_dir, predecessor_path.?, remote, snapshot),
-                else => error.WrongReplicaPlacement,
+            const mount = if (successor) |active| switch (local_host.Host.Roster.fromCount(active.plan.successor.len) orelse return error.WrongReplicaPlacement) {
+                inline else => |width| blk: {
+                    const R = local_host.Host.ReplicaFor(width);
+                    break :blk openActiveQuePaxaReplica(R, a, host, table_host, host.replicaOptions(R, options), active, layout.root_dir, predecessor_path.?, remote, snapshot);
+                },
             } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
                 error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStorageFull => {
@@ -49692,7 +49693,7 @@ pub const DataServer = struct {
         remote: *RemoteMetadataSource,
         snapshot: *const antfly.metadata_api.AdminSnapshot,
     ) !@import("quepaxa_shards.zig").Host.MountedReplica {
-        const tag = if (Replica.voter_count == 3) "three" else "five";
+        const tag = comptime @tagName(@import("quepaxa_shards.zig").Host.Roster.fromCount(Replica.voter_count).?);
         var successor: Replica.Successor = .{
             .plan = active.plan,
             .cut = .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash },
@@ -49966,10 +49967,8 @@ pub const DataServer = struct {
         } else null;
 
         if (plan.predecessor.len != plan.successor.len) return error.WrongReplicaPlacement;
-        return switch (plan.predecessor.len) {
-            3 => self.executeSuccessorForRoster(local_host.Host.Replica, a, tmp, host, registration, &snapshot, catalog, plan, parent, command, request),
-            5 => self.executeSuccessorForRoster(local_host.Host.FiveVoterReplica, a, tmp, host, registration, &snapshot, catalog, plan, parent, command, request),
-            else => error.WrongReplicaPlacement,
+        return switch (local_host.Host.Roster.fromCount(plan.predecessor.len) orelse return error.WrongReplicaPlacement) {
+            inline else => |width| self.executeSuccessorForRoster(local_host.Host.ReplicaFor(width), a, tmp, host, registration, &snapshot, catalog, plan, parent, command, request),
         };
     }
 

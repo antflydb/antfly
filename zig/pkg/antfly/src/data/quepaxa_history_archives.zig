@@ -263,9 +263,9 @@ pub fn verifyRetained(a: std.mem.Allocator, io: std.Io, path: []const u8, ring: 
     if (!std.mem.eql(u8, &hash, &manifest_hash)) return error.InvalidHistoryArchiveManifest;
     const shape = try std.json.parseFromSlice(struct { config: struct { members: []const u64 } }, a, bytes, .{ .ignore_unknown_fields = true });
     defer shape.deinit();
-    const report = try switch (shape.value.config.members.len) {
-        inline 3, 5 => |n| Archive(replicas.Replica(n)).audit(a, io, dir, path, ring, bytes, hash, ready),
-        else => return error.InvalidHistoryArchiveManifest,
+    const roster = @import("../metadata/initial_placement.zig").HostedRoster.fromCount(shape.value.config.members.len) orelse return error.InvalidHistoryArchiveManifest;
+    const report = try switch (roster) {
+        inline else => |width| Archive(replicas.Replica(@backingInt(width))).audit(a, io, dir, path, ring, bytes, hash, ready),
     };
     errdefer a.free(report);
     const selected = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });

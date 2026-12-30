@@ -6956,12 +6956,13 @@ pub const ProvisionedTableReadSource = struct {
         // own frozen fence through the existing ranked-pin protocol.
         const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
         const remote_only = if (comptime hosted) origin.router.localNodeId() == 0 else false;
+        const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
         var standalone = false;
         if (!remote_only) {
             const local = origin.local_read_source orelse return null;
             standalone = local.standalone_statement_owner and !local.remote_statement_fences_safe;
             if (!local.remote_statement_fences_safe and (!standalone or
-                (span.group_ids.len < 2 and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
+                (span.group_ids.len < 2 and !joining and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
         }
         if (((req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit) and
             (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
@@ -6993,7 +6994,6 @@ pub const ProvisionedTableReadSource = struct {
             if (indexes.len == 0) return error.InvalidQueryRequest;
             reservation = try distributed_reachable.reserveScope(alloc, &input);
         }
-        const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
         const projected = statementRetrievalInput(input);
         // A local owner can freeze primary rows without a replicated
         // timeline. The cohort still checks the actual lineage and floors.
@@ -7238,7 +7238,10 @@ pub const ProvisionedTableReadSource = struct {
             break :blk platform_time.monotonicNs() -| started;
         } else null;
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
-        const must_pin = req.hasDistributedFloor() or tables_api.liveDocumentStatement(prepared.statement_timeline != null, req);
+        // A single local left shard still shares one statement with the
+        // right-hand tables. The unpinned fast path cannot supply that cut.
+        const joining = if (routed.join_statement) |binding| binding.view.join_targets.len > 0 else false;
+        const must_pin = joining or req.hasDistributedFloor() or tables_api.liveDocumentStatement(prepared.statement_timeline != null, req);
         const routed_statement = must_pin or group_ids.len > 1 or (routed.local_read_source != null and routed.local_read_source.?.remote_statement_fences_safe);
         const pinned_reachable = routed_statement and try distributed_reachable.hasPredicate(alloc, req);
         timing.record(&req, identity_ns);

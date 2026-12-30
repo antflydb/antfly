@@ -2018,6 +2018,8 @@ pub fn Peer(comptime Log: type) type {
 
         /// A staging hint only. Cutover obtains a new proof after marking.
         pub fn checkMaintenanceQuorum(self: *Self) !void {
+            // The only voter cannot leave a serving quorum behind.
+            if (n == 1) return error.ApplicationDecoderUnavailable;
             var others: [n - 1]u64 = undefined;
             var count: usize = 0;
             for (self.log.config.members) |node| {

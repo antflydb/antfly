@@ -67,7 +67,10 @@ CATALOG_ROLES = {
 }
 
 
-_SCOPED_PRIVACY = "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy"
+_SCOPED_TABLE = (
+    "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}"
+)
+_SCOPED_PRIVACY = _SCOPED_TABLE + "/privacy"
 _STORE_ROOT = (
     "test_backup_restore.py::test_store_root_enrollment_survives_cold_catalog[{engine}]"
 )
@@ -126,6 +129,12 @@ _ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
 _REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
 _CONFORMANCE = "test_replication_conformance.py::"
 RECOVERY_ROLES = {
+    **{
+        f"test_system_catalog.py::test_distributed_scoped_join_keeps_literal_lookalikes_separate[{count}-{{engine}}]": {
+            "data": (f"POST {_SCOPED_TABLE}/batch", f"POST {_SCOPED_TABLE}/query"),
+        }
+        for count in (1, 8)
+    },
     **{
         _CONFORMANCE + case: {"data": (_BATCH, _READ_DOCUMENT)}
         for case in (
