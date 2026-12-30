@@ -1,0 +1,89 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `gpt gemma4-vision --model <dir> --mmproj PATH --image PATH [--batch N]
+//! [--max-tokens N] [--tower source|sandwich] [--repeat N]
+//! [--backend native|metal|cuda]`: the Gemma 4 vision tower on `--batch`
+//! copies of one image, timed, with the SHA-256 of the projected rows.
+//! `--tower source` is the qualification arm of the tower being replaced.
+
+const std = @import("std");
+const direct = @import("direct.zig");
+const session_factory = @import("../architectures/session_factory.zig");
+const projector = @import("../architectures/gemma4_projector.zig");
+const qwen3vl = @import("../architectures/qwen3vl_projector.zig");
+
+pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    var image_path: ?[]const u8 = null;
+    var mmproj: ?[]const u8 = null;
+    var batch: usize = 1;
+    var max_tokens: ?usize = null;
+    var sandwich = true;
+    var rest: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer rest.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.rest.len) : (i += 1) {
+        const arg = args.rest[i];
+        const valued = [_][]const u8{ "--image", "--mmproj", "--batch", "--max-tokens", "--tower" };
+        var matched = false;
+        for (valued) |flag| if (std.mem.eql(u8, arg, flag)) {
+            matched = true;
+        };
+        if (!matched) {
+            try rest.append(allocator, arg);
+            continue;
+        }
+        i += 1;
+        if (i >= args.rest.len) return error.MissingArgument;
+        const value = args.rest[i];
+        if (std.mem.eql(u8, arg, "--image")) image_path = value else if (std.mem.eql(u8, arg, "--mmproj")) mmproj = value else if (std.mem.eql(u8, arg, "--batch")) {
+            batch = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, arg, "--max-tokens")) {
+            max_tokens = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, value, "source")) sandwich = false else if (!std.mem.eql(u8, value, "sandwich")) return error.InvalidArguments;
+    }
+    const common = try direct.Common.parse(rest.items);
+    if (image_path == null or mmproj == null or batch == 0 or batch > 8) {
+        std.debug.print("gpt gemma4-vision needs --image PATH --mmproj PATH [--batch 1..8]\n", .{});
+        return error.InvalidArguments;
+    }
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, image_path.?, allocator, .limited(64 * 1024 * 1024));
+    defer allocator.free(bytes);
+    const model = try direct.Model.open(allocator, io, args.model, common.backend);
+    defer model.deinit();
+    var cb = try session_factory.getComputeBackend(model.session, allocator);
+    defer cb.deinit();
+    cb.execution_control = .{ .native_call_policy = .in_process, .io = io };
+    const store = try projector.ProjectorStore.open(allocator, mmproj.?);
+    defer store.close();
+    store.sandwich_tower = sandwich;
+    if (max_tokens) |cap| store.max_image_tokens = cap;
+    var images: [8][]const u8 = undefined;
+    @memset(images[0..batch], bytes);
+    std.debug.print("gpt gemma4-vision: backend={s} tower={s} batch={d} max_tokens={d}\n", .{ @tagName(model.session.backend()), if (sandwich) "sandwich" else "source", batch, store.max_image_tokens });
+    for (0..common.repeat) |pass| {
+        const started = std.Io.Clock.awake.now(io);
+        var projected = try projector.encodeProjectedImages(&cb, allocator, store, images[0..batch]);
+        defer projected.deinit();
+        const rows = projected.embeddings;
+        const ms = direct.elapsedMs(io, started);
+        const digest = qwen3vl.sha256F32LeHex(rows);
+        const first = qwen3vl.sha256F32LeHex(rows[0 .. rows.len / batch]);
+        std.debug.print("gpt gemma4-vision: pass={d} encode_ms={d:.3} tokens={d} rows_sha256={s} first_image_sha256={s} batches={d}\n", .{ pass, ms, projected.tokens_per_image[0], &digest, &first, projected.batches_executed });
+    }
+    const usage = std.posix.getrusage(std.posix.rusage.SELF);
+    const rss: u64 = @intCast(if (@import("builtin").os.tag == .macos) usage.maxrss else usage.maxrss * 1024);
+    std.debug.print("gpt gemma4-vision: peak_rss_mib={d}\n", .{rss / (1024 * 1024)});
+}

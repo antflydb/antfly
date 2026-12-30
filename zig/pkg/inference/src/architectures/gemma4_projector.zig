@@ -1013,6 +1013,10 @@ pub const ProjectorStore = struct {
     owns_gguf: bool = true,
     diffusion_source: bool = false,
     diffusion_checkpoint: bool = false,
+    /// Run the tower on the shared vision encoder block's RMS sandwich
+    /// layers through a plan (qualification switch until it is the only
+    /// tower).
+    sandwich_tower: bool = false,
     /// Soft tokens an image may take (one of `image_token_budgets`); a model
     /// sets it from its processor's `max_soft_tokens`. Video frames keep
     /// `video_tokens_per_frame`.
@@ -5354,6 +5358,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
 const AxialRotaryTables = @import("diffusion_gemma_vision.zig").AxialRotaryTables;
 
 fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT, lead: ?*TowerLead) !ResidentImage {
+    if (output == null and sandwichTowerSelected(store, cfg)) return encodeSandwichTower(cb, allocator, store, cfg, positioned, geometry, batch);
     var hidden = positioned;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
@@ -14665,3 +14670,177 @@ test "Gemma4 CUDA audio prompt admission follows loaded frontend geometry" {
 }
 
 const built_architectures = @import("built.zig");
+
+// The tower on the shared vision encoder block.
+
+const vision_encoder = @import("vision_encoder_ops.zig");
+const plan_mod = @import("../plan/root.zig");
+
+/// A layer projection's clamp bounds: the store's cached scalar bounds, or
+/// the projector file's when the store has no owner.
+fn towerClampSpec(store: *ProjectorWeights, prefix: []const u8) !ClampSpec {
+    if (store.owner) |owner| return (try owner.clampSpec(prefix)) orelse .{};
+    const gguf = store.gguf orelse return .{};
+    return (try loadScalarClampSpec(store.allocator, gguf, prefix)) orelse error.UnsupportedClampBounds;
+}
+
+fn towerProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, layer: usize, part: []const u8, in_dim: usize, out_dim: usize) !vision_encoder.ClippedLinear {
+    var prefix_buf: [96]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.{s}", .{ layer, part });
+    var name_buf: [112]u8 = undefined;
+    const weight = try projectorLinearWeightCt(cb, allocator, store, try std.fmt.bufPrint(&name_buf, "{s}.weight", .{prefix}), in_dim, out_dim);
+    const spec = try towerClampSpec(store, prefix);
+    return .{ .weight = weight, .input_min = spec.input_min, .input_max = spec.input_max, .output_min = spec.output_min, .output_max = spec.output_max };
+}
+
+fn towerNorm(store: *ProjectorWeights, layer: usize, part: []const u8) !CT {
+    var name: [96]u8 = undefined;
+    return store.cachedWeightCt(try std.fmt.bufPrint(&name, "v.blk.{d}.{s}.weight", .{ layer, part }));
+}
+
+/// `[dim]` ones, the weight of a unit RMS norm; the caller frees it.
+fn unitNormWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, dim: usize) !CT {
+    var key_buf: [96]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buf, "audio_tower.prepared.vision.ones.v1.{d}", .{dim});
+    return (try cb.modelConstant(key, null)) orelse create: {
+        const ones = try allocator.alloc(f32, dim);
+        defer allocator.free(ones);
+        @memset(ones, 1.0);
+        const tensor = try deviceResidentFromFloat32(cb, ones, &.{@intCast(dim)});
+        break :create try publishAudioConstant(cb, key, tensor, true);
+    };
+}
+
+/// The Gemma 4 tower's weights as the shared block's RMS sandwich layers,
+/// loaded on the store's backend.
+const SandwichTowerWeights = struct {
+    layers: []vision_encoder.SandwichLayer,
+    unit_norm: CT,
+    projection: CT,
+
+    fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config) !SandwichTowerWeights {
+        const cb = store.cb;
+        const head_dim = cfg.vision_hidden / cfg.head_count;
+        const unit_norm = try unitNormWeight(cb, allocator, head_dim);
+        errdefer cb.free(unit_norm);
+        const layers = try allocator.alloc(vision_encoder.SandwichLayer, cfg.block_count);
+        errdefer allocator.free(layers);
+        const w = cfg.vision_hidden;
+        const inner = cfg.intermediate_size;
+        for (layers, 0..) |*l, layer| {
+            try cb.checkExecutionControl();
+            l.* = .{
+                .attention_norm = try towerNorm(store, layer, "ln1"),
+                .q = try towerProjection(cb, allocator, store, layer, "attn_q", w, w),
+                .q_norm = try towerNorm(store, layer, "attn_q_norm"),
+                .k = try towerProjection(cb, allocator, store, layer, "attn_k", w, w),
+                .k_norm = try towerNorm(store, layer, "attn_k_norm"),
+                .v = try towerProjection(cb, allocator, store, layer, "attn_v", w, w),
+                .v_norm = unit_norm,
+                .out = try towerProjection(cb, allocator, store, layer, "attn_out", w, w),
+                .attention_post_norm = try towerNorm(store, layer, "attn_post_norm"),
+                .mlp_norm = try towerNorm(store, layer, "ln2"),
+                .gate = try towerProjection(cb, allocator, store, layer, "ffn_gate", w, inner),
+                .up = try towerProjection(cb, allocator, store, layer, "ffn_up", w, inner),
+                .down = try towerProjection(cb, allocator, store, layer, "ffn_down", inner, w),
+                .mlp_post_norm = try towerNorm(store, layer, "ffn_post_norm"),
+            };
+        }
+        const projection = try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
+        return .{ .layers = layers, .unit_norm = unit_norm, .projection = projection };
+    }
+
+    fn deinit(self: *SandwichTowerWeights, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
+        allocator.free(self.layers);
+        cb.free(self.unit_norm);
+    }
+};
+
+const SandwichTowerInput = struct {
+    positioned: CT,
+    geometry: Geometry,
+    batch: usize,
+};
+
+/// The tower from positioned rows to projected tokens on the shared block:
+/// its RMS sandwich layers, then the spatial pool, standardization, unit
+/// norm and input projection. The caller keeps `input.positioned`.
+fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, weights: *const SandwichTowerWeights, cfg: Config, input: SandwichTowerInput) !CT {
+    const geometry = input.geometry;
+    const batch = input.batch;
+    const rows = batch * geometry.grid_x * geometry.grid_y;
+    const e: vision_encoder.Encoder = .{
+        .cb = cb,
+        .allocator = allocator,
+        .config = .{
+            .width = @intCast(cfg.vision_hidden),
+            .heads = @intCast(cfg.head_count),
+            .head_dim = @intCast(cfg.vision_hidden / cfg.head_count),
+            .inner = @intCast(cfg.intermediate_size),
+            .epsilon = cfg.layer_norm_eps,
+            .precision = .f32,
+            .rope_theta = cfg.rope_theta,
+            .attention = if (cb.kind() == .cuda and cfg.video_batch_after_first) .video_batch else .reduced,
+        },
+        .shape = .{ .rows = @intCast(rows), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .images = @intCast(batch) },
+    };
+    const encoded = try e.sandwichLayers(input.positioned, weights.layers);
+    const standardized = blk: {
+        defer if (encoded != input.positioned) cb.free(encoded);
+        break :blk try prepareSpatialProjector(cb, allocator, store, encoded, cfg, geometry, batch, false, null);
+    };
+    defer cb.free(standardized);
+    const tokens = batch * geometry.tokenCount();
+    const normed = try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
+    defer cb.free(normed);
+    return cb.linearNoBias(normed, weights.projection, tokens, cfg.vision_hidden, cfg.text_hidden);
+}
+
+/// Plans of the sandwich tower, one per image shape, kept between requests.
+var sandwich_tower_plans: ?plan_mod.Cache = null;
+var sandwich_tower_plans_lock: std.atomic.Mutex = .unlocked;
+
+fn sandwichTowerPlans() *plan_mod.Cache {
+    platform.sync.lockYielding(&sandwich_tower_plans_lock);
+    defer sandwich_tower_plans_lock.unlock();
+    if (sandwich_tower_plans == null) sandwich_tower_plans = .init(std.heap.page_allocator, .fromEnv());
+    return &sandwich_tower_plans.?;
+}
+
+/// The Gemma 4 GGUF tower through a plan over `cb`: positioned rows in
+/// (consumed), projected tokens `[batch * tokens, text_hidden]` out.
+fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
+    defer cb.free(positioned);
+    var weights = try SandwichTowerWeights.load(store, allocator, cfg);
+    defer weights.deinit(cb, allocator);
+    const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch };
+    const Forward = struct {
+        store: *ProjectorWeights,
+        weights: *const SandwichTowerWeights,
+        allocator: std.mem.Allocator,
+        cfg: Config,
+        input: SandwichTowerInput,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
+            return sandwichTowerForward(backend, f.allocator, f.store, f.weights, f.cfg, f.input);
+        }
+    };
+    const forward = Forward{ .store = store, .weights = &weights, .allocator = allocator, .cfg = cfg, .input = input };
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    var hasher = std.hash.Wyhash.init(0x67347674);
+    hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
+    const projected = if (plan_mod.requested())
+        (try plan_mod.runDetachedWith(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
+    else
+        try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
+    return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
+}
+
+/// Whether this request's tower runs on the shared block.
+fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
+    const owner = store.owner orelse return false;
+    if (!owner.sandwich_tower) return false;
+    return store.gguf != null and !store.huggingface and !store.diffusionSource() and !store.metalDiffusionSource() and
+        !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
+}
