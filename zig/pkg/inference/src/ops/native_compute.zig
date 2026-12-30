@@ -38598,6 +38598,8 @@ test "Native tiled paged prefill selects strict F32 or a smaller workspace when 
     var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     var compute = NativeCompute.init(a, &weights, null);
     defer compute.deinit();
+    // The BF16 schedule is admitted only for decoders that opt into BF16 prefill.
+    compute.bf16_decoder_prefill = true;
     const bytes = @sizeOf(f32) * (2 * v.len + (try linalg.FlashCausalWorkspace.init(n, n, dim)).floats);
     try std.testing.expect(try linalg.attention_bf16.scratchBytes(dim, n, false) > bytes - @sizeOf(f32) * 2 * v.len);
     var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = bytes });
@@ -58216,7 +58218,9 @@ test "Native aligned source F32 linear borrows weights with unchanged blocked ou
             defer compute.allocator = saved;
             try linearNoBiasSourceTensorChunked(&compute, &input, &aligned, &actual, rows, in_dim, out_dim);
         }
-        try std.testing.expectEqual(@as(usize, if (native.useBlas()) 0 else rows * out_dim * @sizeOf(f32)), counted.allocated_bytes);
+        // Neither route stages: BLAS reads the borrowed matrix in blocks, and
+        // without BLAS one product writes the output in place.
+        try std.testing.expectEqual(@as(usize, 0), counted.allocated_bytes);
         try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
         try std.testing.expectEqualSlices(f32, &expected, &actual);
     }
