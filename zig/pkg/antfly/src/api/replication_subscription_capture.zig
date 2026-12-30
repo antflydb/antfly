@@ -15,6 +15,7 @@
 
 //! Retain one live provider cut in bounded work quanta.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const foreign = @import("../foreign/source.zig");
 const codec = @import("../system_catalog/replication/snapshot_codec.zig");
@@ -185,7 +186,7 @@ pub const CaptureControl = struct {
         try self.context.ensureActive();
         const bytes = try self.source.systemCatalog(a, self.context, .{ .sql_publication_capture_work = .{ .slot = query } });
         defer a.free(bytes);
-        return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
     }
 
     fn issueControl(self: @This(), a: A, action: Publisher.Control) !Slots.ControlResult {
@@ -199,7 +200,7 @@ pub const CaptureControl = struct {
                 else => return err,
             };
             defer a.free(bytes);
-            break :result try std.json.parseFromSliceLeaky(Slots.ControlResult, a, bytes, .{});
+            break :result try record_reader.parseFromSliceLeaky(Slots.ControlResult, a, bytes, .{});
         };
         return result;
     }

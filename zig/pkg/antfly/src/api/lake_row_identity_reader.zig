@@ -16,6 +16,7 @@
 //! Index-scoped resolver views share one pinned, immutable publication owner.
 //! Each view carries its exact original space, including same-label rewrites.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const identity = @import("lake_row_identity.zig");
 const navigation = @import("lake_source_navigation.zig");
@@ -435,7 +436,7 @@ const Owner = struct {
         if (self.navigations.get(ref.artifact_id)) |resolver| return resolver;
         const oa = self.arena.allocator();
         const encoded = try std.json.Stringify.valueAlloc(oa, root, .{});
-        const owned = try std.json.parseFromSliceLeaky(navigation.Root, oa, encoded, .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromSliceLeaky(navigation.Root, oa, encoded, .{ .allocate = .alloc_always });
         const resolver = try self.a.create(navigation.Resolver);
         errdefer self.a.destroy(resolver);
         resolver.* = .{ .root = owned, .store = self.artifacts, .cached = self.cached, .token = self.pages.cancellation };

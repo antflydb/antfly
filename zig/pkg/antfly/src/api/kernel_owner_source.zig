@@ -19,6 +19,7 @@
 
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const request_operation = @import("antfly_local_sources").api_operation;
 const CaptureConflict = @import("antfly_local_sources").api_query_contract.operation_trace.CaptureConflict;
@@ -1143,7 +1144,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
                 primary_readable_recovering_groups: usize,
                 milestones: struct { queryable: struct { reached: bool } },
             };
-            var parsed = try std.json.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try std.testing.expectEqual(@as(usize, 1), parsed.value.status.expected_groups);
             const reported = parsed.value.status.reported_groups;
@@ -11651,7 +11652,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (status_response) |output| {
             var response = output;
             defer response.deinit();
-            var status = try std.json.parseFromSlice(struct { state: @import("antfly_local_sources").storage_db_relational_integrity_activation_contract.State, schema_version: u32, schema_digest: [32]u8 }, a, response.bytes(), .{ .ignore_unknown_fields = true });
+            var status = try record_reader.parseFromSlice(struct { state: @import("antfly_local_sources").storage_db_relational_integrity_activation_contract.State, schema_version: u32, schema_digest: [32]u8 }, a, response.bytes(), .{ .ignore_unknown_fields = true });
             defer status.deinit();
             if (status.value.schema_version != binding.schema_version or !std.mem.eql(u8, &status.value.schema_digest, &binding.schema_digest)) return error.PreparedGenerationChanged;
             state = switch (status.value.state) {
@@ -11792,7 +11793,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn requireReady(self: *RetirementPage, a: std.mem.Allocator) !void {
             var response = (try lookup(self, a, self.request.table.name, "", .{ .relational_integrity_jobs_json = proof_query }, .read_index)) orelse return error.ConstraintRetirementChanged;
             defer response.deinit(a);
-            var parsed = try std.json.parseFromSlice(struct { progress: ?[]const u8, owner: [32]u8, range_start: []const u8, range_end: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(struct { progress: ?[]const u8, owner: [32]u8, range_start: []const u8, range_end: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const progress = try native.Progress.decode(parsed.value.progress orelse return error.ConstraintRetirementChanged);
             try self.requireProgress(progress);
@@ -18658,7 +18659,7 @@ fn inspectShutdownNativeImage(a: std.mem.Allocator, context: *client.Context, pa
     var output: abi.OwnedBytes = .{};
     try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{ .operation = .inspect_native_root, .context = context.handle, .path = .fromSlice(path), .native_inspection_json = .fromSlice(encoded) }, &output));
     defer abi.antfly_storage_owner_buffer_destroy(&output);
-    var inspected = try std.json.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.UnpublishedImageInspection, a, output.slice(), .{});
+    var inspected = try record_reader.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.UnpublishedImageInspection, a, output.slice(), .{});
     defer inspected.deinit();
     return inspected.value;
 }
@@ -23563,7 +23564,7 @@ fn qualifyNativeDirectoryRetirement(source: *ProvisionedKernelOwnerSource, lease
     defer a.free(lookup);
     var observed = try cold.owner().lookupJson("rows", lookup);
     defer observed.deinit();
-    var state = try std.json.parseFromSlice(local.storage_pessimistic_lock_control.Snapshot, a, observed.bytes(), .{});
+    var state = try record_reader.parseFromSlice(local.storage_pessimistic_lock_control.Snapshot, a, observed.bytes(), .{});
     defer state.deinit();
     try std.testing.expect(state.value.frozen.?.retired and state.value.scope == null and state.value.owner == null);
     var wrong_group = query;
@@ -23651,7 +23652,7 @@ fn qualifyDirectoryRetirement(physical: *client.Owner, root_path: []const u8, ro
     const lookup = try local.api_local_query_contract.encodeStorageKernelLookupRequest(a, "", .{ .sql_lock_query_json = query });
     var observed = try physical.lookupJson("rows", lookup);
     defer observed.deinit();
-    const proof = try std.json.parseFromSliceLeaky(locks.Snapshot, a, observed.bytes(), .{ .allocate = .alloc_always });
+    const proof = try record_reader.parseFromSliceLeaky(locks.Snapshot, a, observed.bytes(), .{ .allocate = .alloc_always });
     try std.testing.expect(proof.scope == null and proof.owner == null and proof.prepared_owner == null and proof.frozen.?.retired);
     var context = base_context;
     context.data_proof = proof;
@@ -24708,7 +24709,7 @@ fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, un
         {
             var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
             defer status.deinit(a);
-            var current = try std.json.parseFromSlice(struct { progress: ?[]const u8, catalog: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+            var current = try record_reader.parseFromSlice(struct { progress: ?[]const u8, catalog: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
             defer current.deinit();
             try std.testing.expect(current.value.progress == null);
             if (mode == .unlogged_drop) {
@@ -24768,7 +24769,7 @@ fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, un
             if (job.value.phase == .ready) {
                 var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
                 defer status.deinit(a);
-                var current = try std.json.parseFromSlice(struct { progress: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+                var current = try record_reader.parseFromSlice(struct { progress: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
                 defer current.deinit();
                 const progress = try Page.native.Progress.decode(current.value.progress);
                 try std.testing.expectEqual(Page.native.Phase.ready, progress.phase);
@@ -24947,7 +24948,7 @@ fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, un
         try std.testing.expectError(error.InvalidSqlRelationPersistence, scope.lease.owner().lookupJson("rows", ordinary));
         var response = (try scope.lookup(a, .retirement_status, request_context)).?;
         defer response.deinit(a);
-        var status = try std.json.parseFromSlice(topology.Status, a, response.json, .{});
+        var status = try record_reader.parseFromSlice(topology.Status, a, response.json, .{});
         defer status.deinit();
         try std.testing.expect(status.value.fence.?.eql(fence));
         try std.testing.expect(status.value.drained);

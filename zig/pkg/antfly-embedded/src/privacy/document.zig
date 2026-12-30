@@ -16,6 +16,7 @@
 //! A policy-managed document projection. This wraps ordinary artifact producers
 //! and keeps downstream chunking/embedding downstream of deterministic redaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const contract = @import("contract.zig");
 const inspection = @import("inspection.zig");
 const materialize = @import("materialize.zig");
@@ -348,7 +349,7 @@ pub fn withExecutionOverride(a: A, config_json: []const u8, override_json: []con
     defer tree.deinit();
     var policy = try std.json.parseFromValue(contract.Policy, a, tree.value.object.get(config_key).?, .{});
     defer policy.deinit();
-    var tuning = try std.json.parseFromSlice(ExecutionOverride, a, override_json, .{});
+    var tuning = try record_reader.parseFromSlice(ExecutionOverride, a, override_json, .{});
     defer tuning.deinit();
     if (!std.mem.eql(u8, &(try policy.value.identity(a)), &tuning.value.policy_version)) return null;
     policy.value.execution = tuning.value.execution;

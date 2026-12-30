@@ -17,6 +17,7 @@
 //! This owner exists only during preparation. The final transaction carries
 //! immutable row evidence and a process-long signer, never these callbacks.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const execution = @import("../execution/execution.zig");
@@ -60,7 +61,7 @@ pub fn requireNullFieldReferences(value: std.json.Value, fields: []const []const
 
 fn readBindings(source: anytype, arena: A, request: operation.RequestContext, lookup: domain.ResolveMany) !domain.ResolvedMany {
     const bytes = try source.systemCatalog(arena, request, .{ .resolve_many = lookup });
-    return std.json.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{ .allocate = .alloc_always });
 }
 
 pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.RequestContext, names: []const []const u8) !domain.ResolvedMany {

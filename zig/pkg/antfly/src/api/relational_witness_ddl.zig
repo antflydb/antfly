@@ -19,6 +19,7 @@
 //! unindexed admitted dependency. Unreferenced definitions are recoverable
 //! after a failed request without an in-memory cleanup receipt.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const schema = @import("antfly_local_sources").schema_mod;
 const support = @import("antfly_local_sources").schema_relational_witness_indexes;
@@ -176,7 +177,7 @@ pub fn cleanup(alloc: Allocator, tables: []const records.TableRecord, parent: re
     const Dependencies = struct { foreign_keys: ?[]const struct { parent_table: []const u8, parent_columns: []const []const u8, match: ?wire.ForeignKeyMatch = null } = null };
     for (tables) |table| for ([_][]const u8{ table.schema_json, table.read_schema_json }) |json| {
         if (json.len == 0) continue;
-        var candidate = try std.json.parseFromSlice(Dependencies, alloc, json, .{ .ignore_unknown_fields = true });
+        var candidate = try record_reader.parseFromSlice(Dependencies, alloc, json, .{ .ignore_unknown_fields = true });
         defer candidate.deinit();
         for (candidate.value.foreign_keys orelse &.{}) |fk| {
             if ((fk.match orelse .simple) != .partial or !std.mem.eql(u8, fk.parent_table, parent.name)) continue;

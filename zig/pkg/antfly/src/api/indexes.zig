@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_table_manager = @import("../metadata/table_manager.zig");
@@ -1946,7 +1947,7 @@ fn appendJsonValue(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v
 }
 
 fn validateEnrichmentConfigName(alloc: std.mem.Allocator, enrichment_name: []const u8, enrichment_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
+    var parsed = record_reader.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch return error.InvalidExtensionEnrichment;

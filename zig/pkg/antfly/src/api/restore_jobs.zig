@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
 
@@ -99,7 +101,7 @@ fn diagnoseRestoreJobRequestShape(req: StartRequest) void {
 pub const pinned_restore_job_format_version: u32 = 6;
 
 pub fn requiresPinnedRestoreWorker(alloc: std.mem.Allocator, encoded: []const u8) !bool {
-    const parsed = try std.json.parseFromSlice(struct { format_version: u32 }, alloc, encoded, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(struct { format_version: u32 }, alloc, encoded, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return parsed.value.format_version >= 5;
 }
@@ -1281,7 +1283,7 @@ pub const Store = struct {
             .accepted => |value| value,
             .unknown => |value| value,
         };
-        const header = std.json.parseFromSlice(struct { job_id: u64, cluster_binding_sha256: ?[]const u8 = null }, alloc, encoded, .{ .ignore_unknown_fields = true }) catch return admission;
+        const header = record_reader.parseFromSlice(struct { job_id: u64, cluster_binding_sha256: ?[]const u8 = null }, alloc, encoded, .{ .ignore_unknown_fields = true }) catch return admission;
         defer header.deinit();
         const expanded = if (prepared != null and header.value.cluster_binding_sha256 != null and std.mem.eql(u8, header.value.cluster_binding_sha256.?, &prepared.?.hash))
             immutable_inputs.hydrate(alloc, encoded, prepared.?.bytes) catch return admission
@@ -1936,7 +1938,7 @@ pub const Store = struct {
         defer if (input_key) |bytes| alloc.free(bytes);
         if (fresh) |value| {
             const Header = struct { cluster_binding_sha256: ?[]const u8 = null };
-            var header = std.json.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var header = record_reader.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.CorruptRestoreJobStore,
             };
@@ -2136,7 +2138,7 @@ pub const Store = struct {
         while (index < self.pending.items.len) : (index += 1) {
             const pending = self.pending.items[index];
             const encoded = self.jobs.get(pending.job_id) orelse continue;
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 JobState,
                 self.alloc,
                 encoded,
@@ -2166,7 +2168,7 @@ pub const Store = struct {
             continuation.pending.not_before_ms = 0;
             changed = true;
         }
-        if (changed) std.mem.sort(PendingJob, self.pending.items[self.pending_head..], {}, pendingJobLessThan);
+        if (changed) stable_sort.sort(PendingJob, self.pending.items[self.pending_head..], {}, pendingJobLessThan);
     }
 
     pub fn requeuePending(self: *Store, job_id: u64) !void {
@@ -2291,7 +2293,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return .stale;
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_reader.parseFromSlice(
             JobState,
             alloc,
             current,
@@ -2394,7 +2396,7 @@ pub const Store = struct {
         defer self.mutex.unlock();
         const current = self.jobs.get(expected.job_id) orelse
             return error.NotFound;
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_reader.parseFromSlice(
             JobState,
             alloc,
             current,
@@ -2761,11 +2763,11 @@ pub const Store = struct {
     }
 
     fn sortPendingLocked(self: *Store) void {
-        std.mem.sort(PendingJob, self.pending.items, {}, pendingJobLessThan);
+        stable_sort.sort(PendingJob, self.pending.items, {}, pendingJobLessThan);
     }
 
     fn sortHistoryLocked(self: *Store) void {
-        std.mem.sort(HistoryJob, self.history.items, {}, historyJobLessThan);
+        stable_sort.sort(HistoryJob, self.history.items, {}, historyJobLessThan);
     }
 
     fn validateHistoryLocked(self: *Store) !void {
@@ -3121,7 +3123,7 @@ fn validateStartRequest(alloc: std.mem.Allocator, req: StartRequest) !void {
     if (req.source_kind.compoundStaging()) {
         if (req.scope != .cluster) return error.InvalidRestoreJobScope;
         if (req.source_kind == .query_population and std.mem.eql(u8, req.restore_mode, "overwrite")) {
-            const parsed = try std.json.parseFromSlice(@import("../metadata/restore_staging.zig").Plan, alloc, req.generation_plan_json.?, .{});
+            const parsed = try record_reader.parseFromSlice(@import("../metadata/restore_staging.zig").Plan, alloc, req.generation_plan_json.?, .{});
             defer parsed.deinit();
             try parsed.value.validate(alloc);
             for (parsed.value.targets) |target| if (target.population == null or target.materialized_view == null or target.materialized_view.?.refresh_identity == null or target.replace == null) return error.InvalidRestoreJobScope;
@@ -3719,7 +3721,7 @@ const ClusterFailureDetail = struct {
 /// stored with a restore job. The public job phase is derived from the same
 /// table statuses, so a partial restore can never be reported as succeeded.
 pub fn summarizeClusterResultAlloc(alloc: std.mem.Allocator, raw: []const u8) !ClusterResultSummary {
-    var parsed = std.json.parseFromSlice(ClusterRestoreResult, alloc, raw, .{ .ignore_unknown_fields = true }) catch
+    var parsed = record_reader.parseFromSlice(ClusterRestoreResult, alloc, raw, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidClusterRestoreResult;
     defer parsed.deinit();
     if (parsed.value.tables.len > max_cluster_tables_per_job) return error.InvalidClusterRestoreResult;
@@ -3962,7 +3964,7 @@ const CatalogOwnerProof = struct {
 pub fn catalogJobAttempt(a: std.mem.Allocator, bytes: []const u8) !?struct { staging: [16]u8, operation: [16]u8 } {
     if (std.mem.indexOf(u8, bytes, "sql-catalog:") == null) return null;
     if (bytes.len > max_restore_job_record_bytes) return error.CorruptRestoreJobStore;
-    var parsed = try std.json.parseFromSlice(CatalogOwnerProof, a, bytes, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(CatalogOwnerProof, a, bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const job = parsed.value;
     if (job.source_kind != .query_population or !std.mem.startsWith(u8, job.idempotency_namespace, "sql-catalog:") or job.staging_attempt_id == 0) return null;
@@ -3975,7 +3977,7 @@ pub fn catalogJobAttempt(a: std.mem.Allocator, bytes: []const u8) !?struct { sta
 
 pub fn catalogOwnerAcks(a: std.mem.Allocator, bytes: []const u8, staging_id: [16]u8, transaction: [16]u8, operation: [16]u8, outcome: @import("../system_catalog/prepared_transactions.zig").CatalogOutcome) !bool {
     if (bytes.len == 0 or bytes.len > max_restore_job_record_bytes) return error.CorruptRestoreJobStore;
-    var parsed = try std.json.parseFromSlice(CatalogOwnerProof, a, bytes, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(CatalogOwnerProof, a, bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const proof = parsed.value;
     if (proof.source_kind != .query_population or !std.mem.startsWith(u8, proof.idempotency_namespace, "sql-catalog:")) return false;

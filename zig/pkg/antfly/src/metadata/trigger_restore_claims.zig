@@ -16,6 +16,7 @@
 //! Pending restore plans pin current callable authority until publish/cancel.
 //! These are bounded, indexed dependency leases, not executable schema bodies.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const routines = local.sql_catalog.routines.records;
@@ -118,7 +119,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
         var arena: std.heap.ArenaAllocator = .init(backing);
         defer arena.deinit();
         const a = arena.allocator();
-        const job = try std.json.parseFromSliceLeaky(stages.Job, a, row.value, .{ .allocate = .alloc_always });
+        const job = try record_reader.parseFromSliceLeaky(stages.Job, a, row.value, .{ .allocate = .alloc_always });
         var key_buffer: [256]u8 = undefined;
         if (!std.mem.eql(u8, row.key, try stages.jobKey(&key_buffer, group, job.plan.id))) return error.InvalidRestoreStaging;
         const claims_present = (if (job.plan.truncate_preparation) |prepared| prepared.receipts.len != 0 else false) or found: for (job.plan.targets) |target| {
@@ -132,7 +133,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
         if (!std.mem.eql(u8, &job.plan_digest, &try job.plan.digest(a))) return error.InvalidRestoreStaging;
         const progress_bytes = reader.get(try stages.progressKey(&key_buffer, group, job.plan.id)) catch |failure| return if (failure == error.NotFound) error.InvalidRestoreStaging else failure;
         if (progress_bytes.len == 0 or progress_bytes.len > 64 * 1024) return error.InvalidRestoreStaging;
-        const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, progress_bytes, .{});
+        const progress = try record_reader.parseFromSliceLeaky(stages.Progress, a, progress_bytes, .{});
         if (progress.revision == 0) return error.InvalidRestoreStaging;
         if (progress.state == .published or progress.state == .canceled) continue;
         const items = try resources(a, reader, group, job.plan);

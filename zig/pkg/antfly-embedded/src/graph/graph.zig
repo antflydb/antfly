@@ -21,6 +21,8 @@
 //!   - Edge value: [weight:f64 LE][created_at:u64 LE][updated_at:u64 LE][metadata_json]
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
@@ -128,7 +130,7 @@ pub const EdgeScanCursor = struct {
             physical_resume_key: ?[]u8 = null,
             physical_resume_key_hex: ?[]const u8 = null,
         };
-        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        const wire = try record_reader.innerParse(Wire, alloc, source, options);
         var result: EdgeScanCursor = .{ .edge_id = wire.edge_id, .owner_document = wire.owner_document, .direction = wire.direction, .type_index = wire.type_index, .edge_type = wire.edge_type, .adjacent_key = wire.adjacent_key, .at_phase_start = wire.at_phase_start, .physical_resume_key = wire.physical_resume_key, .read_generation = wire.read_generation, .reverse_generation = wire.reverse_generation, .owner_generation = wire.owner_generation, .ownership_fingerprint = wire.ownership_fingerprint };
         if (wire.physical_resume_key_hex) |hex| {
             if (wire.physical_resume_key != null or hex.len % 2 != 0) return error.UnexpectedToken;
@@ -2029,7 +2031,7 @@ pub const GraphIndex = struct {
         const indexed = try self.alloc.alloc(IndexedReadKey, keys.len);
         defer self.alloc.free(indexed);
         for (keys, 0..) |key, i| indexed[i] = .{ .original_index = i, .key = key };
-        std.mem.sort(IndexedReadKey, indexed, {}, IndexedReadKey.lessThan);
+        stable_sort.sort(IndexedReadKey, indexed, {}, IndexedReadKey.lessThan);
 
         const sorted_keys = try self.alloc.alloc([]const u8, keys.len);
         defer self.alloc.free(sorted_keys);
@@ -8768,7 +8770,7 @@ pub const GraphIndex = struct {
             updates[count] = .{ .key = try graphNodeRefKeyAlloc(self.alloc, entry.key_ptr.*), .delta = entry.value_ptr.* };
             count += 1;
         }
-        std.mem.sort(Update, updates[0..count], {}, struct {
+        stable_sort.sort(Update, updates[0..count], {}, struct {
             fn less(_: void, a: Update, b: Update) bool {
                 return std.mem.order(u8, a.key, b.key) == .lt;
             }
@@ -10232,7 +10234,7 @@ pub const GraphIndex = struct {
             };
             initialized_keys += 1;
         }
-        std.mem.sort(ProbeKey, keys, {}, ProbeKey.lessThan);
+        stable_sort.sort(ProbeKey, keys, {}, ProbeKey.lessThan);
 
         const sorted_key_refs = try alloc.alloc([]const u8, keys.len);
         defer alloc.free(sorted_key_refs);
@@ -14131,7 +14133,7 @@ pub const GraphIndex = struct {
         if (page.phase == .hits_hub_contributions) for (topology.edges) |*edge| {
             std.mem.swap(u64, &edge.source, &edge.target);
         };
-        std.mem.sort(ordinal_blocks.Edge, topology.edges, {}, struct {
+        stable_sort.sort(ordinal_blocks.Edge, topology.edges, {}, struct {
             fn lessThan(_: void, a: ordinal_blocks.Edge, b: ordinal_blocks.Edge) bool {
                 return a.target < b.target or (a.target == b.target and a.source < b.source);
             }
@@ -19890,7 +19892,7 @@ pub const GraphIndex = struct {
             }
             try candidates.append(self.alloc, .{ .key = key, .score = score.score, .existed = false });
         }
-        std.mem.sort(RankIndexCandidate, candidates.items, {}, RankIndexCandidate.lessThan);
+        stable_sort.sort(RankIndexCandidate, candidates.items, {}, RankIndexCandidate.lessThan);
         const keep = @min(candidates.items.len, graph_metric_rank_entry_limit);
         for (candidates.items, 0..) |candidate, i| {
             if (i < keep) {
@@ -21354,7 +21356,7 @@ pub const GraphIndex = struct {
             removed.deinit(self.alloc);
             try scores.push(self.alloc, candidate);
         }
-        std.mem.sort(GraphMetricScore, scores.items, {}, graphMetricScoreLessThan);
+        stable_sort.sort(GraphMetricScore, scores.items, {}, graphMetricScoreLessThan);
         const out = try self.alloc.dupe(GraphMetricScore, scores.items);
         scores.items.len = 0;
         return out;
@@ -21932,7 +21934,7 @@ pub const GraphIndex = struct {
                 );
             }
         };
-        std.mem.sort(u32, order, OrderContext{ .nodes = graph_nodes.items, .scores = result.scores }, OrderContext.lessThan);
+        stable_sort.sort(u32, order, OrderContext{ .nodes = graph_nodes.items, .scores = result.scores }, OrderContext.lessThan);
 
         const take = @min(limit, graph_nodes.items.len);
         const scores = try self.alloc.alloc(GraphMetricScore, take);

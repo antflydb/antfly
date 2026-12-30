@@ -16,6 +16,7 @@
 //! Private metadata-owned native resolver authority contract. Ingress supplies
 //! fenced component edits; public SQL and table/index bodies never decode it.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const records = local.storage_db_resolver_authority;
 const c = @import("antfly_resolver").curation;
@@ -179,7 +180,7 @@ fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype, rejected:
     defer a.free(receipt_id);
     const bytes = try store.resolverCatalogRead(a, svc.metadata_group_id, .{ .table_name = "native", .table_id = write.table_id, .mode = .authority, .authority = .{ .mode = .receipt, .id = receipt_id } });
     errdefer a.free(bytes);
-    const result = try std.json.parseFromSlice(View, a, bytes, .{});
+    const result = try record_reader.parseFromSlice(View, a, bytes, .{});
     defer result.deinit();
     if (!result.value.receipt) {
         // The edit and its content-bound receipt share one transaction.

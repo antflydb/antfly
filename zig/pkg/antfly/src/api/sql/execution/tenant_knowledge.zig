@@ -16,6 +16,7 @@
 //! Direct authorization of source-backed tenant publications. Only
 //! issuer-authored, digest-verified pages select these privileged lookups.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const domain = local.system_catalog_domain;
@@ -68,7 +69,7 @@ fn resolve(a: A, server: *Server, ctx: Context, p: Policy) !Tables {
     };
     const control: Context = .{ .deadline_io = ctx.deadline_io, .deadline_ns = ctx.deadline_ns, .cancellation = ctx.cancellation };
     const raw = try server.source.systemCatalog(a, control, .{ .resolve_many = .{ .targets = &targets } });
-    const snap = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, raw, .{});
+    const snap = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, raw, .{});
     if (snap.tables.len != 2) return error.Forbidden;
     for (snap.tables, [_]u64{ p.source_table_id, p.catalog_table_id }) |maybe, id| {
         const t = maybe orelse return error.Forbidden;
@@ -125,7 +126,7 @@ pub const Fence = struct {
     fn checkSource(self: *Fence, a: A, tmp: A, server: *Server, ctx: Context, owner: Owner) !SourceCheck {
         const doc = (try lookup(tmp, server, ctx, self.tables.catalog, owner.source_id)) orelse return .{};
         try self.source_guards.append(a, .{ .key = try a.dupe(u8, owner.source_id), .expected_version = doc.version, .expected_content_digest = doc.digest });
-        const catalog = std.json.parseFromSliceLeaky(Catalog, tmp, doc.json, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+        const catalog = record_reader.parseFromSliceLeaky(Catalog, tmp, doc.json, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
         const s = catalog.source;
         const deadline = s.valid_until orelse return .{};
         if (!eq(s.status, "searchable") or !eq(s.id, owner.source_id) or (s.row_source_id.len != 0 and !eq(s.id, s.row_source_id)) or

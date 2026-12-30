@@ -20,6 +20,7 @@
 /// Each handler method extracts wire parameters from the httpx Context, calls
 /// a typed operation, and adapts its owned result to an httpx.Response.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const index_metadata = @import("antfly_local_sources").api_index_metadata;
 const ant_json = @import("antfly-json");
@@ -4481,7 +4482,7 @@ pub const AntflyApiHandler = struct {
         const preparation = @import("table_retirement_preparation.zig");
         if (!authenticated.schema_validation_authority) return textResponse(ctx, 403, "internal preparation authority required");
         if (body.len > preparation.max_request_bytes) return textResponse(ctx, 413, "retirement preparation too large");
-        var parsed = std.json.parseFromSlice(struct { retirement: preparation.Request }, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(struct { retirement: preparation.Request }, ctx.allocator, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
             error.OutOfMemory => textResponse(ctx, 503, @errorName(err)),
             else => textResponse(ctx, 400, "invalid schema preparation"),
         };
@@ -7582,7 +7583,7 @@ pub const AntflyApiHandler = struct {
         const id = feedId(ctx) orelse return jsonErrorResponse(ctx, 400, "invalid changefeed id");
         const bytes = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing changefeed lease");
         if (bytes.len > 256) return jsonErrorResponse(ctx, 400, "invalid changefeed lease");
-        const parsed = std.json.parseFromSlice(struct { expires_at: u64 }, ctx.allocator, bytes, .{}) catch
+        const parsed = record_reader.parseFromSlice(struct { expires_at: u64 }, ctx.allocator, bytes, .{}) catch
             return jsonErrorResponse(ctx, 400, "invalid changefeed lease");
         defer parsed.deinit();
         const expires_at = @import("changefeed_public.zig").renew(self.api_server, ctx.allocator, .{
@@ -7596,7 +7597,7 @@ pub const AntflyApiHandler = struct {
     fn acknowledgeChangefeed(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const bytes = (try ctx.body()) orelse return jsonErrorResponse(ctx, 400, "missing changefeed checkpoint");
         if (bytes.len > 256) return jsonErrorResponse(ctx, 400, "invalid changefeed checkpoint");
-        const parsed = std.json.parseFromSlice(struct { cursor: []const u8 }, ctx.allocator, bytes, .{}) catch
+        const parsed = record_reader.parseFromSlice(struct { cursor: []const u8 }, ctx.allocator, bytes, .{}) catch
             return jsonErrorResponse(ctx, 400, "invalid changefeed checkpoint");
         defer parsed.deinit();
         return self.changefeedRequest(ctx, parsed.value.cursor, null);
@@ -7952,7 +7953,7 @@ pub const AntflyApiHandler = struct {
         const owner = self.personalOwner(ctx, identity) catch |err| return if (err == error.ChatGPTDisabled) chatGPTFailure(ctx, err) else jsonErrorResponse(ctx, 403, "Personal connections require a trusted local runtime.");
         defer ctx.allocator.free(owner);
         const body = (try ctx.body()) orelse "{}";
-        var parsed = std.json.parseFromSlice(struct { connection_id: ?[]const u8 = null }, ctx.allocator, body, .{}) catch return jsonErrorResponse(ctx, 400, "Invalid connection request.");
+        var parsed = record_reader.parseFromSlice(struct { connection_id: ?[]const u8 = null }, ctx.allocator, body, .{}) catch return jsonErrorResponse(ctx, 400, "Invalid connection request.");
         defer parsed.deinit();
         const result = self.api_server.cfg.chatgpt.?.begin(ctx.allocator, owner, parsed.value.connection_id) catch |err| return chatGPTFailure(ctx, err);
         defer ctx.allocator.free(result.attempt_id);
@@ -12680,7 +12681,7 @@ pub const AntflyApiHandler = struct {
         // the target policy. Neither operation transfers an unrelated grant.
         if (identity) |value| {
             if (action == .rename) {
-                const parsed = std.json.parseFromSlice(struct { name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid rename request");
+                const parsed = record_reader.parseFromSlice(struct { name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid rename request");
                 defer parsed.deinit();
                 var destination = target;
                 destination.name = parsed.value.name;
@@ -12690,7 +12691,7 @@ pub const AntflyApiHandler = struct {
                 if (!http_server_mod.permissionsAllow(value.permissions, kind, resource, .admin)) return jsonErrorResponse(ctx, 403, "forbidden");
             }
             if (action == .set_tablespace and body.len > 0) {
-                const parsed = std.json.parseFromSlice(struct { tablespace_name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid tablespace binding");
+                const parsed = record_reader.parseFromSlice(struct { tablespace_name: []const u8 }, ctx.allocator, body, .{}) catch return textResponse(ctx, 400, "invalid tablespace binding");
                 defer parsed.deinit();
                 if (!http_server_mod.permissionsAllow(value.permissions, .tablespace, parsed.value.tablespace_name, .read)) return jsonErrorResponse(ctx, 403, "forbidden");
             }
@@ -12699,7 +12700,7 @@ pub const AntflyApiHandler = struct {
             var arena = std.heap.ArenaAllocator.init(ctx.allocator);
             defer arena.deinit();
             const definition = if (action == .set_definition) blk: {
-                const input = std.json.parseFromSliceLeaky(struct { expected_revision: []const u8, definition: @import("cypher").catalog.Definition }, arena.allocator(), body, .{}) catch return jsonErrorResponse(ctx, 400, "invalid graph revision request");
+                const input = record_reader.parseFromSliceLeaky(struct { expected_revision: []const u8, definition: @import("cypher").catalog.Definition }, arena.allocator(), body, .{}) catch return jsonErrorResponse(ctx, 400, "invalid graph revision request");
                 break :blk try record_json.valueAlloc(arena.allocator(), input.definition, .{ .emit_null_optional_fields = false });
             } else body;
             const graph = @import("cypher").catalog.parseDefinition(arena.allocator(), target.name orelse "", 1, 1, definition) catch return jsonErrorResponse(ctx, 400, "invalid graph definition");
@@ -15426,7 +15427,7 @@ pub const AntflyApiHandler = struct {
     }
     fn reconcileLakeSource(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const name = ctx.param("table_name") orelse return textResponse(ctx, 400, "invalid path parameter");
-        var parsed = std.json.parseFromSlice(struct { table_id: u64 }, ctx.allocator, (try ctx.body()) orelse "", .{}) catch return jsonErrorResponse(ctx, 400, "invalid reconciliation request");
+        var parsed = record_reader.parseFromSlice(struct { table_id: u64 }, ctx.allocator, (try ctx.body()) orelse "", .{}) catch return jsonErrorResponse(ctx, 400, "invalid reconciliation request");
         defer parsed.deinit();
         return self.lakeCatalogRequest(ctx, name, .{ .action = .reconcile, .expected_table_id = parsed.value.table_id });
     }
@@ -21532,7 +21533,7 @@ pub const RecoveryDocumentProbe = struct {
                 }
                 if (std.mem.eql(u8, own, id) and (i != 0 or east_visible)) {
                     try std.testing.expectEqual(@as(u16, 200), result.status.code);
-                    var row = try std.json.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
+                    var row = try record_reader.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
                     defer row.deinit();
                     try std.testing.expectEqualStrings(tenant, row.value.tenant);
                     if (restored or std.mem.eql(u8, id, "last")) try std.testing.expectEqualStrings(if (restored) "restored" else "ack", row.value.title orelse return error.MissingAcknowledgedContents);
@@ -22891,7 +22892,7 @@ fn documentMutationCampaign(reference_bytes: []const u8) !void {
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
     const parity = @import("sql/testing/parity_reference.zig");
-    const reference = try std.json.parseFromSlice(parity.DocumentReference, alloc, reference_bytes, .{ .ignore_unknown_fields = true });
+    const reference = try record_reader.parseFromSlice(parity.DocumentReference, alloc, reference_bytes, .{ .ignore_unknown_fields = true });
     defer reference.deinit();
     try parity.runDocuments(alloc, &handler, &db, &source, reference.value);
 }
@@ -23155,7 +23156,7 @@ test "httpx SQL PostgreSQL original aggregate reads preserve filters captures an
 
 fn postgresNativeSingleTableReads(reference_bytes: []const u8, table_name: []const u8, ids: []const []const u8, codes: ?[]const []const u8) !void {
     const alloc = std.testing.allocator;
-    const profile = try std.json.parseFromSlice(struct {
+    const profile = try record_reader.parseFromSlice(struct {
         profile: struct { schema: std.json.Value, rows: []const struct { key: []const u8, value: std.json.Value } },
         entries: []const struct { id: []const u8, sqlstate: ?[]const u8 = null },
     }, alloc, reference_bytes, .{ .ignore_unknown_fields = true });
@@ -24080,7 +24081,7 @@ fn postgresNativeMutationCampaignsWithReadPolicy(comptime selected: []const []co
             if (!matches) continue;
         }
         if (selected.len != 0 and campaign.expected_captures != null) continue;
-        const parsed = try std.json.parseFromSlice(parity.PostgresMutationReference, alloc, campaign.bytes, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(parity.PostgresMutationReference, alloc, campaign.bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const profile = parsed.value.profile;
         try std.testing.expectEqual(@as(usize, 2), profile.additional_tables.len);

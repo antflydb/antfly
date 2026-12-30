@@ -19,6 +19,8 @@ const aggregation_plan = @import("aggregation_plan.zig");
 const physical_local_query = if (@import("storage_source_options").control_only) struct {} else @import("antfly_source_root").antfly_sources.local_query;
 const CursorCleanup = @import("retained_read_client.zig").Client.SnapshotCleanup;
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const query_authorization = @import("query_authorization.zig");
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const builtin = @import("builtin");
@@ -5041,7 +5043,7 @@ pub const ProvisionedTableReadSource = struct {
         var query_json: ?std.json.Parsed(db_mod.types.RelationalRowQuery) = null;
         defer if (query_json) |*parsed| parsed.deinit();
         const row_query = opts.relational_query orelse blk: {
-            query_json = try std.json.parseFromSlice(db_mod.types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+            query_json = try record_reader.parseFromSlice(db_mod.types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk query_json.?.value;
         };
         if (row_query.index != null) return error.UnsupportedSqlExecution;
@@ -5642,7 +5644,7 @@ pub const ProvisionedTableReadSource = struct {
                 .local;
             routed_count += 1;
             schema_version.* = if (route.* == .remote) schema: {
-                const row_request = input.opts.relational_query orelse try std.json.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
+                const row_request = input.opts.relational_query orelse try record_reader.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
                 break :schema row_request.schema_version orelse return error.InvalidRetainedReadQuery;
             } else 0;
             if (consistency != .stale) try self.admitStatementParticipant(
@@ -5708,7 +5710,7 @@ pub const ProvisionedTableReadSource = struct {
             var parsed: ?std.json.Parsed(db_mod.types.RelationalRowQuery) = null;
             defer if (parsed) |*owned| owned.deinit();
             const row_query = input.opts.relational_query orelse blk: {
-                parsed = try std.json.parseFromSlice(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+                parsed = try record_reader.parseFromSlice(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
                 break :blk parsed.?.value;
             };
             if (row_query.index != null) {
@@ -12175,7 +12177,7 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
         } else try entries.append(alloc, .{ .group = proof.group, .row = row });
     };
     if (entries.items.len == 0) return;
-    std.mem.sort(Entry, entries.items, {}, Entry.less);
+    stable_sort.sort(Entry, entries.items, {}, Entry.less);
     const Source = @typeInfo(@TypeOf(source)).pointer.child;
     const attached_io: ?FanoutIo = if (@hasField(Source, "io_impl")) source.io_impl else null;
     const width: usize = if (attached_io) |io| @min(@as(usize, 4), ioAsyncLimitWidth(io, groups.len)) else 1;
@@ -13200,7 +13202,7 @@ fn collectPinnedBackground(
                 try checkQueryDeadline(req);
                 const bytes = try entry.value.backgroundCounts(scratch, payload);
                 defer scratch.free(bytes);
-                var parsed = try std.json.parseFromSlice(aggregation_contract.BackgroundCounts, scratch, bytes, .{});
+                var parsed = try record_reader.parseFromSlice(aggregation_contract.BackgroundCounts, scratch, bytes, .{});
                 defer parsed.deinit();
                 const counts = parsed.value;
                 if (counts.frequencies.len != terms.len) return error.InvalidRemoteResponse;
@@ -13236,7 +13238,7 @@ fn reducePinnedBackground(
             if (!std.mem.eql(u8, expected, bytes)) return error.CatalogGenerationChanged;
         } else recipe = try a.dupe(u8, bytes);
     }
-    const analysis = try std.json.parseFromSliceLeaky(introducer_mod.TextAnalysisConfig, a, recipe orelse return error.InvalidRemoteResponse, .{});
+    const analysis = try record_reader.parseFromSliceLeaky(introducer_mod.TextAnalysisConfig, a, recipe orelse return error.InvalidRemoteResponse, .{});
     var all: std.ArrayListUnmanaged(aggregation_contract.DistributedBackgroundTextStats) = .empty;
     try collectPinnedBackground(a, alloc, req, readers, shapes, domain.hits, &analysis, &all);
     try applyAggregationResults(alloc, req, domain, .{ .text_analysis = &analysis, .statement_background = true, .distributed_background_text_stats = all.items }, meta);
@@ -13828,7 +13830,7 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
 fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
     if (data.len == 0) return error.InvalidRemoteResponse;
     if (data[0] != '"') return;
-    const decline = try std.json.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, data, .{});
+    const decline = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, data, .{});
     return switch (decline) {
         .scan_missing_temporal_index => error.StatementIndexMissing,
         .scan_temporal_materialization_declined => error.StatementScanRequired,
@@ -14087,7 +14089,7 @@ fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req
     var last: []const u8 = "";
     for (parts, data) |*part, bytes| {
         try checkQueryDeadline(req);
-        part.* = try std.json.parseFromSliceLeaky(PinnedHistogram, a, bytes, .{});
+        part.* = try record_reader.parseFromSliceLeaky(PinnedHistogram, a, bytes, .{});
         for ([_][]const u8{ part.first_hex, part.last_hex }) |key| {
             if ((key.len == 0) != (part.total == 0) or key.len % 2 != 0) return error.InvalidRemoteResponse;
             for (key) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidRemoteResponse;
@@ -14211,7 +14213,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
             },
             else => return err,
         };
-        const shard = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
+        const shard = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
         try checkQueryDeadline(req);
         if ((!unfiltered and shard.primary_total != null) or (!grouped_only and shard.matched_total != null)) return error.InvalidRemoteResponse;
         if (unfiltered or grouped_only) {
@@ -14488,7 +14490,7 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         defer alloc.free(instants);
         var keys = map.keyIterator();
         for (instants) |*instant| instant.* = keys.next().?.*;
-        std.mem.sort(i128, instants, {}, std.sort.asc(i128));
+        stable_sort.sort(i128, instants, {}, std.sort.asc(i128));
         const buckets = try alloc.alloc(Bucket, instants.len);
         for (instants, buckets) |instant, *bucket| bucket.* = map.get(instant).?;
         map.clearRetainingCapacity();
@@ -19417,7 +19419,7 @@ fn parseFoldedForStatement(alloc: std.mem.Allocator, response_json: []const u8, 
     // A truncated remote fold can fail after allocating nested buckets.
     // Keep parser scratch separate from caller-owned response allocations.
     const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
-    var parsed = std.json.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, scratch, response_json, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, scratch, response_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.StorageKernelFailure,
     };
@@ -21266,7 +21268,7 @@ const parseAlgebraicTensorAccessPathAlloc = local_query_contract.parseAlgebraicT
 const encodeTextStatsResponse = local_query_contract.encodeTextStatsResponse;
 
 fn parseTextStatsResponse(alloc: std.mem.Allocator, body: []const u8) ![]const distributed_stats_mod.TextFieldStats {
-    var parsed = try std.json.parseFromSlice(TextStatsResponseInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(TextStatsResponseInput, alloc, body, .{});
     defer parsed.deinit();
     const fields_value = parsed.value.fields;
     const stats = try alloc.alloc(distributed_stats_mod.TextFieldStats, fields_value.len);
@@ -21308,7 +21310,7 @@ fn parseAlgebraicPartialsResponse(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) ![]db_mod.algebraic.distributed.Partial {
-    var parsed = std.json.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{}) catch |err| switch (err) {
         error.UnknownField, error.MissingField => return error.InvalidQueryRequest,
         else => return err,
     };
@@ -21348,7 +21350,7 @@ fn parseBackgroundTextStatsResponse(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) ![]const db_mod.aggregations.DistributedBackgroundTextStats {
-    var parsed = try std.json.parseFromSlice(BackgroundTextStatsResponseInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(BackgroundTextStatsResponseInput, alloc, body, .{});
     defer parsed.deinit();
     const fields_value = parsed.value.background_fields;
     const stats = try alloc.alloc(db_mod.aggregations.DistributedBackgroundTextStats, fields_value.len);
@@ -21387,7 +21389,7 @@ pub fn parseTextStatsHttpResponse(
     request_body: []const u8,
     response_body: []const u8,
 ) !ParsedTextStatsHttpResponse {
-    var parsed = try std.json.parseFromSlice(TextStatsRequestInput, alloc, request_body, .{});
+    var parsed = try record_reader.parseFromSlice(TextStatsRequestInput, alloc, request_body, .{});
     defer parsed.deinit();
 
     if (parsed.value.background_fields != null) {
@@ -21840,7 +21842,7 @@ fn executeLocalFragment(comptime kind: LocalFragment, alloc: std.mem.Allocator, 
     const Cut = @typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child;
     const Fields = struct { _native_cut: ?Cut = null };
     const Envelope = struct { _native_cut: ?Cut = null, query_request: ?Fields = null };
-    var parsed = try std.json.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const cut = if (parsed.value.query_request) |nested| blk: {
         if (parsed.value._native_cut != null) return error.InvalidQueryRequest;
@@ -23525,7 +23527,7 @@ fn parseNdjsonTestRowsAlloc(comptime T: type, alloc: std.mem.Allocator, ndjson: 
     lines = std.mem.splitScalar(u8, ndjson, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(T, alloc, line, .{});
+        var parsed = try record_reader.parseFromSlice(T, alloc, line, .{});
         defer parsed.deinit();
         out[initialized] = parsed.value;
         initialized += 1;
@@ -46669,7 +46671,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
             if (!transfer.acceptBytes(response.json.len)) return temporalAttemptDeclined(meta);
             // Parse in the window arena first: rejected states are never copied
             // into the retained request arena.
-            const parsed = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, slot.arena.allocator(), response.json, .{});
+            const parsed = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalShard, slot.arena.allocator(), response.json, .{});
             var count: usize = 0;
             for (parsed.partials) |partials| count += partials.len;
             if (!transfer.acceptCells(count)) return temporalAttemptDeclined(meta);
@@ -46677,7 +46679,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
                 meta.aggregation_execution = @tagName(local_query_contract.TemporalDecline.scan_temporal_schema_changed);
                 return false;
             }
-            shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, response.json, .{ .allocate = .alloc_always });
+            shards[i] = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalShard, a, response.json, .{ .allocate = .alloc_always });
         }
     }
     const merged_json = try std.json.Stringify.valueAlloc(a, shards, .{});
@@ -46696,7 +46698,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
 
 fn temporalOwnerDeclined(a: std.mem.Allocator, json: []const u8, meta: *query_api.QueryResponseMeta) !bool {
     if (json.len == 0 or json[0] != '"') return false;
-    const reason = try std.json.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, json, .{});
+    const reason = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, json, .{});
     meta.aggregation_execution = @tagName(reason);
     return true;
 }

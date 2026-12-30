@@ -16,6 +16,8 @@
 //! Pull-based typed lake scans. Only one file's footer metadata, delete refs
 //! and one decoded row group are retained. Opening never reads data pages.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const external = @import("../external_source/types.zig");
 const parquet = @import("lake_parquet_rowgroup.zig");
 const iceberg = @import("lake_iceberg_snapshot.zig");
@@ -684,7 +686,7 @@ pub const Stream = struct {
             for (selection.coordinates) |coordinate| {
                 if (files.items.len == 0 or files.items[files.items.len - 1] != coordinate.file) try files.append(self.alloc, coordinate.file);
             }
-            std.mem.sort(usize, files.items, rank.?, struct {
+            stable_sort.sort(usize, files.items, rank.?, struct {
                 fn less(ranks: []const usize, left: usize, right: usize) bool {
                     return ranks[left] < ranks[right];
                 }
@@ -773,7 +775,7 @@ pub const Stream = struct {
         const work = try self.alloc.create(ScanWork);
         errdefer self.alloc.destroy(work);
         work.* = .{ .units = try units.toOwnedSlice(self.alloc), .plans = plans };
-        std.mem.sort(ScanWork.Unit, work.units, {}, struct {
+        stable_sort.sort(ScanWork.Unit, work.units, {}, struct {
             fn less(_: void, a: ScanWork.Unit, b: ScanWork.Unit) bool {
                 return if (a.bytes != b.bytes) a.bytes > b.bytes else if (a.file != b.file) a.file < b.file else a.ordinal < b.ordinal;
             }
@@ -1303,7 +1305,7 @@ pub const Stream = struct {
                 fn clone(a: Allocator, value: anytype) !@TypeOf(value) {
                     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
                     defer a.free(bytes);
-                    return std.json.parseFromSliceLeaky(@TypeOf(value), a, bytes, .{ .allocate = .alloc_always });
+                    return record_reader.parseFromSliceLeaky(@TypeOf(value), a, bytes, .{ .allocate = .alloc_always });
                 }
                 fn load(raw: *anyopaque, item: *@import("lake_decoded_cache.zig").Item) !void {
                     const self_loader: *@This() = @ptrCast(@alignCast(raw));
@@ -1433,7 +1435,7 @@ pub const Stream = struct {
             else
                 try parquet.discoverSupportedI64ObjectRangeRowGroupsFromFootersAlloc(self.alloc, self.source.scanner.reader(), inventory, self.columns, 64 * 1024);
         }
-        std.mem.sort(parquet.ObjectRangeRowGroupInput, self.discovered.?.row_group_plan.row_groups, {}, struct {
+        stable_sort.sort(parquet.ObjectRangeRowGroupInput, self.discovered.?.row_group_plan.row_groups, {}, struct {
             fn less(_: void, a: parquet.ObjectRangeRowGroupInput, b: parquet.ObjectRangeRowGroupInput) bool {
                 return a.row_group_ordinal < b.row_group_ordinal;
             }

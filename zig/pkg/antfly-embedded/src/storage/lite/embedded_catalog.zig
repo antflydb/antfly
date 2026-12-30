@@ -15,6 +15,7 @@
 
 //! Durable embedded table directory, shared by API ownership and inspection.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const key = "\x00antfly/embedded/tables/v1";
 const A = std.mem.Allocator;
 const protected_prefix = "AFTCAT2\x00";
@@ -158,7 +159,7 @@ pub const Protection = struct {
     pub fn clone(self: Protection, a: A) !std.json.Parsed(Protection) {
         const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
         defer a.free(encoded);
-        return std.json.parseFromSlice(Protection, a, encoded, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(Protection, a, encoded, .{ .allocate = .alloc_always });
     }
 };
 
@@ -212,7 +213,7 @@ pub const Reservation = struct {
     pub fn clone(self: Reservation, a: A) !std.json.Parsed(Reservation) {
         const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
         defer a.free(bytes);
-        return std.json.parseFromSlice(Reservation, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(Reservation, a, bytes, .{ .allocate = .alloc_always });
     }
 
     pub fn matches(self: Reservation, desired: Protection) bool {
@@ -265,7 +266,7 @@ fn hasProtection(c: Catalog) bool {
 /// for protected records so those readers fail before admitting a namespace.
 pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Catalog) {
     const managed = isProtectedCatalog(bytes);
-    const parsed = try std.json.parseFromSlice(Catalog, a, if (managed) bytes[protected_prefix.len..] else bytes, .{ .ignore_unknown_fields = !managed, .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(Catalog, a, if (managed) bytes[protected_prefix.len..] else bytes, .{ .ignore_unknown_fields = !managed, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     try validate(a, parsed.value);
     if (managed != hasProtection(parsed.value)) return error.InvalidEmbeddedTableCatalog;

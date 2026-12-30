@@ -17,6 +17,8 @@
 //! intent batch while the DB apply lock is held. No row is polled after its
 //! decision, and no metadata decision or owner grant is minted here.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const contract = @import("logical_replication_outbox_contract.zig");
 const capture = @import("../../system_catalog/logical_replication_capture.zig");
 const publisher = @import("../../system_catalog/logical_replication_publisher.zig");
@@ -253,7 +255,7 @@ pub fn stage(a: A, txn: anytype, input: Preparation, transaction_id: [16]u8, int
     }
     // Stable order independent of insertion order in the schema cache.
     const versions = try a.dupe(u32, retained_schemas.keys());
-    std.mem.sort(u32, versions, {}, std.sort.asc(u32));
+    stable_sort.sort(u32, versions, {}, std.sort.asc(u32));
     var schemas_hash = std.crypto.hash.Blake3.init(.{});
     schemas_hash.update("antfly/logical-outbox-schemas/v1\x00");
     for (versions) |version| {
@@ -432,7 +434,7 @@ pub fn readOrderedTerminal(a: A, read: anytype, transaction_id: [16]u8) !?Ordere
     defer a.free(key);
     const raw = read.get(key) catch |err| return if (err == error.NotFound) null else err;
     if (raw.len > max_guard_bytes) return error.InvalidLogicalOutbox;
-    var parsed = try std.json.parseFromSlice(OrderedTerminal, a, raw, .{});
+    var parsed = try record_reader.parseFromSlice(OrderedTerminal, a, raw, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     if (!std.mem.eql(u8, &parsed.value.capture_ref.transaction_id, &transaction_id)) return error.InvalidLogicalOutbox;
@@ -596,7 +598,7 @@ fn decode(comptime T: type, a: A, bytes: []const u8, maximum: usize) !T {
     var actual: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(body, &actual, .{});
     if (!std.mem.eql(u8, &actual, bytes[body.len..])) return error.InvalidLogicalOutbox;
-    return (try std.json.parseFromSlice(T, a, body, .{ .allocate = .alloc_always })).value;
+    return (try record_reader.parseFromSlice(T, a, body, .{ .allocate = .alloc_always })).value;
 }
 
 /// Match publisher-side SQL semantics before accepting PREPARED, rather than

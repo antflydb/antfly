@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const join_planning = @import("join_planning.zig");
 const RouteBudget = @import("table_router.zig").RouteBudget;
@@ -567,7 +568,7 @@ fn supportedBoundJoinFromWire(alloc: std.mem.Allocator, wire: BoundJoinClause) !
     if (wire.nested_join.valueOrNull()) |value| {
         const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(BoundJoinClause, alloc, encoded, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(BoundJoinClause, alloc, encoded, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const nested = try alloc.create(SupportedJoinRequest);
         errdefer alloc.destroy(nested);
@@ -578,7 +579,7 @@ fn supportedBoundJoinFromWire(alloc: std.mem.Allocator, wire: BoundJoinClause) !
 }
 
 pub fn parseBoundJoinRequestWithSecrets(alloc: std.mem.Allocator, body: []const u8, secrets: ?*@import("antfly_local_sources").common_secrets.FileStore) !?ParsedSupportedJoinRequest {
-    const parsed = try std.json.parseFromSlice(struct { join: ?BoundJoinClause = null }, alloc, body, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(struct { join: ?BoundJoinClause = null }, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const wire = parsed.value.join orelse return null;
     var bound = try supportedBoundJoinFromWire(alloc, wire);
@@ -1651,7 +1652,7 @@ pub const JoinJobStore = struct {
         body: []const u8,
     ) !JoinPartitionExecutionResult {
         _ = self;
-        var parsed = try std.json.parseFromSlice(EncodedJoinPartitionResponse, alloc, body, .{
+        var parsed = try record_reader.parseFromSlice(EncodedJoinPartitionResponse, alloc, body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -4182,7 +4183,7 @@ fn collectJoinPartitionRightRows(
         if (response_opt) |response_value| {
             var response = response_value;
             defer response.deinit(alloc);
-            var parsed = try std.json.parseFromSlice(EncodedJoinRowsResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(EncodedJoinRowsResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try ctx.appendWorkerHits(alloc, &out, parsed.value.hits);
         } else {
@@ -4419,7 +4420,7 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
         var response = response_value;
         defer response.deinit(alloc);
         try ctx.ensureExecutionDeadline();
-        var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try ctx.appendWorkerHits(alloc, &appended_hits, parsed.value.hits);
         groups_queried += 1;
@@ -5252,7 +5253,7 @@ pub fn parseSupportedJoinClauseObject(
 ) anyerror!SupportedJoinRequest {
     const encoded = try stringifyJsonValueAlloc(alloc, .{ .object = join_value.map });
     defer alloc.free(encoded);
-    var parsed = std.json.parseFromSlice(metadata_openapi.JoinClause, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(metadata_openapi.JoinClause, alloc, encoded, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
@@ -5472,7 +5473,7 @@ pub fn parseJoinPartitionRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinPartitionRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinPartitionRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinPartitionRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5599,7 +5600,7 @@ pub fn parseJoinRowsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinRowsRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinRowsRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinRowsRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5626,7 +5627,7 @@ pub fn parseJoinUnmatchedRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinUnmatchedRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinUnmatchedRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5648,7 +5649,7 @@ pub fn parseJoinFinalizeRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinFinalizeRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinFinalizeRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinFinalizeRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5675,7 +5676,7 @@ fn parseJoinJobStateRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !u64 {
-    var parsed = try std.json.parseFromSlice(EncodedJoinJobStateRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinJobStateRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -5735,7 +5736,7 @@ pub fn encodeJoinJobState(alloc: std.mem.Allocator, job_id: u64, state: JoinShuf
 }
 
 fn parseJoinJobState(alloc: std.mem.Allocator, body: []const u8) !JoinShuffleJobState {
-    var parsed = try std.json.parseFromSlice(EncodedJoinJobState, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinJobState, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();

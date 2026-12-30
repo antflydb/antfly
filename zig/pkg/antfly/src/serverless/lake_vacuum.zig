@@ -16,6 +16,7 @@
 //! Expire guarded snapshots, then collect only proved native-owned unreachable
 //! objects. Saved jobs survive lost commits and interrupted bounded sweeps.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.serverless_external_source_mod.lake_catalog;
 const configured = @import("configured_object_store_support.zig");
@@ -83,7 +84,7 @@ fn planningTurn(a: A, client_value: @import("objectstore").Client, bucket: []con
     const now_ns = @import("antfly_platform").time.realtimeNs();
     var progress: Planning = undefined;
     if (saved) |value| {
-        progress = try std.json.parseFromSliceLeaky(Planning, a, value.body, .{ .allocate = .alloc_always });
+        progress = try record_reader.parseFromSliceLeaky(Planning, a, value.body, .{ .allocate = .alloc_always });
         if (progress.version != 1 or !std.mem.eql(u8, progress.uuid, uuid) or progress.retain_ms != request.retain_ms or progress.keep_latest != request.keep_latest or progress.max_expired != request.max_expired or progress.candidate > progress.candidates.len) return error.InvalidLakeVacuumPlan;
         try plans.seedPlanning(progress.nodes);
     } else {
@@ -236,7 +237,7 @@ fn executeJob(a: A, binding: local.serverless_external_source_catalog_binding.Bi
     defer if (queued) |*value| value.deinit(client.allocator);
     var queued_bytes: ?[]u8 = null;
     defer if (queued_bytes) |bytes| a.free(bytes);
-    var progress: Execution = if (saved) |value| try std.json.parseFromSliceLeaky(Execution, a, value.body, .{ .allocate = .alloc_always }) else .{ .job = job_hash };
+    var progress: Execution = if (saved) |value| try record_reader.parseFromSliceLeaky(Execution, a, value.body, .{ .allocate = .alloc_always }) else .{ .job = job_hash };
     if (progress.version != 4 or !std.mem.eql(u8, progress.job, job_hash) or progress.pinned > job.retired.len or progress.approved_index > progress.approved.len or progress.pending.len > catalog.types.max_reference_steps) return error.InvalidLakeVacuumPlan;
     if (progress.complete and progress.pending.len != 0) return error.InvalidLakeVacuumPlan;
     const input_store = try inputs.Store.init(a, client, plans.bucket, plans.prefix, request.operation_id, context);
@@ -565,7 +566,7 @@ pub fn run(backing: A, binding: local.serverless_external_source_catalog_binding
         const uuid = try catalog.metadata.str(try catalog.metadata.get(metadata, "table-uuid"));
         const body = try configured.executeExternalMaintenanceAlloc(a, binding, options, context, uuid, current.table.metadata_location, retained, .{ .operation_id = request.operation_id, .dry_run = request.dry_run, .retain_ms = request.retain_ms, .keep_latest = request.keep_latest, .max_deleted = request.max_deleted });
         defer a.free(body);
-        const receipt = try std.json.parseFromSliceLeaky(catalog.maintenance.Result, arena.allocator(), body, .{ .ignore_unknown_fields = true });
+        const receipt = try record_reader.parseFromSliceLeaky(catalog.maintenance.Result, arena.allocator(), body, .{ .ignore_unknown_fields = true });
         return .{ .expired_snapshots = receipt.expired_snapshots, .eligible_objects = receipt.eligible_objects, .deleted_objects = receipt.deleted_objects, .retained_objects = receipt.retained_objects, .complete = receipt.state == .complete, .delegated = true, .provider = receipt.provider, .provider_state = receipt.state };
     }
     if (!request.dry_run and binding.catalog != null and binding.catalog.?.type == .rest) return error.LakeVacuumCatalogCoordinationRequired;
@@ -602,7 +603,7 @@ pub fn run(backing: A, binding: local.serverless_external_source_catalog_binding
     var result: Result = .{};
     if (saved) |value| {
         if (request.dry_run) return error.LakeMaintenanceAlreadyStarted;
-        job = try std.json.parseFromSliceLeaky(Job, scratch, value.body, .{ .allocate = .alloc_always });
+        job = try record_reader.parseFromSliceLeaky(Job, scratch, value.body, .{ .allocate = .alloc_always });
         if (job.version != 4 or job.no_op != (job.retired.len == 0)) return error.InvalidLakeVacuumPlan;
         if (job.no_op and job.nodes.len != 0) return error.InvalidLakeVacuumPlan;
         try plans.seed(job.nodes);
@@ -807,7 +808,7 @@ fn collectOwned(a: A, files: catalog.row_commit.Files, uri: []const u8, dry_run:
         else => return err,
     };
     defer marker.deinit(client.allocator);
-    const proof = try std.json.parseFromSliceLeaky(Marker, a, marker.body, .{});
+    const proof = try record_reader.parseFromSliceLeaky(Marker, a, marker.body, .{});
     if (!std.mem.eql(u8, proof.owner, "antfly-native-lake-v2") or !std.mem.eql(u8, proof.uri, uri) or proof.sha256.len != 64) return error.LakeArtifactIdentityConflict;
     if (dry_run) return .eligible;
     const key = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ files.prefix, if (files.prefix.len == 0) "" else "/", uri[table_prefix.len..] });
@@ -1355,7 +1356,7 @@ fn verifyBufferedSelection(owned_count: usize) !void {
             try std.testing.expectEqual(@as(usize, 24), result.retained_objects);
             var saved = try opened.client.getObject(opened.bucket, execution_key, .{});
             defer saved.deinit(opened.client.allocator);
-            const progress = try std.json.parseFromSliceLeaky(Execution, scratch.allocator(), saved.body, .{});
+            const progress = try record_reader.parseFromSliceLeaky(Execution, scratch.allocator(), saved.body, .{});
             try std.testing.expectEqual(@min(16, owned_count), progress.approved.len);
             try std.testing.expectEqual(owned_count - @min(16, owned_count), progress.pending.len);
             try std.testing.expectEqual(@as(u8, 4), progress.version);
@@ -1462,7 +1463,7 @@ fn verifyUnfencedTraversal(interleave: TraversalInterleave) !void {
     const key = try std.fmt.allocPrint(a, "{s}/maintenance/vacuum-execution/{s}.json", .{ base, catalog.types.digestHex(request.operation_id) });
     var saved = try opened.client.getObject(opened.bucket, key, .{});
     defer saved.deinit(opened.client.allocator);
-    const progress = try std.json.parseFromSliceLeaky(Execution, a, saved.body, .{});
+    const progress = try record_reader.parseFromSliceLeaky(Execution, a, saved.body, .{});
     try std.testing.expectEqual(@as(usize, 2), progress.pending.len);
     try std.testing.expectEqual(@as(usize, 1), progress.cursor.snapshot);
     try std.testing.expect(progress.exhausted and progress.approved.len == 0);

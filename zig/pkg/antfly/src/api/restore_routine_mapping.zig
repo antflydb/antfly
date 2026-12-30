@@ -16,6 +16,7 @@
 //! Public restore mappings are durable identity data, never executable bodies
 //! or name-resolution requests. Decimal IDs remain lossless in every SDK.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 pub const Mapping = @import("antfly_metadata_openapi").RestoreRoutineMapping;
 /// Immutable managed user behind a durable credential. A recreated username
@@ -79,7 +80,7 @@ pub fn canonicalAlloc(a: A, values: []const Mapping) ![]u8 {
     try validate(values);
     const ordered = try a.dupe(Mapping, values);
     defer a.free(ordered);
-    std.mem.sort(Mapping, ordered, {}, less);
+    stable_sort.sort(Mapping, ordered, {}, less);
     return std.json.Stringify.valueAlloc(a, ordered, .{});
 }
 pub fn cloneOptional(a: A, values: ?[]const Mapping) !?[]const Mapping {

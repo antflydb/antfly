@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 
 /// Literal-only validation details, owned by the public request. Bindings are
 /// stackable so nested calls and reused executor threads cannot leak failures.
@@ -340,7 +342,7 @@ pub fn validateQuerySortTuple(alloc: std.mem.Allocator, body: []const u8, diagno
         return;
     }
     const Sort = struct { order_by: ?std.json.Value = null };
-    const parsed = std.json.parseFromSlice(Sort, alloc, input, .{ .ignore_unknown_fields = true }) catch |err|
+    const parsed = record_reader.parseFromSlice(Sort, alloc, input, .{ .ignore_unknown_fields = true }) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (invalidSortTupleField(parsed.value.order_by orelse return)) |field| {
@@ -1265,7 +1267,7 @@ pub fn parseAlgebraicTensorAccessPathEnvelopeAlloc(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !OwnedAlgebraicTensorAccessPathEnvelope {
-    var parsed = std.json.parseFromSlice(AlgebraicTensorAccessPathEnvelopeInput, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
+    var parsed = record_reader.parseFromSlice(AlgebraicTensorAccessPathEnvelopeInput, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     return try parseAlgebraicTensorAccessPathEnvelopeInputAlloc(alloc, parsed.value);
 }
@@ -1381,7 +1383,7 @@ pub fn parseAlgebraicTensorExprEnvelopeAlloc(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !OwnedAlgebraicTensorExprEnvelope {
-    var parsed = std.json.parseFromSlice(AlgebraicTensorExprEnvelopeInput, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
+    var parsed = record_reader.parseFromSlice(AlgebraicTensorExprEnvelopeInput, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     return try parseAlgebraicTensorExprEnvelopeInputAlloc(alloc, parsed.value);
 }
@@ -1507,7 +1509,7 @@ pub fn parseAlgebraicTensorProgramEnvelopeAlloc(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !OwnedAlgebraicTensorProgramEnvelope {
-    var parsed = std.json.parseFromSlice(AlgebraicTensorProgramEnvelopeInput, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
+    var parsed = record_reader.parseFromSlice(AlgebraicTensorProgramEnvelopeInput, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     return try parseAlgebraicTensorProgramEnvelopeInputAlloc(alloc, parsed.value);
 }
@@ -2372,7 +2374,7 @@ pub fn encodeNativeDocIdConstraintEnvelopeAlloc(
 /// Compact borrowed strings in place, subtracting a sorted exclusion
 /// set. Compare with the last retained ID even across long duplicate runs.
 fn normalizeDocIds(values: [][]const u8, excluded: []const []const u8) [][]const u8 {
-    std.mem.sort([]const u8, values, {}, stringLessThan);
+    stable_sort.sort([]const u8, values, {}, stringLessThan);
     var write: usize = 0;
     var skip: usize = 0;
     for (values) |value| {
@@ -2469,7 +2471,7 @@ fn parseNativeDocIdConstraintEnvelopeValueAlloc(
             if (!@import("../storage/internal_keys.zig").isDocumentUnitArtifactRecordKey(key)) return error.InvalidQueryRequest;
         }
         // The member lookup binary-searches storage keys, not their wire encoding.
-        std.mem.sort([]const u8, units, {}, stringLessThan);
+        stable_sort.sort([]const u8, units, {}, stringLessThan);
         out.constraints.unit_keys = units;
     }
     return out;
@@ -5424,7 +5426,7 @@ const Revision = struct {
             bound.* = .{ .revision_domain = if (bound_token) bytes[16..32].* else null, .table_id = table_id, .group_id = std.mem.readInt(u64, pair[0..8], .big), .read_revision = std.mem.readInt(u64, pair[8..16], .big) };
             if (bound.group_id == 0) return error.InvalidQueryRequest;
         }
-        std.mem.sort(Minimum, bounds, {}, Minimum.less);
+        stable_sort.sort(Minimum, bounds, {}, Minimum.less);
         for (bounds[1..], bounds[0 .. bounds.len - 1]) |next, prev|
             if (next.group_id == prev.group_id) return error.InvalidQueryRequest;
         req.minimum_shard_revisions = bounds;
@@ -6901,7 +6903,7 @@ pub fn parseAggregationRequestsJson(
 ) ![]aggregations_mod.SearchAggregationRequest {
     if (aggregations_json.len == 0) return &.{};
 
-    var parsed = std.json.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, aggregations_json, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, aggregations_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidQueryRequest,
     };
@@ -7304,7 +7306,7 @@ fn responseAggregations(
     if (req.usesRetainedQueryCarrier() and req.aggregations_json.len != 0) {
         const bytes = result.owner_aggregations_json orelse return error.InvalidRemoteResponse;
         const requested = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.aggregations_json, .{});
-        const folded = try std.json.parseFromSliceLeaky(@TypeOf(output), arena, bytes, .{});
+        const folded = try record_reader.parseFromSliceLeaky(@TypeOf(output), arena, bytes, .{});
         if (requested != .object or requested.object.count() != folded.map.count()) return error.InvalidRemoteResponse;
         for (folded.map.keys(), folded.map.values()) |name, value| {
             if (!requested.object.contains(name) or output.map.contains(name)) return error.InvalidRemoteResponse;
@@ -7325,7 +7327,7 @@ fn buildAggregationResults(
     var parsed_request_map: ?std.json.Parsed(std.json.ArrayHashMap(metadata_openapi.AggregationRequest)) = null;
     defer if (parsed_request_map) |*parsed| parsed.deinit();
     if (req.aggregations_json.len > 0) {
-        parsed_request_map = std.json.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, req.aggregations_json, .{}) catch {
+        parsed_request_map = record_reader.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, req.aggregations_json, .{}) catch {
             return error.InvalidQueryRequest;
         };
     }
@@ -7337,7 +7339,7 @@ fn buildAggregationResults(
     var relation_request_map: ?std.json.Parsed(RelationRequests) = null;
     defer if (relation_request_map) |*parsed| parsed.deinit();
     if (req.relation_aggregations_json.len > 0) {
-        relation_request_map = try std.json.parseFromSlice(
+        relation_request_map = try record_reader.parseFromSlice(
             RelationRequests,
             alloc,
             req.relation_aggregations_json,
@@ -15337,7 +15339,7 @@ fn applyInternalEmbeddingLimits(alloc: std.mem.Allocator, body: []const u8, req:
     // Typed parsing skips the vector payload instead of materializing a second
     // JSON tree. Matching by index survives changes in map/dispatch order.
     const Wire = struct { _embedding_limits: ?std.json.ArrayHashMap(u32) = null };
-    var parsed = std.json.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidQueryRequest,
     };

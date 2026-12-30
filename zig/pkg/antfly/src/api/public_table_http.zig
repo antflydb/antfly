@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const builtin = @import("builtin");
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -1807,7 +1808,7 @@ pub fn handleTableBatch(
 }
 
 pub fn handleRelationalRowsMutation(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8, api: TableApi) !OwnedResponse {
-    var parsed = std.json.parseFromSlice(@import("antfly_metadata_openapi").types.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(@import("antfly_metadata_openapi").types.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid relational mutation request\"}"), .json = true },
     };
@@ -1835,7 +1836,7 @@ pub fn handleTypedRelationalRowsMutation(alloc: std.mem.Allocator, table_name: [
 }
 
 pub fn handleRelationalConstraintRetry(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8, api: TableApi) !OwnedResponse {
-    var parsed = std.json.parseFromSlice(struct { schema_version: u32 }, alloc, body, .{}) catch
+    var parsed = record_reader.parseFromSlice(struct { schema_version: u32 }, alloc, body, .{}) catch
         return .{ .status = 400, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"schema_version is required\"}") };
     defer parsed.deinit();
     return executeRelationalLifecycle(alloc, table_name, parsed.value.schema_version, api);
@@ -1845,7 +1846,7 @@ pub fn handleRelationalConstraintRetirement(alloc: std.mem.Allocator, table_name
     // The generated public contract owns these fields. Preserve target_schema
     // as exact JSON here: generated optional/default normalization must not
     // turn an omitted property into a new property in subtract-only DDL.
-    var parsed = std.json.parseFromSlice(struct { schema_version: u32, target_schema: ?std.json.Value = null, drop: bool = false }, alloc, body, .{ .allocate = .alloc_always, .parse_numbers = false }) catch
+    var parsed = record_reader.parseFromSlice(struct { schema_version: u32, target_schema: ?std.json.Value = null, drop: bool = false }, alloc, body, .{ .allocate = .alloc_always, .parse_numbers = false }) catch
         return .{ .status = 400, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"invalid retirement request\"}") };
     defer parsed.deinit();
     if (parsed.value.drop == (parsed.value.target_schema != null)) return .{ .status = 400, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"provide target_schema or drop=true, and schema_version\"}") };
@@ -2793,7 +2794,7 @@ pub fn handleTableCreateIndex(
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.ResolverMergeNamespaceChange => {
-            const parsed = try std.json.parseFromSlice(struct { resolvers: []const struct { name: []const u8 } = &.{} }, alloc, body, .{ .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromSlice(struct { resolvers: []const struct { name: []const u8 } = &.{} }, alloc, body, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             return .{ .status = 409, .json = true, .body = try std.json.Stringify.valueAlloc(alloc, .{
                 .@"error" = "resolver_namespace_conflict",
@@ -3382,7 +3383,7 @@ pub fn handleReprocessDocumentArtifactRange(
         shard_cursors: []const ShardCursorResponse,
     };
 
-    var parsed = std.json.parseFromSlice(Request, alloc, if (body.len > 0) body else "{}", .{}) catch {
+    var parsed = record_reader.parseFromSlice(Request, alloc, if (body.len > 0) body else "{}", .{}) catch {
         return .{ .status = 400, .body = try alloc.dupe(u8, "invalid request") };
     };
     defer parsed.deinit();

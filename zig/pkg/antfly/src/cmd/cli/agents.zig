@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly_client = @import("antfly-client");
 const cli = @import("mod.zig");
 const index_readiness = @import("index_readiness.zig");
@@ -619,7 +620,7 @@ fn queryBuilder(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client
 }
 
 fn retrievalCompleted(allocator: std.mem.Allocator, body: ?[]const u8) !bool {
-    var parsed = std.json.parseFromSlice(struct { status: antfly_client.types.AgentStatus }, allocator, body orelse return false, .{ .ignore_unknown_fields = true }) catch return false;
+    var parsed = record_reader.parseFromSlice(struct { status: antfly_client.types.AgentStatus }, allocator, body orelse return false, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     return parsed.value.status == .completed;
 }
@@ -674,7 +675,7 @@ fn buildFullTextSearchValue(allocator: std.mem.Allocator, query: []const u8) std
 }
 
 fn parseJsonArg(comptime T: type, allocator: std.mem.Allocator, flag: []const u8, raw: []const u8) std.json.Parsed(T) {
-    return std.json.parseFromSlice(T, allocator, raw, .{
+    return record_reader.parseFromSlice(T, allocator, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| {

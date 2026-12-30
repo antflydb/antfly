@@ -17,6 +17,7 @@
 //! records. Provider effects must rejoin the exact owner and generation on
 //! the native writer before admission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const storage = @import("../system_catalog/storage.zig");
 const catalog = local.system_catalog_logical_replication_catalog;
@@ -75,7 +76,7 @@ pub fn read(a: A, txn: anytype, group: u64, incarnation: [32]u8, after: ?u64) !P
         if (scanned == 8 or row.value.len > catalog.max_record_bytes - bytes) return .{ .incarnation = incarnation, .items = try items.toOwnedSlice(a), .next_after = last, .snapshot = snapshot, .capture = capture, .wal = wal, .disable = disable, .drop = drop };
         _ = record_arena.reset(.retain_capacity);
         const scratch = record_arena.allocator();
-        const resource = std.json.parseFromSliceLeaky(local.system_catalog_domain.Resource, scratch, row.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
+        const resource = record_reader.parseFromSliceLeaky(local.system_catalog_domain.Resource, scratch, row.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
         if (resource.kind != .subscription or resource.id == 0 or !std.mem.eql(u8, row.key, try storage.recordKeyAlloc(scratch, group, .subscription, resource.id))) return error.InvalidCatalogRecord;
         const value = catalog.decodeSubscription(scratch, resource) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
         scanned += 1;
@@ -156,7 +157,7 @@ fn leaseKey(a: A, group: u64, incarnation: [32]u8, owner: @FieldType(Item, "owne
 fn readLease(a: A, txn: anytype, key: []const u8) !?Lease {
     const bytes = txn.get(key) catch |err| return if (err == error.NotFound) null else err;
     if (bytes.len > 4096) return error.InvalidCatalogRecord;
-    const result = try std.json.parseFromSliceLeaky(Lease, a, bytes, .{});
+    const result = try record_reader.parseFromSliceLeaky(Lease, a, bytes, .{});
     try result.validate();
     return result;
 }
@@ -200,7 +201,7 @@ fn readCurrent(a: A, txn: anytype, group: u64, item: Item) !catalog.Subscription
     const key = try storage.recordKeyAlloc(a, group, .subscription, id);
     const bytes = txn.get(key) catch |err| return if (err == error.NotFound) error.ReplicationCutoverAuthorityLost else err;
     if (bytes.len > catalog.max_record_bytes) return error.InvalidCatalogRecord;
-    const resource = try std.json.parseFromSliceLeaky(local.system_catalog_domain.Resource, a, bytes, .{});
+    const resource = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.Resource, a, bytes, .{});
     if (resource.id != id or resource.kind != .subscription) return error.InvalidCatalogRecord;
     const value = try catalog.decodeSubscription(a, resource);
     const current = (try itemFor(a, value)) orelse return error.ReplicationCutoverAuthorityLost;
@@ -489,7 +490,7 @@ pub fn finishDisable(a: A, txn: anytype, group: u64, incarnation: [32]u8, item: 
     value.generation = std.math.add(u64, value.generation, 1) catch return error.CatalogGenerationExhausted;
     try value.validate(a);
     const key = try storage.recordKeyAlloc(a, group, .subscription, value.id);
-    var resource = try std.json.parseFromSliceLeaky(local.system_catalog_domain.Resource, a, try txn.get(key), .{});
+    var resource = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.Resource, a, try txn.get(key), .{});
     resource.source_json = try std.json.Stringify.valueAlloc(a, value, .{});
     try txn.put(key, try std.json.Stringify.valueAlloc(a, resource, .{}));
 }

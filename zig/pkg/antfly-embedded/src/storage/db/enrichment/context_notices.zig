@@ -46,6 +46,7 @@
 //! the rebuild is.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const ctx = @import("context_sources.zig");
 const store = @import("context_dependency_store.zig");
@@ -851,7 +852,7 @@ pub fn planApplyNoticeWithSources(
                     try ctx.pivotRowTuplesAlloc(ra, &expanded, carrier, pivots, unit);
                 }
             }
-            std.mem.sort(Digest, expanded.items, {}, struct {
+            stable_sort.sort(Digest, expanded.items, {}, struct {
                 fn lt(_: void, l: Digest, r: Digest) bool {
                     return std.mem.lessThan(u8, &l, &r);
                 }

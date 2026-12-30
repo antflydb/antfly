@@ -14,10 +14,11 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 
 // Keep a single stable block-sort specialization for bytewise storage keys.
 pub fn sort(items: [][]const u8) void {
-    std.mem.sort([]const u8, items, {}, less);
+    stable_sort.sort([]const u8, items, {}, less);
 }
 
 fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -26,7 +27,7 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
 
 // Storage digests sort by bytes, independently of the host's integer order.
 pub inline fn sortDigests(items: [][32]u8) void {
-    std.mem.sort([32]u8, items, {}, digestLess);
+    stable_sort.sort([32]u8, items, {}, digestLess);
 }
 
 fn digestLess(_: void, a: [32]u8, b: [32]u8) bool {

@@ -18,6 +18,7 @@
 //! it never rewrites the acknowledged output prefix. The fact reachability
 //! walker owns retention of these links under the ordinary manifest lease.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const facts = @import("../build/document_facts.zig");
 const PageStore = @import("../graph_segment/page_store.zig").PageStore;
 const outputs = @import("inference_chunker").outputs;
@@ -105,7 +106,7 @@ fn expandSelected(a: std.mem.Allocator, context: Context, document: *std.json.Va
         if (next.end != current.start or next.start >= current.start or !std.mem.eql(u8, &next.key_digest, &last.key_digest) or !std.mem.eql(u8, next.recipe, last.recipe) or !std.mem.eql(u8, next.plan_id, last.plan_id) or !std.mem.eql(u8, &next.generation, &last.generation) or !std.meta.eql(next.repair_base, last.repair_base) or !optionalEqual(next.index_recipe, last.index_recipe)) return error.InvalidMediaCheckpoint;
         const encoded = try std.json.Stringify.valueAlloc(context.allocator, next, .{ .emit_null_optional_fields = false });
         defer context.allocator.free(encoded);
-        current = try std.json.parseFromSliceLeaky(Group, a, encoded, .{ .allocate = .alloc_always });
+        current = try record_reader.parseFromSliceLeaky(Group, a, encoded, .{ .allocate = .alloc_always });
     }
     var vectors = std.ArrayList(std.json.Value).empty;
     var previews = std.ArrayList(std.json.Value).empty;
@@ -152,7 +153,7 @@ fn expandSelected(a: std.mem.Allocator, context: Context, document: *std.json.Va
             if (ordinal < last.end) continue;
             const encoded = try std.json.Stringify.valueAlloc(context.allocator, row, .{});
             defer context.allocator.free(encoded);
-            try rows.append(a, try std.json.parseFromSliceLeaky(outputs.Row, a, encoded, .{ .allocate = .alloc_always }));
+            try rows.append(a, try record_reader.parseFromSliceLeaky(outputs.Row, a, encoded, .{ .allocate = .alloc_always }));
         }
     };
     try document.object.put(a, "chunk_embeddings", .{ .array = vectors.toManaged(a) });

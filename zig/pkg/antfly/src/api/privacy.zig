@@ -17,6 +17,7 @@
 //! definition CAS, so restart/leadership transfer never loses an acknowledged
 //! rescan or acknowledges a pass for a superseded policy.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.privacy_catalog;
 const key_checkpoints = @import("privacy_checkpoints.zig");
@@ -485,7 +486,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
     }
     if (action == .preview) return preview(server, out, table, args.body, request);
     if (action == .put) {
-        var policy = try std.json.parseFromSlice(contract.Policy, a, args.body, .{});
+        var policy = try record_reader.parseFromSlice(contract.Policy, a, args.body, .{});
         defer policy.deinit();
         if (policy.value.mode == .redact_before_storage) return error.PrivacySynchronousIngestionRequired;
         try server.ensurePrivacyAdmission(request);
@@ -533,7 +534,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
     }
     if (action == .start_scan) {
         const Start = struct { from_key: []const u8 = "", to_key: []const u8 = "", limit: u32 = 100 };
-        var input = try std.json.parseFromSlice(Start, a, if (args.body.len == 0) "{}" else args.body, .{});
+        var input = try record_reader.parseFromSlice(Start, a, if (args.body.len == 0) "{}" else args.body, .{});
         defer input.deinit();
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -557,7 +558,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         return accepted;
     }
     if (args.body.len != 0) {
-        var input = try std.json.parseFromSlice(FindingsRequest, a, args.body, .{});
+        var input = try record_reader.parseFromSlice(FindingsRequest, a, args.body, .{});
         defer input.deinit();
         return findings(server, out, table, current, .{
             .cursor = input.value.cursor,
@@ -692,7 +693,7 @@ fn preview(server: anytype, a: A, table: []const u8, body: []const u8, request: 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const input = try std.json.parseFromSlice(Preview, scratch, body, .{});
+    const input = try record_reader.parseFromSlice(Preview, scratch, body, .{});
     if (input.value.policy.mode == .redact_before_storage) return error.PrivacySynchronousIngestionRequired;
     try input.value.policy.validate();
     const version = try scratch.dupe(u8, &(try input.value.policy.identity(scratch)));
@@ -785,7 +786,7 @@ fn cursorDecode(a: A, raw: []const u8) !Cursor {
     defer a.free(decoded);
     decoder.decode(decoded, encoded) catch return error.InvalidPrivacyCursor;
     if (!modern) {
-        var parsed = std.json.parseFromSlice(Cursor, a, decoded, .{}) catch return error.InvalidPrivacyCursor;
+        var parsed = record_reader.parseFromSlice(Cursor, a, decoded, .{}) catch return error.InvalidPrivacyCursor;
         defer parsed.deinit();
         if (parsed.value.document.len > cursor_max_key_bytes) return error.InvalidPrivacyCursor;
         var result = parsed.value;
@@ -866,7 +867,7 @@ const FindingsIDs = struct {
                 return error.Canceled;
             }
             defer _ = self.arena.reset(.retain_capacity);
-            const row = try std.json.parseFromSliceLeaky(struct { _id: []const u8 }, self.arena.allocator(), self.buffer.items, .{ .ignore_unknown_fields = true });
+            const row = try record_reader.parseFromSliceLeaky(struct { _id: []const u8 }, self.arena.allocator(), self.buffer.items, .{ .ignore_unknown_fields = true });
             if (row._id.len > cursor_max_key_bytes) return error.InvalidPrivacyCursor;
             try self.keys.append(self.a, try self.a.dupe(u8, row._id));
             self.bytes +|= self.buffer.items.len + 1;

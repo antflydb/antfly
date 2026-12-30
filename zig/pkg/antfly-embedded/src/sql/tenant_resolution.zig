@@ -16,6 +16,8 @@
 //! Resolve only admitted mentions. A denied spelling cannot supply a
 //! grouping key, an alias, a relationship endpoint or a tie breaker.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Json = std.json.Value;
@@ -47,7 +49,7 @@ pub const RecordAccess = struct {
     mentions: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn parse(a: A, tmp: A, raw: S, version: u64, id: S, principal: S) !RecordAccess {
-        const r = std.json.parseFromSliceLeaky(Record, tmp, raw, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+        const r = record_reader.parseFromSliceLeaky(Record, tmp, raw, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
         if (!std.mem.eql(u8, r.source_id, id) or !std.mem.eql(u8, r.source.id, id) or !r.permissions.permits(principal)) return .{};
         var check: RecordAccess = .{ .version = version, .revision = try a.dupe(u8, r.source.revision) };
         switch (r.knowledge_permissions) {
@@ -465,7 +467,7 @@ pub fn resolveWithin(a: A, scratch: A, rows: []const []const Json, edits: u8, ct
         }
     }
     const names = storage[0..by_key.count()];
-    std.mem.sort(Name, names, {}, Name.preferred);
+    stable_sort.sort(Name, names, {}, Name.preferred);
     for (names, 0..) |n, i| by_key.getPtr(n.key).?.* = i;
     if (edits > 1) {
         var trie: Trie = .{};

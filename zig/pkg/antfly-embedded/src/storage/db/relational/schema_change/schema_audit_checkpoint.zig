@@ -17,6 +17,7 @@
 //! backup artifact nor authority to publish or adopt a schema owner. The host
 //! supplies the retained live physical DB and signing-root lifecycle leases.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const job = @import("nullability_job.zig");
 const contract = @import("schema_owner_contract.zig");
 const signing = @import("../../root_signing_identity.zig");
@@ -92,7 +93,7 @@ pub const Guard = struct {
         if (json_len > max_header or cursor_len > max_cursor or @as(u64, json_len) + cursor_len + overhead != bytes.len) return error.InvalidSchemaValidationJob;
         // Authenticate before allocating or parsing the header/cursor.
         progress_proof.authenticate(self.pq_key_id, bytes) catch return error.InvalidSchemaValidationJob;
-        var parsed = std.json.parseFromSlice(Header, self.alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Header, self.alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSchemaValidationJob,
         };

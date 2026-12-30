@@ -17,6 +17,7 @@
 //! Only the state machine can confirm enrollment, initial FK cleanup and
 //! checkpoint approvals. Reconciliation never issues a second proposal.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Session = @import("catalog_session.zig");
 const protocol = @import("topology_protocol.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
@@ -141,7 +142,7 @@ pub fn startManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, cont
         else => return err,
     };
     defer a.free(response);
-    const parsed = try std.json.parseFromSlice(rollout.StartPlan, a, response, .{});
+    const parsed = try record_reader.parseFromSlice(rollout.StartPlan, a, response, .{});
     defer parsed.deinit();
     const plan = parsed.value;
     if (plan.needs_proposal) {
@@ -216,7 +217,7 @@ fn submit(
         // A lost reply may have left an authenticated terminal receipt.
         // Never submit the next change or repeat it based on the cohort alone.
         errdefer alloc.free(verified);
-        const progress = try std.json.parseFromSlice(change.Progress, alloc, verified, .{});
+        const progress = try record_reader.parseFromSlice(change.Progress, alloc, verified, .{});
         defer progress.deinit();
         if (progress.value.observed) return verified;
         // An inspection carries the live roster and is observation-only.

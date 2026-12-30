@@ -16,6 +16,7 @@
 //! Storage-free consumer for the compiled data-Raft apply/projection owner.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("snapshot_files.zig");
 const application = @import("../replication/application.zig");
 const checkpoint = @import("replication_checkpoint");
@@ -412,13 +413,13 @@ pub const RaftApplyStore = struct {
     pub fn topologyRejection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64) !?projection_wire.TopologyRejection {
         var response = try self.projection(.{ .kind = .topology_rejection, .group_id = group_id, .after_sequence = index });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return try std.json.parseFromSliceLeaky(?projection_wire.TopologyRejection, alloc, response.slice(), .{});
+        return try record_reader.parseFromSliceLeaky(?projection_wire.TopologyRejection, alloc, response.slice(), .{});
     }
 
     pub fn currentMergeSourceState(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !?projection_wire.AppliedMergeSourceState {
         var response = try self.projection(.{ .kind = .current_merge_source, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return try std.json.parseFromSliceLeaky(?projection_wire.AppliedMergeSourceState, alloc, response.slice(), .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(?projection_wire.AppliedMergeSourceState, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn observeBatchAdmission(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !projection_wire.BatchAdmission {
@@ -430,13 +431,13 @@ pub const RaftApplyStore = struct {
     pub fn observeMergeMembership(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !@import("../data/merge_membership_admission.zig").Observation {
         var response = try self.projection(.{ .kind = .merge_membership, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return std.json.parseFromSliceLeaky(@import("../data/merge_membership_admission.zig").Observation, alloc, response.slice(), .{});
+        return record_reader.parseFromSliceLeaky(@import("../data/merge_membership_admission.zig").Observation, alloc, response.slice(), .{});
     }
 
     pub fn currentMergeReceiverState(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !?@import("antfly_local_sources").storage_db_merge_contract.State {
         var response = try self.projection(.{ .kind = .current_merge_receiver, .group_id = group_id });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return try std.json.parseFromSliceLeaky(?@import("antfly_local_sources").storage_db_merge_contract.State, alloc, response.slice(), .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSliceLeaky(?@import("antfly_local_sources").storage_db_merge_contract.State, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn currentSplitState(

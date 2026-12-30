@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ascii_compat = @import("../common/ascii_compat.zig");
 const connections_api = @import("connections.zig");
 const agent_tools = @import("agent_tools.zig");
@@ -976,7 +977,7 @@ fn executeLowered(
     event_sink: ?EventSink,
     exec_options: ExecuteOptions,
 ) !EncodedResponse {
-    var parsed = std.json.parseFromSlice(metadata_openapi.RetrievalAgentRequest, alloc, body, .{}) catch {
+    var parsed = record_reader.parseFromSlice(metadata_openapi.RetrievalAgentRequest, alloc, body, .{}) catch {
         return error.InvalidRetrievalAgentRequest;
     };
     defer parsed.deinit();
@@ -2501,7 +2502,7 @@ fn executeModelTools(
                     try rejectModelToolCall(arena, steps, live, &history, call, "Web search is not available under this tool policy.");
                     continue;
                 };
-                const args = std.json.parseFromSlice(struct { query: []const u8 }, arena, call.arguments, .{}) catch {
+                const args = record_reader.parseFromSlice(struct { query: []const u8 }, arena, call.arguments, .{}) catch {
                     try rejectModelToolCall(arena, steps, live, &history, call, "Expected a query string only.");
                     continue;
                 };
@@ -2550,7 +2551,7 @@ fn executeModelTools(
                     try rejectModelToolCall(arena, steps, live, &history, call, "Fetch is not available under this tool policy.");
                     continue;
                 };
-                const args = std.json.parseFromSlice(struct { url: []const u8 }, arena, call.arguments, .{}) catch {
+                const args = record_reader.parseFromSlice(struct { url: []const u8 }, arena, call.arguments, .{}) catch {
                     try rejectModelToolCall(arena, steps, live, &history, call, "Expected a url string only.");
                     continue;
                 };
@@ -2608,7 +2609,7 @@ fn executeModelTools(
                 continue;
             }
             if (std.mem.eql(u8, call.name, "build_query")) {
-                const args = std.json.parseFromSlice(struct { query_index: usize, intent: []const u8 }, arena, call.arguments, .{}) catch {
+                const args = record_reader.parseFromSlice(struct { query_index: usize, intent: []const u8 }, arena, call.arguments, .{}) catch {
                     try rejectModelToolCall(arena, steps, live, &history, call, "{\"error\":\"Expected query_index and intent\"}");
                     continue;
                 };
@@ -2720,7 +2721,7 @@ fn executeModelTools(
                 continue;
             }
             if (std.mem.eql(u8, call.name, "navigate")) {
-                const args = std.json.parseFromSlice(struct { query_index: usize, next_key: []const u8 }, arena, call.arguments, .{}) catch {
+                const args = record_reader.parseFromSlice(struct { query_index: usize, next_key: []const u8 }, arena, call.arguments, .{}) catch {
                     try rejectModelToolCall(arena, steps, live, &history, call, "Expected query_index and next_key only.");
                     continue;
                 };
@@ -2762,7 +2763,7 @@ fn executeModelTools(
                 try rejectModelToolCall(arena, steps, live, &history, call, "{\"error\":\"Unknown tool; use one of the offered tools\"}");
                 continue;
             }
-            const args = std.json.parseFromSlice(Args, arena, call.arguments, .{}) catch {
+            const args = record_reader.parseFromSlice(Args, arena, call.arguments, .{}) catch {
                 try rejectModelToolCall(arena, steps, live, &history, call, "{\"error\":\"Expected query_index only. Use build_query to refine the query.\"}");
                 continue;
             };
@@ -3301,7 +3302,7 @@ const QueryToolResults = struct {
 // Validate every result before extracting any hits, snippets, graph paths
 // or aggregate summaries, including those used only for candidate ranking.
 fn queryEvidence(arena: std.mem.Allocator, encoded: []const u8) !QueryResponses {
-    const batch = std.json.parseFromSliceLeaky(QueryResponses, arena, encoded, .{
+    const batch = record_reader.parseFromSliceLeaky(QueryResponses, arena, encoded, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch return error.InvalidRetrievalAgentRequest;
@@ -3400,7 +3401,7 @@ pub fn executeEval(
 ) ![]u8 {
     if (body.len == 0) return error.InvalidEvalRequest;
 
-    var parsed = std.json.parseFromSlice(eval_openapi.EvalRequest, alloc, body, .{
+    var parsed = record_reader.parseFromSlice(eval_openapi.EvalRequest, alloc, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch return error.InvalidEvalRequest;
@@ -12220,7 +12221,7 @@ const NavigationTestRunner = struct {
         try std.testing.expect(std.mem.indexOf(u8, body, "tenant-a") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "secret") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "graph_navigation") == null);
-        const parsed = try std.json.parseFromSlice(QueryRequest, alloc, body, .{});
+        const parsed = try record_reader.parseFromSlice(QueryRequest, alloc, body, .{});
         defer parsed.deinit();
         if (parsed.value.graph_queries) |queries| {
             const operation = queries.map.get("navigation").?.graph_traverse_query;

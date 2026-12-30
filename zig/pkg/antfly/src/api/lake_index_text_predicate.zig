@@ -15,6 +15,7 @@
 
 //! Exact indexed metadata predicates in a pinned native text snapshot.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const rows = @import("lake_index_sql_rows.zig");
@@ -447,7 +448,7 @@ pub const Identities = struct {
         var it = mappings.iterator();
         while (it.next()) |entry| {
             const intervals = entry.value_ptr.intervals.items;
-            std.mem.sort(Mapping, intervals, {}, struct {
+            stable_sort.sort(Mapping, intervals, {}, struct {
                 fn less(_: void, l: Mapping, r: Mapping) bool {
                     return l.file_lower < r.file_lower;
                 }
@@ -887,7 +888,7 @@ pub const Identities = struct {
         // shuffled and duplicate requested rows across child scratch resets.
         var positions: [128]usize = undefined;
         for (positions[0..ordinals.len], 0..) |*position, i| position.* = i;
-        if (self.deferred != null) std.mem.sort(usize, positions[0..ordinals.len], ordinals, struct {
+        if (self.deferred != null) stable_sort.sort(usize, positions[0..ordinals.len], ordinals, struct {
             fn less(values: []const u32, left: usize, right: usize) bool {
                 return values[left] < values[right];
             }
@@ -1182,7 +1183,7 @@ fn PredicateResolver(comptime Set: type) type {
                 }
                 // Cardinality governs selective ordinal masks independently of
                 // cold metadata setup cost. Cheapest predicates short circuit first.
-                std.mem.sort(rows.Predicate, result.predicates.items, {}, struct {
+                stable_sort.sort(rows.Predicate, result.predicates.items, {}, struct {
                     fn less(_: void, left: rows.Predicate, right: rows.Predicate) bool {
                         return left.estimatedRows() < right.estimatedRows();
                     }
@@ -1757,7 +1758,7 @@ fn PredicateResolver(comptime Set: type) type {
                     try blocks.append(ca, .{ .file = file_index, .group = block.key_ptr.group, .high = block.key_ptr.high, .rows = block.value_ptr });
                 }
             }
-            std.mem.sort(Selection.Block, blocks.items, {}, Selection.blockLess);
+            stable_sort.sort(Selection.Block, blocks.items, {}, Selection.blockLess);
             try self.scanInto(a, input, fields.items, .{ .blocks = blocks.items }, &result);
             return .{ .bitmap = result };
         }

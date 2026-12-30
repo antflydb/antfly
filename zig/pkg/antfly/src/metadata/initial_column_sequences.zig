@@ -16,6 +16,7 @@
 //! Immutable counter postimages for the existing hidden FK creation protocol.
 //! Native admission must independently rederive these effects from its own cut.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const creation = local.system_catalog_column_sequence_creation;
 const columns = local.system_catalog_column_sequences;
@@ -57,7 +58,7 @@ pub const Effects = struct {
             buffer[count] = input.source.binding.sequence_id;
             count += 1;
         };
-        std.mem.sort(u64, buffer[0..count], {}, std.sort.asc(u64));
+        stable_sort.sort(u64, buffer[0..count], {}, std.sort.asc(u64));
         var unique: usize = 0;
         for (buffer[0..count]) |id| {
             if (unique != 0 and buffer[unique - 1] == id) continue;

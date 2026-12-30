@@ -17,6 +17,7 @@
 //! Retain one native result lease and one bounded transport page. WITH NO DATA
 //! describes the query without opening a storage cursor or evaluating rows.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const compiler = @import("compiler.zig");
@@ -273,7 +274,7 @@ fn sourceIdentity(bound: describe.BoundStatement) ![32]u8 {
     };
     var manifest: Manifest = .{};
     try manifest.collect(bound, 0);
-    std.mem.sort(Identity, manifest.entries[0..manifest.count], {}, Manifest.less);
+    stable_sort.sort(Identity, manifest.entries[0..manifest.count], {}, Manifest.less);
     var buffer: [4096]u8 = undefined;
     var hash: std.Io.Writer.Hashing(std.crypto.hash.Blake3) = .init(&buffer);
     hash.hasher.update("antfly:relation-population:source-definitions:v1\x00");

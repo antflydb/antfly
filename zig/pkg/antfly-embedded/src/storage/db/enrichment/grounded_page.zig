@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const document = @import("document_extraction.zig");
 
 const PixelBox = [4]f64;
@@ -45,7 +47,7 @@ pub const Page = struct {
 
 pub fn decode(a: std.mem.Allocator, raw: []const u8, model: []const u8, w: u32, h: u32) !Page {
     if (raw.len > 512 * 1024 or w == 0 or h == 0) return error.InvalidDetection;
-    const rows = try std.json.parseFromSliceLeaky([]const Response, a, raw, .{ .ignore_unknown_fields = true });
+    const rows = try record_reader.parseFromSliceLeaky([]const Response, a, raw, .{ .ignore_unknown_fields = true });
     if (rows.len != 1 or rows[0].regions.len > 1024 or !std.mem.eql(u8, rows[0].status, "complete") or std.mem.trim(u8, rows[0].text, &std.ascii.whitespace).len != 0) return error.InvalidDetection;
     for (rows[0].regions) |region| {
         if (region.text.len != 0 or !std.mem.eql(u8, region.coordinate_space, "image_pixels_top_left") or !(region.confidence >= 0 and region.confidence <= 1)) return error.InvalidDetection;
@@ -327,13 +329,13 @@ const TableGrid = struct {
 
     fn matches(grid: TableGrid, boxes: []PixelBox) bool {
         if (grid.rows * grid.columns != boxes.len) return false;
-        std.mem.sort(PixelBox, boxes, {}, lessY);
+        stable_sort.sort(PixelBox, boxes, {}, lessY);
         var left: [64]f64 = @splat(0);
         var right: [64]f64 = @splat(std.math.inf(f64));
         var last_center: f64 = -std.math.inf(f64);
         for (0..grid.rows) |i| {
             const row = boxes[i * grid.columns ..][0..grid.columns];
-            std.mem.sort(PixelBox, row, {}, lessX);
+            stable_sort.sort(PixelBox, row, {}, lessX);
             var top: f64 = 0;
             var bottom = std.math.inf(f64);
             for (row, 0..) |box, j| {
@@ -381,7 +383,7 @@ pub fn reconcileWithHints(a: std.mem.Allocator, unit: *document.Unit, hints: []c
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const original = try std.json.parseFromSliceLeaky(Page, scratch, raw, .{});
+    const original = try record_reader.parseFromSliceLeaky(Page, scratch, raw, .{});
     const page = try withCoverage(scratch, unit, original, hints);
     if (page.missing.len != 0 or page.ambiguous_table.len != 0 or document.hasUncoveredDetection(unit.*)) try save(a, unit, page);
 }
@@ -479,7 +481,7 @@ pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8
 // to the unit and the current recipe. Detector-only reads have no reader.
 pub fn planForRecovery(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8, config: ?document.Config, offset: u8) !?recovery.Plan {
     const raw = unit.grounded_page_json orelse return null;
-    var decoded = try std.json.parseFromSlice(Page, a, raw, .{});
+    var decoded = try record_reader.parseFromSlice(Page, a, raw, .{});
     defer decoded.deinit();
     const page = decoded.value;
     if (page.version != 1 or page.width != w or page.height != h or page.missing.len == 0) return null;
@@ -645,7 +647,7 @@ pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *doc
         !std.mem.eql(u8, unit.method, "pdf_text") or !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
         !document.hasNumberedPhotoLabels(unit.text) or unit.text_regions.len == 0 or unit.text_regions.len > 1024 or
         w != unit.ocr_rendered_width or h != unit.ocr_rendered_height) return null;
-    var decoded = try std.json.parseFromSlice(Page, work, raw, .{});
+    var decoded = try record_reader.parseFromSlice(Page, work, raw, .{});
     defer decoded.deinit();
     var page = decoded.value;
     if (page.version != 1 or page.width != w or page.height != h or !std.mem.eql(u8, page.detector, detector) or
@@ -702,7 +704,7 @@ fn confirmPage(a: std.mem.Allocator, unit: document.Unit, literal: []const u8, f
         rejected_visual: bool = false,
         candidates: [1]Candidate,
     };
-    var parsed = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -794,7 +796,7 @@ pub fn addReview(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.
     return addDetail(a, work, unit, box, line, model, null);
 }
 pub fn addDetail(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8, detail: ?Detail) !void {
-    var decoded = try std.json.parseFromSlice(Page, work, unit.grounded_page_json.?, .{});
+    var decoded = try record_reader.parseFromSlice(Page, work, unit.grounded_page_json.?, .{});
     defer decoded.deinit();
     var page = decoded.value;
     var entries: [recovery.max_regions]Candidate = undefined;

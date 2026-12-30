@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 pub const index_metadata = @import("index_metadata.zig");
 pub const db_mod = @import("../storage/db/selected_root.zig").db;
 pub const managed_embedder = @import("../inference/managed_embedder.zig");
@@ -35,7 +36,7 @@ pub fn contextFilterLowering() context_sources.FilterLowering {
 /// External dependencies are left to catalog validation or the installed DB.
 pub fn sortArtifactEnrichmentsByDependency(alloc: std.mem.Allocator, configs: []db_mod.types.EnrichmentConfig) !void {
     if (configs.len < 2) return;
-    std.mem.sort(db_mod.types.EnrichmentConfig, configs, {}, artifactEnrichmentLessThan);
+    stable_sort.sort(db_mod.types.EnrichmentConfig, configs, {}, artifactEnrichmentLessThan);
     var names: std.StringHashMapUnmanaged(usize) = .empty;
     defer names.deinit(alloc);
     for (configs, 0..) |cfg, i| {

@@ -25,6 +25,7 @@
 //! it pure and unit-testable.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const AtomicU64 = @import("antfly_platform").atomic.Value(u64);
 const resolver_lib = @import("antfly_resolver");
@@ -87,7 +88,7 @@ fn loadReplayProgress(alloc: Allocator, store: *backend_erased.Store, applied: u
         error.NotFound => return null,
         else => return err,
     };
-    var parsed = try std.json.parseFromSlice(ReplayProgress, alloc, raw, .{});
+    var parsed = try record_reader.parseFromSlice(ReplayProgress, alloc, raw, .{});
     defer parsed.deinit();
     const progress = parsed.value;
     // Completion and cursor cleanup can straddle a crash. An older applied
@@ -1231,7 +1232,7 @@ fn jsonStringFieldAlloc(a: Allocator, value: []const u8, field_name: []const u8)
     try @import("antfly-json").objectFields(a, value, &.{field_name}, &fields);
     const raw = fields[0] orelse return null;
     if (raw.len == 0 or raw[0] != '"') return null;
-    return std.json.parseFromSliceLeaky(?[]u8, a, raw, .{});
+    return record_reader.parseFromSliceLeaky(?[]u8, a, raw, .{});
 }
 
 pub const CandidateMode = enum { exact_key, prefix, ann };

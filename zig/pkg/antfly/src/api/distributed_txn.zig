@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_time = @import("antfly_platform").time;
 const metadata_api = @import("../metadata/api.zig");
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
@@ -288,7 +289,7 @@ const StatementInstallRequest = struct {
 
 pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, budget: table_catalog.RoutingBudget) !InstallationReply {
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
-    const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
+    const parsed = record_reader.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
     try budget.cancellation.check();
@@ -388,7 +389,7 @@ pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const 
     var response = try client.fetchStatementMergePage(base_uri, group, name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
     defer response.deinit(a);
     if (response.body.len > contract.max_merge_page_reply_bytes) return error.InvalidInstallRequest;
-    const parsed = try std.json.parseFromSlice(InstallationReply, a, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(InstallationReply, a, response.body, .{});
     defer parsed.deinit();
     if (parsed.value != .merge_page) return error.InvalidInstallRequest;
     const encoded = parsed.value.merge_page;
@@ -422,7 +423,7 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     defer response.deinit(client.alloc);
     const reply_limit: usize = if (mode == .freeze or mode == .successor) contract.max_split_install_reply_bytes else 1024;
     if (response.body.len > reply_limit) return error.InvalidInstallRequest;
-    const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
     defer parsed.deinit();
     try route.check();
     return parsed.value;
@@ -485,7 +486,7 @@ pub const StatementClockResponse = struct {
 pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64, cancellation: db_mod.types.CancellationToken) !StatementClockResponse {
     try cancellation.check();
     if (body.len > 16384) return error.InvalidParticipantRequest;
-    const parsed = std.json.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     try parsed.value.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
@@ -509,7 +510,7 @@ pub fn fetchStatementClock(client: *http_client_mod.ApiHttpClient, uri: []const 
     defer client.alloc.free(body);
     var response = try client.fetchGroupStatementClock(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline), cancellation);
     defer response.deinit(client.alloc);
-    const parsed = try std.json.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     try cancellation.check();
     _ = try remainingDeadlineTimeoutMs(deadline);
@@ -575,7 +576,7 @@ pub const HandoffReceipt = struct {
 
 pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64) !HandoffReceipt {
     if (body.len > 16384) return error.InvalidParticipantRequest;
-    const parsed = std.json.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const input = parsed.value;
     const id = try input.validate(group, table);
@@ -709,7 +710,7 @@ pub const StatementParticipantResponse = struct {
 };
 
 pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !StatementParticipantResponse {
-    const parsed = std.json.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const id = try parsed.value.validate(group_id, table_name);
     if (parsed.value.external_owner != null) {
@@ -752,7 +753,7 @@ pub fn forwardDecisionHandoff(client: *http_client_mod.ApiHttpClient, uri: []con
     defer client.alloc.free(body);
     var response = try client.submitGroupStatementHandoff(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline));
     defer response.deinit(client.alloc);
-    const parsed = try std.json.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
     defer parsed.deinit();
     _ = try remainingDeadlineTimeoutMs(deadline);
     return parsed.value.decode(body);
@@ -767,7 +768,7 @@ pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_ur
     var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns), cancellation);
     defer response.deinit(client.alloc);
     try cancellation.check();
-    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     const result = try parsed.value.decode(group_id, fence.statement_timeline.?.lineage, body);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
@@ -2220,7 +2221,7 @@ pub const HostedParticipantWorker = struct {
         };
         defer response.deinit(a);
         try cancellation.check();
-        const parsed = std.json.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidParticipantResponse,
         };

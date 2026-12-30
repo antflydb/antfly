@@ -17,6 +17,7 @@
 //! primary commit; a group-hash-routed coordinator applies them idempotently.
 //! Producer work is prepared from bounded segment ranges, outside write locks.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 pub const Digest = [32]u8;
@@ -269,7 +270,7 @@ pub fn units(a: A, config: Config, group: []const u8, members: []const Member) !
     if (members.len > 65536) return error.GroupedSourceMemberLimitExceeded;
     const ordered = try a.dupe(Member, members);
     defer a.free(ordered);
-    std.mem.sort(Member, ordered, {}, struct {
+    stable_sort.sort(Member, ordered, {}, struct {
         fn before(_: void, left: Member, right: Member) bool {
             return left.ordinal < right.ordinal or (left.ordinal == right.ordinal and std.mem.order(u8, left.document, right.document) == .lt);
         }

@@ -19,6 +19,7 @@
 //! retires it with the document range. Assets scope targets to configuration;
 //! embeddings retain a monotonic epoch across configuration changes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const keys = @import("../internal_keys.zig");
 const kind = keys.asset_reprocess_intent_kind;
 pub const encoded_len = 76;
@@ -792,7 +793,7 @@ pub fn legacyRejection(a: std.mem.Allocator, txn: anytype, doc: []const u8, name
             generation_error: []const u8,
             sequence: u64,
         };
-        var issue = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        var issue = record_reader.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };

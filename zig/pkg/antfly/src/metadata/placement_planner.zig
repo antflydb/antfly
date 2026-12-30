@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const raft_catalog = @import("../raft/storage/catalog.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const store_observer = @import("store_observer.zig");
@@ -177,7 +178,7 @@ pub const PlacementPlanner = struct {
                 try ranges.append(self.alloc, range);
             }
         }
-        std.mem.sort(Range, ranges.items, groups, struct {
+        stable_sort.sort(Range, ranges.items, groups, struct {
             fn lessThan(current: *const IntentGroups, a: Range, b: Range) bool {
                 const a_has_current = current.spans.contains(a.group_id);
                 const b_has_current = current.spans.contains(b.group_id);
@@ -775,7 +776,7 @@ fn orderCandidates(
             .rotated_index = if (candidate_node_ids.len == 0) 0 else (i + candidate_node_ids.len - start) % candidate_node_ids.len,
         };
     }
-    std.mem.sort(Candidate, ranked, {}, struct {
+    stable_sort.sort(Candidate, ranked, {}, struct {
         fn lessThan(_: void, a: Candidate, b: Candidate) bool {
             if (a.load != b.load) return a.load < b.load;
             if (a.priority != b.priority) return a.priority < b.priority;
@@ -813,7 +814,7 @@ fn orderRepairCandidates(
             .repair_order = (node_id *% 0x9e3779b97f4a7c15) ^ group_id,
         };
     }
-    std.mem.sort(Candidate, ranked, {}, struct {
+    stable_sort.sort(Candidate, ranked, {}, struct {
         fn lessThan(_: void, a: Candidate, b: Candidate) bool {
             if (a.repair_order != b.repair_order) return a.repair_order < b.repair_order;
             return a.node_id < b.node_id;
@@ -875,7 +876,7 @@ fn collectCurrentPeers(
             .serving_state = intent.serving_state,
         });
     }
-    std.mem.sort(ExistingPeer, peers.items, {}, struct {
+    stable_sort.sort(ExistingPeer, peers.items, {}, struct {
         fn lessThan(_: void, a: ExistingPeer, b: ExistingPeer) bool {
             if (a.replica_id != b.replica_id) return a.replica_id < b.replica_id;
             const a_rank = placementServingStateRank(a.serving_state);
@@ -926,7 +927,7 @@ fn collectDroppedCurrentPeers(
         if (containsNode(selected_nodes, intent.record.local_node_id)) continue;
         try dropped.append(alloc, intent);
     }
-    std.mem.sort(raft_reconciler.PlacementIntent, dropped.items, {}, struct {
+    stable_sort.sort(raft_reconciler.PlacementIntent, dropped.items, {}, struct {
         fn lessThan(_: void, a: raft_reconciler.PlacementIntent, b: raft_reconciler.PlacementIntent) bool {
             if (a.record.replica_id != b.record.replica_id) return a.record.replica_id < b.record.replica_id;
             return a.record.local_node_id < b.record.local_node_id;

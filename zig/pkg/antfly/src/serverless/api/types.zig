@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const Allocator = std.mem.Allocator;
 const catalog_types = @import("../catalog/types.zig");
@@ -133,7 +134,7 @@ pub const TableIngestMutation = union(enum) {
         source: anytype,
         options: std.json.ParseOptions,
     ) !@This() {
-        const parsed = try std.json.innerParse(TableIngestMutationInput, allocator, source, options);
+        const parsed = try record_reader.innerParse(TableIngestMutationInput, allocator, source, options);
         return try fromInput(parsed);
     }
 
@@ -180,7 +181,7 @@ pub const TableMutationDocumentPresence = union(enum) {
             return .null_value;
         }
         if (try source.peekNextTokenType() == .object_begin) {
-            return .{ .object = try std.json.innerParse(ant_json.RawObject, allocator, source, options) };
+            return .{ .object = try record_reader.innerParse(ant_json.RawObject, allocator, source, options) };
         }
         // The value is retained only to distinguish mutation-shape failures
         // from malformed JSON. Consume it for syntax validation without

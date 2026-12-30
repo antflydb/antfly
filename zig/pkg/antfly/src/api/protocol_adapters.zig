@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const routes = @import("http_routes.zig");
 const http_common = @import("../raft/transport/http_common.zig");
@@ -884,7 +885,7 @@ pub fn executeMemoryMcpProfileRequest(server_ptr: anytype, request: McpRequest, 
                 body: std.json.Value = .{ .object = .empty },
                 idempotency_key: []const u8 = "",
             };
-            const input = std.json.parseFromSliceLeaky(Arguments, a, try @import("antfly-json").stringifyValueAlloc(a, args), .{ .ignore_unknown_fields = false, .parse_numbers = false }) catch return mcpError(a, "invalid memory tool arguments");
+            const input = record_reader.parseFromSliceLeaky(Arguments, a, try @import("antfly-json").stringifyValueAlloc(a, args), .{ .ignore_unknown_fields = false, .parse_numbers = false }) catch return mcpError(a, "invalid memory tool arguments");
             if (memory_api.memory.operations.idRequired(self.action) and input.id.len == 0) return mcpError(a, "missing memory resource id");
             const derive_key = self.agent and input.idempotency_key.len == 0 and memory_api.memory.mutates(self.action);
             const admitted_body = if (derive_key) try canonicalMemoryAgentBody(a, input.body, 0) else input.body;

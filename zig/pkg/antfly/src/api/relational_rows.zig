@@ -16,12 +16,13 @@
 //! Generated relational wire boundary. Mutations enter the same durable table
 //! coordinator as public batches, with exact version and schema preconditions.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_metadata_openapi").types;
 const batch = @import("antfly_local_sources").api_internal_batch;
 const types = @import("antfly_local_sources").storage_db_types;
 
 pub fn parseMutation(alloc: std.mem.Allocator, body: []const u8) !batch.OwnedBatchRequest {
-    var parsed = std.json.parseFromSlice(wire.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(wire.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidBatchRequest,
     };

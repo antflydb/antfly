@@ -17,6 +17,7 @@
 //! Inputs may borrow a scan page. Competitive top-K rows and aggregate extrema
 //! take ownership before that page closes; discarded rows allocate nothing.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 pub const TupleMembership = @import("tuple_membership.zig").Index;
 test {
     _ = @import("tuple_membership.zig");
@@ -2082,7 +2083,7 @@ pub const HashJoin = struct {
                     count += 1;
                 };
                 if (count == 0) break;
-                std.mem.sort(usize, lanes[0..count], cohort, struct {
+                stable_sort.sort(usize, lanes[0..count], cohort, struct {
                     fn less(values: []Probe, l: usize, r: usize) bool {
                         return values[l].cursor.? < values[r].cursor.?;
                     }

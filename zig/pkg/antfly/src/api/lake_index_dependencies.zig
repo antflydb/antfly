@@ -16,6 +16,7 @@
 //! Canonical, dependency-scoped schema contracts shared by producer recipes
 //! and row-input proofs. Unknown schema dialects retain the complete contract.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 
@@ -95,7 +96,7 @@ fn select(a: A, schema: *V, paths: []const []const u8) anyerror!bool {
             if (name != .string) return false;
             if (selected.contains(name.string)) try retained.append(name);
         }
-        std.mem.sort(V, retained.items, {}, struct {
+        stable_sort.sort(V, retained.items, {}, struct {
             fn less(_: void, l: V, r: V) bool {
                 return std.mem.lessThan(u8, l.string, r.string);
             }

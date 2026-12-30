@@ -16,6 +16,8 @@
 //! Build a bounded, request-local projection from the owner-filtered range.
 //! This module has no storage handle and cannot hydrate an invisible ID.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const scoring = @import("exact_search.zig");
 const retrieval = @import("tenant_retrieval.zig");
 const A = std.mem.Allocator;
@@ -54,11 +56,11 @@ pub const Input = union(enum) {
     pub fn parse(a: A, raw: S, search: bool, table: S) !Input {
         if (raw.len > 65536) return error.SqlProgramLimitExceeded;
         if (search) {
-            const req = std.json.parseFromSliceLeaky(retrieval.Request, a, raw, .{}) catch return error.InvalidQueryRequest;
+            const req = record_reader.parseFromSliceLeaky(retrieval.Request, a, raw, .{}) catch return error.InvalidQueryRequest;
             try req.validate();
             return .{ .search = req };
         }
-        const q = std.json.parseFromSliceLeaky(Query, a, raw, .{}) catch return error.InvalidQueryRequest;
+        const q = record_reader.parseFromSliceLeaky(Query, a, raw, .{}) catch return error.InvalidQueryRequest;
         if (q.full_text) |native| {
             if (native.len == 0 or native.len > 4096 or q.vector != null or q.text != null or q.indexed or
                 q.query != null or q.filter_query != null) return error.InvalidQueryRequest;
@@ -228,7 +230,7 @@ pub fn run(a: A, ndjson: S, input: Input, tenant: S, prefix: S, column: S, table
     }
     const q = input.query;
     const aggs = if (q.aggregations) |spec| try aggregate(a, hits.items, spec) else null;
-    std.mem.sort(Hit, hits.items, {}, Hit.earlier);
+    stable_sort.sort(Hit, hits.items, {}, Hit.earlier);
     const total = hits.items.len;
     var start = @min(q.offset, total);
     var end = total;

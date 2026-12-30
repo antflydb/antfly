@@ -17,6 +17,7 @@
 //! capabilities and cache ownership stay with the runtime. All system
 //! commands use the same request envelope and policy, including new tags.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = @import("runtime_root.zig");
 const platform_time = @import("antfly_platform").time;
 const convergence = @import("../metadata/catalog_convergence.zig");
@@ -273,7 +274,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     const head_started = self.awakeNs();
                     const bytes = try readSystemCatalog(self, alloc, bounded, .write_validation_revision);
                     defer alloc.free(bytes);
-                    var parsed = try std.json.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
+                    var parsed = try record_reader.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
                     defer parsed.deinit();
                     self.validation_head = parsed.value;
                     self.validation_head_started_ns = head_started;
@@ -322,7 +323,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         fn readCatalogTable(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, context: antfly.public_api.operation.RequestContext) !?antfly.metadata.TableRecord {
             const bytes = try remoteSystemCatalog(ptr, a, context, .{ .table_record_read = name });
             defer a.free(bytes);
-            var parsed = try std.json.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             return if (parsed.value) |table| try antfly.metadata.table_manager.cloneTable(a, table) else null;
         }

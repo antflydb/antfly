@@ -16,6 +16,7 @@
 //! Physical local-query execution. Routing and owner acquisition belong to callers.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage_engine = @import("engine_dispatch.zig").implementation;
 const graph_mod = @import("../graph/graph.zig");
 const graph_query_mod = @import("../graph/query.zig");
@@ -573,7 +574,7 @@ pub fn executeStorageKernelPreflight(
     request_json: []const u8,
 ) ![]u8 {
     if (comptime storage_engine.enabled) return storage_engine.call("queryExecuteStorageKernelPreflight", .{ alloc, db, table_name, request_json });
-    var wire = try std.json.parseFromSlice(StorageKernelPreflightWireRequest, alloc, request_json, .{});
+    var wire = try record_reader.parseFromSlice(StorageKernelPreflightWireRequest, alloc, request_json, .{});
     defer wire.deinit();
     var owned = try query_api.parseQueryRequest(alloc, null, table_name, wire.value.query_json);
     defer owned.deinit(alloc);
@@ -590,7 +591,7 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const wire = try std.json.parseFromSliceLeaky(contract.TemporalWire, a, body, .{ .ignore_unknown_fields = true });
+    const wire = try record_reader.parseFromSliceLeaky(contract.TemporalWire, a, body, .{ .ignore_unknown_fields = true });
     var owned = try query_api.parseQueryRequest(a, null, wire.table_name, wire.temporal_query);
     if (control.cancellation != null) owned.req.cancellation = control.cancellation;
     owned.req.execution_deadline_ns = wire.executionDeadline(started_ns, owned.req.execution_deadline_ns, control.deadline_ns);
@@ -682,7 +683,7 @@ pub const TemporalProjection = struct {
         const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = txn, .temporal_changes = projection.changes };
         if (shards_json) |json| {
             if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-            const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
+            const shards = try record_reader.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
             for (shards) |shard| if (!std.mem.eql(u8, shard.signature, signature) or shard.partials.len != requests.len) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_schema_changed, .{});
             const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, requests.len);
             var total_cells: usize = 0;

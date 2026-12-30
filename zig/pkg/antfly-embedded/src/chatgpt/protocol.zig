@@ -15,6 +15,7 @@
 
 //! Public-client OAuth/OIDC contract. No browser or database dependencies.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const issuer = "https://auth.openai.com";
 pub const resource = "https://api.openai.com/v1";
 pub const scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
@@ -68,11 +69,11 @@ pub fn verify(alloc: std.mem.Allocator, token: []const u8, jwks: []const u8, cli
     const header_bytes = try decode(alloc, header_segment);
     defer alloc.free(header_bytes);
     const Header = struct { alg: []const u8, kid: []const u8, crit: ?std.json.Value = null };
-    var header = try std.json.parseFromSlice(Header, alloc, header_bytes, .{ .ignore_unknown_fields = true });
+    var header = try record_reader.parseFromSlice(Header, alloc, header_bytes, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     if (!std.mem.eql(u8, header.value.alg, "RS256") or header.value.crit != null) return error.InvalidIdentity;
     const Key = struct { kty: []const u8, kid: []const u8 = "", n: []const u8 = "", e: []const u8 = "", alg: ?[]const u8 = null, use: ?[]const u8 = null };
-    var keys = try std.json.parseFromSlice(struct { keys: []const Key }, alloc, jwks, .{ .ignore_unknown_fields = true });
+    var keys = try record_reader.parseFromSlice(struct { keys: []const Key }, alloc, jwks, .{ .ignore_unknown_fields = true });
     defer keys.deinit();
     var match: ?Key = null;
     for (keys.value.keys) |key| if (std.mem.eql(u8, key.kid, header.value.kid)) {
@@ -102,7 +103,7 @@ pub fn verify(alloc: std.mem.Allocator, token: []const u8, jwks: []const u8, cli
     }
     const payload = try decode(alloc, payload_segment);
     defer alloc.free(payload);
-    var identity = try std.json.parseFromSlice(Identity, alloc, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    var identity = try record_reader.parseFromSlice(Identity, alloc, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     errdefer identity.deinit();
     const id = identity.value;
     var audience_matches = false;

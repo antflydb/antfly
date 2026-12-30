@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const write_stage_profile = @import("../../write_stage_profile.zig");
 const ordinal_core = @import("storage_ordinals");
 const builtin = @import("builtin");
@@ -5935,7 +5937,7 @@ pub const IndexManager = struct {
         for (records, 0..) |record, position| {
             if (record.kind == .upsert) try reads.append(alloc, .{ .key = record.key, .position = position });
         }
-        std.mem.sort(Read, reads.items, {}, Read.lessThan);
+        stable_sort.sort(Read, reads.items, {}, Read.lessThan);
         if (references) {
             // Probe multi-get captures mutable hits and the immutable layout
             // under one backend lock. One batch selects a coherent tip without
@@ -7609,7 +7611,7 @@ pub const IndexManager = struct {
             const new_config_json = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(self.alloc, cur.table, schema_json);
             defer self.alloc.free(new_config_json);
 
-            var new_parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, self.alloc, new_config_json, .{ .allocate = .alloc_always });
+            var new_parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, self.alloc, new_config_json, .{ .allocate = .alloc_always });
             defer new_parsed.deinit();
 
             // Skip when the schema-derived capability is unchanged. Compare the
@@ -7791,7 +7793,7 @@ pub const IndexManager = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
+        stable_sort.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
             fn lessThan(_: void, lhs: AssetContentTypeSnapshot.Entry, rhs: AssetContentTypeSnapshot.Entry) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
@@ -14153,7 +14155,7 @@ pub const IndexManager = struct {
                         missing_count += 1;
                     }
                 }
-                std.mem.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
+                stable_sort.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
                 for (misses[0..missing_count], 0..) |miss, i| missing_ids[i] = miss.id;
                 var selected: hbc_mod.HBCIndex.MetadataRows = .{};
                 defer self.metadata.releaseRows(&selected);
@@ -15459,7 +15461,7 @@ pub const IndexManager = struct {
         var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
         while (row) |kv| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-            try jobs.append(arena.allocator(), try std.json.parseFromSliceLeaky(GraphReplacementBuild, arena.allocator(), kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }));
+            try jobs.append(arena.allocator(), try record_reader.parseFromSliceLeaky(GraphReplacementBuild, arena.allocator(), kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }));
         }
         const owner = try alloc.create(std.heap.ArenaAllocator);
         owner.* = arena;
@@ -15586,7 +15588,7 @@ pub const IndexManager = struct {
             var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
             while (row) |kv| : (row = try cursor.next()) {
                 if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-                try builds.append(a, .{ .key = try a.dupe(u8, kv.key), .build = try std.json.parseFromSliceLeaky(GraphReplacementBuild, a, kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) });
+                try builds.append(a, .{ .key = try a.dupe(u8, kv.key), .build = try record_reader.parseFromSliceLeaky(GraphReplacementBuild, a, kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) });
             }
         }
         for (builds.items) |item| {
@@ -19732,7 +19734,7 @@ pub const IndexManager = struct {
             if (root.len == 0 and request.embedding_name.len > 0) root = self.assetGroupRoot(request.embedding_name);
             if (root.len == 0) continue;
             const cfg = self.getEnrichment(.asset, root).?;
-            const source = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
+            const source = try record_reader.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
             defer source.deinit();
             request.group_artifact_name = try alloc.dupe(u8, root);
             request.group_configuration = @import("../group_sources.zig").definitionDigest(root, source.value);
@@ -26367,7 +26369,7 @@ pub const IndexManager = struct {
         }
         if (pending_artifact_loads.items.len == 0) return;
 
-        std.mem.sort(PendingSparseArtifactValidationLoad, pending_artifact_loads.items, {}, struct {
+        stable_sort.sort(PendingSparseArtifactValidationLoad, pending_artifact_loads.items, {}, struct {
             fn lessThan(_: void, a: PendingSparseArtifactValidationLoad, b: PendingSparseArtifactValidationLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -29770,7 +29772,7 @@ pub const IndexManager = struct {
         }
         var removed_sources: u64 = 0;
         if (txn.get(enrichment_catalog_key)) |previous| {
-            const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
+            const old = try record_reader.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
             for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
@@ -29780,7 +29782,7 @@ pub const IndexManager = struct {
                 removed_sources += 1;
                 if (table == 0) continue;
                 const groups = @import("../group_sources.zig");
-                const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+                const source = try record_reader.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
                 try @import("../group_source_baseline.zig").invalidate(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
             }
         } else |err| if (err != error.NotFound) return err;
@@ -29788,7 +29790,7 @@ pub const IndexManager = struct {
         if (table != 0) for (self.enrichments.items) |cfg| {
             if (cfg.group_source_json.len == 0) continue;
             const groups = @import("../group_sources.zig");
-            const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+            const source = try record_reader.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
             try @import("../group_source_baseline.zig").pinIncarnation(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
         };
         try txn.put(enrichment_catalog_key, data);
@@ -29940,7 +29942,7 @@ pub const IndexManager = struct {
             var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
             while (row) |kv| : (row = try cursor.next()) {
                 if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-                var job = try std.json.parseFromSlice(GraphReplacementBuild, self.alloc, kv.value, .{ .ignore_unknown_fields = true });
+                var job = try record_reader.parseFromSlice(GraphReplacementBuild, self.alloc, kv.value, .{ .ignore_unknown_fields = true });
                 defer job.deinit();
                 pending_version = @max(pending_version, if (replacementNeedsProducerReader(job.value)) @as(u32, 3) else 2);
                 if (job.value.config) |config| {
@@ -30556,7 +30558,7 @@ pub const IndexManager = struct {
             }
             try validateEnrichmentConfig(self, cfg);
             if (cfg.prior_context_json.len > 0) {
-                const context = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, self.alloc, cfg.prior_context_json, .{});
+                const context = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, self.alloc, cfg.prior_context_json, .{});
                 defer context.deinit();
                 if (!enrichment_config_validation.priorSharesGroup(self.enrichments.items, cfg.name, context.value.artifact)) return error.InvalidEnrichmentConfig;
             }
@@ -33200,7 +33202,7 @@ pub const IndexManager = struct {
             }
         }
 
-        std.mem.sort(Candidate, candidates[0..filled], {}, Candidate.less);
+        stable_sort.sort(Candidate, candidates[0..filled], {}, Candidate.less);
         var unique_count: usize = 0;
         for (candidates[0..filled]) |candidate| {
             if (unique_count != 0 and candidates[unique_count - 1].id == candidate.id) {
@@ -34398,7 +34400,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return docs;
 
-        std.mem.sort(PendingOrdinalLookup, pending.items, {}, struct {
+        stable_sort.sort(PendingOrdinalLookup, pending.items, {}, struct {
             fn lessThan(_: void, lhs: PendingOrdinalLookup, rhs: PendingOrdinalLookup) bool {
                 return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
             }
@@ -36265,7 +36267,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return false;
 
-        std.mem.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
+        stable_sort.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
             fn lessThan(_: void, a: PendingDenseArtifactLoad, b: PendingDenseArtifactLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -36395,7 +36397,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return false;
 
-        std.mem.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
+        stable_sort.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
             fn lessThan(_: void, a: PendingDenseArtifactLoad, b: PendingDenseArtifactLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -37114,7 +37116,7 @@ pub const IndexManager = struct {
         }
 
         if (leaf_sizes.items.len > 0) {
-            std.mem.sort(usize, leaf_sizes.items, {}, struct {
+            stable_sort.sort(usize, leaf_sizes.items, {}, struct {
                 fn lessThan(_: void, a: usize, b: usize) bool {
                     return a < b;
                 }
@@ -37738,7 +37740,7 @@ pub const IndexManager = struct {
         }
         if (key_count == 0) return;
 
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = try manager.alloc.alloc([]const u8, key_count);
         defer manager.alloc.free(artifact_keys);
@@ -37863,7 +37865,7 @@ pub const IndexManager = struct {
                 reads[i] = DenseArtifactReadKey.init(key, slot);
                 owned += 1;
             }
-            std.mem.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
+            stable_sort.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
             for (reads[0..wave_count], 0..) |read, i| keys[i] = read.key;
             try session.getManySorted(store, keys[0..wave_count], values[0..wave_count]);
             var artifacts: [wave_size]DenseArtifactReadKey = undefined;
@@ -37888,7 +37890,7 @@ pub const IndexManager = struct {
             // may recycle the session's raw read storage.
             if (artifact_count != 0) {
                 const artifact_reads = artifacts[0..artifact_count];
-                std.mem.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
+                stable_sort.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
                 for (artifact_reads, 0..) |artifact, i| keys[i] = artifact.key;
                 try session.getManySorted(store, keys[0..artifact_count], values[0..artifact_count]);
                 for (artifact_reads, values[0..artifact_count]) |artifact, maybe_raw| {
@@ -38046,7 +38048,7 @@ pub const IndexManager = struct {
         }
         if (vector_block_generation) |generation| {
             const shard_count = generation.opened.store.manifest.?.shard_count;
-            std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
+            stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
             var read_buffer: vector_block_store_mod.ExactReadBuffer = .{};
             defer read_buffer.deinit(manager.alloc);
@@ -38205,7 +38207,7 @@ pub const IndexManager = struct {
             return loadDenseInlinePrimaryMatrix(loader, entry, session, metadata, artifact_reads[0..key_count], matrix_positions, matrix, scratch, dims, index, transform);
         }
 
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = try manager.alloc.alloc([]const u8, key_count);
         defer manager.alloc.free(artifact_keys);
@@ -38466,7 +38468,7 @@ pub const IndexManager = struct {
             key_count += 1;
         }
         const shard_count = generation.opened.store.manifest.?.shard_count;
-        std.mem.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
+        stable_sort.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
         const requests = try read_alloc.alloc(vector_block_store_mod.ProjectionReadRequest, reads.len);
         defer read_alloc.free(requests);
         for (reads, 0..) |read, i| {
@@ -39353,7 +39355,7 @@ pub const IndexManager = struct {
         }
         if (vector_block_generation) |generation| {
             const shard_count = generation.opened.store.manifest.?.shard_count;
-            std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
+            stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             const block_read_start = platform_time.monotonicNs();
             const locations = try key_alloc.alloc(?vector_block_store_mod.LocatedValue, key_count);
             @memset(locations, null);
@@ -39548,7 +39550,7 @@ pub const IndexManager = struct {
         // The primary LSM multi-get contract requires lexical ordering. This
         // is also the only sort paid when no matching native generation is
         // installed.
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = scratch.artifact_keys[0..key_count];
         for (artifact_reads[0..key_count], 0..) |artifact_read, i| artifact_keys[i] = artifact_read.key;
@@ -39763,7 +39765,7 @@ pub const IndexManager = struct {
             read_count += 1;
         }
         if (read_count == 0) return;
-        std.mem.sort(DenseArtifactReadKey, reads[0..read_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, reads[0..read_count], {}, DenseArtifactReadKey.lessThan);
         const keys = scratch.artifact_keys[0..read_count];
         for (reads[0..read_count], 0..) |read, i| keys[i] = read.key;
         const values = scratch.raw_values[0..read_count];
@@ -39971,7 +39973,7 @@ pub const IndexManager = struct {
                 if (meta.len == 0) continue;
                 try reads.append(scratch, .{ .key = try denseVectorArtifactKeyForMetadataAlloc(scratch, entry, meta), .slot = slot });
             }
-            std.mem.sort(Read, reads.items, {}, Read.less);
+            stable_sort.sort(Read, reads.items, {}, Read.less);
             const keys = try scratch.alloc([]const u8, reads.items.len);
             const values = try scratch.alloc(?[]const u8, reads.items.len);
             for (reads.items, keys) |item, *key| key.* = item.key;
@@ -40363,7 +40365,7 @@ pub const IndexManager = struct {
 
         if (pending_artifact_loads.items.len > 0) {
             const sort_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
-            std.mem.sort(PendingSparseArtifactLoad, pending_artifact_loads.items, {}, struct {
+            stable_sort.sort(PendingSparseArtifactLoad, pending_artifact_loads.items, {}, struct {
                 fn lessThan(_: void, a: PendingSparseArtifactLoad, b: PendingSparseArtifactLoad) bool {
                     return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
                 }
@@ -40788,7 +40790,7 @@ pub const IndexManager = struct {
             if (i % 256 == 0) try control.check();
             id.* = iter.next().?.*;
         }
-        std.mem.sort(u64, result, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, result, {}, std.sort.asc(u64));
         try control.check();
         return result;
     }
@@ -43101,12 +43103,12 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         };
     }
     if (cfg.group_source_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
+        const parsed = try record_reader.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
         defer parsed.deinit();
         out.source = try parsed.value.clone(alloc);
     }
     if (cfg.prior_context_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, alloc, cfg.prior_context_json, .{});
+        const parsed = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, alloc, cfg.prior_context_json, .{});
         defer parsed.deinit();
         out.prior_context = try parsed.value.clone(alloc);
     }
@@ -43621,7 +43623,7 @@ pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
             break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
         },
         .algebraic => blk: {
-            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const algebraic = parsed.value;
             if (algebraic.version != 2 or algebraic.table.len == 0 or algebraic.capability_fingerprint.len == 0 or
@@ -48890,7 +48892,7 @@ fn runIndexManagerReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -48944,7 +48946,7 @@ fn runModeledIndexManagerReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -49051,7 +49053,7 @@ fn runModeledIndexManagerCrashFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -56588,7 +56590,7 @@ pub fn testHourlyConfigAlloc(alloc: Allocator, schema: []const u8) ![]u8 {
         \\{"type":"algebraic","derive_from_schema":true,"aggregates":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
     , schema);
     defer alloc.free(public);
-    const parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
 }

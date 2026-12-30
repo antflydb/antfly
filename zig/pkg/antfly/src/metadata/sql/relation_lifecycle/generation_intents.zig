@@ -16,6 +16,7 @@
 //! Transaction-private relation definitions. They are inputs to the existing
 //! catalog participant, never publication authority or initialized owners.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const A = std.mem.Allocator;
@@ -39,7 +40,7 @@ pub const Entry = struct {
     preparation: []const u8,
 
     pub fn prepared(self: Entry, a: A) !@import("../../relation_create.zig").Prepared {
-        return std.json.parseFromSliceLeaky(@import("../../relation_create.zig").Prepared, a, self.preparation, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(@import("../../relation_create.zig").Prepared, a, self.preparation, .{ .allocate = .alloc_always });
     }
     pub fn validate(self: Entry, a: A) !void {
         var scratch = std.heap.ArenaAllocator.init(a);
@@ -142,7 +143,7 @@ pub const Entry = struct {
     pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !Entry {
         var strict = options;
         strict.ignore_unknown_fields = false;
-        return fromWire(a, try std.json.innerParse(Wire, a, source, strict));
+        return fromWire(a, try record_reader.innerParse(Wire, a, source, strict));
     }
     pub fn jsonParseFromValue(a: A, value: std.json.Value, options: std.json.ParseOptions) !Entry {
         var strict = options;
@@ -372,7 +373,7 @@ pub const Pending = struct {
         return result;
     }
     pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !Pending {
-        return fromEntries(a, try std.json.innerParse([]const Entry, a, source, options));
+        return fromEntries(a, try record_reader.innerParse([]const Entry, a, source, options));
     }
     pub fn jsonParseFromValue(a: A, value: std.json.Value, options: std.json.ParseOptions) !Pending {
         return fromEntries(a, try std.json.innerParseFromValue([]const Entry, a, value, options));
@@ -451,7 +452,7 @@ pub fn requireActivePreparation(a: A, txn: anytype, group: u64, transaction: [16
         commit_execution_started: bool = false,
         terminal_abort_reason: ?[]const u8 = null,
     };
-    const parsed = try std.json.parseFromSlice(Header, a, raw, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Header, a, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const header = parsed.value;
     const sql = header.sql orelse return error.SqlTransactionNotActive;

@@ -15,6 +15,8 @@
 
 const relationship_filter = @import("../graph/relationship_filter.zig");
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const CancellationToken = @import("antfly_cancellation").CancellationToken;
 pub const db_mod = struct {
     pub const types = @import("../storage/db/types.zig");
@@ -544,7 +546,7 @@ pub fn jsonStringifyAlloc(alloc: std.mem.Allocator, value: anytype) ![]u8 {
 }
 
 pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !GraphHydrateRequest {
-    var parsed = try std.json.parseFromSlice(GraphHydrateRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphHydrateRequestJson, alloc, body, .{});
     defer parsed.deinit();
     const probing = parsed.value.incoming_index_name.len != 0;
     if (probing and (parsed.value.incoming_ttl_now_ns == null or parsed.value.incoming_max_scanned_rows == null))
@@ -640,7 +642,7 @@ pub fn identityGenerationFromResolvedFilterEnvelope(
 }
 
 pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !GraphEdgesRequest {
-    var parsed = try std.json.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
     defer parsed.deinit();
     return graphEdgesRequestFromJson(alloc, parsed.value);
 }
@@ -1262,7 +1264,7 @@ pub fn freeGraphMetricReads(
 }
 
 pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !GraphExpandRequest {
-    var parsed = try std.json.parseFromSlice(GraphExpandRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphExpandRequestJson, alloc, body, .{});
     defer parsed.deinit();
     if (parsed.value.work_limits) |limits| try limits.validate();
     const max_scanned_rows = parsed.value.max_scanned_rows;
@@ -1659,7 +1661,7 @@ pub fn dupKeys(alloc: std.mem.Allocator, keys: []const []const u8) ![][]u8 {
 pub fn dupSortedUniqueKeys(alloc: std.mem.Allocator, keys: []const []const u8) ![][]u8 {
     if (keys.len == 0) return &.{};
     var out = try dupKeys(alloc, keys);
-    std.mem.sort([]u8, out, {}, stringSliceLessThan);
+    stable_sort.sort([]u8, out, {}, stringSliceLessThan);
 
     var write: usize = 0;
     for (out, 0..) |key, read| {

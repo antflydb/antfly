@@ -17,6 +17,7 @@
 //! has a journaled result. A table step has a receipt for the exact effect.
 //! Only the state machine can establish either one.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const transitions = @import("../storage/mod.zig");
@@ -41,7 +42,7 @@ fn observe(
     };
     errdefer alloc.free(bytes);
     const Result = if (kind == .table) table.Observation else scope.Observation;
-    var parsed = try std.json.parseFromSlice(Result, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Result, alloc, bytes, .{});
     defer parsed.deinit();
     try parsed.value.requireFor(expected);
     const complete = switch (kind) {
@@ -78,7 +79,7 @@ pub fn submit(comptime kind: Kind, svc: anytype, alloc: A, context: Context, byt
     };
     defer alloc.free(checked);
     const Query = if (kind == .table) table.Request else scope.Query;
-    var expected = try std.json.parseFromSlice(Query, alloc, checked, .{});
+    var expected = try record_reader.parseFromSlice(Query, alloc, checked, .{});
     defer expected.deinit();
     if (try observe(kind, store, alloc, group, expected.value)) |prior| return prior;
 

@@ -16,6 +16,7 @@
 //! Immutable CDC intent custody references. The source/P journals authenticate
 //! these descriptors; provider certificates remain dynamically verified facts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const artifacts = @import("../../serverless/artifacts/store.zig");
 pub const inline_bytes = 256 * 1024;
 pub const chunk_bytes = 4 * 1024 * 1024;
@@ -229,7 +230,7 @@ pub const RetainedReader = struct {
             &std.fmt.bytesToHex(&reference.manifest_digest, .lower),
             cancellation,
         );
-        self.manifest = try std.json.parseFromSliceLeaky(Manifest, manifest_allocator, raw, .{
+        self.manifest = try record_reader.parseFromSliceLeaky(Manifest, manifest_allocator, raw, .{
             .allocate = .alloc_if_needed,
             .ignore_unknown_fields = false,
             .max_value_len = max_manifest_bytes,

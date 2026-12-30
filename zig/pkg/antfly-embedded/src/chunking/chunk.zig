@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 const Allocator = std.mem.Allocator;
 
@@ -936,7 +937,7 @@ pub fn mediaWindowPayloadAlloc(a: Allocator, payload: []const u8, index: u32) ![
     const scratch = arena.allocator();
     var object = try std.json.parseFromSliceLeaky(std.json.Value, scratch, payload, .{});
     const metadata = try modelMetadataAlloc(scratch, payload) orelse return error.InvalidChunkSource;
-    const values = try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, scratch, metadata.outputs_json orelse return error.InvalidChunkSource, .{});
+    const values = try record_reader.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, scratch, metadata.outputs_json orelse return error.InvalidChunkSource, .{});
     const selected = for (values) |value| {
         if (value.kind == .embedding and std.mem.eql(u8, value.name, "embedding") and value.sub_index == index and value.status == .complete) break value;
     } else return error.InvalidChunkSource;

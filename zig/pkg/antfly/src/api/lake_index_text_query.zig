@@ -16,6 +16,8 @@
 //! Native text, dense, and sparse execution over one leased remote publication. Candidate payloads
 //! hydrate in physical batches through the same delete-aware Parquet cursor.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const server_api = @import("http_server.zig");
@@ -530,7 +532,7 @@ fn prepareBounded(backing: A, server: *server_api.ApiHttpServer, current_table: 
     // recent segment or lake pin beyond the retention checked when binding it.
     const cut_expires_ms = try retained_api.cursorExpiry(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, retained_api.configuredTtl(server.cfg.node_config));
     const ra = a;
-    var table = try std.json.parseFromSliceLeaky(local.common_topology_records.TableRecord, a, try std.json.Stringify.valueAlloc(a, current_table, .{}), .{ .allocate = .alloc_always });
+    var table = try record_reader.parseFromSliceLeaky(local.common_topology_records.TableRecord, a, try std.json.Stringify.valueAlloc(a, current_table, .{}), .{ .allocate = .alloc_always });
     var retained: ?retained_api.Descriptor = null;
     var retained_pin: ?retained_api.Pinned = null;
     defer if (!transferred) if (retained_pin) |pin| pin.deinit();
@@ -555,7 +557,7 @@ fn prepareBounded(backing: A, server: *server_api.ApiHttpServer, current_table: 
             if (req.remote_snapshot) |token| {
                 if (std.mem.startsWith(u8, token, "lake3:")) {
                     const opened = try owner_capability.open(a, .lake, .{ .table_id = table.table_id, .object_generation = table.object_storage_generation, .owner = owner.owner }, owner.signing_key, token, now_ms);
-                    const leaf = try std.json.parseFromSliceLeaky(OwnedLeaf, a, opened.payload, .{ .allocate = .alloc_always });
+                    const leaf = try record_reader.parseFromSliceLeaky(OwnedLeaf, a, opened.payload, .{ .allocate = .alloc_always });
                     if (leaf.expires_ms != opened.expires_ms or leaf.expires_ms > leaf.cut.expires_ms) return error.CatalogGenerationChanged;
                     prepared.native_cut = leaf.cut;
                     prepared.native_expires_ms = leaf.expires_ms;
@@ -682,7 +684,7 @@ fn prepareBounded(backing: A, server: *server_api.ApiHttpServer, current_table: 
         var current = try @import("../serverless/configured_object_store_support.zig").executeLakeCatalogAlloc(a, schema.binding, options, context, .load);
         defer current.deinit(a);
         const root = try catalog.metadata.parse(oa, current.table.metadata_json);
-        retained_metadata = try std.json.parseFromSliceLeaky(catalog.types.Table, oa, try std.json.Stringify.valueAlloc(oa, current.table, .{}), .{ .allocate = .alloc_always });
+        retained_metadata = try record_reader.parseFromSliceLeaky(catalog.types.Table, oa, try std.json.Stringify.valueAlloc(oa, current.table, .{}), .{ .allocate = .alloc_always });
         const base_id = switch (publication.base_source) {
             .external_iceberg => |base| base.snapshot_id,
             else => return error.ExternalLakeSnapshotMismatch,
@@ -1526,7 +1528,7 @@ const Execution = struct {
                 }
             }
         }
-        std.mem.sort(Candidate, candidates.items, {}, struct {
+        stable_sort.sort(Candidate, candidates.items, {}, struct {
             fn less(_: void, left: Candidate, right: Candidate) bool {
                 return left.id < right.id;
             }
@@ -2210,7 +2212,7 @@ const Execution = struct {
             const row: local.storage_rowsource_types.RowRef = .{ .external = .{ .source_id = self.source.inventory.source_id, .snapshot_id = self.source.inventory.snapshot_id, .identity_version = self.source.inventory.row_identity_version, .file_id = file, .row_group_ordinal = position.group, .row_ordinal = position.row } };
             winner.* = .{ .index = index, .ordinal = (try identities.ordinal(a, &live, self.store.artifactStore(), cached, row)) orelse return error.InvalidNativeLakeTextCorpus };
         }
-        std.mem.sort(Winner, winners, {}, struct {
+        stable_sort.sort(Winner, winners, {}, struct {
             fn less(_: void, left: Winner, right: Winner) bool {
                 return left.ordinal < right.ordinal;
             }
@@ -2300,7 +2302,7 @@ const Execution = struct {
         const winners = try a.alloc(Winner, hits.len);
         defer a.free(winners);
         for (hits, winners, 0..) |hit, *winner, index| winner.* = .{ .index = index, .location = self.highlight_locations.get(hit.id) orelse return error.InvalidNativeLakeTextCorpus };
-        std.mem.sort(Winner, winners, {}, struct {
+        stable_sort.sort(Winner, winners, {}, struct {
             fn less(_: void, left: Winner, right: Winner) bool {
                 const order = std.mem.order(u8, &left.location.segment, &right.location.segment);
                 return if (order == .eq) left.location.document < right.location.document else order == .lt;
@@ -3953,7 +3955,7 @@ const Execution = struct {
             for (rows) |row| if (try identities.ordinal(a, &live, self.store.artifactStore(), cached, row)) |number| {
                 try numbers.append(a, number);
             };
-            std.mem.sort(u32, numbers.items, {}, struct {
+            stable_sort.sort(u32, numbers.items, {}, struct {
                 fn less(_: void, left: u32, right: u32) bool {
                     return left < right;
                 }
@@ -4894,7 +4896,7 @@ const Execution = struct {
             const window = keys[start..@min(start + unit_window, keys.len)];
             const plan = try scratch.alloc(UnitLookup, window.len);
             for (window, plan, start..) |key, *slot, i| slot.* = try self.planUnit(scratch, key, i);
-            std.mem.sort(UnitLookup, plan, {}, UnitLookup.less);
+            stable_sort.sort(UnitLookup, plan, {}, UnitLookup.less);
 
             var first: usize = 0;
             while (first < plan.len) {

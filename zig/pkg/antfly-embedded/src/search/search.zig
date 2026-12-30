@@ -25,6 +25,7 @@
 //!   });
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const platform_atomic = @import("antfly_platform").atomic;
 const analysis_mod = @import("analysis.zig");
@@ -454,7 +455,7 @@ fn populateStoredHits(allocator: Allocator, snapshot: *const index_mod.IndexSnap
     const order = if (hits.len == 1) &single else try allocator.alloc(usize, hits.len);
     defer if (hits.len > 1) allocator.free(order);
     for (order, 0..) |*slot, i| slot.* = i;
-    std.mem.sort(usize, order, hits, struct {
+    stable_sort.sort(usize, order, hits, struct {
         fn lessThan(context: []ScoredHit, left: usize, right: usize) bool {
             return context[left].doc_id < context[right].doc_id;
         }
@@ -1919,7 +1920,7 @@ fn scoreMapToSortedHits(alloc: Allocator, map: ScoreMap, boost: f32) ![]scorer_m
         };
     }
 
-    std.mem.sort(scorer_mod.ScoredHit, hits, {}, struct {
+    stable_sort.sort(scorer_mod.ScoredHit, hits, {}, struct {
         fn cmp(_: void, a: scorer_mod.ScoredHit, b: scorer_mod.ScoredHit) bool {
             if (a.score == b.score) return a.doc_id < b.doc_id;
             return a.score > b.score;
@@ -3266,7 +3267,7 @@ const StreamingBoolNode = struct {
                 maximum = @max(maximum, doc);
             }
             const pivot = if (required == 1) minimum else if (required == live) maximum else blk: {
-                std.mem.sort(u32, self.pivots[0..live], {}, std.sort.asc(u32));
+                stable_sort.sort(u32, self.pivots[0..live], {}, std.sort.asc(u32));
                 break :blk self.pivots[required - 1];
             };
             if (minimum == pivot) return pivot;
@@ -5004,7 +5005,7 @@ fn planStreamingBoolSegmentsSelected(a: Allocator, scratch: *std.heap.ArenaAlloc
             diagnostics.boolean_summary_hits += planning.hits.load(.monotonic);
         }
     };
-    if (enabled) std.mem.sort(index_mod.IndexSnapshot.TextSegmentPlan, plans, {}, struct {
+    if (enabled) stable_sort.sort(index_mod.IndexSnapshot.TextSegmentPlan, plans, {}, struct {
         fn less(_: void, left: index_mod.IndexSnapshot.TextSegmentPlan, right: index_mod.IndexSnapshot.TextSegmentPlan) bool {
             if (left.score_upper_bound == right.score_upper_bound) return left.doc_offset < right.doc_offset;
             return left.score_upper_bound > right.score_upper_bound;
@@ -6070,7 +6071,7 @@ fn executeSort(
 
     // Sort by value
     const is_asc = sort_spec.order == .asc;
-    std.mem.sort(DocVal, doc_vals.items, is_asc, struct {
+    stable_sort.sort(DocVal, doc_vals.items, is_asc, struct {
         fn cmp(asc: bool, a: DocVal, b: DocVal) bool {
             if (asc) return a.value < b.value;
             return a.value > b.value;
@@ -6524,7 +6525,7 @@ fn buildSubResultsI64(
         };
         idx += 1;
     }
-    std.mem.sort(BucketSubResult, results, {}, struct {
+    stable_sort.sort(BucketSubResult, results, {}, struct {
         fn cmp(_: void, a: BucketSubResult, b: BucketSubResult) bool {
             return a.bucket_key.int < b.bucket_key.int;
         }
@@ -6549,7 +6550,7 @@ fn buildSubResultsTimestamp(
         };
         idx += 1;
     }
-    std.mem.sort(BucketSubResult, results, {}, struct {
+    stable_sort.sort(BucketSubResult, results, {}, struct {
         fn cmp(_: void, a: BucketSubResult, b: BucketSubResult) bool {
             return a.bucket_key.timestamp < b.bucket_key.timestamp;
         }
@@ -6574,7 +6575,7 @@ fn buildSubResultsU32(
         };
         idx += 1;
     }
-    std.mem.sort(BucketSubResult, results, {}, struct {
+    stable_sort.sort(BucketSubResult, results, {}, struct {
         fn cmp(_: void, a: BucketSubResult, b: BucketSubResult) bool {
             return a.bucket_key.range_idx < b.bucket_key.range_idx;
         }
@@ -6716,7 +6717,7 @@ const StatsCandidates = struct {
         errdefer self.alloc.free(docs);
         const offsets = try self.alloc.alloc(usize, self.snap.segments.len + 1);
         for (self.scored, docs) |hit, *id| id.* = hit.doc_id;
-        std.mem.sort(u32, docs, {}, struct {
+        stable_sort.sort(u32, docs, {}, struct {
             fn less(_: void, x: u32, y: u32) bool {
                 return x < y;
             }

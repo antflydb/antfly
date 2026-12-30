@@ -16,6 +16,7 @@
 //! Statement-owned comparison domains. Resolve a named collation once before
 //! binding; a row cannot load libraries, query catalogs or re-resolve names.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const records = @import("../system_catalog/collations.zig");
 const native = @import("native_collation.zig");
 pub const Binary = enum { c, posix };
@@ -108,7 +109,7 @@ pub const Binding = struct {
         return writer.write(self.nativeJsonProjection());
     }
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Binding {
-        const wire = try std.json.innerParse(Wire, a, source, options);
+        const wire = try record_reader.innerParse(Wire, a, source, options);
         const witness = if (wire.witness) |witness_value| blk: {
             const owned = try a.create(Witness);
             owned.* = witness_value;

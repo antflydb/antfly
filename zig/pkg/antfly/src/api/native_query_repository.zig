@@ -17,6 +17,8 @@
 //! Transfer uses bounded authenticated chunks, then one immutable manifest.
 //! Restored filesystem trees are disposable caches of that durable authority.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const local = @import("antfly_local_sources");
 const cut = local.storage_db_native_query_cut;
@@ -206,7 +208,7 @@ pub const Repository = struct {
         return std.json.Stringify.valueAlloc(a, Setup{ .config_json = bytes, .deployment = deployment, .base_dir = base_dir }, .{});
     }
     pub fn initFromSetup(a: A, bytes: []const u8, secrets: ?*local.common_secrets.FileStore) !Repository {
-        var parsed = try std.json.parseFromSlice(Setup, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(Setup, a, bytes, .{});
         defer parsed.deinit();
         // Store.reopen_options borrows this configuration. A heap owner keeps
         // that pointer valid when the returned repository moves into its slot.
@@ -1087,7 +1089,7 @@ pub const Repository = struct {
             if (linked_after) |after| after.* = null;
             return false;
         }
-        std.mem.sort(retention_budget.Entry, entries.items, {}, struct {
+        stable_sort.sort(retention_budget.Entry, entries.items, {}, struct {
             fn less(_: void, left: retention_budget.Entry, right: retention_budget.Entry) bool {
                 return std.mem.lessThan(u8, &left.id, &right.id);
             }
@@ -1193,7 +1195,7 @@ pub const Repository = struct {
         return checkedExtent(a, bytes, expected_domain, expires, source, complete, needed_until);
     }
     fn checkedExtent(a: A, bytes: []const u8, expected_domain: [32]u8, expires: u64, source: local.storage_db_native_backup_seal.File, complete: bool, needed_until: u64) !?[]const Ref {
-        const cached = std.json.parseFromSliceLeaky(CachedFile, a, bytes, .{ .allocate = .alloc_always }) catch return null;
+        const cached = record_reader.parseFromSliceLeaky(CachedFile, a, bytes, .{ .allocate = .alloc_always }) catch return null;
         if (!std.mem.eql(u8, &cached.domain, &expected_domain) or cached.expires_ms != expires or cached.source.inode != source.inode or cached.source.size != source.size or cached.source.mtime_ns != source.mtime_ns or !std.mem.eql(u8, cached.source.path, source.path)) return null;
         var size: u64 = 0;
         for (cached.chunks) |ref| {
@@ -1335,7 +1337,7 @@ pub const Repository = struct {
             error.FileNotFound => return false,
             else => return err,
         };
-        const marked = std.json.parseFromSliceLeaky(LocalCommit, a, bytes, .{}) catch return false;
+        const marked = record_reader.parseFromSliceLeaky(LocalCommit, a, bytes, .{}) catch return false;
         const expected_domain = try self.domain(a, namespace);
         return marked.version == 1 and marked.namespace.eql(namespace) and marked.request.table_id == request.table_id and marked.request.expires_ms == request.expires_ms and std.mem.eql(u8, marked.request.id, request.id) and std.mem.eql(u8, &marked.domain, &expected_domain);
     }
@@ -1561,7 +1563,7 @@ pub const Repository = struct {
         if (request.indexes != null) return false;
         const bytes = (try source.nativeCheckpointReferenceAlloc(a)) orelse return false;
         if (bytes.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
-        const checkpoint = try std.json.parseFromSliceLeaky(port.CheckpointReference, a, bytes, .{ .allocate = .alloc_always });
+        const checkpoint = try record_reader.parseFromSliceLeaky(port.CheckpointReference, a, bytes, .{ .allocate = .alloc_always });
         const authority = try self.domain(a, namespace);
         if (checkpoint.version != 1 or !checkpoint.namespace.eql(namespace) or !std.mem.eql(u8, &authority, &checkpoint.authority)) return error.CatalogGenerationChanged;
         const manifest = try record_json.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = checkpoint.sequence, .files = checkpoint.files }, .{});

@@ -15,6 +15,7 @@
 
 //! Process-owned wiring for API gateways, query pools and maintenance pools.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const runtime = @import("runtime.zig");
 const transport = @import("transport.zig");
@@ -73,11 +74,11 @@ pub const Config = struct {
             .exchange_connection = env.get("ANTFLY_SQL_EXCHANGE_CONNECTION"),
             .state_uri = state,
             .exchange_uri = exchange,
-            .workers = try std.json.parseFromSliceLeaky([]const []const u8, a, urls, .{ .allocate = .alloc_always }),
+            .workers = try record_reader.parseFromSliceLeaky([]const []const u8, a, urls, .{ .allocate = .alloc_always }),
             .authentication = .{ .secret = secret orelse return error.InvalidSqlDeployment, .issuer = issuer orelse return error.InvalidSqlDeployment },
             .task_memory = if (env.get("ANTFLY_SQL_TASK_MEMORY_BYTES")) |value| try std.fmt.parseInt(u64, value, 10) else 128 * 1024 * 1024,
             .spill_dir = env.get("ANTFLY_SQL_SPILL_DIR"),
-            .query_limits = if (env.get("ANTFLY_SQL_QUERY_LIMITS")) |json| try std.json.parseFromSliceLeaky(@import("plan.zig").Limits, a, json, .{}) else .{},
+            .query_limits = if (env.get("ANTFLY_SQL_QUERY_LIMITS")) |json| try record_reader.parseFromSliceLeaky(@import("plan.zig").Limits, a, json, .{}) else .{},
             .query_concurrency = if (env.get("ANTFLY_SQL_QUERY_CONCURRENCY")) |value| try std.fmt.parseInt(u16, value, 10) else 64,
             .concurrency = if (env.get("ANTFLY_SQL_CONCURRENCY")) |value| try std.fmt.parseInt(u16, value, 10) else 8,
         };
@@ -138,7 +139,7 @@ pub const Owned = struct {
         errdefer self.arena.deinit();
         const scratch = self.arena.allocator();
         // Deep-copy borrowed configuration, including credentials, for shutdown.
-        self.config = try std.json.parseFromSliceLeaky(Config, scratch, try std.json.Stringify.valueAlloc(scratch, cfg, .{}), .{ .allocate = .alloc_always });
+        self.config = try record_reader.parseFromSliceLeaky(Config, scratch, try std.json.Stringify.valueAlloc(scratch, cfg, .{}), .{ .allocate = .alloc_always });
         self.state = try openExecution(a, node, secrets, cfg.state_uri, cfg.state_connection, "sql-state");
         errdefer self.state.deinit();
         self.exchange = try openExecution(a, node, secrets, cfg.exchange_uri, cfg.exchange_connection orelse cfg.state_connection, "sql-exchange");

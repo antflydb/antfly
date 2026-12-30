@@ -16,6 +16,7 @@
 //! Leased native row-index consumption. Seek candidates in bounded windows,
 //! hydrate physical vectors, then apply deletes and residuals before delivery.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const cover_columns = @import("lake_index_cover_columns.zig");
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
@@ -934,7 +935,7 @@ fn gatherCoveringInner(a: A, out: A, server: *server_api.ApiHttpServer, table: c
             const entry = found orelse return null;
             item.* = .{ .entry = entry, .position = position };
         }
-        std.mem.sort(Pending, pending, {}, struct {
+        stable_sort.sort(Pending, pending, {}, struct {
             fn less(_: void, left: Pending, right: Pending) bool {
                 return std.mem.order(u8, left.entry.cover.block.artifact_id, right.entry.cover.block.artifact_id) == .lt;
             }

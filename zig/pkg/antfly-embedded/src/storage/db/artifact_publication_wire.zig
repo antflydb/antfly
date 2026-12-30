@@ -16,6 +16,7 @@
 //! Binary-safe bounded publication wire format. Artifact bodies are streamed
 //! base64, while identity byte strings use the existing native JSON codec.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const publication = @import("artifact_publication.zig");
 const binary = @import("relational/integrity/json.zig");
 const WireMutation = struct { family: publication.Family, key: []const u8, value_base64: ?[]const u8, source_index: u32 };
@@ -140,7 +141,7 @@ fn writeMode(command: publication.Command, stream: anytype, comptime compact: bo
     try stream.endObject();
 }
 pub fn parse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!publication.Command {
-    return fromWire(alloc, try std.json.innerParse(Wire, alloc, source, options));
+    return fromWire(alloc, try record_reader.innerParse(Wire, alloc, source, options));
 }
 pub fn parseValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!publication.Command {
     return fromWire(alloc, try std.json.innerParseFromValue(Wire, alloc, value, options));

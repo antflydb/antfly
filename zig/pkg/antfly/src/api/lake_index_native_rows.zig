@@ -16,6 +16,7 @@
 //! Cohort construction of remote native ordered indexes. Bounded native spill
 //! runs share one delete-aware physical scan and the common worker scheduler.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ordered = @import("lake_index_ordered_rows.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -435,7 +436,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             owned_binding.column_bindings = paths;
             const encoded = try std.json.Stringify.valueAlloc(a, Declared{ .name = root.name, .artifact = root, .binding = owned_binding }, .{});
             defer a.free(encoded);
-            try result.append(out, try std.json.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always }));
+            try result.append(out, try record_reader.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always }));
         }
     }
     return result.toOwnedSlice(out);

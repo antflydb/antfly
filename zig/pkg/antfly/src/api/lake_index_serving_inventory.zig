@@ -17,6 +17,8 @@
 //! files. Compact scoring routes exclude section navigation and physical rows;
 //! those remain in independently admitted, authenticated file manifests.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const corpus = @import("lake_index_native_text.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -69,7 +71,7 @@ fn build(a: A, store: tree.Store, groups: []const corpus.FileGroup, refs: []cons
     const order = try a.alloc(Order, refs.len);
     defer a.free(order);
     for (order, refs, 0..) |*entry, ref, index| entry.* = .{ .index = index, .digest = try identity(ref) };
-    std.mem.sort(Order, order, {}, struct {
+    stable_sort.sort(Order, order, {}, struct {
         fn less(_: void, left: Order, right: Order) bool {
             return std.mem.order(u8, &left.digest, &right.digest) == .lt;
         }
@@ -169,7 +171,7 @@ fn segmentFiles(a: A, storage: tree.Store, groups: []const corpus.FileGroup, ref
     var records: std.ArrayList(Record) = .empty;
     defer records.deinit(a);
     for (groups, refs) |group, ref| for (group.segments) |segment| try records.append(a, .{ .key = corpus.term_directory.identity(segment.artifact_id), .file = try identity(ref) });
-    std.mem.sort(Record, records.items, {}, struct {
+    stable_sort.sort(Record, records.items, {}, struct {
         fn less(_: void, l: Record, r: Record) bool {
             return std.mem.order(u8, &l.key, &r.key) == .lt;
         }
@@ -296,9 +298,9 @@ fn append(a: A, directory: corpus.Root, groups: []corpus.FileGroup, routes: [][]
         std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
         if (ref.byte_len != bytes.len) return error.InvalidNativeLakeTextCorpus;
         if (!std.mem.eql(u8, &digest, &actual)) return error.ArtifactIntegrityMismatch;
-        groups[index] = try std.json.parseFromSliceLeaky(corpus.FileGroup, a, bytes, .{ .allocate = .alloc_always });
+        groups[index] = try record_reader.parseFromSliceLeaky(corpus.FileGroup, a, bytes, .{ .allocate = .alloc_always });
     } else {
-        const route = try std.json.parseFromSliceLeaky(FileRouting, a, bytes, .{ .allocate = .alloc_always });
+        const route = try record_reader.parseFromSliceLeaky(FileRouting, a, bytes, .{ .allocate = .alloc_always });
         const refs = try a.alloc(Chunk, route.segments.len);
         const summaries = try a.alloc(?Ref, route.segments.len);
         for (route.segments, refs, summaries) |segment, *target, *summary| {
@@ -445,6 +447,6 @@ pub fn walkRoutes(a: A, directory: corpus.Root, store_value: stores.ArtifactStor
 fn visitRoute(a: A, bytes: []const u8, visitor: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const route = try std.json.parseFromSliceLeaky(FileRouting, arena.allocator(), bytes, .{ .allocate = .alloc_always });
+    const route = try record_reader.parseFromSliceLeaky(FileRouting, arena.allocator(), bytes, .{ .allocate = .alloc_always });
     try visitor.route(route);
 }

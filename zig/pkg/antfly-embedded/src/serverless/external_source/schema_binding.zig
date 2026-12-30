@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const external_binding = @import("catalog_binding.zig");
 pub const OwnedExternalTableBinding = struct {
@@ -205,13 +206,13 @@ pub fn cloneAlloc(alloc: Allocator, source: OwnedExternalTableBinding) !OwnedExt
     const catalog_owned = if (b.catalog) |catalog| blk: {
         const bytes = try std.json.Stringify.valueAlloc(alloc, catalog, .{});
         defer alloc.free(bytes);
-        break :blk try std.json.parseFromSlice(@import("lake_catalog/types.zig").Config, alloc, bytes, .{ .allocate = .alloc_always });
+        break :blk try record_reader.parseFromSlice(@import("lake_catalog/types.zig").Config, alloc, bytes, .{ .allocate = .alloc_always });
     } else null;
     errdefer if (catalog_owned) |value| value.deinit();
     const row_identity_owned = if (b.row_identity) |identity| blk: {
         const bytes = try std.json.Stringify.valueAlloc(alloc, identity, .{});
         defer alloc.free(bytes);
-        break :blk try std.json.parseFromSlice(external_binding.RowIdentity, alloc, bytes, .{ .allocate = .alloc_always });
+        break :blk try record_reader.parseFromSlice(external_binding.RowIdentity, alloc, bytes, .{ .allocate = .alloc_always });
     } else null;
     errdefer if (row_identity_owned) |value| value.deinit();
     var binding = b;

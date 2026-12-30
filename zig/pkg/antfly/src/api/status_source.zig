@@ -17,6 +17,7 @@
 //! gateways. The vtable describes the application surface. Session bindings
 //! supply local operations, and a remote host can narrow negotiated features.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const convergence = @import("../metadata/catalog_convergence.zig");
 const CatalogWait = convergence.Request;
 const table_callbacks = @import("../metadata/catalog_tables.zig");
@@ -252,22 +253,22 @@ pub const StatusSource = struct {
         errdefer alloc.free(bytes);
         switch (input) {
             .write_validation => {
-                var parsed = try std.json.parseFromSlice(@import("../system_catalog/projection.zig").WriteValidation, alloc, bytes, .{});
+                var parsed = try record_reader.parseFromSlice(@import("../system_catalog/projection.zig").WriteValidation, alloc, bytes, .{});
                 defer parsed.deinit();
                 try parsed.value.requireOwner(context.sql_relation_owner);
             },
             .query_definition => {
-                var parsed = try std.json.parseFromSlice(?system_catalog.QueryDefinition, alloc, bytes, .{ .ignore_unknown_fields = true });
+                var parsed = try record_reader.parseFromSlice(?system_catalog.QueryDefinition, alloc, bytes, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 if (parsed.value) |definition| try definition.requireRequestAccess(context.native_service, context.sql_relation_owner);
             },
             .resolve => {
-                var parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
+                var parsed = try record_reader.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 if (parsed.value) |table| try table.requireRequestAccess(context.native_service, context.sql_relation_owner);
             },
             .resolve_many => {
-                var parsed = try std.json.parseFromSlice(system_catalog.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
+                var parsed = try record_reader.parseFromSlice(system_catalog.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 // A peer that omitted the requested policy cut cannot attest
                 // unrestricted reads. Never pass unsolicited policy data on

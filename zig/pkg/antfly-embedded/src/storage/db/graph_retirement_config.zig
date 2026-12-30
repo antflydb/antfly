@@ -17,6 +17,7 @@
 //! This does not by itself authorize retirement: an owner must additionally
 //! seal its workers and persist a fence-bound receipt.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const types = @import("types.zig");
 
 pub const Digest = [32]u8;
@@ -92,7 +93,7 @@ pub fn retirementDigest(source_table_id: u64, target_table_id: u64, config_diges
 
 fn digestEntries(alloc: std.mem.Allocator, entries: []Entry, metadata: bool) !?Digest {
     if (entries.len == 0) return null;
-    std.mem.sort(Entry, entries, {}, struct {
+    stable_sort.sort(Entry, entries, {}, struct {
         fn lessThan(_: void, a: Entry, b: Entry) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }

@@ -17,6 +17,7 @@
 //! Metadata CAS binds checkpoints to the exact collection cut. Uploads for the
 //! collector share a private attempt excluded from sweeping until completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const gc = @import("lake_index_gc.zig");
 const lifecycle = @import("../metadata/lake_index_lifecycle.zig");
@@ -224,7 +225,7 @@ pub const Progress = struct {
                             return;
                         }
                         if (visitor.contributions) {
-                            const value = try std.json.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, visitor.a, bytes, .{ .allocate = .alloc_always });
+                            const value = try record_reader.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, visitor.a, bytes, .{ .allocate = .alloc_always });
                             try @import("lake_index_contributions.zig").validate(value);
                             if (!std.mem.eql(u8, key, &@import("lake_index_contributions.zig").identity(value))) return error.InvalidLakeIndexCatalog;
                             try visitor.progress.enqueue(.{ .artifact = value.artifact });
@@ -338,7 +339,7 @@ pub fn run(collector: *gc.Collector, state: lifecycle.State) !gc.Result {
         const checkpoint_scope = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeGcReference;
         if (!std.mem.eql(u8, &checkpoint_scope.domain, &domain) or checkpoint_scope.fencingToken() != collection.upload_cutoff - 1) return error.InvalidNativeLakeGcReference;
         const bytes = try artifacts.readArtifact(a, collector.store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, collector.cancellation(), null);
-        value = try std.json.parseFromSliceLeaky(Checkpoint, a, bytes, .{ .allocate = .alloc_always });
+        value = try record_reader.parseFromSliceLeaky(Checkpoint, a, bytes, .{ .allocate = .alloc_always });
         if (value.version != 1 or value.next > value.end or value.floor != collection.upload_floor or value.cutoff != collection.upload_cutoff or !std.mem.eql(u8, &value.domain, &domain)) return error.InvalidNativeLakeGcReference;
     }
     const progress_scope: stores.UploadScope = .{ .domain = domain, .attempt = value.attempt };
@@ -377,7 +378,7 @@ pub fn run(collector: *gc.Collector, state: lifecycle.State) !gc.Result {
         const bytes = if (progress.value.next < progress.old_end) (try cursor.next() orelse return error.InvalidNativeLakeGcReference).value else progress.queued.items[@intCast(progress.value.next - progress.old_end)].value.?;
         var job_arena = std.heap.ArenaAllocator.init(progress.work_a);
         defer job_arena.deinit();
-        const job = try std.json.parseFromSliceLeaky(Job, job_arena.allocator(), bytes, .{ .allocate = .alloc_always });
+        const job = try record_reader.parseFromSliceLeaky(Job, job_arena.allocator(), bytes, .{ .allocate = .alloc_always });
         try progress.process(job);
         progress.value.next += 1;
     }

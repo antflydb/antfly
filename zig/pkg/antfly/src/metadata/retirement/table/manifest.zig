@@ -17,6 +17,8 @@
 //! or mutation authority is inferred from this document. Native admission must
 //! independently rejoin every indexed dependency and source preimage.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const records = local.common_topology_records;
 const domain = local.system_catalog_domain;
@@ -110,7 +112,7 @@ pub const Manifest = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(self.root.schema_json, &digest, .{});
         if (!std.mem.eql(u8, &digest, &self.guard.owner.schema_digest)) return error.InvalidTableRetirementManifest;
-        var root_version = try std.json.parseFromSlice(struct { version: u32 = 0 }, backing, if (self.root.schema_json.len == 0) "{}" else self.root.schema_json, .{ .ignore_unknown_fields = true });
+        var root_version = try record_reader.parseFromSlice(struct { version: u32 = 0 }, backing, if (self.root.schema_json.len == 0) "{}" else self.root.schema_json, .{ .ignore_unknown_fields = true });
         defer root_version.deinit();
         if (root_version.value.version != self.guard.owner.schema_version) return error.InvalidTableRetirementManifest;
         try self.selection.validate();
@@ -202,7 +204,7 @@ pub const Manifest = struct {
         if (queue.items.len != self.dependent_views.len) return error.InvalidTableRetirementManifest;
         var expected_edges: std.ArrayList(ViewEdge) = .empty;
         for (view_records) |record| for (try record.dependencies(a)) |dependency| try expected_edges.append(a, .{ .dependency = dependency, .view = record.id });
-        std.mem.sort(ViewEdge, expected_edges.items, {}, edgeLess);
+        stable_sort.sort(ViewEdge, expected_edges.items, {}, edgeLess);
         if (expected_edges.items.len != self.view_edges.len) return error.InvalidTableRetirementManifest;
         for (expected_edges.items, self.view_edges) |expected, actual| if (!std.meta.eql(expected, actual)) return error.InvalidTableRetirementManifest;
         var expected_backings: usize = 0;
@@ -241,7 +243,7 @@ pub const Manifest = struct {
             entry.value_ptr.* = table.table_id;
             previous = table.table_id;
         }
-        const schema = try std.json.parseFromSliceLeaky(struct { foreign_keys: ?[]const struct { parent_table: []const u8 } = null }, a, if (self.root.schema_json.len == 0) "{}" else self.root.schema_json, .{ .ignore_unknown_fields = true });
+        const schema = try record_reader.parseFromSliceLeaky(struct { foreign_keys: ?[]const struct { parent_table: []const u8 } = null }, a, if (self.root.schema_json.len == 0) "{}" else self.root.schema_json, .{ .ignore_unknown_fields = true });
         var actual: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for (schema.foreign_keys orelse &.{}) |fk| {
             const id = names.get(fk.parent_table) orelse return error.InvalidTableRetirementManifest;
@@ -286,7 +288,7 @@ pub const Manifest = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         const a = arena.allocator();
-        const schema = try std.json.parseFromSliceLeaky(struct {
+        const schema = try record_reader.parseFromSliceLeaky(struct {
             foreign_keys: ?[]const struct { parent_table: []const u8 } = null,
             column_defaults: ?[]const struct { sequence: ?std.json.Value = null } = null,
         }, a, if (table.schema_json.len == 0) "{}" else table.schema_json, .{ .ignore_unknown_fields = true });
@@ -343,7 +345,7 @@ pub const Owned = struct {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidTableRetirementManifest;
         var arena = std.heap.ArenaAllocator.init(backing);
         errdefer arena.deinit();
-        const value = try std.json.parseFromSliceLeaky(Manifest, arena.allocator(), bytes, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(Manifest, arena.allocator(), bytes, .{ .allocate = .alloc_always });
         try value.validate(backing);
         return .{ .arena = arena, .value = value };
     }

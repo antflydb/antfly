@@ -24,6 +24,8 @@ const initial_child_floor = GroupFloor.initial_child.descriptor();
 const signed_manifest_floor = GroupFloor.signed_manifest.descriptor();
 const GroupFloor = @import("../hybrid_proof.zig").GroupFloor;
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const sql_views = @import("../../system_catalog/views.zig");
 const sql_types = @import("../../system_catalog/named_types.zig");
@@ -1397,7 +1399,7 @@ fn testViewCatalogSnapshot(temporal: bool) !void {
             const key = try ApplyStore.topologyActivationKeyForGroup(&buffer, group);
             var found = false;
             for (downgraded) |*row| if (std.mem.eql(u8, row.key, key)) {
-                var parsed = try std.json.parseFromSlice(topology_protocol.Activation, a, row.value, .{});
+                var parsed = try record_reader.parseFromSlice(topology_protocol.Activation, a, row.value, .{});
                 defer parsed.deinit();
                 parsed.value.version = topology_protocol.sql_view_domains_version - 1;
                 const encoded = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
@@ -6675,7 +6677,7 @@ fn seedCheckpointCohortForTest(a: std.mem.Allocator, store: *ApplyStore, dir: st
     const pending = try managed_birth.decode(a, bytes);
     const data_group = try ApplyStore.managedRangeGroup(pending, try pending.placementTable(), 0);
     const raw = (try store.managedRangeAuthorityJson(a, group, data_group)).?;
-    const authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, a, raw, .{});
+    const authority = try record_reader.parseFromSliceLeaky(managed_birth.RangeAuthority, a, raw, .{});
     const scope = try managed_cohort.Scope.fromAuthority(a, authority);
     var members: [3]managed_cohort.Replica = undefined;
     for (&members, 0..) |*member, i| {
@@ -6897,7 +6899,7 @@ const CheckpointCatalogDispatch = if (builtin.is_test) struct {
             if (req.method != .POST or !std.mem.eql(u8, req.uri, endpoint)) return error.Forbidden;
             const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
             try auth.verifyToken(a, req.header(auth.header_name) orelse return error.Forbidden, .{ .secret = secret, .issuer = issuer }, @intCast(now));
-            const scoped = try std.json.parseFromSlice(managed_cohort.Scope, a, req.body, .{});
+            const scoped = try record_reader.parseFromSlice(managed_cohort.Scope, a, req.body, .{});
             defer scoped.deinit();
             // The ordinary scoped attestation service must accept this
             // incoming root even while the old cohort is already serving.
@@ -7481,7 +7483,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
             .reporter = reports[2].reporter_incarnation,
         }).sign(roots[3], .bootstrap);
         try bootstrap.countersign(.bootstrap, &pq[3]);
-        const received = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        const received = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
         try t.expectEqual(recovered.published.?, received.handoff.?.published);
         try t.expectEqual(recovered.checksum.?, received.handoff.?.checksum);
         const request = try handoff.query(alloc, received, bootstrap);
@@ -7540,7 +7542,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         const after_renewal = try client.submit(&owner, a, context, &verify);
         try t.expectEqual(receipt.checksum, after_renewal.checksum);
         try t.expectEqual(receipt.published, after_renewal.published);
-        const renewed = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        const renewed = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
         try t.expectEqual(latest_ack, renewed.file.entry.installed.?);
         const refreshed = try handoff.query(alloc, renewed, bootstrap);
         const observed = try store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = refreshed });
@@ -7604,7 +7606,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         try t.expectError(error.CheckpointActivationChanged, assignments.open(alloc, earlier, rejoining_bytes));
         try t.expectError(error.CheckpointActivationChanged, store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = original_assignment }));
         try t.expectError(error.ReadUnavailable, store.storeRootControlJson(a, group, .{ .managed_checkpoint_authority = refreshed }));
-        const fenced = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
+        const fenced = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try store.managedRaftBootstrapTicketJson(a, group, bootstrap), .{});
         try t.expectError(error.ReadUnavailable, handoff.query(alloc, fenced, bootstrap));
         const original = try handoff.queryOriginal(alloc, fenced, bootstrap, rejoin.ref.operation);
         var mismatch = original;
@@ -7869,7 +7871,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
     }).sign(roots[0], .bootstrap);
     try local_request.countersign(.bootstrap, &pq[0]);
     const control = try store.managedFileTicketTxn(a, &txn, group, local_request, .bootstrap);
-    const ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try std.json.Stringify.valueAlloc(a, control, .{}), .{});
+    const ticket = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, a, try std.json.Stringify.valueAlloc(a, control, .{}), .{});
     try t.expectError(error.ReadUnavailable, ticket.requireOrdinary());
     try t.expect(ticket.handoff == null);
     const enrolled = try ticket.verifiedCohort(a, local_request);
@@ -9549,7 +9551,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
         const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
         const http = @import("../../api/store_root_enrollment_http.zig");
-        const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
+        const upgrade = try record_reader.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
         var part = classical.data.parts.items[0];
         try part.target.countersign(a, &pq);
         var hybrid = classical;
@@ -9765,7 +9767,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expect(!self.locked);
             try std.testing.expectEqual(expected, self.proposals);
             try std.testing.expectEqual(expected, self.waits);
-            var decoded = try std.json.parseFromSlice(index_delivery.Status, a, first, .{});
+            var decoded = try record_reader.parseFromSlice(index_delivery.Status, a, first, .{});
             defer decoded.deinit();
             return decoded.value;
         }
@@ -9875,7 +9877,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer region.deinit();
             const a = region.allocator();
             const http = @import("../../api/store_root_enrollment_http.zig");
-            const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
+            const upgrade = try record_reader.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
             const activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
             const activation_bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
             const enrollment_bytes = try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{});
@@ -10132,7 +10134,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expect(try store.snapshotBuilder().installSnapshot(alloc, group, 100, snapshot));
             const before_bytes = try store.relationalIndexOwnerDecisionJson(alloc, group, lookup);
             defer alloc.free(before_bytes);
-            var before = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, before_bytes, .{});
+            var before = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, before_bytes, .{});
             defer before.deinit();
             try store.applyStandaloneCommand(group, .{ .cancel_relational_index_publication = .{ .table_id = lookup.table_id, .id = lookup.id, .expected_revision = before.value.head.revision, .failure = .requested } });
             var actual = scope;
@@ -10143,7 +10145,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             request.operation = .cancel;
             const permission_bytes = try store.relationalIndexOwnerDecisionJson(alloc, group, request);
             defer alloc.free(permission_bytes);
-            var permission = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, permission_bytes, .{});
+            var permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, permission_bytes, .{});
             defer permission.deinit();
             try permission.value.requireRequest(request);
             try std.testing.expect(permission.value.raft_recovery == null and permission.value.dispatch != null);
@@ -10183,7 +10185,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             request.operation = .cancel_release;
             const recovery_bytes = try store.relationalIndexOwnerDecisionJson(alloc, group, request);
             defer alloc.free(recovery_bytes);
-            var recovery = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, recovery_bytes, .{});
+            var recovery = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, recovery_bytes, .{});
             defer recovery.deinit();
             try recovery.value.requireRequest(request);
             const grant = recovery.value.raft_recovery orelse return error.TestMissingRaftRecoveryGrant;
@@ -10209,7 +10211,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try verifyRelationRecoveryForTest(&store, alloc, group);
             const next_bytes = try store.relationalIndexOwnerDecisionJson(alloc, group, request);
             defer alloc.free(next_bytes);
-            var next = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, next_bytes, .{});
+            var next = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, next_bytes, .{});
             defer next.deinit();
             try next.value.requireRequest(request);
             try std.testing.expect(next.value.raft_recovery == null and next.value.cancellation_release != null);
@@ -10220,7 +10222,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try verifyRelationRecoveryForTest(&reopened, alloc, group);
         const status_bytes = try reopened.relationalIndexOwnerAckStatusJson(alloc, group, expected);
         defer alloc.free(status_bytes);
-        var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
+        var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
         defer status.deinit();
         try std.testing.expect(try status.value.isAcknowledged(expected));
         try std.testing.expectEqual(index_progress.Phase.cancel_releasing, status.value.head.phase);
@@ -10289,7 +10291,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 // The first lookup has no stale-root recovery projection.
                 const before_bytes = try clone.relationalIndexOwnerDecisionJson(alloc, group, request);
                 defer alloc.free(before_bytes);
-                var before = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, before_bytes, .{});
+                var before = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, before_bytes, .{});
                 defer before.deinit();
                 const accepted = blk: {
                     var read = try clone.store.beginReadTxn();
@@ -10299,7 +10301,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try setIndexTestRootGeneration(alloc, &clone, group, accepted.signed, scope.root_generation + 1);
                 const bytes = try clone.relationalIndexOwnerDecisionJson(alloc, group, request);
                 defer alloc.free(bytes);
-                var decision = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, bytes, .{});
+                var decision = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, bytes, .{});
                 defer decision.deinit();
                 try decision.value.requireRequest(request);
                 try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, decision.value.raftExecutionIdentity(request));
@@ -10318,7 +10320,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try verifyRelationRecoveryForTest(&clone, alloc, group);
                 const status_bytes = try clone.relationalIndexOwnerAckStatusJson(alloc, group, expected);
                 defer alloc.free(status_bytes);
-                var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
+                var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
                 defer status.deinit();
                 try std.testing.expect(try status.value.isAcknowledged(expected));
                 try std.testing.expectEqual(decision.value.head.revision + 1, status.value.head.revision);
@@ -10331,7 +10333,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try verifyRelationRecoveryForTest(&reopened, alloc, group);
             const status_bytes = try reopened.relationalIndexOwnerAckStatusJson(alloc, group, expected);
             defer alloc.free(status_bytes);
-            var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
+            var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
             defer status.deinit();
             try std.testing.expect(try status.value.isAcknowledged(expected));
         }
@@ -10343,7 +10345,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         request.operation = .install;
         const bytes = try store.relationalIndexOwnerDecisionJson(alloc, group, request);
         defer alloc.free(bytes);
-        var permission = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, bytes, .{});
+        var permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, bytes, .{});
         defer permission.deinit();
         const install = permission.value.installation orelse return error.TestMissingInstallGrant;
         const installed: local.storage_db_relational_index_validation.Installed = .{ .command = .{ .validation = install.validation, .metadata_decision = install.decision_digest, .schema_digest = @splat(3), .activation_digest = @splat(4) }, .position = .{ .raft = .{ .term = 2, .index = 12 } } };
@@ -10363,7 +10365,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         request.operation = .release;
         const recovery_bytes = try store.relationalIndexOwnerDecisionJson(alloc, group, request);
         defer alloc.free(recovery_bytes);
-        var recovery = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, recovery_bytes, .{});
+        var recovery = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, recovery_bytes, .{});
         defer recovery.deinit();
         try recovery.value.requireRequest(request);
         const grant = recovery.value.raft_recovery orelse return error.TestMissingRaftRecoveryGrant;
@@ -10396,7 +10398,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try verifyRelationRecoveryForTest(store, alloc, group);
         const status_bytes = try store.relationalIndexOwnerAckStatusJson(alloc, group, ack);
         defer alloc.free(status_bytes);
-        var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
+        var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
         defer status.deinit();
         try std.testing.expect(try status.value.isAcknowledged(ack));
         var corrupt = ack;
@@ -10685,7 +10687,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expect(!(try clone.validateRelationalIndexSourceCompletion(group, bytes)).submit);
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
             defer alloc.free(reply);
-            var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
+            var status = try record_reader.parseFromSlice(index_delivery.Status, alloc, reply, .{});
             defer status.deinit();
             try std.testing.expect(try status.value.isCompleted(request));
             var buf: [192]u8 = undefined;
@@ -10715,7 +10717,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try clone.store.put(ApplyStore.metadata_hot_standby.outbox_key, "pending-test-effect");
             const pending_bytes = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
             defer alloc.free(pending_bytes);
-            var pending = try std.json.parseFromSlice(index_delivery.Status, alloc, pending_bytes, .{});
+            var pending = try record_reader.parseFromSlice(index_delivery.Status, alloc, pending_bytes, .{});
             defer pending.deinit();
             try std.testing.expect(!try pending.value.isCompleted(request));
             try clone.store.delete(ApplyStore.metadata_hot_standby.outbox_key);
@@ -10744,7 +10746,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
         const reply = try reopened.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
         defer alloc.free(reply);
-        var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
+        var status = try record_reader.parseFromSlice(index_delivery.Status, alloc, reply, .{});
         defer status.deinit();
         try std.testing.expect(try status.value.isCompleted(request));
         var validation_witness: ?index_publication.ValidationWitness = null;
@@ -10824,7 +10826,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
         const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signing_root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
         const http = @import("../../api/store_root_enrollment_http.zig");
-        const upgrade = try std.json.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, signing_root, pq), .{});
+        const upgrade = try record_reader.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, signing_root, pq), .{});
         var activation = (try reopened.topologyActivation(group)).?;
         activation.version = ProofPolicy.index_publication.version();
         try reopened.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
@@ -10837,7 +10839,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try verifyRelationRecoveryForTest(&reopened, alloc, group);
         const accepted_status = try reopened.relationalIndexOwnerAckStatusJson(alloc, group, accepted);
         defer alloc.free(accepted_status);
-        var recovered = try std.json.parseFromSlice(index_publication.AckStatus, alloc, accepted_status, .{});
+        var recovered = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, accepted_status, .{});
         defer recovered.deinit();
         try std.testing.expect(try recovered.value.isAcknowledged(accepted));
         try testNativePublicationDecision(alloc, scratch, pq, &reopened, group, recovered.value.head, signing_root);
@@ -10935,7 +10937,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         {
             const before = try clone.relationalIndexCancellationStatusJson(alloc, group, request);
             defer alloc.free(before);
-            var status = try std.json.parseFromSlice(index_publication.CancellationStatus, alloc, before, .{});
+            var status = try record_reader.parseFromSlice(index_publication.CancellationStatus, alloc, before, .{});
             defer status.deinit();
             try std.testing.expect(!try status.value.isCanceled(request));
             try std.testing.expectEqualDeep(head, status.value.head);
@@ -10951,7 +10953,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try verifyRelationRecoveryForTest(&clone, alloc, group);
         const observed = try clone.relationalIndexCancellationStatusJson(alloc, group, request);
         defer alloc.free(observed);
-        var status = try std.json.parseFromSlice(index_publication.CancellationStatus, alloc, observed, .{});
+        var status = try record_reader.parseFromSlice(index_publication.CancellationStatus, alloc, observed, .{});
         defer status.deinit();
         try std.testing.expect(try status.value.isCanceled(request));
         try std.testing.expectEqual(index_progress.Phase.canceling, status.value.head.phase);
@@ -10981,7 +10983,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.MetadataReplicationPending, clone.validateRelationalIndexCancellation(group, request));
         const pending = try clone.relationalIndexCancellationStatusJson(alloc, group, request);
         defer alloc.free(pending);
-        var pending_status = try std.json.parseFromSlice(index_publication.CancellationStatus, alloc, pending, .{});
+        var pending_status = try record_reader.parseFromSlice(index_publication.CancellationStatus, alloc, pending, .{});
         defer pending_status.deinit();
         try std.testing.expect(!try pending_status.value.isCanceled(request));
     }
@@ -11098,7 +11100,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try verifyRelationRecoveryForTest(store, alloc, group);
         const observed = try store.relationalIndexOwnerAckStatusJson(alloc, group, ack);
         defer alloc.free(observed);
-        var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, observed, .{});
+        var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, observed, .{});
         defer status.deinit();
         try std.testing.expect(try status.value.isAcknowledged(ack));
         try std.testing.expectEqual(index_progress.Phase.cancel_releasing, status.value.head.phase);
@@ -11106,7 +11108,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const request: index_publication.OwnerRequest = .{ .table_id = head.table_id, .group_id = binding.fence.owner_group_id, .id = head.plan_id, .operation = .cancel_release };
             const reply = try store.relationalIndexOwnerDecisionJson(alloc, group, request);
             defer alloc.free(reply);
-            var permission = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, reply, .{});
+            var permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, reply, .{});
             defer permission.deinit();
             try permission.value.requireRequest(request);
             const grant = permission.value.cancellation_release.?;
@@ -11252,7 +11254,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         {
             const status_json = try clone.relationalIndexPublicationDecisionStatusJson(alloc, group, decision);
             defer alloc.free(status_json);
-            var status = try std.json.parseFromSlice(index_publication.DecisionStatus, alloc, status_json, .{});
+            var status = try record_reader.parseFromSlice(index_publication.DecisionStatus, alloc, status_json, .{});
             defer status.deinit();
             try std.testing.expect(!try status.value.isDecided(decision));
         }
@@ -11347,7 +11349,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         {
             const status_json = try clone.relationalIndexPublicationDecisionStatusJson(alloc, group, decision);
             defer alloc.free(status_json);
-            var status = try std.json.parseFromSlice(index_publication.DecisionStatus, alloc, status_json, .{});
+            var status = try record_reader.parseFromSlice(index_publication.DecisionStatus, alloc, status_json, .{});
             defer status.deinit();
             try std.testing.expect(try status.value.isDecided(decision));
             var wrong = decision;
@@ -11368,7 +11370,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectError(error.MetadataReplicationPending, clone.relationalIndexOwnerDecisionJson(alloc, group, lookup));
                 const status_json = try clone.relationalIndexPublicationDecisionStatusJson(alloc, group, decision);
                 defer alloc.free(status_json);
-                var status = try std.json.parseFromSlice(index_publication.DecisionStatus, alloc, status_json, .{});
+                var status = try record_reader.parseFromSlice(index_publication.DecisionStatus, alloc, status_json, .{});
                 defer status.deinit();
                 try std.testing.expect(!try status.value.isDecided(decision));
             }
@@ -11381,7 +11383,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, InstallGrantAllocations.run, .{ &clone, group, lookup });
             const reply = try clone.relationalIndexOwnerDecisionJson(alloc, group, lookup);
             defer alloc.free(reply);
-            var permission = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, reply, .{});
+            var permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, reply, .{});
             defer permission.deinit();
             try permission.value.requireRequest(lookup);
             const grant = permission.value.installation orelse return error.TestMissingNativeInstallGrant;
@@ -11462,7 +11464,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expect(try store.snapshotBuilder().installSnapshot(alloc, group, 100, snapshot));
         const reply = try store.relationalIndexOwnerDecisionJson(alloc, group, lookup);
         defer alloc.free(reply);
-        var permission = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, reply, .{});
+        var permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, reply, .{});
         defer permission.deinit();
         const grant = permission.value.installation.?;
         const ordinal = permission.value.owner.owner.ordinal;
@@ -11564,7 +11566,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try verifyRelationRecoveryForTest(&store, alloc, group);
         const status_json = try store.relationalIndexOwnerAckStatusJson(alloc, group, ack);
         defer alloc.free(status_json);
-        var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, status_json, .{});
+        var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, status_json, .{});
         defer status.deinit();
         try std.testing.expectEqual(index_progress.Phase.releasing, status.value.head.phase);
         try std.testing.expect(try status.value.isAcknowledged(ack));
@@ -11597,7 +11599,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation_json });
             const release_json = try store.relationalIndexOwnerDecisionJson(alloc, group, release_request);
             defer alloc.free(release_json);
-            var release_permission = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, release_json, .{});
+            var release_permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, release_json, .{});
             defer release_permission.deinit();
             try release_permission.value.requireRequest(release_request);
             const release_intent = try release_permission.value.nativeReleaseIntent(release_request);
@@ -11644,7 +11646,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer store.store.delete(ApplyStore.metadata_hot_standby.outbox_key) catch unreachable;
             const pending_json = try store.relationalIndexOwnerAckStatusJson(alloc, group, ack);
             defer alloc.free(pending_json);
-            var pending = try std.json.parseFromSlice(index_publication.AckStatus, alloc, pending_json, .{});
+            var pending = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, pending_json, .{});
             defer pending.deinit();
             try std.testing.expect(!try pending.value.isAcknowledged(ack));
         }
@@ -11653,7 +11655,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             release_request.operation = .release;
             const release_json = try store.relationalIndexOwnerDecisionJson(alloc, group, release_request);
             defer alloc.free(release_json);
-            var permission_release = try std.json.parseFromSlice(index_publication.OwnerDecision, alloc, release_json, .{});
+            var permission_release = try record_reader.parseFromSlice(index_publication.OwnerDecision, alloc, release_json, .{});
             defer permission_release.deinit();
             const release_intent = try permission_release.value.nativeReleaseIntent(release_request);
             var release_position = position;
@@ -11731,7 +11733,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try verifyRelationRecoveryForTest(&store, alloc, group);
             const terminal_json = try store.relationalIndexOwnerAckStatusJson(alloc, group, release_ack);
             defer alloc.free(terminal_json);
-            var terminal = try std.json.parseFromSlice(index_publication.AckStatus, alloc, terminal_json, .{});
+            var terminal = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, terminal_json, .{});
             defer terminal.deinit();
             try std.testing.expectEqual(index_progress.Phase.published, terminal.value.head.phase);
             try std.testing.expect(try terminal.value.isAcknowledged(release_ack));
@@ -11899,7 +11901,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try store.applyStandaloneCommand(group, .{ .ack_relational_index_publication = current_bytes });
         const status_bytes = try store.relationalIndexOwnerAckStatusJson(alloc, group, ack);
         defer alloc.free(status_bytes);
-        var status = try std.json.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
+        var status = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, status_bytes, .{});
         defer status.deinit();
         try std.testing.expect(try status.value.isAcknowledged(ack));
         try std.testing.expectEqual(revision + 1, status.value.head.revision);
@@ -11910,7 +11912,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer store.store.delete(ApplyStore.metadata_hot_standby.outbox_key) catch unreachable;
             const pending_bytes = try store.relationalIndexOwnerAckStatusJson(alloc, group, ack);
             defer alloc.free(pending_bytes);
-            var pending = try std.json.parseFromSlice(index_publication.AckStatus, alloc, pending_bytes, .{});
+            var pending = try record_reader.parseFromSlice(index_publication.AckStatus, alloc, pending_bytes, .{});
             defer pending.deinit();
             try std.testing.expect(pending.value.replication_pending);
             try std.testing.expect(!try pending.value.isAcknowledged(ack));
@@ -11972,14 +11974,14 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expect(!(try clone.validateRelationalIndexSourceAcceptance(group, bytes)).submit);
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, query);
             defer alloc.free(reply);
-            var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
+            var status = try record_reader.parseFromSlice(index_delivery.Status, alloc, reply, .{});
             defer status.deinit();
             try std.testing.expect(try status.value.isAccepted(request));
             expected = status.value.head.?;
             try clone.store.put(ApplyStore.metadata_hot_standby.outbox_key, "pending-test-effect");
             const pending_reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, query);
             defer alloc.free(pending_reply);
-            var pending = try std.json.parseFromSlice(index_delivery.Status, alloc, pending_reply, .{});
+            var pending = try record_reader.parseFromSlice(index_delivery.Status, alloc, pending_reply, .{});
             defer pending.deinit();
             try std.testing.expect(pending.value.replication_pending);
             try std.testing.expect(!try pending.value.isAccepted(request));
@@ -12028,7 +12030,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer reopened.deinit();
             const reply = try reopened.relationalIndexSourceAcceptanceStatusJson(alloc, group, query);
             defer alloc.free(reply);
-            var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
+            var status = try record_reader.parseFromSlice(index_delivery.Status, alloc, reply, .{});
             defer status.deinit();
             try std.testing.expect(try status.value.isAccepted(request));
             try std.testing.expectEqualDeep(expected, status.value.head.?);
@@ -12070,7 +12072,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 for ([_]bool{ false, true }) |activate_pq| try testRaftSourceAcceptance(&store, self.group, self.head, self.owner, self.root, self.proof, activate_pq);
                 return;
             }
-            var current = try std.json.parseFromSlice(metadata.StoreRecord, a, self.current_json, .{ .allocate = .alloc_always });
+            var current = try record_reader.parseFromSlice(metadata.StoreRecord, a, self.current_json, .{ .allocate = .alloc_always });
             defer current.deinit();
             try testNativeClaimDelivery(&store, self.group, self.head, self.owner, current.value, self.root, self.proof);
         }
@@ -12176,7 +12178,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     const work = @import("../relational_index/work.zig");
                     const discovered = try store.relationalIndexWorkJson(a, group, .{ .discover = 0 });
                     defer a.free(discovered);
-                    var page = try std.json.parseFromSlice(work.Response, a, discovered, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+                    var page = try record_reader.parseFromSlice(work.Response, a, discovered, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
                     defer page.deinit();
                     try std.testing.expect(page.value == .discovered and page.value.discovered.head != null);
                     try std.testing.expectEqual(plan.before.table_id, page.value.discovered.after_table);
@@ -12185,7 +12187,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     defer capture.deinit();
                     const routes_bytes = try store.relationalIndexWorkJson(a, group, try capture.request());
                     defer a.free(routes_bytes);
-                    var routes_page = try std.json.parseFromSlice(work.Response, a, routes_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+                    var routes_page = try record_reader.parseFromSlice(work.Response, a, routes_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
                     defer routes_page.deinit();
                     try capture.append(routes_page.value.routes);
                     var cohort = try capture.finish(a);
@@ -12194,7 +12196,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     try std.testing.expectEqualStrings(plan.before.name, capture.table_name.?);
                     const ended = try store.relationalIndexWorkJson(a, group, .{ .discover = head.table_id });
                     defer a.free(ended);
-                    var end = try std.json.parseFromSlice(work.Response, a, ended, .{});
+                    var end = try record_reader.parseFromSlice(work.Response, a, ended, .{});
                     defer end.deinit();
                     try std.testing.expect(end.value.discovered.exhausted and end.value.discovered.head == null);
                     var old = capture.identity;
@@ -12204,7 +12206,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
-                    var decision = try std.json.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
+                    var decision = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
                     defer decision.deinit();
                     try std.testing.expectEqual(.execute, decision.value.disposition);
                     try std.testing.expect(decision.value.dispatch != null and decision.value.inputs != null);
@@ -12249,7 +12251,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectEqual(before_enrollment.projection_revision, after_enrollment.projection_revision);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, classical));
                 const http = @import("../../api/store_root_enrollment_http.zig");
-                const upgrade = try std.json.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, root, pq), .{});
+                const upgrade = try record_reader.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, root, pq), .{});
                 const pq_request = try upgrade.toDomain();
                 try testSchemaValidationProof(&store, group, prepared.owners[0].owner, current, root, ack.signed.proof, pq, pq_request);
                 scenario.* = try ClaimScenario.capture(a, &store, group, prepared.head, prepared.owners[0], current, root, ack.signed.proof);
@@ -12266,7 +12268,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
-                    var decision = try std.json.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
+                    var decision = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
                     defer decision.deinit();
                     try decision.value.requireRequest(owner_request);
                     if (authority == .native) {
@@ -12289,7 +12291,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         foreign_reporter.raft_reporter.?.node_id += 1;
                         const foreign_reply = try store.relationalIndexOwnerDecisionJson(a, group, foreign_reporter);
                         defer a.free(foreign_reply);
-                        var foreign_decision = try std.json.parseFromSlice(index_publication.OwnerDecision, a, foreign_reply, .{});
+                        var foreign_decision = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, foreign_reply, .{});
                         defer foreign_decision.deinit();
                         try std.testing.expectError(error.IndexOwnerReceiptChanged, foreign_decision.value.raftSigningView(foreign_reporter));
                     }
@@ -12307,7 +12309,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerAckStatusJson(a, group, ack);
                     defer a.free(reply);
-                    var status = try std.json.parseFromSlice(index_publication.AckStatus, a, reply, .{});
+                    var status = try record_reader.parseFromSlice(index_publication.AckStatus, a, reply, .{});
                     defer status.deinit();
                     try std.testing.expect(!try status.value.isAcknowledged(ack));
                 }
@@ -12423,7 +12425,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     cleanup.expected_revision = canceled_head.revision;
                     cleanup.signed.receipt.action = .canceled;
                     {
-                        var dispatch = try std.json.parseFromSlice(index_publication.Dispatch, a, prepared.dispatch[0], .{});
+                        var dispatch = try record_reader.parseFromSlice(index_publication.Dispatch, a, prepared.dispatch[0], .{});
                         defer dispatch.deinit();
                         var permission: index_publication.OwnerDecision = .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .head = canceled_head, .owner = prepared.owners[0], .disposition = .execute, .dispatch = dispatch.value };
                         const intent = if (authority == .native) try permission.nativeCancellationIntent() else try permission.raftCancellationIntent();
@@ -12497,7 +12499,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         const grant: index_publication.CancellationReleaseGrant = .{ .canceled = accepted_cleanup.?.record, .cleanup_proof = cleanup.signed.proof, .predecessor_pq = cleanup.signed.mldsa87, .decision_digest = try index_publication.cancellationReleaseDecisionDigest(group, incarnation, canceled_head) };
                         cleanup.signed.receipt = try grant.intent().receiptAt(cleanup.signed.receipt.position);
                         if (authority == .raft) {
-                            var dispatch = try std.json.parseFromSlice(index_publication.Dispatch, a, prepared.dispatch[0], .{});
+                            var dispatch = try record_reader.parseFromSlice(index_publication.Dispatch, a, prepared.dispatch[0], .{});
                             defer dispatch.deinit();
                             const owner = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&buf, group, ack.table_id, 0)));
                             const reporter: index_publication.RaftReporter = .{ .node_id = current.node_id, .store_id = current.store_id };
@@ -12666,7 +12668,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     // exact receipt, without replaying or selecting a later phase.
                     const reply = try store.relationalIndexOwnerAckStatusJson(a, group, ack);
                     defer a.free(reply);
-                    var status = try std.json.parseFromSlice(index_publication.AckStatus, a, reply, .{});
+                    var status = try record_reader.parseFromSlice(index_publication.AckStatus, a, reply, .{});
                     defer status.deinit();
                     try std.testing.expect(try status.value.isAcknowledged(ack));
                     try std.testing.expectEqual(@as(u64, 2), status.value.head.revision);
@@ -12682,7 +12684,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     // schema-sized input, even when the caller asks for admission.
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
-                    var decision = try std.json.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
+                    var decision = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
                     defer decision.deinit();
                     try std.testing.expectEqual(.acknowledged, decision.value.disposition);
                     try std.testing.expect(decision.value.dispatch == null and decision.value.inputs == null);
@@ -12692,7 +12694,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     next.projection = .permission;
                     const permission = try store.relationalIndexOwnerDecisionJson(a, group, next);
                     defer a.free(permission);
-                    var parsed_permission = try std.json.parseFromSlice(index_publication.OwnerDecision, a, permission, .{});
+                    var parsed_permission = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, permission, .{});
                     defer parsed_permission.deinit();
                     try std.testing.expectEqual(.execute, parsed_permission.value.disposition);
                     try std.testing.expect(parsed_permission.value.inputs == null and parsed_permission.value.dispatch != null);
@@ -12795,7 +12797,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 if (authority == .native) {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
-                    var read_only = try std.json.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
+                    var read_only = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
                     defer read_only.deinit();
                     try read_only.value.requireRequest(owner_request);
                     try std.testing.expectEqual(.acknowledged, read_only.value.disposition);
@@ -12813,7 +12815,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 } else {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
-                    var read_only = try std.json.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
+                    var read_only = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
                     defer read_only.deinit();
                     try read_only.value.requireRequest(owner_request);
                     try std.testing.expectEqual(.acknowledged, read_only.value.disposition);
@@ -12826,7 +12828,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     next.projection = .permission;
                     const pending = try store.relationalIndexOwnerDecisionJson(a, group, next);
                     defer a.free(pending);
-                    var executing = try std.json.parseFromSlice(index_publication.OwnerDecision, a, pending, .{});
+                    var executing = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, pending, .{});
                     defer executing.deinit();
                     try executing.value.requireRequest(next);
                     try std.testing.expectEqual(.execute, executing.value.disposition);
@@ -12839,7 +12841,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerAckStatusJson(a, group, refreshed);
                     defer a.free(reply);
-                    var status = try std.json.parseFromSlice(index_publication.AckStatus, a, reply, .{});
+                    var status = try record_reader.parseFromSlice(index_publication.AckStatus, a, reply, .{});
                     defer status.deinit();
                     try std.testing.expect(!try status.value.isAcknowledged(refreshed));
                 }
@@ -12850,7 +12852,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerAckStatusJson(a, group, refreshed);
                     defer a.free(reply);
-                    var status = try std.json.parseFromSlice(index_publication.AckStatus, a, reply, .{});
+                    var status = try record_reader.parseFromSlice(index_publication.AckStatus, a, reply, .{});
                     defer status.deinit();
                     try std.testing.expect(try status.value.isAcknowledged(refreshed));
                     try std.testing.expect(!try status.value.isAcknowledged(previous_ack));
@@ -12863,7 +12865,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
-                    var current_decision = try std.json.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
+                    var current_decision = try record_reader.parseFromSlice(index_publication.OwnerDecision, a, reply, .{});
                     defer current_decision.deinit();
                     try std.testing.expectEqual(.acknowledged, current_decision.value.disposition);
                     try std.testing.expect(current_decision.value.attestation == null and current_decision.value.dispatch == null and current_decision.value.inputs == null);
@@ -12880,7 +12882,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 {
                     const reply = try store.relationalIndexOwnerAckStatusJson(a, group, ack);
                     defer a.free(reply);
-                    var status = try std.json.parseFromSlice(index_publication.AckStatus, a, reply, .{});
+                    var status = try record_reader.parseFromSlice(index_publication.AckStatus, a, reply, .{});
                     defer status.deinit();
                     try std.testing.expect(try status.value.isAcknowledged(ack));
                 }
@@ -14202,7 +14204,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
             };
             const bytes = try store.bindTableColumnSequences(alloc, group_id, create);
             defer alloc.free(bytes);
-            var bound = try std.json.parseFromSlice(SystemCatalogCommand, alloc, bytes, .{});
+            var bound = try record_reader.parseFromSlice(SystemCatalogCommand, alloc, bytes, .{});
             defer bound.deinit();
             const preview = try store.prepareSystemCatalogResult(alloc, group_id, bound.value);
             defer alloc.free(preview);
@@ -14237,7 +14239,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
         .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema },
     });
     defer alloc.free(prepared_json);
-    var prepared = try std.json.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, prepared_json, .{});
+    var prepared = try record_reader.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, prepared_json, .{});
     defer prepared.deinit();
     const child = prepared.value.child;
     const replacement = try std.fmt.allocPrint(alloc, "\"parent_table\":\"{s}\"", .{child.name});
@@ -14421,7 +14423,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
     try std.testing.expectEqual(hidden_group_id, hidden_placements[0].record.group_id);
     const decision_json = try store.fkInitialChildDecisionJson(alloc, group_id, .{ .plan_id = id, .child_table_id = child.table_id, .child_group_id = prepared.value.child_ranges[0].group_id, .action = .provision });
     defer alloc.free(decision_json);
-    var decision = try std.json.parseFromSlice(fk_generation_publication.InitialChildDecision, alloc, decision_json, .{});
+    var decision = try record_reader.parseFromSlice(fk_generation_publication.InitialChildDecision, alloc, decision_json, .{});
     defer decision.deinit();
     try std.testing.expectEqualStrings(bound_schema, decision.value.child.schema_json);
     const candidate = try plan.candidateIdentity(alloc);
@@ -14522,7 +14524,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
         if (with_counters) {
             const replacement_json = try store.fkInitialCreatePrepareJson(alloc, group_id, .{ .namespace_id = system_catalog.default_namespace_id, .logical_name = "nodes", .column_sequences = &.{.{ .column = "id", .generation = if (source_generation) |generation| generation else .serial, .options = .{ .integer = .int64 } }}, .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema } });
             defer alloc.free(replacement_json);
-            var replacement_plan = try std.json.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, replacement_json, .{});
+            var replacement_plan = try record_reader.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, replacement_json, .{});
             defer replacement_plan.deinit();
             try std.testing.expect(replacement_plan.value.child.table_id != child.table_id);
             try std.testing.expect(replacement_plan.value.counter_effects.?.sequences[0].binding.sequence_id > plan.counter_effects.?.sequences[0].binding.sequence_id);
@@ -14565,7 +14567,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
     try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = provisioned });
     const work_json = try store.fkInitialCreateWorkJson(alloc, group_id, 0);
     defer alloc.free(work_json);
-    var work = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, work_json, .{});
+    var work = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, work_json, .{});
     defer work.deinit();
     try std.testing.expectEqual(fk_generation_publication.InitialPhase.published_hidden, work.value.?.phase);
     try std.testing.expectEqual(@import("../../api/relational_fk_generation_publication.zig").InitialChildAction.release, work.value.?.target.child.action);
@@ -14667,7 +14669,7 @@ fn exerciseInitialSelfFkCounters(comptime with_counters: bool, comptime cancel_b
     try std.testing.expectEqualStrings(bound_schema, visible_child.schema_json);
     const listed = try store.listSystemCatalogTables(alloc, group_id, .{});
     defer alloc.free(listed);
-    var listing = try std.json.parseFromSlice(@import("../../system_catalog/projection.zig").TableListing, alloc, listed, .{});
+    var listing = try record_reader.parseFromSlice(@import("../../system_catalog/projection.zig").TableListing, alloc, listed, .{});
     defer listing.deinit();
     try std.testing.expectEqual(@as(usize, if (source_generation == .serial) 2 else 1), listing.value.entries.len);
     var listing_txn = try store.store.beginReadTxn();
@@ -15049,7 +15051,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         .candidate = .{ .table_id = 0, .name = "", .schema_json = schema_json },
     });
     defer alloc.free(prepared_json);
-    var prepared = try std.json.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, prepared_json, .{});
+    var prepared = try record_reader.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, prepared_json, .{});
     defer prepared.deinit();
     const candidate = prepared.value;
     const derived = try fk_generation_publication.deriveInitialTransitions(alloc, candidate.child.table_id, candidate.child.name, schema_json);
@@ -15227,7 +15229,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     }
     const work_json = try store.fkInitialCreateWorkJson(alloc, group_id, 0);
     defer alloc.free(work_json);
-    var work = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, work_json, .{});
+    var work = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, work_json, .{});
     defer work.deinit();
     try std.testing.expectEqual(candidate.child.table_id, work.value.?.child_table_id);
     try std.testing.expectEqual(candidate.child_ranges[0].group_id, work.value.?.target.child.group_id);
@@ -15261,7 +15263,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         .action = .provision,
     });
     defer alloc.free(decision_json);
-    var decision = try std.json.parseFromSlice(fk_generation_publication.InitialChildDecision, alloc, decision_json, .{});
+    var decision = try record_reader.parseFromSlice(fk_generation_publication.InitialChildDecision, alloc, decision_json, .{});
     defer decision.deinit();
     try std.testing.expect(!decision.value.routable);
     try std.testing.expectEqual(candidate.child.table_id, decision.value.child.table_id);
@@ -15393,7 +15395,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
             const query: initial_placement.AdmissionRequest = .{ .group_id = shard, .node_id = intent.record.local_node_id, .store_id = intent.store_id };
             const admission = try store.quepaxaReplicaAdmissionJson(alloc, group_id, query);
             defer alloc.free(admission);
-            var parsed_admission = try std.json.parseFromSlice(initial_placement.Admission, alloc, admission, .{});
+            var parsed_admission = try record_reader.parseFromSlice(initial_placement.Admission, alloc, admission, .{});
             defer parsed_admission.deinit();
             try std.testing.expectEqualDeep(hidden_proof, parsed_admission.value.genesis.fk_reservation.?);
             const private_initial = parsed_admission.value.private_initial orelse return error.TestUnexpectedResult;
@@ -15764,7 +15766,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     }
     const wrapped_json = try store.fkInitialCreateWorkJson(alloc, group_id, candidate.child.table_id);
     defer alloc.free(wrapped_json);
-    var wrapped = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, wrapped_json, .{});
+    var wrapped = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, wrapped_json, .{});
     defer wrapped.deinit();
     try std.testing.expectEqual(candidate.child.table_id, wrapped.value.?.child_table_id);
     // A second pending plan occupies a distinct parent cut. The cursor must
@@ -15782,7 +15784,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         .candidate = .{ .table_id = 0, .name = "", .schema_json = schema_json2 },
     });
     defer alloc.free(prepared_json2);
-    var prepared2 = try std.json.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, prepared_json2, .{});
+    var prepared2 = try record_reader.parseFromSlice(fk_generation_publication.InitialCreatePrepare, alloc, prepared_json2, .{});
     defer prepared2.deinit();
     const candidate2 = prepared2.value;
     const derived2 = try fk_generation_publication.deriveInitialTransitions(alloc, candidate2.child.table_id, candidate2.child.name, schema_json2);
@@ -15865,12 +15867,12 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     try std.testing.expectEqual(before_stale_seal.next_id, after_stale_seal.next_id);
     const next_json = try store.fkInitialCreateWorkJson(alloc, group_id, candidate.child.table_id);
     defer alloc.free(next_json);
-    var next_work = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, next_json, .{});
+    var next_work = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, next_json, .{});
     defer next_work.deinit();
     try std.testing.expectEqual(candidate2.child.table_id, next_work.value.?.child_table_id);
     const wrap_json = try store.fkInitialCreateWorkJson(alloc, group_id, candidate2.child.table_id);
     defer alloc.free(wrap_json);
-    var wrap_work = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, wrap_json, .{});
+    var wrap_work = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, wrap_json, .{});
     defer wrap_work.deinit();
     try std.testing.expectEqual(candidate.child.table_id, wrap_work.value.?.child_table_id);
     const duplicate = try std.json.Stringify.valueAlloc(alloc, fk_generation_publication.InitialCommand{
@@ -15885,7 +15887,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     try store.applyStandaloneCommand(group_id, .{ .apply_fk_initial_create = duplicate });
     const after_stale_json = try store.fkInitialCreateStatusJson(alloc, group_id, candidate.child.table_id);
     defer alloc.free(after_stale_json);
-    var after_stale = try std.json.parseFromSlice(fk_generation_publication.InitialPublication, alloc, after_stale_json, .{});
+    var after_stale = try record_reader.parseFromSlice(fk_generation_publication.InitialPublication, alloc, after_stale_json, .{});
     defer after_stale.deinit();
     try std.testing.expectEqual(@as(u64, 1), after_stale.value.revision);
     const cancel_json = try std.json.Stringify.valueAlloc(alloc, fk_generation_publication.InitialCommand{
@@ -15936,7 +15938,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     // work across a restart, rather than publishing or forgetting the child.
     const waiting_json = try store.fkInitialCreateStatusJson(alloc, group_id, candidate.child.table_id);
     defer alloc.free(waiting_json);
-    var waiting = try std.json.parseFromSlice(fk_generation_publication.InitialPublication, alloc, waiting_json, .{});
+    var waiting = try record_reader.parseFromSlice(fk_generation_publication.InitialPublication, alloc, waiting_json, .{});
     defer waiting.deinit();
     try std.testing.expectEqual(fk_generation_publication.InitialPhase.canceling, waiting.value.phase);
     {
@@ -15964,7 +15966,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     defer recovered.deinit();
     const resumed_json = try recovered.fkInitialCreateWorkJson(alloc, group_id, candidate2.child.table_id);
     defer alloc.free(resumed_json);
-    var resumed = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, resumed_json, .{});
+    var resumed = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, resumed_json, .{});
     defer resumed.deinit();
     try std.testing.expectEqual(fk_generation_publication.InitialPhase.canceling, resumed.value.?.phase);
     try std.testing.expectEqual(parent_range.group_id, resumed.value.?.target.parent.group_id);
@@ -16019,7 +16021,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     try std.testing.expectEqualDeep(admitted_replica.root_generation, retirement_page.items[0].root_generation);
     const ticket_page_json = try recovered.fkInitialRetirementTicketPageJson(alloc, group_id, .{ .store_id = 30, .limit = 1 });
     defer alloc.free(ticket_page_json);
-    var ticket_page = try std.json.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, ticket_page_json, .{});
+    var ticket_page = try record_reader.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, ticket_page_json, .{});
     defer ticket_page.deinit();
     try std.testing.expectEqual(@as(usize, 1), ticket_page.value.items.len);
     try std.testing.expectEqualDeep("11111111111111111111111111111111".*, ticket_page.value.items[0].metadata_incarnation);
@@ -16034,7 +16036,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         .limit = 1,
     });
     defer alloc.free(after_ticket_page_json);
-    var after_ticket_page = try std.json.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, after_ticket_page_json, .{});
+    var after_ticket_page = try record_reader.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, after_ticket_page_json, .{});
     defer after_ticket_page.deinit();
     try std.testing.expectEqual(@as(usize, 0), after_ticket_page.value.items.len);
     var after_retirement = try recovered.fkInitialRetirementPage(alloc, group_id, 30, retirement_page.next_key, 1);
@@ -16057,7 +16059,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     }
     const post_terminal_json = try recovered.fkInitialCreateWorkJson(alloc, group_id, candidate2.child.table_id);
     defer alloc.free(post_terminal_json);
-    var post_terminal = try std.json.parseFromSlice(?fk_generation_publication.InitialWork, alloc, post_terminal_json, .{});
+    var post_terminal = try record_reader.parseFromSlice(?fk_generation_publication.InitialWork, alloc, post_terminal_json, .{});
     defer post_terminal.deinit();
     try std.testing.expectEqual(candidate2.child.table_id, post_terminal.value.?.child_table_id);
     // Exercise the Raft transaction body after a real cancellation.
@@ -16092,7 +16094,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         const http = @import("../../api/store_root_enrollment_http.zig");
         const public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
         const pq: keys.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signing_root.root_incarnation, .key_id = keys.pqKeyId(&public) };
-        const upgrade = try std.json.parseFromSliceLeaky(http.Request, proof_alloc, try http.encodePqEnrollmentAlloc(proof_alloc, enrollment.identity, signing_root, pq), .{});
+        const upgrade = try record_reader.parseFromSliceLeaky(http.Request, proof_alloc, try http.encodePqEnrollmentAlloc(proof_alloc, enrollment.identity, signing_root, pq), .{});
         var activation: topology_protocol.Activation = .{ .version = ProofPolicy.managed_file.version(), .incarnation = ticket.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
         try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
         try recovered.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(proof_alloc, try upgrade.toDomain(), .{}) });
@@ -16127,7 +16129,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         }
         try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request }));
         const active = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = signed_page });
-        const page = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.PageResponse, proof_alloc, active, .{});
+        const page = try record_reader.parseFromSliceLeaky(fk_initial_retirement_wire.PageResponse, proof_alloc, active, .{});
         try std.testing.expectEqualDeep(pq.key_id, page.ack_pq_key_id.?);
         try page.validate(group_id, request.page);
         try std.testing.expectEqual(@as(usize, 1), page.items.len);
@@ -16166,7 +16168,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     }
     const acked_page_json = try recovered.fkInitialRetirementTicketPageJson(alloc, group_id, .{ .store_id = 30, .limit = 1 });
     defer alloc.free(acked_page_json);
-    var acked_page = try std.json.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, acked_page_json, .{});
+    var acked_page = try record_reader.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, acked_page_json, .{});
     defer acked_page.deinit();
     try std.testing.expectEqual(@as(usize, 0), acked_page.value.items.len);
 }
@@ -17654,7 +17656,7 @@ pub const TransitionCommand = union(enum) {
                         } = null,
                     } = null,
                 };
-                var header = std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                var header = record_reader.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidMetadataTransitionEncoding,
                 };
@@ -21945,7 +21947,7 @@ fn testRewriteDraftWithActivation(cancel: bool, compound: bool, named: bool, act
         // cannot satisfy cancellation of an actual admitted source pin.
         try applyRestoreStagingForTest(&store, &txn, group, .{ .id = id, .action = .canceled, .expected_revision = 2, .receipt = .{ .group_id = 401, .range_id = 401, .plan_digest = draft_digest, .completion_digest = @splat(1) } });
         var buf: [256]u8 = undefined;
-        const pending = try std.json.parseFromSlice(restore_staging.Progress, alloc, try txn.get(try restore_staging.progressKey(&buf, group, id)), .{});
+        const pending = try record_reader.parseFromSlice(restore_staging.Progress, alloc, try txn.get(try restore_staging.progressKey(&buf, group, id)), .{});
         defer pending.deinit();
         try std.testing.expectEqual(@as(u32, 0), pending.value.completed_owners);
         try applyRestoreStagingForTest(&store, &txn, group, .{ .id = id, .action = .canceled, .expected_revision = 2, .receipt = .{ .group_id = 301, .range_id = 301, .plan_digest = draft_digest, .completion_digest = @splat(2) } });
@@ -22003,7 +22005,7 @@ fn testRewriteDraftWithActivation(cancel: bool, compound: bool, named: bool, act
             draft.constraint_name_guard.?.incarnation[0] ^= 1;
         }
         var buf: [256]u8 = undefined;
-        const progress = try std.json.parseFromSlice(restore_staging.Progress, alloc, try txn.get(try restore_staging.progressKey(&buf, group, id)), .{});
+        const progress = try record_reader.parseFromSlice(restore_staging.Progress, alloc, try txn.get(try restore_staging.progressKey(&buf, group, id)), .{});
         defer progress.deinit();
         try std.testing.expectEqual(.preparing_sources, progress.value.state);
         try applyRestoreStagingForTest(&store, &txn, group, .{ .id = id, .action = .freeze_rewrite, .expected_revision = 2, .plan = draft });
@@ -25135,7 +25137,7 @@ fn requireHistoricalPolicyPairFloor(alloc: std.mem.Allocator, reader: anytype, a
     defer region.deinit();
     const a = region.allocator();
     if (bytes.len > sql_policies.max_install_snapshot_bytes) return error.InvalidCatalogRecord;
-    const snapshot = try std.json.parseFromSliceLeaky(sql_policies.InstallSnapshot, a, bytes, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(sql_policies.InstallSnapshot, a, bytes, .{});
     try snapshot.validateShape();
     const pair = snapshot.schema_pair orelse return error.InvalidCatalogRecord;
     if (snapshot.table_id != address.table or snapshot.policy_generation != address.generation or snapshot.phase != address.phase) return error.InvalidCatalogRecord;
@@ -25145,7 +25147,7 @@ fn requireHistoricalPolicyPairFloor(alloc: std.mem.Allocator, reader: anytype, a
     var key: [160]u8 = undefined;
     const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key, address.group)));
     if (incarnation.relational_topology_protocol_activated_version < metadata_table_manager.coupled_schema_policy_protocol_version) return error.InvalidCatalogRecord;
-    const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key, address.group)), .{});
+    const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key, address.group)), .{});
     if (activation.version < topology_protocol.coupled_schema_policy_version or activation.version > topology_protocol.current_version or activation.member_count == 0 or
         !std.meta.eql(activation.incarnation, incarnation.incarnation) or std.mem.allEqual(u8, &activation.membership_fingerprint, 0)) return error.InvalidCatalogRecord;
     _ = try pair.materialize(a);
@@ -25156,7 +25158,7 @@ fn requireHistoricalPolicyPairFloor(alloc: std.mem.Allocator, reader: anytype, a
     const refs = @import("../sql/completion_references.zig");
     const raw_locator = reader.get(try refs.policyPairKey(&locator_buf, address.group, snapshot.table_id, snapshot.schema_version)) catch return error.InvalidCatalogRecord;
     if (raw_locator.len > refs.max_policy_pair_bytes) return error.InvalidCatalogRecord;
-    const locator = try std.json.parseFromSliceLeaky(refs.PolicyPair, a, raw_locator, .{});
+    const locator = try record_reader.parseFromSliceLeaky(refs.PolicyPair, a, raw_locator, .{});
     if (locator.generation != snapshot.policy_generation or locator.catalog_epoch != snapshot.catalog_epoch or
         !std.mem.eql(u8, &locator.digest, &try pair.digest(a))) return error.InvalidCatalogRecord;
 }
@@ -25164,14 +25166,14 @@ fn requireGraphPolicyFloor(alloc: std.mem.Allocator, reader: anytype, address: G
     var region = std.heap.ArenaAllocator.init(alloc);
     defer region.deinit();
     const a = region.allocator();
-    const publication = try std.json.parseFromSliceLeaky(sql_policies.Publication, a, bytes, .{});
+    const publication = try record_reader.parseFromSliceLeaky(sql_policies.Publication, a, bytes, .{});
     if (publication.table_id != address.table) return error.InvalidCatalogRecord;
     if (publication.schema_pair) |pair| {
         try publication.validateShape();
         var key: [160]u8 = undefined;
         const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key, address.group)));
         if (incarnation.relational_topology_protocol_activated_version < metadata_table_manager.coupled_schema_policy_protocol_version) return error.InvalidCatalogRecord;
-        const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key, address.group)), .{});
+        const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key, address.group)), .{});
         if (activation.version < topology_protocol.coupled_schema_policy_version or activation.member_count == 0 or
             !std.meta.eql(activation.incarnation, incarnation.incarnation) or std.mem.allEqual(u8, &activation.membership_fingerprint, 0)) return error.InvalidCatalogRecord;
         const schemas = try pair.materialize(a);
@@ -25230,7 +25232,7 @@ fn policyPairCustodyComplete(alloc: std.mem.Allocator, reader: anytype, address:
             error.NotFound => return null,
             else => return err,
         };
-        const publication = try std.json.parseFromSliceLeaky(sql_policies.Publication, a, current, .{});
+        const publication = try record_reader.parseFromSliceLeaky(sql_policies.Publication, a, current, .{});
         try publication.validateShape();
         if (publication.table_id != address.table) return error.InvalidCatalogRecord;
         if (publication.schema_version != address.schema_version) return null;
@@ -25242,12 +25244,12 @@ fn policyPairCustodyComplete(alloc: std.mem.Allocator, reader: anytype, address:
             else => return err,
         };
         if (serving.len > sql_policies.max_install_snapshot_bytes) return error.InvalidCatalogRecord;
-        const snapshot = try std.json.parseFromSliceLeaky(sql_policies.InstallSnapshot, a, serving, .{});
+        const snapshot = try record_reader.parseFromSliceLeaky(sql_policies.InstallSnapshot, a, serving, .{});
         if (snapshot.schema_version == address.schema_version and snapshot.schema_pair != null) return error.InvalidCatalogRecord;
         return null;
     }
     if (value.?.len > refs.max_policy_pair_bytes) return error.InvalidCatalogRecord;
-    const locator = try std.json.parseFromSliceLeaky(refs.PolicyPair, a, value.?, .{});
+    const locator = try record_reader.parseFromSliceLeaky(refs.PolicyPair, a, value.?, .{});
     if (locator.generation == 0 or locator.catalog_epoch == 0 or std.mem.allEqual(u8, &locator.digest, 0)) return error.InvalidCatalogRecord;
     const active_key = try system_catalog_storage.policyInstallSnapshotKeyAlloc(a, address.group, address.table, locator.generation, .active);
     const active = reader.get(active_key) catch |err| switch (err) {
@@ -25256,7 +25258,7 @@ fn policyPairCustodyComplete(alloc: std.mem.Allocator, reader: anytype, address:
     };
     if (active) |bytes| {
         try requireHistoricalPolicyPairFloor(a, reader, .{ .group = address.group, .table = address.table, .generation = locator.generation, .phase = .active }, bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(sql_policies.InstallSnapshot, a, bytes, .{});
+        const snapshot = try record_reader.parseFromSliceLeaky(sql_policies.InstallSnapshot, a, bytes, .{});
         try snapshot.validateShape();
         const pair = snapshot.schema_pair orelse return error.InvalidCatalogRecord;
         if (snapshot.table_id != address.table or snapshot.policy_generation != locator.generation or snapshot.catalog_epoch != locator.catalog_epoch or
@@ -25266,7 +25268,7 @@ fn policyPairCustodyComplete(alloc: std.mem.Allocator, reader: anytype, address:
     const publication_key = try std.fmt.allocPrint(a, "\x00\x00__metadata__:system_catalog:{d}:policy-publication:{d}", .{ address.group, address.table });
     const bytes = reader.get(publication_key) catch return error.InvalidCatalogRecord;
     try requireGraphPolicyFloor(a, reader, .{ .group = address.group, .table = address.table }, bytes);
-    const publication = try std.json.parseFromSliceLeaky(sql_policies.Publication, a, bytes, .{});
+    const publication = try record_reader.parseFromSliceLeaky(sql_policies.Publication, a, bytes, .{});
     try publication.validateShape();
     const pair = publication.schema_pair orelse return error.InvalidCatalogRecord;
     if (publication.table_id != address.table or publication.generation != locator.generation or publication.catalog_epoch != locator.catalog_epoch or
@@ -25283,7 +25285,7 @@ fn verifyPolicyPairCompletionReference(alloc: std.mem.Allocator, reader: anytype
     if (std.mem.eql(u8, bytes, @import("../../api/completion_retirement.zig").marker)) return;
     const group = std.fmt.parseInt(u64, tail[0..boundary], 10) catch return error.InvalidCatalogRecord;
     const refs = @import("../sql/completion_references.zig");
-    var parsed = std.json.parseFromSlice(refs.Record, alloc, bytes, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(refs.Record, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCatalogRecord,
     };
@@ -33969,7 +33971,7 @@ pub const ApplyStore = struct {
                 });
             }
         }
-        std.mem.sort(native_birth.Candidate, candidates.items, {}, struct {
+        stable_sort.sort(native_birth.Candidate, candidates.items, {}, struct {
             fn lessThan(_: void, lhs: native_birth.Candidate, rhs: native_birth.Candidate) bool {
                 return lhs.target.node_id < rhs.target.node_id;
             }
@@ -35778,7 +35780,7 @@ pub const ApplyStore = struct {
                 .ordinal = @intCast(ordinal),
             };
         }
-        std.mem.sort(Group, groups, {}, Group.lessThan);
+        stable_sort.sort(Group, groups, {}, Group.lessThan);
         const restore_schema = if (stage == .restored) blk: {
             var schema = try local_tables.parseValidatedTableSchema(a, table.schema_json);
             defer schema.deinit(a);
@@ -35869,7 +35871,7 @@ pub const ApplyStore = struct {
         };
         defer a.free(ids);
         if (ids.len != membership.count) return error.InvalidDerivedCatalogIndex;
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
 
         var pending: std.ArrayList(u64) = .empty;
         errdefer pending.deinit(a);
@@ -39405,9 +39407,9 @@ pub const ApplyStore = struct {
             }
             output.* = .{ .source_kind = if (edge.dependency.kind == .table) .table else .view, .source = edge.dependency.id, .column = edge.dependency.column, .view = edge.view };
         }
-        std.mem.sort(contract.Dependency, capture.dependencies.items, {}, contract.Dependency.less);
-        std.mem.sort(contract.Stamp, capture.stamps.items, {}, contract.Stamp.less);
-        std.mem.sort(contract.ViewEdge, edges, {}, contract.ViewEdge.less);
+        stable_sort.sort(contract.Dependency, capture.dependencies.items, {}, contract.Dependency.less);
+        stable_sort.sort(contract.Stamp, capture.stamps.items, {}, contract.Stamp.less);
+        stable_sort.sort(contract.ViewEdge, edges, {}, contract.ViewEdge.less);
         var result = base;
         result.dependencies = capture.dependencies.items;
         result.stamps = capture.stamps.items;
@@ -39493,7 +39495,7 @@ pub const ApplyStore = struct {
                 try counters.append(a, fact);
             }
         }
-        std.mem.sort(manifest.Counter, counters.items, {}, struct {
+        stable_sort.sort(manifest.Counter, counters.items, {}, struct {
             fn less(_: void, left: manifest.Counter, right: manifest.Counter) bool {
                 return left.resource.id < right.resource.id;
             }
@@ -39506,7 +39508,7 @@ pub const ApplyStore = struct {
         const ordered_ids = try a.alloc(u64, survivor_ids.count());
         var ids = survivor_ids.keyIterator();
         for (ordered_ids) |*id| id.* = ids.next().?.*;
-        std.mem.sort(u64, ordered_ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ordered_ids, {}, std.sort.asc(u64));
         const survivors = try a.alloc(manifest.Pair, ordered_ids.len);
         var survivor_ranges: std.ArrayList(metadata.RangeRecord) = .empty;
         for (ordered_ids, survivors) |id, *pair| {
@@ -39698,7 +39700,7 @@ pub const ApplyStore = struct {
         if (namespace.value.parent_id != parent.lookup.reference.database) return error.InvalidScopeRetirement;
         var budget: RetirementCaptureBudget = .{};
         const root_ranges = try self.tableRetirementRangesTxn(a, txn, child.lookup.group, root.table_id, &budget);
-        const declarations = try std.json.parseFromSliceLeaky(struct { version: u32 = 0, foreign_keys: ?[]const struct { parent_table: []const u8 } = null }, a, if (root.schema_json.len == 0) "{}" else root.schema_json, .{ .ignore_unknown_fields = true });
+        const declarations = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0, foreign_keys: ?[]const struct { parent_table: []const u8 } = null }, a, if (root.schema_json.len == 0) "{}" else root.schema_json, .{ .ignore_unknown_fields = true });
         var parent_ids: std.ArrayList(u64) = .empty;
         var retiring_parents: std.ArrayList(scope_retirement.Child) = .empty;
         var registered: std.AutoHashMapUnmanaged(u64, scope_retirement.Child) = .empty;
@@ -39718,13 +39720,13 @@ pub const ApplyStore = struct {
             if (table_id == root.table_id) continue;
             try parents.append(a, .{ .table = record, .ranges = try self.tableRetirementRangesTxn(a, txn, child.lookup.group, table_id, &budget) });
         }
-        std.mem.sort(u64, parent_ids.items, {}, std.sort.asc(u64));
-        std.mem.sort(scope_retirement.Child, retiring_parents.items, {}, struct {
+        stable_sort.sort(u64, parent_ids.items, {}, std.sort.asc(u64));
+        stable_sort.sort(scope_retirement.Child, retiring_parents.items, {}, struct {
             fn less(_: void, left: scope_retirement.Child, right: scope_retirement.Child) bool {
                 return left.table < right.table;
             }
         }.less);
-        std.mem.sort(manifests.Backing, parents.items, {}, manifests.backingLess);
+        stable_sort.sort(manifests.Backing, parents.items, {}, manifests.backingLess);
         const database = (try system_catalog_storage.getById(a, txn, child.lookup.group, .database, parent.lookup.reference.database)) orelse return error.InvalidScopeRetirement;
         const logical = if (binding) |value| value.value.name else root.name;
         var schema_digest: [32]u8 = undefined;
@@ -39952,7 +39954,7 @@ pub const ApplyStore = struct {
     fn tableRetirementRangesTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: u64, budget: *RetirementCaptureBudget) ![]metadata.RangeRecord {
         const ids = self.indexedTableRangeIdsBoundedTxn(a, txn, group, table, 4096 - budget.ranges) catch |err| return if (err == error.GenerationPublicationChanged) error.SqlProgramLimitExceeded else err;
         budget.ranges += ids.len;
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         const ranges = try a.alloc(metadata.RangeRecord, ids.len);
         for (ids, ranges) |id, *range| {
             var buffer: [192]u8 = undefined;
@@ -39968,7 +39970,7 @@ pub const ApplyStore = struct {
         var scratch = std.heap.ArenaAllocator.init(backing);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        const schema = try std.json.parseFromSliceLeaky(struct { foreign_keys: ?[]const struct { parent_table: []const u8 } = null }, temp, if (root.schema_json.len == 0) "{}" else root.schema_json, .{ .ignore_unknown_fields = true });
+        const schema = try record_reader.parseFromSliceLeaky(struct { foreign_keys: ?[]const struct { parent_table: []const u8 } = null }, temp, if (root.schema_json.len == 0) "{}" else root.schema_json, .{ .ignore_unknown_fields = true });
         var names: std.StringHashMapUnmanaged(void) = .empty;
         var ids: std.ArrayList(u64) = .empty;
         var external: std.ArrayList(manifest.Backing) = .empty;
@@ -39995,8 +39997,8 @@ pub const ApplyStore = struct {
             try external.append(a, .{ .table = table, .ranges = try self.tableRetirementRangesTxn(a, txn, group, table.table_id, budget) });
             try ids.append(a, table.table_id);
         }
-        std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
-        std.mem.sort(manifest.Backing, external.items, {}, manifest.backingLess);
+        stable_sort.sort(u64, ids.items, {}, std.sort.asc(u64));
+        stable_sort.sort(manifest.Backing, external.items, {}, manifest.backingLess);
         return .{ .ids = ids.items, .external = external.items };
     }
     const RetirementViews = struct { views: []system_catalog.Resource, backings: []@import("../retirement/table/manifest.zig").Backing, edges: []@import("../retirement/table/manifest.zig").ViewEdge };
@@ -40110,13 +40112,13 @@ pub const ApplyStore = struct {
             }
         }
         for (incoming.items) |key| if (!actual_edges.contains(key)) return error.InvalidSqlViewRecord;
-        std.mem.sort(system_catalog.Resource, resources.items, {}, struct {
+        stable_sort.sort(system_catalog.Resource, resources.items, {}, struct {
             fn less(_: void, left: system_catalog.Resource, right: system_catalog.Resource) bool {
                 return left.id < right.id;
             }
         }.less);
-        std.mem.sort(manifest.Backing, backings.items, {}, manifest.backingLess);
-        std.mem.sort(manifest.ViewEdge, edges.items, {}, manifest.edgeLess);
+        stable_sort.sort(manifest.Backing, backings.items, {}, manifest.backingLess);
+        stable_sort.sort(manifest.ViewEdge, edges.items, {}, manifest.edgeLess);
         return .{ .views = resources.items, .backings = backings.items, .edges = edges.items };
     }
 
@@ -45843,7 +45845,7 @@ pub const ApplyStore = struct {
                 try self.requireDrained(txn, table);
                 const owners = self.store.indexedTableRangeIdsBoundedTxn(self.a, txn, self.group, table, end - first + 1) catch |err| return if (err == error.GenerationPublicationChanged) error.LogicalCaptureControlChanged else err;
                 if (owners.len != end - first) return error.LogicalCaptureControlChanged;
-                std.mem.sort(u64, owners, {}, std.sort.asc(u64));
+                stable_sort.sort(u64, owners, {}, std.sort.asc(u64));
                 for (owners, record.plan.members[first..end], record.prepared[first..end]) |id, member, proof| {
                     if (id != member.binding.owner_group_id) return error.LogicalCaptureControlChanged;
                     var key: [192]u8 = undefined;
@@ -46122,7 +46124,7 @@ pub const ApplyStore = struct {
                 allowed.full_text_read_index = value.table.full_text_read_index;
                 if (!metadata_table_manager.tableDefinitionsEqual(allowed, value.table)) return .{ .rejected = .InvalidCatalogMutation };
                 {
-                    const header = std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, value.table.schema_json, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+                    const header = record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, value.table.schema_json, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
                     const expected_version = std.math.add(u32, value.guard.owner.schema_version, 1) catch return .{ .rejected = .CatalogGenerationExhausted };
                     if (header.version != expected_version) return .{ .rejected = .InvalidCatalogMutation };
                 }
@@ -49744,7 +49746,7 @@ pub const ApplyStore = struct {
             if (!rangeHasActiveRestoreIntent(record)) return error.InvalidDerivedCatalogIndex;
             out.appendAssumeCapacity(record);
         }
-        std.mem.sort(metadata.RangeRecord, out.items, {}, struct {
+        stable_sort.sort(metadata.RangeRecord, out.items, {}, struct {
             fn lessThan(_: void, lhs: metadata.RangeRecord, rhs: metadata.RangeRecord) bool {
                 const order = std.mem.order(u8, lhs.start_key, rhs.start_key);
                 return order == .lt or (order == .eq and lhs.group_id < rhs.group_id);
@@ -50191,7 +50193,7 @@ pub const ApplyStore = struct {
     fn readListingKeys(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, lookups: []ListingLookup) ![]?[]const u8 {
         // Share LSM run/block work across selected keys. Never scan or decode
         // unrelated reports to make a broad inventory cheaper.
-        std.mem.sort(ListingLookup, lookups, {}, ListingLookup.less);
+        stable_sort.sort(ListingLookup, lookups, {}, ListingLookup.less);
         const keys = try alloc.alloc([]const u8, lookups.len);
         for (lookups, keys) |lookup, *key| key.* = lookup.key;
         const values = try alloc.alloc(?[]const u8, lookups.len);
@@ -50204,7 +50206,7 @@ pub const ApplyStore = struct {
         // reuses decoded blocks; generic multiget can choose point probes and
         // reload the same uncached block for every small row. Bound skipped rows
         // so sparse reporters cannot turn this into an unrelated inventory scan.
-        std.mem.sort(ListingLookup, lookups, {}, ListingLookup.less);
+        stable_sort.sort(ListingLookup, lookups, {}, ListingLookup.less);
         const values = try alloc.alloc(?[]const u8, lookups.len);
         @memset(values, null);
         if (lookups.len == 0) return values;
@@ -50340,7 +50342,7 @@ pub const ApplyStore = struct {
                 try rows.append(alloc, row.*);
             }
         }
-        std.mem.sort([report_member_bytes]u8, rows.items, {}, struct {
+        stable_sort.sort([report_member_bytes]u8, rows.items, {}, struct {
             fn less(_: void, left: [report_member_bytes]u8, right: [report_member_bytes]u8) bool {
                 return std.mem.readInt(u64, left[0..8], .little) < std.mem.readInt(u64, right[0..8], .little);
             }
@@ -51177,7 +51179,7 @@ pub const ApplyStore = struct {
             const ids = try a.alloc(u64, self.free.count());
             var it = self.free.keyIterator();
             for (ids) |*id| id.* = it.next().?.*;
-            std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
             const bytes = try a.alloc(u8, 8 + ids.len * 16);
             std.mem.writeInt(u64, bytes[0..8], self.next_page, .little);
             for (ids, 0..) |id, i| {
@@ -51202,7 +51204,7 @@ pub const ApplyStore = struct {
         const ordered = try a.alloc(u64, ids.count());
         var keys = ids.keyIterator();
         for (ordered) |*id| id.* = keys.next().?.*;
-        std.mem.sort(u64, ordered, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ordered, {}, std.sort.asc(u64));
         for (ordered) |id| {
             const reference = txn.get(try listingReportKey(a, group_id, store_id, id)) catch |err| switch (err) {
                 error.NotFound => null,
@@ -51332,7 +51334,7 @@ pub const ApplyStore = struct {
         var iterator = reports.keyIterator();
         var n: usize = 0;
         while (iterator.next()) |id| : (n += 1) ids[n] = id.*;
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         var old_pages: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
         var next_slot: u64 = 0;
         for (ids) |id| {
@@ -51480,7 +51482,7 @@ pub const ApplyStore = struct {
                         if (!pages.contains(id)) try live_page_ids.append(a, id);
                     }
                 }
-                std.mem.sort(u64, live_page_ids.items, {}, std.sort.asc(u64));
+                stable_sort.sort(u64, live_page_ids.items, {}, std.sort.asc(u64));
                 const directory = try a.alloc(u8, report_members_magic.len + live_page_ids.items.len * 8);
                 @memcpy(directory[0..report_members_magic.len], report_members_magic);
                 for (live_page_ids.items, 0..) |id, i| std.mem.writeInt(u64, directory[report_members_magic.len + i * 8 ..][0..8], id, .little);
@@ -58959,7 +58961,7 @@ pub const ApplyStore = struct {
         const a = arena.allocator();
         var value = try std.json.parseFromSliceLeaky(std.json.Value, a, record.value, .{ .parse_numbers = false });
         if (value != .object) return;
-        const header = try std.json.parseFromSliceLeaky(struct { created_at_ms: u64 = 0 }, a, record.value, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSliceLeaky(struct { created_at_ms: u64 = 0 }, a, record.value, .{ .ignore_unknown_fields = true });
         try value.object.put(a, "phase", .{ .string = "failed" });
         try value.object.put(a, "not_before_ms", .{ .integer = 0 });
         try value.object.put(a, "staging_resolution", .{ .string = "canceled" });
@@ -63324,7 +63326,7 @@ pub const ApplyStore = struct {
             }
         }
         const result = try a.dupe(QueryConfig, selected.values());
-        std.mem.sort(QueryConfig, result, {}, struct {
+        stable_sort.sort(QueryConfig, result, {}, struct {
             fn less(_: void, l: QueryConfig, r: QueryConfig) bool {
                 return std.mem.lessThan(u8, l.name, r.name);
             }
@@ -63341,7 +63343,7 @@ pub const ApplyStore = struct {
         // Query dependencies include ordinary destinations before any native
         // curation is adopted. Maintain their query proof with DDL as well;
         // native mutation authority remains an independent, explicit bit.
-        const flags = try std.json.parseFromSliceLeaky(struct { _resolver_record_store: std.json.Value = .null }, a, if (table.indexes_json.len == 0) "{}" else table.indexes_json, .{ .ignore_unknown_fields = true });
+        const flags = try record_reader.parseFromSliceLeaky(struct { _resolver_record_store: std.json.Value = .null }, a, if (table.indexes_json.len == 0) "{}" else table.indexes_json, .{ .ignore_unknown_fields = true });
         const native = flags._resolver_record_store == .integer and flags._resolver_record_store.integer == 1;
         const proof: domain.Admission = .{ .table_id = table.table_id, .name = table.name, .native = native, .schema = if (native) try domain.schemaFingerprint(a, table) else @splat(0), .query_schema = try domain.queryDefinitionFingerprint(a, table) };
         try txn.put(try resolverAdmissionKey(a, group, table.table_id), try record_json.valueAlloc(a, proof, .{}));
@@ -63546,7 +63548,7 @@ pub const ApplyStore = struct {
                     for (descriptors) |cfg| if (input.projection_names == null or selected_names.contains(cfg.name)) {
                         if ((try seen_artifacts.getOrPut(a, cfg.source_artifact)).found_existing) continue;
                         if (try stagingGet(&txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "producer/{s}", .{try NamespaceRoutes.digest(a, cfg.source_artifact)})))) |raw| {
-                            const values = try std.json.parseFromSliceLeaky([]const std.json.Value, a, raw, .{});
+                            const values = try record_reader.parseFromSliceLeaky([]const std.json.Value, a, raw, .{});
                             try enrichments.appendSlice(values);
                         }
                     };
@@ -64093,7 +64095,7 @@ pub const ApplyStore = struct {
     /// Maintain only changed edges, after table admission. Projection and CAS
     /// verification must never mutate this index for a rejected definition.
     fn resolverConsumerSourceId(a: std.mem.Allocator, raw: []const u8) !u64 {
-        if (raw.len > 0 and raw[0] == '{') return (try std.json.parseFromSliceLeaky(struct { source_id: u64 }, a, raw, .{ .ignore_unknown_fields = true })).source_id;
+        if (raw.len > 0 and raw[0] == '{') return (try record_reader.parseFromSliceLeaky(struct { source_id: u64 }, a, raw, .{ .ignore_unknown_fields = true })).source_id;
         return std.json.parseFromSliceLeaky(u64, a, raw, .{});
     }
     fn synchronizeResolverDependenciesTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, previous: ?metadata.TableRecord, next: metadata.TableRecord) !void {
@@ -66089,7 +66091,7 @@ pub const ApplyStore = struct {
         phase = .schema;
         if (spec.schema_version) |version| {
             if (table.schema_json.len == 0) return error.CatalogGenerationChanged;
-            const declared = try std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, table.schema_json, .{ .ignore_unknown_fields = true });
+            const declared = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, table.schema_json, .{ .ignore_unknown_fields = true });
             if (declared.version != version) return error.CatalogGenerationChanged;
         } else if (table.schema_json.len != 0) return error.CatalogGenerationChanged;
         return checked;
@@ -66975,7 +66977,7 @@ pub const ApplyStore = struct {
                         if (identity.kind == .replication and version == 0) continue;
                         return error.CatalogGenerationChanged;
                     }
-                    var schema = try std.json.parseFromSlice(struct { version: u32 = 0 }, a, table.schema_json, .{ .ignore_unknown_fields = true });
+                    var schema = try record_reader.parseFromSlice(struct { version: u32 = 0 }, a, table.schema_json, .{ .ignore_unknown_fields = true });
                     defer schema.deinit();
                     if (schema.value.version != version) return error.CatalogGenerationChanged;
                 }
@@ -71892,7 +71894,7 @@ pub const ApplyStore = struct {
                     return (load.get(left) orelse 0) < (load.get(right) orelse 0);
                 }
             };
-            std.mem.sort(u64, ordered[0..good], counts, Sort.lessThan);
+            stable_sort.sort(u64, ordered[0..good], counts, Sort.lessThan);
             break :eligible ordered[0..good];
         } else ordered;
         const selected = planner.chooseNextRepairCandidate(eligible_nodes, peers, domains, table.placement_role) orelse return null;
@@ -73437,7 +73439,7 @@ fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime
         action: ?restore_staging.Command.Action = null,
         plan: ?Plan = null,
     };
-    var header = std.json.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var header = record_reader.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidMetadataTransitionEncoding,
     };
@@ -73459,7 +73461,7 @@ const StatementUpserts = struct {
         const Table = struct { requires_statement_timeline: bool = false, statement_timeline: ?struct {} = null };
         var result: @This() = .{};
         while (try source.peekNextTokenType() != .array_end) {
-            const table = try std.json.innerParse(Table, alloc, source, options);
+            const table = try record_reader.innerParse(Table, alloc, source, options);
             if (table.requires_statement_timeline and table.statement_timeline == null) result.reserves = true;
         }
         _ = try source.next();
@@ -73519,7 +73521,7 @@ fn statementTransition(bytes: []const u8, comptime mode: enum { exact, batch }) 
                 return command.reservesStatementTimeline(fixed.allocator()) catch true;
             }
             const Header = struct { upsert_tables: StatementUpserts = .{} };
-            const header = std.json.parseFromSliceLeaky(Header, fixed.allocator(), json, .{ .ignore_unknown_fields = true }) catch return true;
+            const header = record_reader.parseFromSliceLeaky(Header, fixed.allocator(), json, .{ .ignore_unknown_fields = true }) catch return true;
             return header.upsert_tables.reserves;
         },
         else => return false,
@@ -74264,7 +74266,7 @@ fn schemaReaderDecoderActivationValid(a: std.mem.Allocator, bytes: []const u8, i
 
 fn schemaReaderDecoderActivationValidAt(a: std.mem.Allocator, bytes: []const u8, incarnation: metadata_incarnation.MetadataClusterIncarnation, required: u16) !bool {
     if (bytes.len > topology_protocol.max_activation_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(topology_protocol.Activation, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(topology_protocol.Activation, a, bytes, .{});
     defer parsed.deinit();
     const activation = parsed.value;
     return activation.version >= required and activation.version <= topology_protocol.current_version and
@@ -74617,7 +74619,7 @@ fn admitIndexAliasStoreTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group
     var buf: [160]u8 = undefined;
     const raw = (try ApplyStore.stagingGet(txn, try ApplyStore.topologyActivationKeyForGroup(&buf, group_id))) orelse return true;
     if (raw.len > 1024) return error.InvalidCatalogRecord;
-    var activation = try std.json.parseFromSlice(topology_protocol.Activation, self.alloc, raw, .{});
+    var activation = try record_reader.parseFromSlice(topology_protocol.Activation, self.alloc, raw, .{});
     defer activation.deinit();
     if (activation.value.version < topology_protocol.index_aliases_version) return true;
     // Advertising the new capability can activate the decoder before an alias
@@ -74958,7 +74960,7 @@ fn checkPreparedMutationSize(alloc: std.mem.Allocator, bytes: []const u8) !void 
     const types = @import("../../system_catalog/prepared_transactions.zig");
     if (bytes.len <= types.max_bytes) return;
     if (bytes.len > types.max_mutation_bytes) return error.CatalogCommandTooLarge;
-    const parsed = std.json.parseFromSlice(types.Mutation, alloc, bytes, .{}) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(types.Mutation, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.CatalogCommandTooLarge,
     };
@@ -75023,7 +75025,7 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .update_sql_selinux_authority => |bytes| {
             const Update = system_catalog_storage.SelinuxAuthorityUpdate;
             if (bytes.len > Update.max_bytes) return error.InvalidMetadataTransitionEncoding;
-            var parsed = try std.json.parseFromSlice(Update, alloc, bytes, .{});
+            var parsed = try record_reader.parseFromSlice(Update, alloc, bytes, .{});
             defer parsed.deinit();
             try parsed.value.validate();
             try out.append(alloc, @backingInt(TransitionTag.update_sql_selinux_authority));
@@ -76493,7 +76495,7 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         },
         .compare_and_set_online_merge => blk: {
             if (encoded.len > @import("../topology_protocol.zig").max_transition_command_bytes) return error.InvalidMetadataTransitionEncoding;
-            const parsed = std.json.parseFromSlice(OnlineMergeUpdate, alloc, encoded[pos..], .{}) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(OnlineMergeUpdate, alloc, encoded[pos..], .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataTransitionEncoding,
             };
@@ -76511,7 +76513,7 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         },
         .admit_online_merge => blk: {
             if (encoded.len - pos > 16 * 1024) return error.InvalidMetadataTransitionEncoding;
-            var parsed = std.json.parseFromSlice(OnlineMergeAdmission, alloc, encoded[pos..], .{}) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(OnlineMergeAdmission, alloc, encoded[pos..], .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataTransitionEncoding,
             };
@@ -76794,7 +76796,7 @@ fn decodeStoreReportBaseline(a: std.mem.Allocator, bytes: []const u8) !store_rep
     if (version != 1 and version != 3) return error.InvalidMetadataTransitionEncoding;
     const len = try readInt(bytes, &pos, u32);
     if (len > bytes.len - pos) return error.InvalidMetadataTransitionEncoding;
-    var command = (try std.json.parseFromSlice(store_report_baseline.Command, a, bytes[pos..][0..len], .{})).value;
+    var command = (try record_reader.parseFromSlice(store_report_baseline.Command, a, bytes[pos..][0..len], .{})).value;
     pos += len;
     const record = try readStoreRecord(a, bytes, &pos);
     if (pos != bytes.len or record.store_id != command.request.report.store_id) return error.InvalidMetadataTransitionEncoding;
@@ -77176,28 +77178,28 @@ fn decodeReplicationSourceStatusRecord(alloc: std.mem.Allocator, encoded: []cons
 }
 
 fn decodeExtensionPackageRecord(alloc: std.mem.Allocator, encoded: []const u8) !extension_domain.PackageManifest {
-    var value = try std.json.parseFromSliceLeaky(extension_domain.PackageManifest, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var value = try record_reader.parseFromSliceLeaky(extension_domain.PackageManifest, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer value.deinitOwned(alloc);
     try value.validate();
     return value;
 }
 
 fn decodeInstalledExtensionRecord(alloc: std.mem.Allocator, encoded: []const u8) !extension_domain.InstalledExtension {
-    var value = try std.json.parseFromSliceLeaky(extension_domain.InstalledExtension, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var value = try record_reader.parseFromSliceLeaky(extension_domain.InstalledExtension, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer value.deinitOwned(alloc);
     try value.validate();
     return value;
 }
 
 fn decodeExtensionMemberRecord(alloc: std.mem.Allocator, encoded: []const u8) !extension_domain.ExtensionMember {
-    var value = try std.json.parseFromSliceLeaky(extension_domain.ExtensionMember, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var value = try record_reader.parseFromSliceLeaky(extension_domain.ExtensionMember, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer value.deinitOwned(alloc);
     try value.validate();
     return value;
 }
 
 fn decodeExtensionDependencyRecord(alloc: std.mem.Allocator, encoded: []const u8) !extension_domain.ExtensionDependency {
-    var value = try std.json.parseFromSliceLeaky(extension_domain.ExtensionDependency, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var value = try record_reader.parseFromSliceLeaky(extension_domain.ExtensionDependency, alloc, encoded, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer value.deinitOwned(alloc);
     try value.validate();
     return value;
@@ -80334,7 +80336,7 @@ fn readBackupCohortSeal(alloc: std.mem.Allocator, encoded: []const u8, pos: *usi
     if (tag != 1) return error.InvalidMetadataTransitionEncoding;
     const bytes = try readRequiredString(alloc, encoded, pos);
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").metadata_backup_cohort.SealReceipt, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").metadata_backup_cohort.SealReceipt, alloc, bytes, .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -80347,7 +80349,7 @@ fn readRelationMutationGuard(alloc: std.mem.Allocator, encoded: []const u8, pos:
     if (len == 0 or len > 8192 or len > encoded.len - pos.*) return error.InvalidMetadataTransitionEncoding;
     const json = encoded[pos.*..][0..len];
     pos.* += len;
-    var parsed = try std.json.parseFromSlice(system_catalog.RelationMutationGuard, alloc, json, .{});
+    var parsed = try record_reader.parseFromSlice(system_catalog.RelationMutationGuard, alloc, json, .{});
     defer parsed.deinit();
     return parsed.value.clone(alloc);
 }
@@ -81109,7 +81111,7 @@ fn readMergeTransitionRecord(
         const length = try readInt(encoded, pos, u32);
         if (length == 0 or length > 16 * 1024 or length > encoded.len - pos.*) return error.InvalidMetadataTransitionEncoding;
         if (length != 0) {
-            const parsed = try std.json.parseFromSlice(@import("../online_merge.zig").State, alloc, encoded[pos.*..][0..length], .{});
+            const parsed = try record_reader.parseFromSlice(@import("../online_merge.zig").State, alloc, encoded[pos.*..][0..length], .{});
             defer parsed.deinit();
             record.online = parsed.value;
             try record.online.?.validateRecord(record);
@@ -81418,7 +81420,7 @@ const RootAuthorityChains = struct {
         self.rows += 1;
         const store = address.store;
         const root = address.root;
-        const first = try std.json.parseFromSlice(store_root_enrollment.Authority, a, row.value, .{});
+        const first = try record_reader.parseFromSlice(store_root_enrollment.Authority, a, row.value, .{});
         defer first.deinit();
         if (first.value.generation != 0) return true;
         if (first.value.origin != root or first.value.successor == null) return error.InvalidMetadataSnapshot;
@@ -81433,7 +81435,7 @@ const RootAuthorityChains = struct {
             const enrollment = try ApplyStore.relationOptional(values, try store_root_enrollment.key(&buf, group, store, next.root_incarnation)) orelse return error.InvalidMetadataSnapshot;
             if (!(try store_root_enrollment.Identity.decodeRecord(a, enrollment)).matchesClaim(next)) return error.InvalidMetadataSnapshot;
             const bytes = try ApplyStore.relationOptional(values, try store_root_enrollment.authorityKey(&buf, group, store, next.root_incarnation)) orelse return error.InvalidMetadataSnapshot;
-            const link = try std.json.parseFromSlice(store_root_enrollment.Authority, a, bytes, .{});
+            const link = try record_reader.parseFromSlice(store_root_enrollment.Authority, a, bytes, .{});
             defer link.deinit();
             if (link.value.origin != root or link.value.generation != try std.math.add(u64, current.generation, 1)) return error.InvalidMetadataSnapshot;
             current = link.value;
@@ -81444,9 +81446,9 @@ const RootAuthorityChains = struct {
 };
 
 fn extendsRootAuthority(a: std.mem.Allocator, previous: []const u8, next: []const u8) !bool {
-    const before = try std.json.parseFromSlice(store_root_enrollment.Authority, a, previous, .{});
+    const before = try record_reader.parseFromSlice(store_root_enrollment.Authority, a, previous, .{});
     defer before.deinit();
-    const after = try std.json.parseFromSlice(store_root_enrollment.Authority, a, next, .{});
+    const after = try record_reader.parseFromSlice(store_root_enrollment.Authority, a, next, .{});
     defer after.deinit();
     return before.value.origin == after.value.origin and before.value.generation == after.value.generation and
         before.value.successor == null and after.value.successor != null;
@@ -81485,7 +81487,7 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
     };
     if (pinned) |required| if (!std.mem.eql(u8, &pq_id, required)) return error.InvalidMetadataSnapshot;
     const floor = try ApplyStore.relationOptional(values, try ApplyStore.topologyActivationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
-    var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, floor, .{});
+    var activation = try record_reader.parseFromSlice(topology_protocol.Activation, alloc, floor, .{});
     defer activation.deinit();
     const min_version = if (pinned != null) ProofPolicy.native_restore.version() else topology_protocol.pq_store_root_version;
     if (activation.value.version < min_version or activation.value.version > topology_protocol.current_version or
@@ -81581,7 +81583,7 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
             continue;
         }
         if (std.mem.startsWith(u8, row.key, file_prefix)) {
-            const parsed = try std.json.parseFromSlice(managed_file.Entry, alloc, row.value, .{});
+            const parsed = try record_reader.parseFromSlice(managed_file.Entry, alloc, row.value, .{});
             defer parsed.deinit();
             if (parsed.value.hasHybridInstallation() or parsed.value.hasLiveRotation() or parsed.value.hasRotationCutover()) try pins.put(alloc, row.key, row.value);
             continue;
@@ -82746,7 +82748,7 @@ const SnapshotStatementRange = struct {
 
     fn verify(routes: []@This(), group: u64, receipt: StatementActivationReceipt, fence: TableTransitionFence) !void {
         if (routes.len == 0 or routes.len > 4096) return error.InvalidMetadataSnapshot;
-        std.mem.sort(@This(), routes, {}, less);
+        stable_sort.sort(@This(), routes, {}, less);
         // A matching digest identifies the declared cut. Independently
         // require a complete partition of the keyspace and its published
         // membership, including on a node with no predecessor snapshot.
@@ -83034,7 +83036,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
     };
     if (minimum_version != 0) {
         const bytes = seen.get(try ApplyStore.topologyActivationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-        const activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
+        const activation = try record_reader.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
         const cluster_raw = seen.get(try metadataIncarnationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         if (activation.value.version < minimum_version or
@@ -83064,7 +83066,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
     if (has_checkpoint_policy) {
         var checkpoint_key_buf: [160]u8 = undefined;
         const bytes = seen.get(try ApplyStore.topologyActivationKeyForGroup(&checkpoint_key_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-        var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
+        var activation = try record_reader.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
         const raw_cluster = seen.get(try metadataIncarnationKeyForGroup(&checkpoint_key_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         const cluster = (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation;
@@ -83767,14 +83769,14 @@ fn verifySequenceDefaultTable(backing: std.mem.Allocator, reader: anytype, group
         if (stored != null) return error.InvalidSequenceDefaultReferences;
         return;
     }
-    const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, group)), .{});
+    const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, group)), .{});
     if (activation.version < topology_protocol.sql_column_sequences_version or activation.version > topology_protocol.current_version) return error.InvalidSequenceDefaultReferences;
     const attribute_key = try column_identities.key(.{ .group = group, .table = table_id });
     const attribute_bytes = reader.get(&attribute_key) catch |err| switch (err) {
         error.NotFound => return error.InvalidSequenceDefaultReferences,
         else => return err,
     };
-    const attributes = try std.json.parseFromSliceLeaky(column_identities.State, a, attribute_bytes, .{ .allocate = .alloc_always });
+    const attributes = try record_reader.parseFromSliceLeaky(column_identities.State, a, attribute_bytes, .{ .allocate = .alloc_always });
     const expected = try sql_sequence_uses.fromSchema(a, table_id, schema, attributes);
     const actual = try sql_sequence_uses.decode(a, stored orelse return error.InvalidSequenceDefaultReferences);
     if (expected.len != actual.len) return error.InvalidSequenceDefaultReferences;
@@ -83812,7 +83814,7 @@ fn verifySequenceDefaultDirectory(backing: std.mem.Allocator, group: u64, reader
             };
             if (tracked == null) try verifySequenceDefaultTable(backing, reader, group, table);
         } else if (std.mem.startsWith(u8, row.key, table_records)) {
-            var header = try std.json.parseFromSlice(struct { id: u64 }, backing, row.value, .{ .ignore_unknown_fields = true });
+            var header = try record_reader.parseFromSlice(struct { id: u64 }, backing, row.value, .{ .ignore_unknown_fields = true });
             defer header.deinit();
             try verifySequenceDefaultTable(backing, reader, group, header.value.id);
         }
@@ -83912,14 +83914,14 @@ fn verifyInitialCounterLeaseCut(backing: std.mem.Allocator, group: u64, reader: 
         if (!std.mem.startsWith(u8, row.key, publication_prefix) or !@import("../schema_reader_wire.zig").requiresInitialCounterSources(row.value)) continue;
         _ = region.reset(.retain_capacity);
         const a = region.allocator();
-        const publication = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, row.value, .{});
+        const publication = try record_reader.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, row.value, .{});
         try publication.validateState(a);
         if (!std.mem.eql(u8, &try publication.plan.digest(a), &publication.plan_digest)) return error.InvalidSequenceState;
         const effects = publication.plan.counter_effects orelse return error.InvalidSequenceState;
         if (effects.source_inputs.len == 0) return error.InvalidSequenceState;
         var key_buf: [256]u8 = undefined;
         if (!std.mem.eql(u8, row.key, try fk_generation_publication.initialKey(&key_buf, group, publication.plan.child.table_id))) return error.InvalidSequenceState;
-        const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group)), .{});
+        const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group)), .{});
         if (activation.version < topology_protocol.initial_fk_creation_copy_version or activation.version > topology_protocol.current_version or
             activation.member_count == 0 or std.mem.allEqual(u8, &activation.membership_fingerprint, 0)) return error.InvalidSequenceState;
         const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key_buf, group)));
@@ -83935,7 +83937,7 @@ fn verifyInitialCounterLeaseCut(backing: std.mem.Allocator, group: u64, reader: 
         // beneath a pending default. Compare the frozen source definition too.
         for (effects.source_inputs) |input| if (input.source.binding.generation == .serial) {
             const binding = input.source.binding;
-            const resource = try std.json.parseFromSliceLeaky(system_catalog.Resource, a, try reader.get(try system_catalog_storage.recordKeyAlloc(a, group, .sequence, binding.sequence_id)), .{});
+            const resource = try record_reader.parseFromSliceLeaky(system_catalog.Resource, a, try reader.get(try system_catalog_storage.recordKeyAlloc(a, group, .sequence, binding.sequence_id)), .{});
             const descriptor = try sql_sequences.sequence.Descriptor.decode(a, resource.source_json);
             if (resource.kind != .sequence or resource.id != binding.sequence_id or resource.parent_id != binding.namespace_id or
                 descriptor.id != binding.sequence_id or !std.meta.eql(try descriptor.definition(), input.source.definition)) return error.InvalidSequenceState;
@@ -83953,7 +83955,7 @@ const ScopeRetirementCheckpoint = struct {
     pub fn verifyHead(self: @This(), reader: anytype, head: scope_retirement.Head) !void {
         if (!std.mem.eql(u8, &head.metadata_incarnation, &try ApplyStore.catalogIncarnationTxn(reader, self.group))) return error.InvalidScopeRetirement;
         var buffer: [256]u8 = undefined;
-        var activation = try std.json.parseFromSlice(topology_protocol.Activation, self.alloc, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, self.group)), .{});
+        var activation = try record_reader.parseFromSlice(topology_protocol.Activation, self.alloc, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, self.group)), .{});
         defer activation.deinit();
         if (activation.value.version < (if (head.temporary_owner != null or head.native_losses != null or head.native_loss_requested or head.temporary_abandonment != null) topology_protocol.sql_relation_persistence_version else topology_protocol.sql_scope_retirement_version) or activation.value.version > topology_protocol.current_version or
             activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0)) return error.InvalidScopeRetirement;
@@ -84091,7 +84093,7 @@ fn requireSqlPreparedNativeRetirements(a: std.mem.Allocator, reader: anytype, gr
     try record.validate(a);
     try requireNativeDataFloorForCut(reader, group);
     var key: [256]u8 = undefined;
-    const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key, group)), .{});
+    const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key, group)), .{});
     if (activation.version < topology_protocol.sql_relation_persistence_version) return error.InvalidCatalogRecord;
     const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key, group)));
     if (!std.mem.eql(u8, &activation.incarnation, &incarnation.incarnation)) return error.InvalidCatalogRecord;
@@ -84141,7 +84143,7 @@ fn verifySqlPreparedNativeRetirements(backing: std.mem.Allocator, group: u64, re
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
         if (row.value.len > ApplyStore.PreparedTransactions.max_bytes) return error.InvalidCatalogRecord;
-        const record = try std.json.parseFromSliceLeaky(ApplyStore.PreparedTransactions.Record, a, row.value, .{});
+        const record = try record_reader.parseFromSliceLeaky(ApplyStore.PreparedTransactions.Record, a, row.value, .{});
         try requireSqlPreparedNativeRetirements(a, reader, group, record);
         if (record.publication_captures.len != 0 and record.decision != null and record.decision.?.status == .committed) {
             try publisher_journal.verifyPending(a, reader, .{
@@ -84157,12 +84159,12 @@ fn verifySqlPreparedNativeRetirements(backing: std.mem.Allocator, group: u64, re
 /// deciding their named transactions or trusting a secondary address alone.
 fn verifyCountedNativeLossJob(backing: std.mem.Allocator, a: std.mem.Allocator, group: u64, reader: anytype, stored_key: []const u8, bytes: []const u8) !void {
     if (bytes.len == 0 or bytes.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
-    const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, bytes, .{});
+    const job = try record_reader.parseFromSliceLeaky(restore_staging.Job, a, bytes, .{});
     var key: [320]u8 = undefined;
     if (!std.mem.eql(u8, stored_key, try restore_staging.jobKey(&key, group, job.plan.id))) return error.InvalidRestoreStaging;
     const progress_raw = (try ApplyStore.relationOptional(reader, try restore_staging.progressKey(&key, group, job.plan.id))) orelse return error.InvalidRestoreStaging;
     if (progress_raw.len == 0 or progress_raw.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
-    const progress = try std.json.parseFromSliceLeaky(restore_staging.Progress, a, progress_raw, .{});
+    const progress = try record_reader.parseFromSliceLeaky(restore_staging.Progress, a, progress_raw, .{});
     var plan_verified = false;
     for (job.plan.targets) |target| {
         if (target.native_reset != null) try native_settlement.requireResetDrop(a, reader, group, target);
@@ -84171,7 +84173,7 @@ fn verifyCountedNativeLossJob(backing: std.mem.Allocator, a: std.mem.Allocator, 
         if (!plan_verified) {
             if (!std.mem.eql(u8, &try job.plan.digest(a), &job.plan_digest)) return error.InvalidRestoreStaging;
             const raw = (try ApplyStore.relationOptional(reader, try ApplyStore.topologyActivationKeyForGroup(&key, group))) orelse return error.InvalidRestoreStaging;
-            const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, raw, .{});
+            const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, raw, .{});
             const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key, group)));
             if (activation.version < topology_protocol.lost_native_settlement_version or activation.version > topology_protocol.current_version or
                 activation.member_count == 0 or std.mem.allEqual(u8, &activation.membership_fingerprint, 0) or !std.meta.eql(activation.incarnation, incarnation.incarnation)) return error.InvalidRestoreStaging;
@@ -84191,7 +84193,7 @@ fn verifyCountedNativeLossJob(backing: std.mem.Allocator, a: std.mem.Allocator, 
         if (!plan_verified) {
             if (!std.mem.eql(u8, &try job.plan.digest(a), &job.plan_digest)) return error.InvalidRestoreStaging;
             const raw = (try ApplyStore.relationOptional(reader, try ApplyStore.topologyActivationKeyForGroup(&key, group))) orelse return error.InvalidRestoreStaging;
-            const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, raw, .{});
+            const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, raw, .{});
             if (activation.version < topology_protocol.sql_relation_persistence_version or activation.version > topology_protocol.current_version or
                 activation.member_count == 0 or std.mem.allEqual(u8, &activation.membership_fingerprint, 0) or !std.meta.eql(activation.incarnation, incarnation)) return error.InvalidRestoreStaging;
             plan_verified = true;
@@ -84223,7 +84225,7 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
     }
     if (try native_settlement.verifyDirectory(backing, reader, group, rows, cancelled)) {
         var activation_buffer: [192]u8 = undefined;
-        var activation = try std.json.parseFromSlice(topology_protocol.Activation, backing, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group)), .{});
+        var activation = try record_reader.parseFromSlice(topology_protocol.Activation, backing, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group)), .{});
         defer activation.deinit();
         const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&activation_buffer, group)));
         if (activation.value.version < topology_protocol.lost_native_settlement_version or activation.value.version > topology_protocol.current_version or
@@ -84236,7 +84238,7 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
     const trigger_restore_claims = try @import("../trigger_restore_claims.zig").verifyDirectory(backing, reader, group, rows, cancelled);
     if (logical_relations or reserved_oids or trigger_restore_claims) {
         var activation_buffer: [192]u8 = undefined;
-        var activation = try std.json.parseFromSlice(topology_protocol.Activation, backing, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group)), .{});
+        var activation = try record_reader.parseFromSlice(topology_protocol.Activation, backing, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&activation_buffer, group)), .{});
         defer activation.deinit();
         if (activation.value.version < topology_protocol.sql_table_triggers_version or activation.value.version > topology_protocol.current_version) return error.InvalidRestoreStaging;
         const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&activation_buffer, group)));
@@ -84246,7 +84248,7 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
     try verifySequenceDefaultDirectory(backing, group, reader, rows, cancelled);
     if ((try sql_fk_uses.progress(reader, group)).revision != 0) {
         var buffer: [192]u8 = undefined;
-        var activation = try std.json.parseFromSlice(topology_protocol.Activation, backing, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, group)), .{});
+        var activation = try record_reader.parseFromSlice(topology_protocol.Activation, backing, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, group)), .{});
         defer activation.deinit();
         if (activation.value.version < topology_protocol.foreign_key_directory_version or activation.value.version > topology_protocol.current_version) return error.InvalidForeignKeyDependencies;
     }
@@ -84262,7 +84264,7 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
     const counter_prefix = try a.dupe(u8, try sql_sequences.journal.prefixForGroup(&buffer, group));
     const outcome_prefix = try a.dupe(u8, try sql_sequences.outcomes.prefixForGroup(&buffer, group));
     const meta_key = try std.mem.concat(a, u8, &.{ catalog_prefix, "meta" });
-    const meta = if (try ApplyStore.relationOptional(reader, meta_key)) |bytes| try std.json.parseFromSliceLeaky(system_catalog.Meta, a, bytes, .{}) else system_catalog.Meta{};
+    const meta = if (try ApplyStore.relationOptional(reader, meta_key)) |bytes| try record_reader.parseFromSliceLeaky(system_catalog.Meta, a, bytes, .{}) else system_catalog.Meta{};
     try rows.reset();
     const present = meta.sequence_outcome_head != null or present: {
         while (try rows.next()) |row| {
@@ -84272,7 +84274,7 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
         break :present false;
     };
     if (!present) return;
-    const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, group)), .{});
+    const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, group)), .{});
     if (activation.version < topology_protocol.sql_sequence_catalog_version or activation.version > topology_protocol.current_version or
         activation.member_count == 0 or std.mem.allEqual(u8, &activation.membership_fingerprint, 0)) return error.InvalidSequenceState;
     const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&buffer, group)));
@@ -84309,19 +84311,19 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (!std.mem.startsWith(u8, row.key, record_prefix)) continue;
         // Do not decode potentially large view payloads just to check names.
-        const header = try std.json.parseFromSliceLeaky(struct { kind: system_catalog.Kind, id: u64, parent_id: u64, name: []const u8 }, a, row.value, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSliceLeaky(struct { kind: system_catalog.Kind, id: u64, parent_id: u64, name: []const u8 }, a, row.value, .{ .ignore_unknown_fields = true });
         if (!system_catalog.namespaceRelation(header.kind)) continue;
         const name_key = try a.alloc(u8, 8 + header.name.len);
         std.mem.writeInt(u64, name_key[0..8], header.parent_id, .big);
         @memcpy(name_key[8..], header.name);
         if ((try names.getOrPut(a, name_key)).found_existing) return error.InvalidSequenceState;
         if (header.kind != .sequence) continue;
-        const resource = try std.json.parseFromSliceLeaky(system_catalog.Resource, a, row.value, .{});
+        const resource = try record_reader.parseFromSliceLeaky(system_catalog.Resource, a, row.value, .{});
         if (resource.id == 0 or resource.id >= meta.next_id or resource.storage_name.len != 0 or resource.tablespace_id != 0 or !std.mem.eql(u8, resource.location_json, "null") or
             !std.mem.eql(u8, row.key, try system_catalog_storage.recordKeyAlloc(a, group, .sequence, resource.id))) return error.InvalidSequenceState;
         try system_catalog.validateTableName(resource.name);
         const namespace_key = try system_catalog_storage.recordKeyAlloc(a, group, .namespace, resource.parent_id);
-        const namespace = try std.json.parseFromSliceLeaky(system_catalog.Resource, a, try reader.get(namespace_key), .{});
+        const namespace = try record_reader.parseFromSliceLeaky(system_catalog.Resource, a, try reader.get(namespace_key), .{});
         if (namespace.kind != .namespace or namespace.id != resource.parent_id) return error.InvalidSequenceState;
         if (try registry.getEntry(.{ .namespace_id = namespace.id, .name = resource.name }) != null) return error.InvalidSequenceState;
         const descriptor = try sequence.Descriptor.decode(a, resource.source_json);
@@ -84346,7 +84348,7 @@ fn verifySqlSequenceCut(backing: std.mem.Allocator, group: u64, reader: anytype,
                 const bytes = try reader.get(&try column_identities.key(.{ .group = group, .table = owner.table_id }));
                 try validateColumnIdentityRecord(a, .{ .group = group, .table = owner.table_id }, bytes, table_bytes);
                 const table = try decodeTableRecord(a, table_bytes);
-                entry.value_ptr.* = .{ .namespace_id = namespace_id, .columns = try std.json.parseFromSliceLeaky(column_identities.State, a, bytes, .{ .allocate = .alloc_always }), .schema = try std.json.parseFromSliceLeaky(std.json.Value, a, table.schema_json, .{}) };
+                entry.value_ptr.* = .{ .namespace_id = namespace_id, .columns = try record_reader.parseFromSliceLeaky(column_identities.State, a, bytes, .{ .allocate = .alloc_always }), .schema = try std.json.parseFromSliceLeaky(std.json.Value, a, table.schema_json, .{}) };
             }
             if (entry.value_ptr.namespace_id != resource.parent_id or entry.value_ptr.columns.columnById(owner.column_id) == null) return error.InvalidSequenceState;
             if (layout.internal_identity) {
@@ -84390,7 +84392,7 @@ const TableRetirementCheckpoint = struct {
         defer region.deinit();
         const a = region.allocator();
         var buffer: [256]u8 = undefined;
-        const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, self.group)), .{});
+        const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, try reader.get(try ApplyStore.topologyActivationKeyForGroup(&buffer, self.group)), .{});
         const incarnation = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&buffer, self.group)));
         if (activation.version < (if (head.native_loss != null) topology_protocol.sql_relation_persistence_version else if (head.scope.parent != null or (head.physical != null and head.physical.?.summary.document_source)) topology_protocol.sql_scope_retirement_version else if (!std.mem.allEqual(u8, &head.scope.target_digest, 0)) topology_protocol.table_retirement_public_version else if (head.direct_catalog_revision != 0) topology_protocol.table_retirement_direct_version else if (head.schema_attempts != 0) topology_protocol.table_retirement_survivors_version else if (head.physical != null) topology_protocol.table_retirement_physical_version else topology_protocol.table_retirement_version) or activation.version > topology_protocol.current_version or activation.member_count == 0 or
             !std.mem.eql(u8, &head.incarnation, &incarnation.incarnation) or !std.mem.eql(u8, &activation.incarnation, &head.incarnation)) return error.InvalidCatalogRecord;
@@ -84641,7 +84643,7 @@ fn verifySqlViewRecord(backing: std.mem.Allocator, reader: anytype, group: u64, 
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
-    const resource = try std.json.parseFromSliceLeaky(system_catalog.Resource, a, bytes, .{ .allocate = .alloc_always });
+    const resource = try record_reader.parseFromSliceLeaky(system_catalog.Resource, a, bytes, .{ .allocate = .alloc_always });
     if (resource.kind != .view or resource.id != expected_id or resource.id == 0 or resource.parent_id == 0) return error.InvalidSqlViewRecord;
     var record = try sql_views.Record.decode(a, resource.source_json);
     defer record.deinit();
@@ -84655,7 +84657,7 @@ fn verifySqlViewRecord(backing: std.mem.Allocator, reader: anytype, group: u64, 
         if (!std.mem.eql(u8, &backing_generation.schema_digest, &try restore_staging.runtimeSchemaDigestForTable(a, table.query_definition.?.schema_json))) return error.InvalidSqlViewRecord;
         if (resource.tablespace_id != 0) {
             const space_key = try system_catalog_storage.recordKeyAlloc(a, group, .tablespace, resource.tablespace_id);
-            const space = try std.json.parseFromSliceLeaky(system_catalog.Resource, a, try reader.get(space_key), .{});
+            const space = try record_reader.parseFromSliceLeaky(system_catalog.Resource, a, try reader.get(space_key), .{});
             if (space.kind != .tablespace or space.id != resource.tablespace_id) return error.InvalidSqlViewRecord;
         }
     } else if (resource.storage_name.len != 0 or resource.tablespace_id != 0) return error.InvalidSqlViewRecord;
@@ -84677,7 +84679,7 @@ fn verifySqlViewRecord(backing: std.mem.Allocator, reader: anytype, group: u64, 
         else => return err,
     };
     if (namespace_bytes) |raw| {
-        const namespace = try std.json.parseFromSliceLeaky(system_catalog.Resource, a, raw, .{});
+        const namespace = try record_reader.parseFromSliceLeaky(system_catalog.Resource, a, raw, .{});
         if (namespace.kind != .namespace or namespace.id != resource.parent_id) return error.InvalidSqlViewRecord;
         if (namespace.id == system_catalog.default_namespace_id and
             (!std.mem.eql(u8, namespace.name, system_catalog.default_namespace_name) or namespace.parent_id != system_catalog.default_database_id))
@@ -84685,7 +84687,7 @@ fn verifySqlViewRecord(backing: std.mem.Allocator, reader: anytype, group: u64, 
     } else if (resource.parent_id != system_catalog.default_namespace_id) return error.InvalidSqlViewRecord;
     var key_buf: [160]u8 = undefined;
     const activation_bytes = try reader.get(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group));
-    const activation = try std.json.parseFromSliceLeaky(topology_protocol.Activation, a, activation_bytes, .{});
+    const activation = try record_reader.parseFromSliceLeaky(topology_protocol.Activation, a, activation_bytes, .{});
     const required_view_protocol = if (record.value.definition.requiredFormat() >= 3) topology_protocol.sql_document_view_indexes_version else if (record.value.materialization != null) topology_protocol.sql_materialized_view_version else if (record.value.definition.requiredFormat() >= 2) topology_protocol.sql_view_domains_version else topology_protocol.sql_view_catalog_version;
     if (activation.version < required_view_protocol or activation.version > topology_protocol.current_version or
         activation.member_count == 0 or std.mem.allEqual(u8, &activation.membership_fingerprint, 0))
@@ -84717,7 +84719,7 @@ fn verifySqlViewRecord(backing: std.mem.Allocator, reader: anytype, group: u64, 
             },
             .view => {
                 const key = try system_catalog_storage.recordKeyAlloc(sa, group, .view, source.table_id);
-                const parent = try std.json.parseFromSliceLeaky(system_catalog.Resource, sa, try reader.get(key), .{});
+                const parent = try record_reader.parseFromSliceLeaky(system_catalog.Resource, sa, try reader.get(key), .{});
                 if (parent.kind != .view or parent.id != source.table_id) return error.InvalidSqlViewRecord;
                 var state = try sql_views.Record.decode(sa, parent.source_json);
                 defer state.deinit();
@@ -84891,7 +84893,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
     const owner = try standalone_native_owner.decode(values.get(try standalone_native_owner.key(&buf, group_id)) orelse return error.InvalidMetadataSnapshot);
     if (!owner.eql(request.binding())) return error.InvalidMetadataSnapshot;
     const activation_raw = values.get(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
-    var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, activation_raw, .{});
+    var activation = try record_reader.parseFromSlice(topology_protocol.Activation, alloc, activation_raw, .{});
     defer activation.deinit();
     const verifier = if (ProofPolicy.native_reporter.active(activation.value.version)) blk: {
         const Reader = struct {
@@ -84925,7 +84927,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
     defer alloc.free(baseline_key);
     var baseline: ApplyStore.BaselineState = .{};
     if (values.get(baseline_key)) |encoded| {
-        var parsed = try std.json.parseFromSlice(ApplyStore.BaselineState, alloc, encoded, .{});
+        var parsed = try record_reader.parseFromSlice(ApplyStore.BaselineState, alloc, encoded, .{});
         defer parsed.deinit();
         baseline = parsed.value;
     }
@@ -84939,7 +84941,7 @@ fn validateNativePrimaryBirthSnapshotTable(
     row: anytype,
     values: *const std.StringHashMapUnmanaged([]const u8),
 ) !struct { rows: usize, version: u16 } {
-    var parsed = try std.json.parseFromSlice(native_birth.Header, alloc, row.value, .{});
+    var parsed = try record_reader.parseFromSlice(native_birth.Header, alloc, row.value, .{});
     defer parsed.deinit();
     const a = parsed.arena.allocator();
     const header = parsed.value;
@@ -84967,7 +84969,7 @@ fn validateNativePrimaryBirthSnapshotTable(
         const data_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(header.table.name, @intCast(ordinal), header.table.min_ranges, header.transition_generation);
         if (values.contains(try rangeKeyForGroup(&key, group, data_group))) return error.InvalidMetadataSnapshot;
         const bytes = values.get(try native_birth.groupKey(&key, group, data_group)) orelse return error.InvalidMetadataSnapshot;
-        const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, a, bytes, .{});
+        const shard = try record_reader.parseFromSliceLeaky(native_birth.Shard, a, bytes, .{});
         if (shard.table_id != header.table.table_id or shard.ordinal != ordinal) return error.InvalidMetadataSnapshot;
         try native_birth.validateTargets(shard.targets, header.table.desired_replica_count);
         targets.* = shard.targets;
@@ -84998,8 +85000,8 @@ fn verifyRetainedNativeMount(alloc: std.mem.Allocator, reader: anytype, group: u
     const mount = try native_readiness.MountRecord.decode(row.value);
     const admitted = try native_readiness.decodeDigest(try reader.get(try native_readiness.key(&key, group, data_group)));
     if (!std.mem.eql(u8, &admitted, &mount.plan)) return error.InvalidCatalogRecord;
-    const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, a, try reader.get(try native_birth.groupKey(&key, group, data_group)), .{ .allocate = .alloc_always });
-    const header = try std.json.parseFromSliceLeaky(native_birth.Header, a, try reader.get(try native_birth.tableKey(&key, group, shard.table_id)), .{ .allocate = .alloc_always });
+    const shard = try record_reader.parseFromSliceLeaky(native_birth.Shard, a, try reader.get(try native_birth.groupKey(&key, group, data_group)), .{ .allocate = .alloc_always });
+    const header = try record_reader.parseFromSliceLeaky(native_birth.Header, a, try reader.get(try native_birth.tableKey(&key, group, shard.table_id)), .{ .allocate = .alloc_always });
     const cluster = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key, group)));
     if (header.authority.metadata_group_id != group or !std.meta.eql(header.authority.metadata_incarnation, cluster.incarnation) or
         header.table.table_id != shard.table_id or shard.ordinal >= header.table.min_ranges) return error.InvalidCatalogRecord;
@@ -85008,7 +85010,7 @@ fn verifyRetainedNativeMount(alloc: std.mem.Allocator, reader: anytype, group: u
     var leader_found = false;
     for (shard.targets, stores) |target, *store| {
         const raw = try reader.get(try store_root_enrollment.key(&key, group, target.store_id, target.root_incarnation));
-        const identity = try std.json.parseFromSliceLeaky(store_root_enrollment.Identity, a, raw, .{});
+        const identity = try record_reader.parseFromSliceLeaky(store_root_enrollment.Identity, a, raw, .{});
         if (identity.node_id != target.node_id or identity.store_id != target.store_id or identity.root_incarnation != target.root_incarnation or
             !std.meta.eql(identity.metadata_incarnation, cluster.incarnation) or identity.pq_key_id == null) return error.InvalidCatalogRecord;
         // This projection is only an input to the historical digest. Both
@@ -85031,7 +85033,7 @@ fn validateNativeRestoreRangeSnapshot(alloc: std.mem.Allocator, group: u64, row:
     if (!std.mem.eql(u8, row.key, try native_birth.VerifiedRestoreRange.key(&key, group, request.table_id, request.ordinal)))
         return error.InvalidMetadataSnapshot;
     const header_bytes = try reader.get(try native_birth.tableKey(&key, group, request.table_id));
-    const parsed = try std.json.parseFromSlice(native_birth.Header, alloc, header_bytes, .{});
+    const parsed = try record_reader.parseFromSlice(native_birth.Header, alloc, header_bytes, .{});
     defer parsed.deinit();
     const header = parsed.value;
     const source = header.restore_source orelse return error.InvalidMetadataSnapshot;
@@ -85066,7 +85068,7 @@ fn verifyRetainedNativePublication(alloc: std.mem.Allocator, reader: anytype, gr
     if (!std.mem.eql(u8, row.key, try native_birth.Publication.key(&key, group, publication.table_id)))
         return error.InvalidMetadataSnapshot;
     const header_bytes = try reader.get(try native_birth.tableKey(&key, group, publication.table_id));
-    const parsed = try std.json.parseFromSlice(native_birth.Header, alloc, header_bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(native_birth.Header, alloc, header_bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const header = parsed.value;
     try native_birth.validateTable(header.table);
@@ -85104,7 +85106,7 @@ fn verifyRetainedNativePublication(alloc: std.mem.Allocator, reader: anytype, gr
         } else if (members) |list| list[ordinal] = .{ .group = data_group, .digest = mount.digest() };
     }
     if (members) |list| {
-        std.mem.sort(Member, list, {}, Member.less);
+        stable_sort.sort(Member, list, {}, Member.less);
         var plan = native_readiness.TablePlan.init(header.authority, publication.table_id, publication.transition_generation, list.len);
         for (list) |member| plan.add(member.group, member.digest);
         if (!std.mem.eql(u8, &publication.mount_plan, &plan.finish())) return error.InvalidMetadataSnapshot;
@@ -85285,7 +85287,7 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             required_version = @max(required_version, version);
         }
         if (std.mem.startsWith(u8, row.key, graph_receipt_prefix)) {
-            const header = try std.json.parseFromSlice(struct { participant_count: ?u8 = null }, alloc, row.value, .{ .ignore_unknown_fields = true });
+            const header = try record_reader.parseFromSlice(struct { participant_count: ?u8 = null }, alloc, row.value, .{ .ignore_unknown_fields = true });
             defer header.deinit();
             const decoder = if (header.value.participant_count == 0) topology_protocol.graph_unadmitted_abort_version else topology_protocol.graph_request_receipt_version;
             required_version = @max(required_version, decoder);
@@ -85372,12 +85374,12 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                         const key = try system_catalog_storage.recordKeyAlloc(self.a, self.group, .database, id);
                         defer self.a.free(key);
                         const bytes = self.values.get(key) orelse return error.InvalidMetadataSnapshot;
-                        var database = std.json.parseFromSlice(system_catalog.Resource, self.a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+                        var database = record_reader.parseFromSlice(system_catalog.Resource, self.a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
                         defer database.deinit();
                         if (database.value.kind != .database or database.value.id != id or database.value.parent_id != 0) return error.InvalidMetadataSnapshot;
                     }
                 };
-                var record = std.json.parseFromSlice(sql_settings.Record, alloc, row.value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+                var record = record_reader.parseFromSlice(sql_settings.Record, alloc, row.value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
                 defer record.deinit();
                 record.value.validate() catch return error.InvalidMetadataSnapshot;
                 try sql_settings.requireDatabaseBindings(alloc, record.value, null, Reader{ .a = alloc, .group = group_id, .values = values });
@@ -85442,7 +85444,7 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();
-            const canceled = std.json.parseFromSliceLeaky(native_birth.CanceledRestore, a, row.value, .{}) catch |err|
+            const canceled = record_reader.parseFromSliceLeaky(native_birth.CanceledRestore, a, row.value, .{}) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
             var key: [256]u8 = undefined;
             if (!std.mem.eql(u8, row.key, try native_birth.CanceledRestore.key(&key, group_id, canceled.table_id)))
@@ -85811,7 +85813,7 @@ fn RestoreOwnerProjectionVerifier(comptime Reader: type) type {
             if (!std.mem.eql(u8, key_bytes, try ApplyStore.restoreOwnerProjectionKey(&key, group, id))) return error.InvalidMetadataSnapshot;
             const bytes = (try self.reader.get(try restore_staging.jobKey(&key, group, id))) orelse return error.InvalidMetadataSnapshot;
             const progress_bytes = (try self.reader.get(try restore_staging.progressKey(&key, group, id))) orelse return error.InvalidMetadataSnapshot;
-            var progress = try std.json.parseFromSlice(restore_staging.Progress, alloc, progress_bytes, .{});
+            var progress = try record_reader.parseFromSlice(restore_staging.Progress, alloc, progress_bytes, .{});
             defer progress.deinit();
             if (value.len == 65) {
                 const state = progress.value.state;
@@ -85825,7 +85827,7 @@ fn RestoreOwnerProjectionVerifier(comptime Reader: type) type {
                 self.written += 1;
                 return;
             }
-            var parsed = try std.json.parseFromSlice(restore_staging.Job, alloc, bytes, .{});
+            var parsed = try record_reader.parseFromSlice(restore_staging.Job, alloc, bytes, .{});
             defer parsed.deinit();
             const job = parsed.value;
             try job.plan.validate(alloc);
@@ -109146,7 +109148,7 @@ fn exerciseTemporaryIndexCommandFence(comptime publication: bool, public: [32]u8
         fn submit(store: *ApplyStore, alloc: std.mem.Allocator, command: SystemCatalogCommand) !C.Outcome {
             try store.applyStandaloneCommand(group, .{ .apply_system_catalog = try std.json.Stringify.valueAlloc(alloc, command, .{}) });
             const bytes = try store.sqlCatalogOutcome(alloc, group, try C.observation(alloc, command));
-            return (try std.json.parseFromSliceLeaky(?C.Outcome, alloc, bytes, .{})) orelse error.MissingCatalogOutcome;
+            return (try record_reader.parseFromSliceLeaky(?C.Outcome, alloc, bytes, .{})) orelse error.MissingCatalogOutcome;
         }
     };
     const principal = try L.principalDigest(a, .bootstrap);
@@ -112854,7 +112856,7 @@ fn exerciseNativeDropReset(a: std.mem.Allocator, store: *ApplyStore, txn: *docst
     const boot = request.expected;
     const pending = (try native_settlement.pendingDrop(a, txn, group, request.before, current)).?;
     try std.testing.expectEqual(try committed.digest(), pending.settlement);
-    const previous = try std.json.parseFromSliceLeaky(retirement.Job, a, original.relational_retirement_json, .{});
+    const previous = try record_reader.parseFromSliceLeaky(retirement.Job, a, original.relational_retirement_json, .{});
     try std.testing.expectEqualStrings(previous.target_schema_json, pending.target_schema_json);
 
     var successor = current;
@@ -112863,7 +112865,7 @@ fn exerciseNativeDropReset(a: std.mem.Allocator, store: *ApplyStore, txn: *docst
     successor.sql_persistence.?.data_generation += 1;
     const owner: metadata.RangeRecord = .{ .table_id = successor.table_id, .group_id = 703, .range_id = 703, .doc_identity_shard_id = 703, .doc_identity_range_id = 703, .start_key = "" };
     successor.relational_retirement_json = try native_settlement.freshDrop(a, current, successor, owner, pending.target_schema_json);
-    const fresh = try std.json.parseFromSliceLeaky(retirement.Job, a, successor.relational_retirement_json, .{});
+    const fresh = try record_reader.parseFromSliceLeaky(retirement.Job, a, successor.relational_retirement_json, .{});
     try std.testing.expect(fresh.drop and fresh.phase == .fencing and fresh.verified_owners == 0 and fresh.failure.len == 0 and fresh.retry_generation == 0);
     try std.testing.expect(!try retirement.permitsDrop(a, successor));
     try std.testing.expect(fresh.owners.len == 1 and fresh.owners[0].group_id == owner.group_id and fresh.owners[0].range_id == owner.range_id);
@@ -112891,7 +112893,7 @@ fn exerciseNativeDropReset(a: std.mem.Allocator, store: *ApplyStore, txn: *docst
     try store.requireSqlRelationResetPlanTxn(a, txn, group, plan);
     const encoded = try std.json.Stringify.valueAlloc(a, plan, .{});
     try std.testing.expect(std.mem.indexOf(u8, encoded, "native_drop_settlement") != null);
-    const restored = try std.json.parseFromSliceLeaky(restore_staging.Plan, a, encoded, .{});
+    const restored = try record_reader.parseFromSliceLeaky(restore_staging.Plan, a, encoded, .{});
     try restored.validate(a);
     try std.testing.expectEqual(try plan.digest(a), try restored.digest(a));
 
@@ -112976,7 +112978,7 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
         };
         if (preparing_drop) {
             const original = try native_settlement.freshDrop(a, table, table, range, target);
-            var pending = try std.json.parseFromSliceLeaky(retirement.Job, a, original, .{});
+            var pending = try record_reader.parseFromSliceLeaky(retirement.Job, a, original, .{});
             pending.retry_generation = 2;
             if (mode == .unlogged_drop_ready) pending.phase = .ready else pending.failure = "interrupted fence";
             table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, pending, .{});
@@ -113140,7 +113142,7 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
                     try sources.requireResource(a, &txn, group, namespace);
                     try std.testing.expectError(error.InvalidCatalogRecord, verifyIndexPublicationGroupTxn(a, &txn, group));
                 }
-                const selected = try std.json.parseFromSliceLeaky(sql_relation_boots.LostNativeWork, a, try store.sqlRelationBootJson(a, group, query), .{});
+                const selected = try record_reader.parseFromSliceLeaky(sql_relation_boots.LostNativeWork, a, try store.sqlRelationBootJson(a, group, query), .{});
                 const loss = selected.settlement.?;
                 try std.testing.expect((loss.work == .publication) == publication);
                 try std.testing.expect((loss.work == .drop_preparation) == preparing_drop);
@@ -113188,18 +113190,18 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
                     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applySqlRelationBootTxn(&txn, group, encoded));
                 }
                 const preview = try store.sqlRelationBootPreflightJson(a, group, encoded);
-                _ = try committed.requireApplied(try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, preview, .{}));
+                _ = try committed.requireApplied(try record_reader.parseFromSliceLeaky(sql_relation_boots.Observation, a, preview, .{}));
                 const unapplied = try store.sqlRelationBootJson(a, group, committed.observationQuery());
-                try std.testing.expectError(error.SqlRelationOwnerChanged, committed.requireApplied(try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, unapplied, .{})));
+                try std.testing.expectError(error.SqlRelationOwnerChanged, committed.requireApplied(try record_reader.parseFromSliceLeaky(sql_relation_boots.Observation, a, unapplied, .{})));
                 try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = encoded });
             }
             const ack = try store.sqlRelationBootJson(a, group, committed.observationQuery());
-            _ = try committed.requireApplied(try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, ack, .{}));
-            const selected = try std.json.parseFromSliceLeaky(sql_relation_boots.LostNativeWork, a, try store.sqlRelationBootJson(a, group, query), .{});
+            _ = try committed.requireApplied(try record_reader.parseFromSliceLeaky(sql_relation_boots.Observation, a, ack, .{}));
+            const selected = try record_reader.parseFromSliceLeaky(sql_relation_boots.LostNativeWork, a, try store.sqlRelationBootJson(a, group, query), .{});
             try std.testing.expect(selected.settlement == null);
             if (!unlogged) {
                 const response = try store.sqlRelationBootJson(a, group, .{ .lost_temporary = query.lost_native_work });
-                const ready = try std.json.parseFromSliceLeaky(sql_relation_boots.LostTemporaryTarget, a, response, .{});
+                const ready = try record_reader.parseFromSliceLeaky(sql_relation_boots.LostTemporaryTarget, a, response, .{});
                 try std.testing.expect(!ready.retired and ready.held == null and ready.namespace != null);
             }
             var txn = try store.store.beginWriteTxn();
@@ -113253,7 +113255,7 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
             continue;
         }
         const bytes = try store.sqlRelationBootJson(a, group, .{ .maintenance = request });
-        const observed = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, bytes, .{});
+        const observed = try record_reader.parseFromSliceLeaky(sql_relation_boots.Observation, a, bytes, .{});
         try observed.maintenance.?.requireFor(request, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
         try std.testing.expectEqual(@as(u64, 0), observed.maintenance.?.binding.namespace.owner.issuer_node_id);
         try std.testing.expectEqual(@as(u64, 1), observed.record.?.node_id);
@@ -113408,7 +113410,7 @@ fn sqlExtensionControlKeyForGroup(buf: []u8, group: u64, name: []const u8) ![]co
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:sql_extension_control:{d}:{s}", .{ group, name });
 }
 fn decodeSqlExtensionControlRecord(a: std.mem.Allocator, bytes: []const u8) !extension_domain.sql_package.PackageControl {
-    var parsed = try std.json.parseFromSlice(extension_domain.sql_package.PackageControl, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(extension_domain.sql_package.PackageControl, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value.cloneOwned(a);
@@ -113440,7 +113442,7 @@ fn verifySqlExtensionControlsCheckpointTxn(alloc: std.mem.Allocator, txn: *docst
                 var key: [256]u8 = undefined;
                 if (!std.mem.eql(u8, item.key, try sqlExtensionControlKeyForGroup(&key, group, control.name))) return error.InvalidCatalogRecord;
             } else {
-                const package = try std.json.parseFromSliceLeaky(extension_domain.PackageManifest, a, item.value, .{ .ignore_unknown_fields = true });
+                const package = try record_reader.parseFromSliceLeaky(extension_domain.PackageManifest, a, item.value, .{ .ignore_unknown_fields = true });
                 if (package.sql != null) {
                     try package.validate();
                     var key: [256]u8 = undefined;
@@ -113455,7 +113457,7 @@ fn verifySqlExtensionControlsCheckpointTxn(alloc: std.mem.Allocator, txn: *docst
     }
     if (try ApplyStore.stagingGet(txn, ApplyStore.standalone_catalog_key)) |bytes| {
         if (try sqlExtensionAuxiliaryPresent(bytes)) {
-            const auxiliary = try std.json.parseFromSliceLeaky(ApplyStore.StandaloneCatalogAuxiliary, a, bytes, .{ .ignore_unknown_fields = true });
+            const auxiliary = try record_reader.parseFromSliceLeaky(ApplyStore.StandaloneCatalogAuxiliary, a, bytes, .{ .ignore_unknown_fields = true });
             try (extension_domain.sql_package.Registry{ .packages = auxiliary.extension_packages, .controls = auxiliary.sql_extension_controls }).validateControls();
         }
     }
@@ -113506,7 +113508,7 @@ fn sqlExtensionAuxiliaryPresent(bytes: []const u8) !bool {
         present: bool = false,
         pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
             if (try source.peekNextTokenType() != .array_begin) {
-                if (try source.peekNextTokenType() == .object_begin) return .{ .present = (try std.json.innerParse(Package, a, source, options)).sql.present };
+                if (try source.peekNextTokenType() == .object_begin) return .{ .present = (try record_reader.innerParse(Package, a, source, options)).sql.present };
                 try source.skipValue();
                 return .{};
             }
@@ -113514,7 +113516,7 @@ fn sqlExtensionAuxiliaryPresent(bytes: []const u8) !bool {
             var present = false;
             while (try source.peekNextTokenType() != .array_end) {
                 if (!present and try source.peekNextTokenType() == .object_begin) {
-                    present = (try std.json.innerParse(Package, a, source, options)).sql.present;
+                    present = (try record_reader.innerParse(Package, a, source, options)).sql.present;
                 } else try source.skipValue();
             }
             _ = try source.next();
@@ -113542,7 +113544,7 @@ fn sqlExtensionAuxiliaryPresent(bytes: []const u8) !bool {
     const Probe = struct { extension_packages: Packages = .{}, sql_extension_controls: Controls = .{} };
     var scratch: [8192]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    var parsed = std.json.parseFromSlice(Probe, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true, .max_value_len = 4096 }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Probe, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true, .max_value_len = 4096 }) catch |err| switch (err) {
         error.OutOfMemory, error.ValueTooLong => return error.SqlProgramLimitExceeded,
         else => return err,
     };
@@ -116078,7 +116080,7 @@ fn verifyManagedRangePlanForTest(
     const second_group = routed.range.group_id;
     const plan = (try store.managedTableRangePlanTxn(scratch, txn, group, range_request)).?;
     const encoded_plan = try plan.encode(scratch);
-    const decoded_plan = try std.json.parseFromSliceLeaky(managed_birth.RangePlan, scratch, encoded_plan, .{});
+    const decoded_plan = try record_reader.parseFromSliceLeaky(managed_birth.RangePlan, scratch, encoded_plan, .{});
     try std.testing.expectEqualDeep(plan.publication, decoded_plan.publication);
     try std.testing.expectEqualDeep(plan.shards, decoded_plan.shards);
     try std.testing.expectEqualDeep(plan.endpoints, decoded_plan.endpoints);
@@ -116350,7 +116352,7 @@ fn runManagedHiddenTableRecovery() !void {
     const expected_claim = (managed_birth.RangeReservation{ .table_id = provisional.table_id, .shard = 0 }).encode();
     try std.testing.expectEqualSlices(u8, &expected_claim, stored_claim);
     const authority_json = (try store.managedRangeAuthorityJson(scratch, group, data_group)).?;
-    const authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, authority_json, .{});
+    const authority = try record_reader.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, authority_json, .{});
     try std.testing.expectEqual(provisional.table_id, authority.binding().namespace.table_id);
     try std.testing.expectEqual(data_group, authority.binding().namespace.range_id);
     try std.testing.expectEqualStrings("", authority.range.start_key);
@@ -116446,7 +116448,7 @@ fn runManagedHiddenTableRecovery() !void {
         const initial_enrollment = try store_root_enrollment.Request.sign(identity, signer.seed);
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, initial_enrollment, .{}) });
         const encoded_enrollment = try enrollment_http.encodePqEnrollmentAlloc(scratch, identity, signer, signers[index]);
-        const parsed_enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, encoded_enrollment, .{});
+        const parsed_enrollment = try record_reader.parseFromSliceLeaky(enrollment_http.Request, scratch, encoded_enrollment, .{});
         const enrollment = try std.json.Stringify.valueAlloc(scratch, try parsed_enrollment.toDomain(), .{});
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment });
         const candidate: attesting.Node = .{ .node_id = node, .store_id = store_id, .replica_root_dir = replica_root, .registry = .{ .directory = replica_root } };
@@ -116544,12 +116546,12 @@ fn runManagedHiddenTableRecovery() !void {
                 if (!std.mem.eql(u8, outgoing.uri, url)) continue;
                 if (file_offer) {
                     if (position != 0) return .{ .status = 503 };
-                    const parsed = try std.json.parseFromSlice(managed_file.OfferRequest, alloc, outgoing.body, .{});
+                    const parsed = try record_reader.parseFromSlice(managed_file.OfferRequest, alloc, outgoing.body, .{});
                     defer parsed.deinit();
                     const offer = try replica_node.offerManagedFile(alloc, self.io, self.authority, proof.reporter_incarnation, parsed.value, operator_secret, self.scope_source, .{});
                     return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, offer, .{}) };
                 }
-                const parsed = try std.json.parseFromSlice(managed_cohort.Scope, alloc, outgoing.body, .{});
+                const parsed = try record_reader.parseFromSlice(managed_cohort.Scope, alloc, outgoing.body, .{});
                 defer parsed.deinit();
                 if (self.blocked and position == 0) return .{ .status = 503 };
                 const fresh = try replica_node.attestManagedCohort(alloc, self.io, self.authority, proof.reporter_incarnation, parsed.value, self.scope_source, .{});
@@ -116656,13 +116658,13 @@ fn runManagedHiddenTableRecovery() !void {
         defer reader.abort();
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableReadinessTxn(&reader, group, .{ .table_id = provisional.table_id, .policy_id = scope.field_policy }));
     }
-    const file_work = try std.json.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
+    const file_work = try record_reader.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
     const coordinator_mod = @import("../managed_cohort_coordinator.zig");
     const reservation_progress = try coordinator_mod.reserveFiles(a, try coordinator_mod.setupDeadline(.{}), cohort_coordinator.transport, file_work, .{ .ptr = &assembly, .reserve = Assembly.reserve });
     try std.testing.expectEqualDeep(managed_file.ReservationProgress{ .reserved = 1, .pending = 2 }, reservation_progress);
     try std.testing.expectEqual(@as(usize, 3), assembly.offer_calls);
     _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = file_command });
-    const retry_work = try std.json.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
+    const retry_work = try record_reader.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
     try std.testing.expectEqual(@as(usize, 2), retry_work.missing.len);
     for (retry_work.missing) |destination| try std.testing.expect(destination.slot.replica_id != offered_slot.slot.replica_id);
     var forged_ticket = request_ticket;
@@ -116679,7 +116681,7 @@ fn runManagedHiddenTableRecovery() !void {
     try other_request.countersign(.provision, &signers[1]);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedFileProvisionTicketJson(scratch, group, other_request));
     const ticket_bytes = try store.managedFileProvisionTicketJson(scratch, group, request_ticket);
-    const ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, ticket_bytes, .{});
+    const ticket = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, ticket_bytes, .{});
     var bootstrap_request = try node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
     try bootstrap_request.countersign(.bootstrap, &signers[0]);
     try std.testing.expectError(error.Forbidden, store.managedRaftBootstrapTicketJson(scratch, group, request_ticket));
@@ -116688,7 +116690,7 @@ fn runManagedHiddenTableRecovery() !void {
     try other_boot.countersign(.bootstrap, &signers[1]);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedRaftBootstrapTicketJson(scratch, group, other_boot));
     const bootstrap_json = try store.managedRaftBootstrapTicketJson(scratch, group, bootstrap_request);
-    const bootstrap = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_json, .{});
+    const bootstrap = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_json, .{});
     const voter_ids = [_]u64{ replicas[0].identity.node_id, replicas[1].identity.node_id, replicas[2].identity.node_id };
     try std.testing.expectEqualStrings(cohort_bytes, bootstrap.cohort_json);
     try std.testing.expectEqualSlices(u64, &voter_ids, try bootstrap.voterIds(scratch, bootstrap_request));
@@ -116757,7 +116759,7 @@ fn runManagedHiddenTableRecovery() !void {
                     const raw = try fixture.store.managedFileWorkPageJson(alloc, fixture.group, work);
                     if (!fixture.replacing) break :blk raw;
                     defer alloc.free(raw);
-                    const parsed = try std.json.parseFromSlice(managed_file.WorkPage, alloc, raw, .{});
+                    const parsed = try record_reader.parseFromSlice(managed_file.WorkPage, alloc, raw, .{});
                     defer parsed.deinit();
                     var item = parsed.value.items[0];
                     item.replacement_pending = true;
@@ -116768,7 +116770,7 @@ fn runManagedHiddenTableRecovery() !void {
                     const raw = try fixture.store.managedRaftBootstrapTicketJson(alloc, fixture.group, work);
                     if (!fixture.replacing) break :blk raw;
                     defer alloc.free(raw);
-                    var parsed = try std.json.parseFromSlice(managed_file.BootstrapTicket, alloc, raw, .{});
+                    var parsed = try record_reader.parseFromSlice(managed_file.BootstrapTicket, alloc, raw, .{});
                     defer parsed.deinit();
                     parsed.value.replacement_pending = true;
                     break :blk try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -116847,7 +116849,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(@as(usize, 1), worker_fixture.receipts);
     worker_fixture.replacing = false;
     const installed_bytes = try store.managedFileProvisionTicketJson(scratch, group, request_ticket);
-    const installed = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, installed_bytes, .{});
+    const installed = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, installed_bytes, .{});
     try std.testing.expect(installed.entry.installed != null);
     try std.testing.expect(std.meta.eql(ack, try node.provisionManagedFile(a, io, installed, config)));
 
@@ -116869,7 +116871,7 @@ fn runManagedHiddenTableRecovery() !void {
     var resumed_request = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, resumed_config.reporter);
     try resumed_request.countersign(.provision, &signers[0]);
     const resumed_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_request);
-    const resumed_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_bytes, .{});
+    const resumed_ticket = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_bytes, .{});
     const resumed_ack = try node.provisionManagedFile(a, io, resumed_ticket, resumed_config);
     try std.testing.expectEqual(ack.file, resumed_ack.file);
     try std.testing.expectEqual(resumed_config.reporter, resumed_ack.root.reporter_incarnation);
@@ -116877,12 +116879,12 @@ fn runManagedHiddenTableRecovery() !void {
     const confirmed_bytes = try std.json.Stringify.valueAlloc(scratch, confirmed, .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = confirmed_bytes });
     const latest_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_request);
-    const latest_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, latest_bytes, .{});
+    const latest_ticket = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, latest_bytes, .{});
     try std.testing.expect(std.meta.eql(resumed_ack, latest_ticket.entry.installed.?));
     var resumed_boot = try node.managedRaftBootstrapRequest(scratch, io, file_authority, data_group, resumed_config.reporter);
     try resumed_boot.countersign(.bootstrap, &signers[0]);
     const resumed_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, resumed_boot);
-    const boot_after_restart = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, resumed_boot_json, .{});
+    const boot_after_restart = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, resumed_boot_json, .{});
     try std.testing.expectEqualSlices(u64, &voter_ids, try boot_after_restart.voterIds(scratch, resumed_boot));
     try std.testing.expectError(error.InvalidReplicaState, provisioner.Replica.openBootstrapTicket(a, io, node, boot_after_restart, resumed_boot));
 
@@ -116985,7 +116987,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(@as(u32, 2), second_table.min_ranges);
     const second_group = try ApplyStore.managedRangeGroup(second_pending, second_table, 1);
     const second_authority_bytes = (try store.managedRangeAuthorityJson(scratch, group, second_group)).?;
-    const second_authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, second_authority_bytes, .{});
+    const second_authority = try record_reader.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, second_authority_bytes, .{});
     try std.testing.expectEqualStrings("80", second_authority.range.start_key);
     try std.testing.expect(second_authority.range.end_key == null);
     const second_scope = try managed_cohort.Scope.fromAuthority(scratch, second_authority);
@@ -117021,16 +117023,16 @@ fn runManagedHiddenTableRecovery() !void {
     var foreign_page = try other_node.managedFileWorkRequest(scratch, io, work_scope, other.reporter_incarnation, null, 1);
     try foreign_page.countersign(&signers[1]);
     const foreign_bytes = try store.managedFileWorkPageJson(scratch, group, foreign_page);
-    const foreign = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, foreign_bytes, .{});
+    const foreign = try record_reader.parseFromSliceLeaky(managed_file.WorkPage, scratch, foreign_bytes, .{});
     try std.testing.expectEqual(@as(usize, 0), foreign.items.len);
     const page_bytes = try store.managedFileWorkPageJson(scratch, group, page_request);
-    const page = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, page_bytes, .{});
+    const page = try record_reader.parseFromSliceLeaky(managed_file.WorkPage, scratch, page_bytes, .{});
     try std.testing.expectEqual(@min(data_group, second_group), page.items[0].range_group);
     try std.testing.expectEqual(page.items[0].range_group, page.next_after.?);
     var tail_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, page.next_after, 1);
     try tail_request.countersign(&signers[0]);
     const tail_bytes = try store.managedFileWorkPageJson(scratch, group, tail_request);
-    const tail = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, tail_bytes, .{});
+    const tail = try record_reader.parseFromSliceLeaky(managed_file.WorkPage, scratch, tail_bytes, .{});
     try std.testing.expectEqual(@max(data_group, second_group), tail.items[0].range_group);
     try std.testing.expect(tail.next_after == null);
     {
@@ -117119,7 +117121,7 @@ fn runManagedHiddenTableRecovery() !void {
         try recovered.managedTableReservationControl(group, bytes, true);
         try recovered.managedReplicaCohortControl(group, cohort_bytes, true);
         const file_status = try recovered.managedTableFileControlJson(scratch, group, .{ .observe = confirmed });
-        const status = try std.json.parseFromSliceLeaky(managed_file.Status, scratch, file_status, .{});
+        const status = try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, file_status, .{});
         try std.testing.expectEqual(.installed, status.phase);
         try std.testing.expectEqual(file_plan.expected.file_id, status.file_id);
         try std.testing.expectEqualStrings(latest_bytes, try recovered.managedFileProvisionTicketJson(scratch, group, resumed_request));
@@ -117165,7 +117167,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqual(.invalid_abi, server_owner.managedFilePrepare(&prepare, &output));
     prepare.version = abi.abi_version;
     try std.testing.expectEqual(.ok, server_owner.managedFilePrepare(&prepare, &output));
-    const abi_ack = try std.json.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
+    const abi_ack = try record_reader.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
     try std.testing.expect(std.meta.eql(resumed_ack, abi_ack));
     server_owner.storageOwnerBufferDestroy(&output);
     {
@@ -117386,7 +117388,7 @@ fn runManagedHiddenTableRecovery() !void {
         boot_request.* = try peer_node.managedRaftBootstrapRequest(scratch, io, file_authority, second_group, member.reporter_incarnation);
         try boot_request.countersign(.bootstrap, &signers[i]);
         const own_ticket = try store.managedRaftBootstrapTicketJson(scratch, group, boot_request.*);
-        boot_ticket.* = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, own_ticket, .{});
+        boot_ticket.* = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, own_ticket, .{});
         cfg.* = .{
             .replica_root_dir = directory,
             .store_registration = .{ .node_id = identity.node_id, .store_id = identity.store_id },
@@ -117442,7 +117444,7 @@ fn runManagedHiddenTableRecovery() !void {
             defer a.free(path_copy);
             const encoded = try std.json.Stringify.valueAlloc(a, tickets[0].file, .{});
             defer a.free(encoded);
-            const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{});
+            const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{});
             defer parsed.deinit();
             const owner = try provisioner.ManagedFileOwner.open(a, io, node, parsed.value, secret, path_copy, .{});
             @memset(path_copy, 0);
@@ -117517,7 +117519,7 @@ fn runManagedHiddenTableRecovery() !void {
             .ticket = .fromSlice(retained_ticket),
         };
         try std.testing.expectEqual(.ok, server_owner.managedFileAcknowledge(handle, &acknowledge, &output));
-        const abi_relational = try std.json.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
+        const abi_relational = try record_reader.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
         try std.testing.expect(std.meta.eql(relational_ack, abi_relational));
         server_owner.storageOwnerBufferDestroy(&output);
         const def = tickets[0].file.authority.pending.definition;
@@ -117735,7 +117737,7 @@ fn runManagedHiddenTableRecovery() !void {
     const other_reservation = try std.json.Stringify.valueAlloc(scratch, other_offer.command(), .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = other_reservation });
     const other_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, other_boot);
-    const other_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, other_boot_json, .{});
+    const other_ticket = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, other_boot_json, .{});
 
     const ExtraReceiver = struct {
         group_id: u64,
@@ -117809,7 +117811,7 @@ fn runManagedHiddenTableRecovery() !void {
     }
     const proof_query: checkpoint_policy.Query = .{ .ticket = requests[0], .peer = tickets[1].file.entry.plan.identity.node_id, .cohort = tickets[0].file.entry.plan.cohort_digest.? };
     const proof_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
-    const proof_authority = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, proof_json, .{});
+    const proof_authority = try record_reader.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, proof_json, .{});
     try std.testing.expect(proof_json.len <= checkpoint_policy.Authority.max_wire_bytes);
     try proof_authority.requirePlan(scratch, tickets[0].file.entry.plan);
     var changed_file = tickets[0].file.entry.plan;
@@ -117852,13 +117854,13 @@ fn runManagedHiddenTableRecovery() !void {
             try std.testing.expect(!active_plan.needs_proposal and active_plan.result == .active);
             try std.testing.expectEqual(floor, active_plan.result.active);
             const active_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
-            const active = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, active_json, .{});
+            const active = try record_reader.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, active_json, .{});
             try std.testing.expectEqual(@as(?u64, revision), active.policy_revision);
             var transfer_query = proof_query;
             transfer_query.include_transfer_binding = true;
             const reply = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = transfer_query });
             try std.testing.expect(reply.len <= checkpoint_policy.TransferAuthority.max_wire_bytes);
-            const binding = try std.json.parseFromSliceLeaky(checkpoint_policy.TransferAuthority, scratch, reply, .{});
+            const binding = try record_reader.parseFromSliceLeaky(checkpoint_policy.TransferAuthority, scratch, reply, .{});
             try binding.requireCurrent(scratch, tickets[0].file.entry.plan, requests[0].reporter, proof_query.peer);
             try std.testing.expectEqual(active, binding.policy);
             try std.testing.expectEqual(tickets[1].file.entry.plan.identity, binding.peer);
@@ -118609,7 +118611,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expect((try store.managedTableReadiness(group, readiness)) == null);
 
     const sibling_group = try ApplyStore.managedRangeGroup(second_pending, second_table, 0);
-    const sibling_authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, (try store.managedRangeAuthorityJson(scratch, group, sibling_group)).?, .{});
+    const sibling_authority = try record_reader.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, (try store.managedRangeAuthorityJson(scratch, group, sibling_group)).?, .{});
     const sibling_scope = try managed_cohort.Scope.fromAuthority(scratch, sibling_authority);
     var sibling_replicas: [3]managed_cohort.Replica = undefined;
     for (&sibling_replicas, second_replicas, native_nodes) |*signed_replica, member, peer| {
@@ -118631,7 +118633,7 @@ fn runManagedHiddenTableRecovery() !void {
         try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = reservation });
         var sibling_request = try peer.managedRaftBootstrapRequest(scratch, io, file_authority, sibling_group, member.reporter_incarnation);
         try sibling_request.countersign(.bootstrap, &signers[i]);
-        const sibling_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, try store.managedRaftBootstrapTicketJson(scratch, group, sibling_request), .{});
+        const sibling_ticket = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, try store.managedRaftBootstrapTicketJson(scratch, group, sibling_request), .{});
         const owner = try provisioner.ManagedFileOwnerRef.open(a, io, peer, sibling_ticket.file, secret, fields.path, grant_secret);
         _ = ranges.ensureMounted(cfg, sibling_ticket, sibling_request, &route_catalog, tap.executor(), 1024 * 1024, owner) catch |err| {
             owner.deinit();
@@ -118664,7 +118666,7 @@ fn runManagedHiddenTableRecovery() !void {
     const reads = @import("../../system_catalog/replicated_reads.zig");
     const admin: @import("antfly_local_sources").api_operation.RequestContext = .{ .setting_admin = true };
     const ready_json = try reads.project(&store, scratch, group, null, admin, .{ .managed_table_readiness = readiness });
-    try std.testing.expectEqualDeep(ready, try std.json.parseFromSliceLeaky(managed_birth.Ready, scratch, ready_json, .{}));
+    try std.testing.expectEqualDeep(ready, try record_reader.parseFromSliceLeaky(managed_birth.Ready, scratch, ready_json, .{}));
     try std.testing.expectEqual(@as(u32, 2), ready.ranges);
     try std.testing.expectEqual(@as(u32, 6), ready.copies);
     try std.testing.expectEqual(second_pending.definition.policy.catalog_epoch, ready.catalog_epoch);
@@ -118714,7 +118716,7 @@ fn runManagedHiddenTableRecovery() !void {
     expected_enrollment.installation = ready.installation;
     try std.testing.expectEqualDeep(expected_enrollment, (try store.managedTableEnrollmentStatus(group, enrollment_request)).?);
     const point_json = (try store.managedTablePointRouteJson(scratch, group, point)).?;
-    const point_route = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, point_json, .{});
+    const point_route = try record_reader.parseFromSliceLeaky(managed_birth.PointRoute, scratch, point_json, .{});
     try std.testing.expectEqualDeep(ready.publication(), point_route.publication);
     try std.testing.expectEqual(second_group, point_route.range.group_id);
     try std.testing.expectEqual(second.cohort_digest.?, point_route.cohort_digest);
@@ -118727,7 +118729,7 @@ fn runManagedHiddenTableRecovery() !void {
     var public_point = point;
     public_point.include_data_urls = true;
     const endpoint_json = (try store.managedTablePointRouteJson(scratch, group, public_point)).?;
-    const endpoints_route = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, endpoint_json, .{});
+    const endpoints_route = try record_reader.parseFromSliceLeaky(managed_birth.PointRoute, scratch, endpoint_json, .{});
     for (endpoints_route.data_urls, second_replicas) |url, member| {
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(scratch, "https://store-{d}.example.test", .{member.identity.store_id}), url.?);
     }
@@ -118736,7 +118738,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expect(endpoints_route.preferred_voter == null);
     public_point.include_grant_authority = true;
     const coordinator_json = (try store.managedTablePointRouteJson(scratch, group, public_point)).?;
-    const coordinator = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, coordinator_json, .{});
+    const coordinator = try record_reader.parseFromSliceLeaky(managed_birth.PointRoute, scratch, coordinator_json, .{});
     try std.testing.expectEqualDeep(managed_birth.PointRoute.GrantAuthority{
         .kind = .relational,
         .issuer = second_request.issuer,
@@ -118748,7 +118750,7 @@ fn runManagedHiddenTableRecovery() !void {
     var edge_point = point;
     edge_point.key_hex = "37";
     const left_json = (try store.managedTablePointRouteJson(scratch, group, edge_point)).?;
-    const left = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, left_json, .{});
+    const left = try record_reader.parseFromSliceLeaky(managed_birth.PointRoute, scratch, left_json, .{});
     try std.testing.expectEqual(sibling_group, left.range.group_id);
     for ([_][]const u8{ "3830", "ff" }) |key_hex| {
         edge_point.key_hex = key_hex;
@@ -118923,7 +118925,7 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqualDeep(expected_enrollment, (try receiver.managedTableEnrollmentStatus(group, enrollment_request)).?);
         try std.testing.expectEqualStrings(point_json, (try receiver.managedTablePointRouteJson(scratch, group, point)).?);
         const status_json = try reads.project(&receiver, scratch, group, null, admin, .{ .managed_table_enrollment_status = enrollment_request });
-        try std.testing.expectEqualDeep(expected_enrollment, try std.json.parseFromSliceLeaky(managed_birth.EnrollmentStatus, scratch, status_json, .{}));
+        try std.testing.expectEqualDeep(expected_enrollment, try record_reader.parseFromSliceLeaky(managed_birth.EnrollmentStatus, scratch, status_json, .{}));
         try std.testing.expectEqualStrings(point_json, try reads.project(&receiver, scratch, group, null, admin, .{ .managed_table_point_route = point }));
         try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
     }
@@ -118977,7 +118979,7 @@ fn runManagedHiddenTableRecovery() !void {
     try store.managedTableGrantControl(group, revision_update, true);
     try store.managedTableSealControl(group, ready, true);
     const fresh_json = (try store.managedTablePointRouteJson(scratch, group, point)).?;
-    const fresh_route = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, fresh_json, .{});
+    const fresh_route = try record_reader.parseFromSliceLeaky(managed_birth.PointRoute, scratch, fresh_json, .{});
     try std.testing.expectEqual(@as(u64, 2), fresh_route.publication.grant_revision);
     try std.testing.expect(point_route.publication.sameInstallation(fresh_route.publication));
 
@@ -119207,7 +119209,7 @@ fn runManagedHiddenTableRecovery() !void {
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
     const rotation_ticket_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, requests[0]);
-    const rotation_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, rotation_ticket_bytes, .{});
+    const rotation_ticket = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, rotation_ticket_bytes, .{});
     const rotation: managed_file.RotationCommand = .{ .plan = rotation_ticket.file.entry.plan, .rotation = .{
         .sequence = 1,
         .predecessor_sha256 = rotation_ticket.file.entry.installed.?.rotationPredecessorDigest(),
@@ -119226,7 +119228,7 @@ fn runManagedHiddenTableRecovery() !void {
     const rotation_bytes = try std.json.Stringify.valueAlloc(scratch, reserve_rotation, .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = rotation_bytes });
     const rotation_status = try store.managedTableFileControlJson(scratch, group, .{ .observe = reserve_rotation });
-    try std.testing.expectEqual(.rotation_authorized, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, rotation_status, .{})).phase);
+    try std.testing.expectEqual(.rotation_authorized, (try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, rotation_status, .{})).phase);
     try std.testing.expectEqualStrings(rotation_ticket_bytes, try store.managedRaftBootstrapTicketJson(scratch, group, requests[0]));
     var conflicting_rotation = rotation;
     conflicting_rotation.rotation.manifest_sha256[0] ^= 1;
@@ -119447,7 +119449,7 @@ fn runManagedHiddenTableRecovery() !void {
         cancelled_publication.catalog = recovered_rotation_catalog;
         try std.testing.expectError(error.StoreRootEnrollmentChanged, first_host.replica.verifyCohortRotation(a, io, rotation_reader, secret, rotation_selection, rotation_hard_state, stage_input.transfer_keys, cancelled_publication));
         const cancelled_status = try receiver.managedTableFileControlJson(scratch, group, .{ .observe = cancel_rotation });
-        try std.testing.expectEqual(.rotation_cancelled, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, cancelled_status, .{})).phase);
+        try std.testing.expectEqual(.rotation_cancelled, (try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, cancelled_status, .{})).phase);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, receiver.managedTableFileControlJson(scratch, group, .{ .preflight = reserve_rotation }));
         try provisioner.Replica.resumeFencedRotation(a, io, rotation_reader, rotation_ticket, requests[0], secret, fields.path, grant_secret, recovered_rotation_catalog, .{});
         try std.testing.expect((try rotation_reader.readCohortSelection(a, io, rotation.plan)) == null);
@@ -119477,7 +119479,7 @@ fn runManagedHiddenTableRecovery() !void {
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = commit_bytes });
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = commit_bytes });
     const committed_status = try store.managedTableFileControlJson(scratch, group, .{ .observe = commit_cutover });
-    try std.testing.expectEqual(.rotation_committed, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, committed_status, .{})).phase);
+    try std.testing.expectEqual(.rotation_committed, (try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, committed_status, .{})).phase);
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = cancel_rotation }));
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = cancellation });
     try std.testing.expectEqualStrings(committed_status, try store.managedTableFileControlJson(scratch, group, .{ .observe = commit_cutover }));
@@ -119490,12 +119492,12 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectEqualStrings(committed_status, try recovered_cutover.managedTableFileControlJson(scratch, group, .{ .observe = commit_cutover }));
     try std.testing.expectError(error.StoreRootEnrollmentChanged, recovered_cutover.managedTableFileControlJson(a, group, .{ .preflight = cancel_rotation }));
     const cutover_ticket_bytes = try recovered_cutover.managedFileProvisionTicketJson(scratch, group, rotation_request);
-    const cutover_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, cutover_ticket_bytes, .{});
+    const cutover_ticket = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, cutover_ticket_bytes, .{});
     try std.testing.expect(cutover_ticket.entry.hasRotationCutover());
     try std.testing.expectEqual(rotation.rotation, try cutover_ticket.entry.pendingRotation(a, rotation.rotation.sequence));
 
     const committed_bootstrap_bytes = try recovered_cutover.managedRaftBootstrapTicketJson(scratch, group, requests[0]);
-    const committed_bootstrap = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, committed_bootstrap_bytes, .{});
+    const committed_bootstrap = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, committed_bootstrap_bytes, .{});
     try std.testing.expectEqual(rotation.rotation, committed_bootstrap.file.entry.committedRotation().?);
     var cutover_source: RotationCatalog = .{ .store = &recovered_cutover, .signer = &signers[0] };
     try testResumeManagedRotationFence(a, scratch, io, .{
@@ -119731,7 +119733,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     var mounted_request = try fixture.node.managedRaftBootstrapRequest(a, io, authority, plan.group.group_id, work_reporter);
     try mounted_request.countersign(.bootstrap, &pq);
     const mounted_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, mounted_request);
-    const mounted_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, mounted_bytes, .{});
+    const mounted_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, mounted_bytes, .{});
     const voters = try mounted_boot.voterIds(a, mounted_request);
     defer a.free(voters);
     {
@@ -119788,10 +119790,10 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     var resumed_stage_request = try fixture.node.managedFileRotationRequest(a, io, authority, plan.group.group_id, header.reporter_incarnation, next.rotation.sequence);
     try resumed_stage_request.countersign(.provision, &pq);
     const resumed_stage_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_stage_request);
-    const resumed_stage = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_stage_bytes, .{});
+    const resumed_stage = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_stage_bytes, .{});
     try std.testing.expectEqual(next.rotation, try resumed_stage.entry.pendingRotation(a, next.rotation.sequence));
     const bootstrap_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_bytes, .{});
+    const boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_bytes, .{});
     const keys = fixture.keys;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
     try std.testing.expectError(error.ReadUnavailable, fixture.node.readCohortSelection(a, io, plan));
@@ -119805,13 +119807,13 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     }, plan.group.group_id, header.reporter_incarnation, selection.rotation.?.sequence);
     try committed_request.countersign(.provision, &pq);
     const committed_bytes = try store.managedFileProvisionTicketJson(scratch, group, committed_request);
-    const committed = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, committed_bytes, .{});
+    const committed = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, committed_bytes, .{});
     try std.testing.expect(committed.entry.hasRotationCutover());
     try std.testing.expect(committed.entry.hasRotationSelection());
     try std.testing.expectEqual(header.reporter_incarnation, committed.entry.rotation.?.cutover.?.reporter);
     const ack: managed_file.Command = .{ .confirm_rotation_selection = .{ .intent = next, .proof = committed.entry.rotation.?.completion.selected } };
     const ack_status = try store.managedTableFileControlJson(scratch, group, .{ .observe = ack });
-    try std.testing.expectEqual(.rotation_selected, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, ack_status, .{})).phase);
+    try std.testing.expectEqual(.rotation_selected, (try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, ack_status, .{})).phase);
     var tampered = ack;
     tampered.confirm_rotation_selection.proof.hybrid.mldsa87.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(scratch, group, .{ .preflight = tampered }));
@@ -119826,7 +119828,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, 62, backend.committed_snapshot.?));
 
     const durable_bootstrap = try restored.managedRaftBootstrapTicketJson(scratch, group, request);
-    const durable_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, durable_bootstrap, .{});
+    const durable_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, durable_bootstrap, .{});
     try std.testing.expect(durable_boot.file.entry.hasRotationSelection());
     // Remove the marker and then replay an authentic older marker from
     // the same physical root. Neither may make the old primary eligible.
@@ -119876,7 +119878,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     }, stage.transfer, keys.operator_secret);
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .authorize_rotation = successor }, .{}) });
     const pending_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const pending_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, pending_bytes, .{});
+    const pending_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, pending_bytes, .{});
     try std.testing.expectEqual(next.rotation, pending_boot.file.entry.committedRotation().?);
     const old_decision = try pending_boot.file.entry.rotationDecision(a, next.rotation.sequence);
     try std.testing.expectEqual(next.rotation, old_decision.committed);
@@ -119897,7 +119899,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectError(error.ReadUnavailable, fixture.node.readCohortSelection(a, io, plan));
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, pending_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
     const successor_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const successor_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, successor_bytes, .{});
+    const successor_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, successor_bytes, .{});
     try std.testing.expect(successor_boot.file.entry.hasRotationSelection());
     try std.testing.expectEqual(successor.rotation, successor_boot.file.entry.committedRotation().?);
     try replica.Replica.resumeFencedRotation(a, io, fixture.node, successor_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{});
@@ -119931,14 +119933,14 @@ fn testCancelManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, i
     const cancel_command: managed_file.Command = .{ .request_rotation_cancel_recovery = fixture.intent };
 
     const cancellation_boot_bytes = try fixture.store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const cancellation_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, cancellation_boot_bytes, .{});
+    const cancellation_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, cancellation_boot_bytes, .{});
     var stage = fixture.input;
     stage.hard_state = fixture.owner.wal.durable_hard_state;
     const cancelled_candidate = (try fixture.owner.publishReceivedRotation(a, io, fixture.node, fixture.keys.operator_secret, fixture.keys.field_keyring_path, stage, fixture.manifest_sha256, &cancellation_boot, request, fixture.catalog, .{})).?;
     try fixture.node.fenceCohortRotation(a, io, plan, cancelled_candidate, stage.hard_state);
     try fixture.store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, cancel_command, .{}) });
     const cancelled_boot_bytes = try fixture.store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const cancelled_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, cancelled_boot_bytes, .{});
+    const cancelled_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, cancelled_boot_bytes, .{});
     try std.testing.expectEqual(cancelled_sequence, cancelled_boot.file.entry.liveRotationWork().?);
     const members = try cancelled_boot.verifiedCohort(a, request);
     defer members.deinit();
@@ -119955,13 +119957,13 @@ fn testCancelManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, i
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, fixture.owner.confirmMountedCancellation(a, io, fixture.node, cancelled_boot.file, fixture.keys.operator_secret, fixture.catalog, .{}));
     try fixture.owner.confirmMountedCancellation(a, io, fixture.node, cancelled_boot.file, fixture.keys.operator_secret, fixture.catalog, .{});
     const recovered_bytes = try fixture.store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const recovered_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, recovered_bytes, .{});
+    const recovered_boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, recovered_bytes, .{});
     try std.testing.expectEqual(null, recovered_boot.file.entry.liveRotationWork());
     const recovery_proof = recovered_boot.file.entry.rotation.?.completion.cancel_recovered;
     try std.testing.expect(recovery_proof.hybrid.mldsa87 != null);
     const recovery_command: managed_file.Command = .{ .confirm_rotation_cancel_recovery = .{ .intent = fixture.intent, .proof = recovery_proof } };
     const recovery_status = try fixture.store.managedTableFileControlJson(scratch, group, .{ .observe = recovery_command });
-    try std.testing.expectEqual(.rotation_cancel_recovered, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, recovery_status, .{})).phase);
+    try std.testing.expectEqual(.rotation_cancel_recovered, (try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, recovery_status, .{})).phase);
     var tampered_recovery = recovery_command;
     tampered_recovery.confirm_rotation_cancel_recovery.proof.hybrid.mldsa87.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, fixture.store.managedTableFileControlJson(scratch, group, .{ .preflight = tampered_recovery }));
@@ -119977,7 +119979,7 @@ fn testCaptureManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, 
     const replica = @import("../../data/managed_replica.zig").Replica;
     const group = request.metadata_group;
     const bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
-    const boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bytes, .{});
+    const boot = try record_reader.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bytes, .{});
     const template = try boot.file.entry.localCaptureIntent(a, input, request.reporter);
     try std.testing.expect(template.local_capture and template.cut_index == 0);
     // A newly sealed manifest at the same index cannot replace the current
@@ -120026,7 +120028,7 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
     _ = try hybrid_store.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid_commit });
     try hybrid_store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, hybrid_commit, .{}) });
     const committed_status = try hybrid_store.managedTableFileControlJson(scratch, group, .{ .observe = hybrid_commit });
-    try std.testing.expectEqual(.rotation_committed, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, committed_status, .{})).phase);
+    try std.testing.expectEqual(.rotation_committed, (try record_reader.parseFromSliceLeaky(managed_file.Status, scratch, committed_status, .{})).phase);
     const hybrid_snapshot = try hybrid_store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(hybrid_snapshot);
     const hybrid_snapshot_root = try std.fmt.allocPrint(scratch, "{s}-restored-hybrid-cutover", .{fixture.root});
@@ -120035,7 +120037,7 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
     try std.testing.expect(try recovered_hybrid.snapshotBuilder().installSnapshot(a, group, 32, hybrid_snapshot));
     try std.testing.expectEqualStrings(committed_status, try recovered_hybrid.managedTableFileControlJson(scratch, group, .{ .observe = hybrid_commit }));
     const hybrid_ticket_bytes = try recovered_hybrid.managedFileProvisionTicketJson(scratch, group, fixture.rotation_request);
-    const hybrid_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, hybrid_ticket_bytes, .{});
+    const hybrid_ticket = try record_reader.parseFromSliceLeaky(managed_file.Ticket, scratch, hybrid_ticket_bytes, .{});
     try std.testing.expect(hybrid_ticket.entry.hasRotationCutover());
 
     const hybrid_rows = try decodeMetadataSnapshotAlloc(a, hybrid_snapshot);

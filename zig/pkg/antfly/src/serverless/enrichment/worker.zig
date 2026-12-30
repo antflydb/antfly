@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const api_codec = @import("../api/codec.zig");
@@ -141,7 +143,7 @@ const MediaGenerationSnapshot = struct {
         if (self.boundary != null) return;
         const raw = metadata.outputs_json orelse return;
         if (raw.len > 1024 * 1024) return;
-        var parsed = try std.json.parseFromSlice([]media_outputs.Result, temporary, raw, .{});
+        var parsed = try record_reader.parseFromSlice([]media_outputs.Result, temporary, raw, .{});
         defer parsed.deinit();
         if (parsed.value.len > 16) return;
         const a = self.arena.allocator();
@@ -816,7 +818,7 @@ pub const SparseEnricher = struct {
         witness_pages.remaining_read_bytes = &witness_remaining;
         const json = try document_facts.readStoredBodyAlloc(self.alloc, &witness_pages, ref);
         defer self.alloc.free(json);
-        var parsed = try std.json.parseFromSlice(media_audit.Witness, self.alloc, json, .{});
+        var parsed = try record_reader.parseFromSlice(media_audit.Witness, self.alloc, json, .{});
         defer parsed.deinit();
         if (parsed.value.format != media_audit.witness_format) return false;
         for (parsed.value.sources) |source| if (std.mem.eql(u8, source.field, self.model_chunk_field)) {
@@ -1286,7 +1288,7 @@ fn mergeServerlessOutputs(a: Allocator, fresh: []const media_outputs.Result, cac
 // Older transports put the sole embedding failure on the parent metadata.
 // Give that response the same durable recipe and retry lifecycle as named outputs.
 fn serverlessOutputResults(a: Allocator, target: chunking.types.EmbeddingTarget, metadata: *const chunking.inference.RemoteMetadata) ![]const media_outputs.Result {
-    if (metadata.outputs_json) |raw| return std.json.parseFromSliceLeaky([]media_outputs.Result, a, raw, .{ .allocate = .alloc_always });
+    if (metadata.outputs_json) |raw| return record_reader.parseFromSliceLeaky([]media_outputs.Result, a, raw, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, metadata.model, target.model) or !std.mem.eql(u8, metadata.task_type, target.task_type orelse "RETRIEVAL_DOCUMENT")) return error.InvalidChunkerResponse;
     const selected = media_outputs.Target{ .name = "embedding", .kind = .embedding, .model = target.model, .model_identity = target.model_identity, .task_type = target.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (target.dimensions) |n| @intCast(n) else null };
     const recipe = try selected.recipeIdentity(a, metadata.model_identity, metadata.model_revision);
@@ -1372,7 +1374,7 @@ fn buildModelAwareChunkBodyAlloc(self: *SparseEnricher, body: []const u8, pipeli
     };
     const wanted = self.model_chunker.?.embedding orelse return error.InvalidChunkerConfig;
     const base_config = self.model_chunker.?;
-    var consumers: media_outputs.Config = if (base_config.outputs_json.len != 0) try std.json.parseFromSliceLeaky(media_outputs.Config, scratch, base_config.outputs_json, .{}) else media_outputs.Config{ .boundary_model = "embedding", .targets = &.{} };
+    var consumers: media_outputs.Config = if (base_config.outputs_json.len != 0) try record_reader.parseFromSliceLeaky(media_outputs.Config, scratch, base_config.outputs_json, .{}) else media_outputs.Config{ .boundary_model = "embedding", .targets = &.{} };
     consumers = try consumers.includingEmbedding(scratch, .{ .name = "embedding", .kind = .embedding, .model = wanted.model, .model_identity = wanted.model_identity, .task_type = wanted.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (wanted.dimensions) |n| @intCast(n) else null });
     var cached_rows: []const media_outputs.Row = &.{};
     var current_identities: []const media_outputs.Result = &.{};
@@ -2440,7 +2442,7 @@ fn buildRerankTermsAlloc(
         for (weights, 0..) |weight, idx| {
             ranked[idx] = .{ .term = weight.term, .weight = weight.weight };
         }
-        std.mem.sort(WeightedTerm, ranked, {}, struct {
+        stable_sort.sort(WeightedTerm, ranked, {}, struct {
             fn lessThan(_: void, a: WeightedTerm, b: WeightedTerm) bool {
                 if (a.weight == b.weight) return std.mem.lessThan(u8, a.term, b.term);
                 return a.weight > b.weight;
@@ -2482,7 +2484,7 @@ fn buildRerankTermsAlloc(
     for (counts.keys(), counts.values(), 0..) |term, count, idx| {
         ranked[idx] = .{ .term = term, .weight = @floatFromInt(count) };
     }
-    std.mem.sort(WeightedTerm, ranked, {}, struct {
+    stable_sort.sort(WeightedTerm, ranked, {}, struct {
         fn lessThan(_: void, a: WeightedTerm, b: WeightedTerm) bool {
             if (a.weight == b.weight) return std.mem.lessThan(u8, a.term, b.term);
             return a.weight > b.weight;
@@ -4149,7 +4151,7 @@ const ServerlessMediaTestProvider = struct {
         if (self.change_speech_at) |after| if (cfg.replay != null and ordinal >= after) {
             self.speech_revision_changed = true;
         };
-        var config = try std.json.parseFromSlice(media_outputs.Config, a, cfg.outputs_json, .{});
+        var config = try record_reader.parseFromSlice(media_outputs.Config, a, cfg.outputs_json, .{});
         defer config.deinit();
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();

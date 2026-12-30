@@ -17,6 +17,7 @@
 //! advisory sidecars. Bind once per query owner; nested maintenance views restore
 //! the previous binding before borrowed readers can be released.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
 const maps = @import("../serverless/artifacts/cloud_generations.zig");
@@ -64,7 +65,7 @@ pub const Binding = struct {
         if (cloud.bootstrap.len != 0) {
             const encoded = try std.json.Stringify.valueAlloc(a, cloud.bootstrap, .{});
             defer a.free(encoded);
-            const owned = try std.json.parseFromSlice([]catalog.ProviderLocator, a, encoded, .{ .allocate = .alloc_always });
+            const owned = try record_reader.parseFromSlice([]catalog.ProviderLocator, a, encoded, .{ .allocate = .alloc_always });
             errdefer {
                 var failed = owned;
                 failed.deinit();
@@ -78,7 +79,7 @@ pub const Binding = struct {
         if (cloud.navigation.len != 0) {
             const encoded = try std.json.Stringify.valueAlloc(a, cloud.navigation, .{});
             defer a.free(encoded);
-            var owned = try std.json.parseFromSlice([]catalog.CloudNavigationPage, a, encoded, .{ .allocate = .alloc_always });
+            var owned = try record_reader.parseFromSlice([]catalog.CloudNavigationPage, a, encoded, .{ .allocate = .alloc_always });
             errdefer owned.deinit();
             try reader.bindOpeningPages(owned.value, token);
             result.owned_navigation = owned;
@@ -154,7 +155,7 @@ pub const Binding = struct {
         if (publication.opening_bundles.len != 0) {
             const bytes = try std.json.Stringify.valueAlloc(self.a, publication.opening_bundles, .{});
             defer self.a.free(bytes);
-            owned = try std.json.parseFromSlice([]catalog.OpeningBundle, self.a, bytes, .{ .allocate = .alloc_always });
+            owned = try record_reader.parseFromSlice([]catalog.OpeningBundle, self.a, bytes, .{ .allocate = .alloc_always });
         }
         try self.reader.bindPublicationLocators(if (owned) |parsed| parsed.value else &.{});
         self.owned_locators = owned;

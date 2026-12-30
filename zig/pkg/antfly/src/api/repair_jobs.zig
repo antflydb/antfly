@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const builtin = @import("builtin");
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
@@ -1945,15 +1946,15 @@ fn runOnePassForTest(alloc: std.mem.Allocator, store: *Store, req: StartRequest,
     manual.advance = false;
     const started = try store.startJob(alloc, "docs", manual);
     defer alloc.free(started);
-    var parsed_start = try std.json.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
+    var parsed_start = try record_reader.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
     defer parsed_start.deinit();
     const begin = try store.beginAdvance(alloc, parsed_start.value);
     defer alloc.free(begin.encoded);
-    var parsed_running = try std.json.parseFromSlice(JobState, alloc, begin.encoded, .{ .ignore_unknown_fields = true });
+    var parsed_running = try record_reader.parseFromSlice(JobState, alloc, begin.encoded, .{ .ignore_unknown_fields = true });
     defer parsed_running.deinit();
     const updated = try store.recordPass(alloc, parsed_running.value, pass);
     defer alloc.free(updated);
-    return try std.json.parseFromSlice(JobState, alloc, updated, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    return try record_reader.parseFromSlice(JobState, alloc, updated, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
 test "repair job with documents still failing completes with failures, not failed" {
@@ -3186,7 +3187,7 @@ fn testParkedDocumentPageScheduling(automatic: bool) !void {
     };
     const cursors: []const ?[]const u8 = &.{ null, "2:", "3:", "1:", "2:", "1:" };
     for (passes, cursors, 0..) |pass, cursor, i| {
-        const current = try std.json.parseFromSlice(JobState, alloc, state, .{});
+        const current = try record_reader.parseFromSlice(JobState, alloc, state, .{});
         defer current.deinit();
         try std.testing.expectEqualDeep(cursor, current.value.cursor);
         try std.testing.expectEqual(i >= 3, current.value.resume_document_page);
@@ -3203,13 +3204,13 @@ fn testParkedDocumentPageScheduling(automatic: bool) !void {
         const claim = try store.beginAdvance(alloc, current.value);
         defer alloc.free(claim.encoded);
         try std.testing.expect(claim.started);
-        const running = try std.json.parseFromSlice(JobState, alloc, claim.encoded, .{});
+        const running = try record_reader.parseFromSlice(JobState, alloc, claim.encoded, .{});
         defer running.deinit();
         const updated = try store.recordPass(alloc, running.value, pass);
         alloc.free(state);
         state = updated;
     }
-    const completed = try std.json.parseFromSlice(JobState, alloc, state, .{});
+    const completed = try record_reader.parseFromSlice(JobState, alloc, state, .{});
     defer completed.deinit();
     try std.testing.expectEqualStrings("succeeded", completed.value.phase);
     try std.testing.expectEqual(@as(u64, 2), completed.value.result.repaired);

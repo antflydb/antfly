@@ -17,6 +17,7 @@
 //! blobs have independent immutable identities: rewriting a flat document
 //! segment cannot invalidate every routing entry in this copy-on-write tree.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const tree = @import("../graph_segment/page_tree.zig");
 const page_store = @import("../graph_segment/page_store.zig");
@@ -931,7 +932,7 @@ pub fn isCheckpointBody(bytes: []const u8) bool {
 }
 pub fn parseCheckpointBody(a: Allocator, bytes: []const u8) !std.json.Parsed(CheckpointBody) {
     if (!isCheckpointBody(bytes)) return error.InvalidDocumentBody;
-    return std.json.parseFromSlice(CheckpointBody, a, bytes[checkpoint_magic.len..], .{});
+    return record_reader.parseFromSlice(CheckpointBody, a, bytes[checkpoint_magic.len..], .{});
 }
 pub const media_fields = [_][]const u8{ "_enrichment", "chunk_embeddings", "chunk_preview", "media_outputs", "transcript", "transcript_spans" };
 pub fn encodeCheckpointBodyAlloc(a: Allocator, base: BodyRef, document: []const u8) ![]u8 {

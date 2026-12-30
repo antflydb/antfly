@@ -18,6 +18,7 @@
 //! its normalized mutations and is reusable across graph aliases; publication
 //! never reparses documents or discovers a different before-image.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const tree = @import("page_tree.zig");
 const keys = @import("page_keys.zig");
@@ -192,7 +193,7 @@ const Planner = struct {
             copy.occurrence = 0;
             canonical.appendAssumeCapacity(try keys.Key.edge(self.alloc, copy, .outgoing));
         }
-        std.mem.sort(keys.Key, canonical.items, {}, struct {
+        stable_sort.sort(keys.Key, canonical.items, {}, struct {
             fn less(_: void, a: keys.Key, b: keys.Key) bool {
                 return std.mem.order(u8, a.bytes.items, b.bytes.items) == .lt;
             }

@@ -60,6 +60,8 @@
 //! its own artifact writes under the runtime's write fence.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const ctx = @import("context_sources.zig");
@@ -737,7 +739,7 @@ pub const BoundSourceRow = struct {
 /// Sort and deduplicate one requirement for each table/key pair. Two
 /// different row images for a single key cannot share a row-scoped grant.
 pub fn canonicalizeBoundSourceRows(rows: []BoundSourceRow) ?[]const BoundSourceRow {
-    std.mem.sort(BoundSourceRow, rows, {}, BoundSourceRow.lessThan);
+    stable_sort.sort(BoundSourceRow, rows, {}, BoundSourceRow.lessThan);
     var count: usize = 0;
     for (rows) |row| {
         if (count != 0 and row.sameKey(rows[count - 1])) {
@@ -1495,7 +1497,7 @@ pub fn planRestoreBoundManifest(
 
     const inherited = try a.dupe(BoundSourceRow, try manifestInheritedRowsAlloc(a, fields));
     for (inherited) |*row| row.table_id = (try restoreManifestIdentity(a, scope, row.table_id)) orelse return false;
-    std.mem.sort(BoundSourceRow, inherited, {}, BoundSourceRow.lessThan);
+    stable_sort.sort(BoundSourceRow, inherited, {}, BoundSourceRow.lessThan);
     var inherited_ids: std.ArrayListUnmanaged([]const u8) = .empty;
     for (inherited) |row| {
         if (inherited_ids.items.len == 0 or !std.mem.eql(u8, inherited_ids.items[inherited_ids.items.len - 1], row.table_id))
@@ -2073,7 +2075,7 @@ pub fn intentEvidence(alloc: Allocator, key: []const u8, value: []const u8) !Int
         inputs: []const Input = &.{},
         absent: []const Input = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const ids = parsed.value.inherited_source_table_ids orelse &.{};
     if (parsed.value.statement_coverage == false) return error.InvalidContextIntent;
@@ -2241,7 +2243,7 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const intent = std.json.parseFromSliceLeaky(WireIntent, a, raw, .{}) catch |err| switch (err) {
+    const intent = record_reader.parseFromSliceLeaky(WireIntent, a, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             try plan.delete(key);
@@ -3302,7 +3304,7 @@ pub fn statementPublicationEffect(a: Allocator, key: []const u8, value: ?[]const
         inherited_source_table_ids: ?[]const []const u8 = null,
         inherited_rows: ?[]const struct {} = null,
     };
-    var parsed = try std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const ids = parsed.value.inherited_source_table_ids orelse return false;
     var required = false;

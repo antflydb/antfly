@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const catalog_names = @import("../system_catalog/domain.zig");
 const io_abi = @import("antfly_runtime_abi").io_abi;
 const casbin = @import("antfly_casbin");
@@ -2534,7 +2536,7 @@ pub const UserManager = struct {
             } else return error.Forbidden;
         };
         const Alias = @TypeOf(storage[0]);
-        std.mem.sort(Alias, storage[0..count], {}, struct {
+        stable_sort.sort(Alias, storage[0..count], {}, struct {
             fn less(_: void, left: Alias, right: Alias) bool {
                 return std.mem.order(u8, &left, &right) == .lt;
             }
@@ -2761,7 +2763,7 @@ pub const UserManager = struct {
 
         pub fn decode(a: Allocator, payload: []const u8) !KeyWithdrawal {
             if (payload.len > max_bytes or !std.mem.startsWith(u8, payload, prefix)) return error.InvalidKeyWithdrawal;
-            const parsed = std.json.parseFromSlice(KeyWithdrawal, a, payload, .{}) catch return error.InvalidKeyWithdrawal;
+            const parsed = record_reader.parseFromSlice(KeyWithdrawal, a, payload, .{}) catch return error.InvalidKeyWithdrawal;
             defer parsed.deinit();
             var buf: [max_bytes]u8 = undefined;
             if (!std.mem.eql(u8, payload, try parsed.value.encode(&buf))) return error.InvalidKeyWithdrawal;

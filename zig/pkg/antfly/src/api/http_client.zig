@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const platform_time = @import("antfly_platform").time;
@@ -289,7 +290,7 @@ fn tableMutationOutcome(alloc: std.mem.Allocator, status: u16, body: []const u8)
     if (status == 200 or status == 204) return .applied;
     if (status != 202) return error.UnexpectedHttpStatus;
     const Wire = struct { status: []const u8 };
-    var parsed = std.json.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch
+    var parsed = record_reader.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return .committed_unknown;
     defer parsed.deinit();
     if (std.mem.eql(u8, parsed.value.status, "committed_visibility_pending"))
@@ -6321,7 +6322,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (resp.status != 201) {
             if (resp.status == 400) {
-                const failure = std.json.parseFromSlice(struct { @"error": []const u8 = "" }, self.alloc, resp.body, .{ .ignore_unknown_fields = true }) catch null;
+                const failure = record_reader.parseFromSlice(struct { @"error": []const u8 = "" }, self.alloc, resp.body, .{ .ignore_unknown_fields = true }) catch null;
                 if (failure) |parsed| {
                     defer parsed.deinit();
                     if (std.mem.eql(u8, parsed.value.@"error", "MODEL_RESOURCE_LIMIT")) return error.ResourceLimitExceeded;
@@ -6706,7 +6707,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
         transaction_id: ?[]const u8 = null,
     };
     if ((status == 403 or status == 503) and message.len > 0 and message.len <= 1024 and message[0] == '{') {
-        if (std.json.parseFromSlice(classified, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+        if (record_reader.parseFromSlice(classified, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
             defer parsed.deinit();
             // An ID or a non-abort receipt conflicts with definite rejection.
             // Never turn it into an invitation to replay a stateless batch.
@@ -6731,7 +6732,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
             // these failures must never become generic retryable conflicts.
             if (message.len != 0 and message[0] == '{') {
                 const Problem = struct { @"error": ?[]const u8 = null, code: ?[]const u8 = null };
-                if (std.json.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+                if (record_reader.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
                     // Only the original key holder can reconcile this result.
                     // A retryable flag never licenses a fresh transaction here.

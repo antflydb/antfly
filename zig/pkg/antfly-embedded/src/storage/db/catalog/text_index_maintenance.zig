@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
@@ -57,7 +58,7 @@ pub fn planForceDrainFromInfos(
     const candidates = try alloc.dupe(merger_mod.SegmentInfo, infos);
     defer alloc.free(candidates);
 
-    std.mem.sort(merger_mod.SegmentInfo, candidates, {}, struct {
+    stable_sort.sort(merger_mod.SegmentInfo, candidates, {}, struct {
         fn lessThan(_: void, a: merger_mod.SegmentInfo, b: merger_mod.SegmentInfo) bool {
             if (a.has_deletions != b.has_deletions) return a.has_deletions;
             if (a.size != b.size) return a.size < b.size;
@@ -91,7 +92,7 @@ pub fn planForceCompactAlloc(
     const candidates = try buildSegmentInfosAlloc(alloc, snap);
     defer alloc.free(candidates);
 
-    std.mem.sort(merger_mod.SegmentInfo, candidates, {}, struct {
+    stable_sort.sort(merger_mod.SegmentInfo, candidates, {}, struct {
         fn lessThan(_: void, a: merger_mod.SegmentInfo, b: merger_mod.SegmentInfo) bool {
             if (a.has_deletions != b.has_deletions) return a.has_deletions;
             if (a.size != b.size) return a.size < b.size;

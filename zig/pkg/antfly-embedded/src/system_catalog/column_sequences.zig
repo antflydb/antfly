@@ -16,6 +16,7 @@
 //! Owned sequence defaults are preparation effects, never scalar bytecode.
 //! Names are diagnostic; immutable catalog/attribute identities grant binding.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sequence = @import("sequences.zig");
 const domain = @import("domain.zig");
 const A = std.mem.Allocator;
@@ -450,7 +451,7 @@ fn bindingJsonRoundTrip(a: A) !void {
     const original: Binding = .{ .generation = .always, .incarnation = @splat(0xab), .sequence_id = std.math.maxInt(u64), .namespace_id = 2, .owner = .{ .table_id = std.math.maxInt(u64) - 1, .column_id = 3 }, .target = .{ .table = "quoted_Ω_seq" } };
     const bytes = try std.json.Stringify.valueAlloc(a, original, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(Binding, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Binding, a, bytes, .{});
     defer parsed.deinit();
     try std.testing.expectEqualDeep(original, parsed.value);
     var tree = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});

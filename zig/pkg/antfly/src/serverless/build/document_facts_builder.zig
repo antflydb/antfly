@@ -16,6 +16,7 @@
 //! Exact per-document accounting shared by publication and scheduling. No
 //! namespace-wide scan is needed when the policy fingerprint remains stable.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const named_enrichments = @import("../catalog/named_enrichments.zig");
 const named_outputs = @import("../enrichment/named_outputs.zig");
 const Allocator = std.mem.Allocator;
@@ -78,7 +79,7 @@ pub fn fingerprint(alloc: Allocator, policy: catalog.NamespacePolicy, indexes_js
         defer alloc.free(semantic);
         std.crypto.hash.sha2.Sha256.hash(semantic, digest, .{});
     }
-    std.mem.sort([32]u8, digests, {}, struct {
+    stable_sort.sort([32]u8, digests, {}, struct {
         fn less(_: void, lhs: [32]u8, rhs: [32]u8) bool {
             return std.mem.lessThan(u8, &lhs, &rhs);
         }
@@ -429,7 +430,7 @@ pub fn materializeTouchedAlloc(alloc: Allocator, pages: *page_store.PageStore, r
     }
     const before = try docs.toOwnedSlice(alloc);
     errdefer materializer.freeDocuments(alloc, before);
-    std.mem.sort(materializer.Document, before, {}, struct {
+    stable_sort.sort(materializer.Document, before, {}, struct {
         fn less(_: void, a: materializer.Document, b: materializer.Document) bool {
             return std.mem.order(u8, a.doc_id, b.doc_id) == .lt;
         }

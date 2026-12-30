@@ -18,6 +18,8 @@
 //! A single-entity read touches its redirect component and incident policy only.
 pub const routes = @import("resolver_namespace_routes.zig");
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const resolver = @import("antfly_resolver");
 const c = resolver.curation;
@@ -300,7 +302,7 @@ pub const Snapshot = struct {
     }
 };
 fn parse(comptime T: type, a: A, bytes: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
 }
 fn encode(a: A, value: anytype) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, value, .{});
@@ -966,7 +968,7 @@ pub const Store = struct {
     fn freezeRoutes(a: A, builder: RoutingBuild) !query_context.Graph {
         const items = try a.alloc(query_context.Route, builder.routes.items.len);
         for (items, builder.routes.items) |*route, value| route.* = .{ .root = try a.dupe(u8, value.root), .component = try a.dupe(u8, value.component) };
-        std.mem.sort(query_context.Route, items, {}, struct {
+        stable_sort.sort(query_context.Route, items, {}, struct {
             fn less(_: void, left: query_context.Route, right: query_context.Route) bool {
                 const order = std.mem.order(u8, left.root, right.root);
                 return if (order == .eq) std.mem.lessThan(u8, left.component, right.component) else order == .lt;

@@ -17,6 +17,8 @@
 //! identity; a parent/child owner fetches this metadata record at read-index
 //! and verifies its own exact fenced descriptor before applying Raft control.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const records = @import("antfly_local_sources").common_topology_records;
 const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
 const integrity = @import("antfly_local_sources").storage_db_relational_integrity_contract;
@@ -48,7 +50,7 @@ fn writeCoverageFields(value: anytype, writer: anytype) !void {
 pub fn schemaHasForeignKeys(alloc: std.mem.Allocator, schema_json: []const u8) !bool {
     if (schema_json.len == 0) return false;
     const Shape = struct { foreign_keys: ?[]const std.json.Value = null };
-    var parsed = try std.json.parseFromSlice(Shape, alloc, schema_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Shape, alloc, schema_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return if (parsed.value.foreign_keys) |foreign_keys| foreign_keys.len != 0 else false;
 }
@@ -56,7 +58,7 @@ fn initialPartitionParent(alloc: std.mem.Allocator, child: records.TableRecord) 
     if (child.schema_json.len == 0) return false;
     const local = @import("antfly_local_sources");
     const Shape = struct { sql_partition: ?std.json.Value = null };
-    var shape = try std.json.parseFromSlice(Shape, alloc, child.schema_json, .{ .ignore_unknown_fields = true });
+    var shape = try record_reader.parseFromSlice(Shape, alloc, child.schema_json, .{ .ignore_unknown_fields = true });
     defer shape.deinit();
     if (shape.value.sql_partition == null) return false;
     var schema = try local.schema_mod.PreparedSchemaDefinition.init(alloc, child.schema_json);
@@ -393,7 +395,7 @@ pub const Plan = struct {
         for ([_][]const u8{ self.child_before.schema_json, self.child_after.schema_json }) |bytes| {
             var buffer: [4096]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-            const schema = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidGenerationPublication;
+            const schema = record_reader.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidGenerationPublication;
             if (schema.checks) |checks| if (checks.len != 0) return error.TableTopologyProtocolUpgradeRequired;
         }
     }
@@ -1030,7 +1032,7 @@ pub const InitialCreatePlan = struct {
             group_ids[group_index] = range.group_id;
             group_index += 1;
         };
-        std.mem.sort(u64, group_ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, group_ids, {}, std.sort.asc(u64));
         for (group_ids[1..], 1..) |group_id, index| {
             if (group_id == group_ids[index - 1]) return error.InvalidGenerationPublication;
         }
@@ -1817,14 +1819,14 @@ pub const InitialPublication = struct {
         };
         const child_groups = try alloc.dupe(records.RangeRecord, self.plan.child_ranges);
         defer alloc.free(child_groups);
-        std.mem.sort(records.RangeRecord, child_groups, {}, rangeGroupLess);
+        stable_sort.sort(records.RangeRecord, child_groups, {}, rangeGroupLess);
         try validateReceipts(child_groups, self.child_provisioned);
         try validateReceipts(child_groups, self.child_released);
         try validateReceipts(child_groups, self.child_canceled);
         var parent_groups: std.ArrayList(records.RangeRecord) = .empty;
         defer parent_groups.deinit(alloc);
         for (self.plan.parents) |parent| try parent_groups.appendSlice(alloc, parent.ranges);
-        std.mem.sort(records.RangeRecord, parent_groups.items, {}, rangeGroupLess);
+        stable_sort.sort(records.RangeRecord, parent_groups.items, {}, rangeGroupLess);
         for (parent_groups.items[@min(parent_groups.items.len, 1)..], 1..) |range, index| if (parent_groups.items[index - 1].group_id == range.group_id) return error.InvalidGenerationPublication;
         try validateReceipts(parent_groups.items, self.parent_staged);
         try validateReceipts(parent_groups.items, self.parent_activated);
@@ -2084,7 +2086,7 @@ pub fn deriveTransitions(alloc: std.mem.Allocator, child_table_id: u64, child_ta
         const new = next_catalog.catalog.find(.foreign_key, fk.name) orelse return error.InvalidGenerationPublication;
         try appendDerived(&result, alloc, fk.parent_table, child_table_id, child_table_name, fk.name, null, new.generation);
     }
-    std.mem.sort(DerivedTransition, result.items, {}, transitionLess);
+    stable_sort.sort(DerivedTransition, result.items, {}, transitionLess);
     return result.toOwnedSlice(alloc);
 }
 
@@ -2112,7 +2114,7 @@ pub fn deriveInitialTransitions(alloc: std.mem.Allocator, child_table_id: u64, c
         const binding = compiled.catalog.find(.foreign_key, fk.name) orelse return error.InvalidGenerationPublication;
         try appendDerived(&result, alloc, fk.parent_table, child_table_id, child_table_name, fk.name, null, binding.generation);
     }
-    std.mem.sort(DerivedTransition, result.items, {}, transitionLess);
+    stable_sort.sort(DerivedTransition, result.items, {}, transitionLess);
     return result.toOwnedSlice(alloc);
 }
 
@@ -2218,14 +2220,14 @@ pub const Publication = struct {
         if (self.revision == 0 or std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidGenerationPublication;
         const child_groups = try alloc.dupe(records.RangeRecord, self.plan.child_ranges);
         defer alloc.free(child_groups);
-        std.mem.sort(records.RangeRecord, child_groups, {}, rangeGroupLess);
+        stable_sort.sort(records.RangeRecord, child_groups, {}, rangeGroupLess);
         try validateReceipts(child_groups, self.child_fenced);
         try validateReceipts(child_groups, self.child_installed);
         try validateReceipts(child_groups, self.child_canceled);
         var parent_groups: std.ArrayList(records.RangeRecord) = .empty;
         defer parent_groups.deinit(alloc);
         for (self.plan.parents) |parent| try parent_groups.appendSlice(alloc, parent.ranges);
-        std.mem.sort(records.RangeRecord, parent_groups.items, {}, rangeGroupLess);
+        stable_sort.sort(records.RangeRecord, parent_groups.items, {}, rangeGroupLess);
         for (parent_groups.items[@min(parent_groups.items.len, 1)..], 1..) |range, i| if (parent_groups.items[i - 1].group_id == range.group_id) return error.InvalidGenerationPublication;
         try validateReceipts(parent_groups.items, self.parent_staged);
         try validateReceipts(parent_groups.items, self.parent_activated);
@@ -3015,7 +3017,7 @@ fn exerciseSelfPublicationRecovery(alloc: std.mem.Allocator, plan: Plan) !void {
 
     // Recover after activation, then prove the exact parent ACK is required.
     const activated_bytes = try std.json.Stringify.valueAlloc(alloc, value, .{});
-    value = try std.json.parseFromSliceLeaky(Publication, alloc, activated_bytes, .{});
+    value = try record_reader.parseFromSliceLeaky(Publication, alloc, activated_bytes, .{});
     try value.validate(alloc);
     parent.action = .acknowledge;
     parent.applied_index = 4;
@@ -3029,7 +3031,7 @@ fn exerciseSelfPublicationRecovery(alloc: std.mem.Allocator, plan: Plan) !void {
 
     // Recover after ACK, then ensure replay cannot advance the same revision.
     const acknowledged_bytes = try std.json.Stringify.valueAlloc(alloc, value, .{});
-    value = try std.json.parseFromSliceLeaky(Publication, alloc, acknowledged_bytes, .{});
+    value = try record_reader.parseFromSliceLeaky(Publication, alloc, acknowledged_bytes, .{});
     try value.validate(alloc);
     value = try value.apply(alloc, make(value, .publish_child, null, null));
     source.action = .install;
@@ -3271,7 +3273,7 @@ test "FK generation DROP requires drained child receipt and parent ACK before sc
 pub fn schemaHasUnvalidatedForeignKeys(alloc: std.mem.Allocator, bytes: []const u8) !bool {
     if (bytes.len == 0) return false;
     const Shape = struct { foreign_keys: ?[]const struct { not_valid: ?bool = null } = null };
-    var parsed = std.json.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+    var parsed = record_reader.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
     defer parsed.deinit();
     if (parsed.value.foreign_keys) |rules| for (rules) |rule| if (rule.not_valid orelse false) return true;
     return false;
@@ -3391,7 +3393,7 @@ fn exerciseHistoricalReferenceCoverage(sql_drop: bool) !void {
     try std.testing.expectEqual(Phase.acknowledging_parents, value.phase);
     try std.testing.expectError(error.GenerationPublicationChanged, value.apply(alloc, command(value, .publish_child, null, null)));
     const serialized = try std.json.Stringify.valueAlloc(alloc, value, .{});
-    value = try std.json.parseFromSliceLeaky(Publication, alloc, serialized, .{});
+    value = try record_reader.parseFromSliceLeaky(Publication, alloc, serialized, .{});
     parent.action = .acknowledge;
     parent.applied_index = 4;
     value = try value.apply(alloc, command(value, .parent_acknowledged, null, parent));
@@ -3417,7 +3419,7 @@ fn exerciseHistoricalReferenceCoverage(sql_drop: bool) !void {
     try std.testing.expectEqual(Phase.acknowledging_reference_coverage, value.phase);
     try std.testing.expectError(error.GenerationPublicationChanged, value.apply(alloc, command(value, .parent_acknowledged, null, parent)));
     const pending_bytes = try std.json.Stringify.valueAlloc(alloc, value, .{});
-    value = try std.json.parseFromSliceLeaky(Publication, alloc, pending_bytes, .{});
+    value = try record_reader.parseFromSliceLeaky(Publication, alloc, pending_bytes, .{});
     try value.validate(alloc);
     parent.reference_coverage_ready = true;
     parent.applied_index = 6;
@@ -3429,7 +3431,7 @@ fn exerciseHistoricalReferenceCoverage(sql_drop: bool) !void {
     try std.testing.expectError(error.GenerationPublicationChanged, value.apply(alloc, covered));
     if (sql_drop) {
         const recovered = try std.json.Stringify.valueAlloc(alloc, value, .{});
-        value = try std.json.parseFromSliceLeaky(Publication, alloc, recovered, .{});
+        value = try record_reader.parseFromSliceLeaky(Publication, alloc, recovered, .{});
         value = try value.apply(alloc, command(value, .publish_child, null, null));
         try std.testing.expectEqual(Phase.published, value.phase);
         try std.testing.expectEqual(@as(usize, 0), value.child_installed.len);

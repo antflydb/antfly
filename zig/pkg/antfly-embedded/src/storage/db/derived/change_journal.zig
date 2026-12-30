@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const lsm = @import("../../lsm_backend/mod.zig");
 const derived_log_mod = @import("derived_log.zig");
@@ -702,7 +703,7 @@ pub fn decodeRecord(alloc: Allocator, raw: []const u8) !DecodedRecord {
             .parsed = null,
         };
     }
-    const parsed = try std.json.parseFromSlice(Record, alloc, raw, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Record, alloc, raw, .{ .ignore_unknown_fields = true });
     return .{
         .alloc = alloc,
         .record = parsed.value,

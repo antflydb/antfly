@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const backend_erased = @import("../../backend_erased.zig");
 const change_journal_mod = @import("change_journal.zig");
@@ -1169,7 +1170,7 @@ fn pendingDocumentGroupsToOwnedSlice(
     pending.deinit(alloc);
 
     if (groups.len > 1) {
-        std.mem.sort(PendingDocumentGroup, groups, {}, struct {
+        stable_sort.sort(PendingDocumentGroup, groups, {}, struct {
             fn lessThan(_: void, lhs: PendingDocumentGroup, rhs: PendingDocumentGroup) bool {
                 if (lhs.sequence != rhs.sequence) return lhs.sequence < rhs.sequence;
                 return std.mem.order(u8, lhs.doc_key, rhs.doc_key) == .lt;

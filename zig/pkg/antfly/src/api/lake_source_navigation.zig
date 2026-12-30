@@ -16,6 +16,8 @@
 //! Authenticated, paged file identities and delete-aware publication deltas.
 //! Query navigation resolves only reached files; legacy inventories remain valid.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
 const pages_mod = @import("../serverless/graph_segment/page_store.zig");
@@ -108,7 +110,7 @@ pub fn decodeInventory(a: A, store: stores.ArtifactStore, bytes: []const u8, tok
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const work = arena.allocator();
-    const descriptor = std.json.parseFromSliceLeaky(InventoryDescriptor, work, bytes[inventory_magic.len..], .{}) catch |err| switch (err) {
+    const descriptor = record_reader.parseFromSliceLeaky(InventoryDescriptor, work, bytes[inventory_magic.len..], .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidNativeLakeFileState,
     };
@@ -145,7 +147,7 @@ pub fn decodeInventory(a: A, store: stores.ArtifactStore, bytes: []const u8, tok
         if (count == files.len) return error.InvalidNativeLakeFileState;
         _ = row_arena.reset(.retain_capacity);
         const ra = row_arena.allocator();
-        const record = std.json.parseFromSliceLeaky(Record, ra, entry.value, .{}) catch |err| switch (err) {
+        const record = record_reader.parseFromSliceLeaky(Record, ra, entry.value, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidNativeLakeFileState,
         };
@@ -167,7 +169,7 @@ pub fn decodeInventory(a: A, store: stores.ArtifactStore, bytes: []const u8, tok
         count += 1;
     }
     if (count != files.len) return error.InvalidNativeLakeFileState;
-    std.mem.sort(local.serverless_external_source_types.FileEntry, files, {}, struct {
+    stable_sort.sort(local.serverless_external_source_types.FileEntry, files, {}, struct {
         fn less(_: void, l: local.serverless_external_source_types.FileEntry, r: local.serverless_external_source_types.FileEntry) bool {
             return std.mem.lessThan(u8, l.file_id, r.file_id);
         }
@@ -218,7 +220,7 @@ fn reduceFiles(a: A, entries: []const tree.Entry, height: u8) ![]u8 {
     for (entries) |entry| {
         _ = scratch.reset(.retain_capacity);
         const summary = if (height == 0) leaf: {
-            const record = try std.json.parseFromSliceLeaky(Record, scratch.allocator(), entry.value, .{});
+            const record = try record_reader.parseFromSliceLeaky(Record, scratch.allocator(), entry.value, .{});
             const id = key(record.file.file_id);
             if (entry.keyView().order(tree.KeyView.from(&id)) != .eq) return error.InvalidNativeLakeFileState;
             break :leaf Summary{ .first = id, .last = id, .count = 1, .digest = proofHash(id, record.digest) };
@@ -298,7 +300,7 @@ pub fn load(a: A, store: stores.ArtifactStore, ref: Ref, token: Token, cached: ?
     if (ref.kind != .doc_values or (ref.metadata_version != 2 and ref.metadata_version != 3 and ref.metadata_version != 4) or ref.byte_len > 64 * 1024) return error.InvalidNativeLakeFileState;
     const bytes = try artifacts.readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, token, cached);
     defer a.free(bytes);
-    const root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    const root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     const scope = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeFileState;
     if (root.version != ref.metadata_version or !std.mem.eql(u8, &scope.domain, &root.domain) or root.source.len == 0 or root.schema.len == 0 or root.snapshot.len == 0) return error.InvalidNativeLakeFileState;
     if ((root.public_identity_version != 1 and root.public_identity_version != 2) or (root.public_identity_version == 2 and root.version < 4)) return error.InvalidNativeLakeFileState;
@@ -377,7 +379,7 @@ pub fn deleteVersion(a: A, store: stores.ArtifactStore, root: Root, index: usize
     return ownDeleteVersion(a, bytes, file);
 }
 fn ownDeleteVersion(a: A, bytes: []const u8, file: local.serverless_query_lake_iceberg_snapshot.IcebergDeleteFile) !local.serverless_query_lake_serving.DeleteQualification.Version {
-    const parsed = try std.json.parseFromSlice(DeleteVersion, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(DeleteVersion, a, bytes, .{});
     defer parsed.deinit();
     const record = parsed.value;
     if (!std.mem.eql(u8, &record.recipe, &deleteRecipe(file)) or !exactVersion(record.version)) return error.InvalidNativeLakeFileState;
@@ -530,7 +532,7 @@ pub fn buildProven(a: A, out: A, store: *stores.ArtifactStore, provider: *Provid
         }
     };
     var prior_changed: std.ArrayList(native.File) = .empty;
-    std.mem.sort(Proof, proofs, {}, struct {
+    stable_sort.sort(Proof, proofs, {}, struct {
         fn less(_: void, l: Proof, r: Proof) bool {
             return std.mem.order(u8, &l.id, &r.id) == .lt;
         }
@@ -593,7 +595,7 @@ pub fn buildProven(a: A, out: A, store: *stores.ArtifactStore, provider: *Provid
                 var arena_ = std.heap.ArenaAllocator.init(self.a);
                 defer arena_.deinit();
                 const sa = arena_.allocator();
-                const old = try std.json.parseFromSliceLeaky(Record, sa, bytes, .{});
+                const old = try record_reader.parseFromSliceLeaky(Record, sa, bytes, .{});
                 const old_id = key(old.file.file_id);
                 if (!std.mem.eql(u8, id, &old_id)) return error.InvalidNativeLakeFileState;
                 if (self.census) |value| {
@@ -685,7 +687,7 @@ pub fn buildProven(a: A, out: A, store: *stores.ArtifactStore, provider: *Provid
             const public_entries = try a.alloc(PublicEntry, inv.files.len);
             defer a.free(public_entries);
             for (inv.files, public_entries) |file, *entry| entry.* = .{ .digest = local.storage_rowsource_identity.navigationDigest(inv.row_identity_version, inv.source_id, inv.snapshot_id, file.file_id), .file = file.file_id };
-            std.mem.sort(PublicEntry, public_entries, {}, struct {
+            stable_sort.sort(PublicEntry, public_entries, {}, struct {
                 fn less(_: void, l: PublicEntry, r: PublicEntry) bool {
                     return std.mem.order(u8, &l.digest, &r.digest) == .lt;
                 }
@@ -1044,7 +1046,7 @@ pub const Resolver = struct {
         var scratch = std.heap.ArenaAllocator.init(memory.allocator());
         defer scratch.deinit();
         const bytes = (try self.point(scratch.allocator(), self.root.files, &key(id))) orelse return error.ExternalLakeSnapshotMismatch;
-        const record = try std.json.parseFromSliceLeaky(Record, scratch.allocator(), bytes, .{});
+        const record = try record_reader.parseFromSliceLeaky(Record, scratch.allocator(), bytes, .{});
         if (!std.mem.eql(u8, record.file.file_id, id)) return error.ExternalLakeSnapshotMismatch;
         try record.file.validate();
         // The binary codec transfers ordinary FileEntry ownership and cleans up
@@ -1097,7 +1099,7 @@ pub const Resolver = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const bytes = (try self.point(sa, self.root.files, &key(file_.file_id))) orelse return error.ExternalLakeSnapshotMismatch;
-        const record = try std.json.parseFromSliceLeaky(Record, sa, bytes, .{});
+        const record = try record_reader.parseFromSliceLeaky(Record, sa, bytes, .{});
         if (!std.mem.eql(u8, record.file.file_id, file_.file_id) or !std.mem.eql(u8, record.file.object_uri, file_.object_uri) or record.file.byte_len != file_.byte_len) return error.ExternalLakeSnapshotMismatch;
         const coverage = @import("lake_index_coverage.zig");
         if (!coverage.versionIsStrong(record.file.etag, record.file.version_id)) return error.InvalidExternalLakeIndexCoverage;
@@ -1117,7 +1119,7 @@ pub const Resolver = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const bytes = (try self.point(sa, self.root.files, &key(file_id))) orelse return error.ExternalLakeSnapshotMismatch;
-        const record = try std.json.parseFromSliceLeaky(Record, sa, bytes, .{});
+        const record = try record_reader.parseFromSliceLeaky(Record, sa, bytes, .{});
         if (!std.mem.eql(u8, record.file.file_id, file_id)) return error.ExternalLakeSnapshotMismatch;
         const hex = std.fmt.bytesToHex(record.key_digest orelse record.digest, .lower);
         return self.remember(&self.digest_memo, file_id, &hex) orelse try a.dupe(u8, &hex);

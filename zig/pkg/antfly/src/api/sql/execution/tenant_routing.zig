@@ -16,6 +16,7 @@
 //! Routing changes only after both tables have serving policies. No
 //! publication, capability or physical name is supplied by a client.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http = @import("../../http_server.zig");
 const local = @import("antfly_local_sources");
 const Adapter = @import("execution.zig").Adapter;
@@ -60,7 +61,7 @@ pub const max_request_bytes = 4096;
 
 pub fn parseRequest(a: A, raw: S, entry: Profile.Table) !Request {
     if (raw.len > max_request_bytes) return error.Forbidden;
-    const request = std.json.parseFromSliceLeaky(Request, a, raw, .{}) catch return error.Forbidden;
+    const request = record_reader.parseFromSliceLeaky(Request, a, raw, .{}) catch return error.Forbidden;
     const part = entry.partition orelse return error.Forbidden;
     try request.validate(entry.replica_source orelse return error.Forbidden, entry.table_id, part.generation);
     if (entry.replica_principal) |principal| if (!eq(u8, principal, request.worker)) return error.Forbidden;
@@ -128,7 +129,7 @@ pub fn destination(adapter: *Adapter, a: A, binding: Table, entry: Profile.Table
         var pin = Pin{ .control = control, .key = key, .version = 0, .digest = null, .active = entry.table_id };
         if (row) |doc| {
             if (doc.version == 0 or doc.json.len > 1024) return error.Forbidden;
-            const owner = try std.json.parseFromSliceLeaky(Profile.placement_types.Owner, a, doc.json, .{});
+            const owner = try record_reader.parseFromSliceLeaky(Profile.placement_types.Owner, a, doc.json, .{});
             if (owner.epoch == 0) return error.Forbidden;
             pin.epoch = owner.epoch;
             if (try owner.dedicated(entry.table_id, if (candidate) |t| t.table_id else owner.partition)) {

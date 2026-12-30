@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
@@ -272,7 +273,7 @@ pub const TableCommitRequest = struct {
         _ = try native.validateCommandAdmission(combined[0..count]);
         const bytes = try std.json.Stringify.valueAlloc(alloc, ConflictGuards{ .generation_set = incoming.generation_set, .commands = combined[0..count] }, .{});
         defer alloc.free(bytes);
-        const owned = try std.json.parseFromSlice(ConflictGuards, alloc, bytes, .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromSlice(ConflictGuards, alloc, bytes, .{ .allocate = .alloc_always });
         if (self.conflict_guards) |*guards| guards.deinit();
         self.conflict_guards = owned;
     }
@@ -628,7 +629,7 @@ pub fn parseExecutionPlan(alloc: std.mem.Allocator, bytes: []const u8) !Executio
         const parsed = try parseCatalogExecutionPlan(alloc, bytes);
         return .{ .arena = parsed.arena, .value = parsed.value.tables };
     }
-    const parsed = try std.json.parseFromSlice([]const distributed_txn.TableCommitRequest, alloc, bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice([]const distributed_txn.TableCommitRequest, alloc, bytes, .{ .allocate = .alloc_always });
     return .{ .arena = parsed.arena, .value = parsed.value };
 }
 
@@ -638,7 +639,7 @@ fn executionPlanIsCatalog(bytes: []const u8) bool {
 }
 
 pub fn parseCatalogExecutionPlan(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(CatalogExecutionPlan) {
-    return std.json.parseFromSlice(CatalogExecutionPlan, alloc, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(CatalogExecutionPlan, alloc, bytes, .{ .allocate = .alloc_always });
 }
 
 pub fn encodeCatalogExecutionPlan(alloc: std.mem.Allocator, plan: CatalogExecutionPlan) ![]u8 {
@@ -2292,7 +2293,7 @@ pub const DurableSessionStore = struct {
         var epoch: u64 = 1;
         var expires = now_ms +| ttl_ms;
         if (lease_raw) |raw| {
-            const parsed = try std.json.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{ .allocate = .alloc_always });
+            const parsed = try record_reader.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             const live = parsed.value.expires_at_ms > now_ms;
             const same_owner = std.mem.eql(u8, parsed.value.owner_id, owner_id);
@@ -2867,7 +2868,7 @@ pub const DurableSessionStore = struct {
             error.NotFound => return,
             else => return err,
         };
-        var refs = try std.json.parseFromSlice([][16]u8, self.alloc, bytes, .{});
+        var refs = try record_reader.parseFromSlice([][16]u8, self.alloc, bytes, .{});
         defer refs.deinit();
         for (refs.value) |reference| {
             const key = try completionReferenceKey(self.alloc, session.txn_id, reference);
@@ -3454,7 +3455,7 @@ pub const DurableSessionStore = struct {
             error.NotFound => "[]",
             else => return err,
         };
-        var parsed = std.json.parseFromSlice([][16]u8, self.alloc, bytes, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice([][16]u8, self.alloc, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTransactionSessionRecord,
         };
@@ -4036,7 +4037,7 @@ pub const DurableSessionStore = struct {
             const lease_key = try makeSessionLeaseKey(self.alloc, session.txn_id);
             defer self.alloc.free(lease_key);
             const raw = txn.get(lease_key) catch |err| if (err == error.NotFound) return error.SessionLeaseLost else return err;
-            const parsed = try std.json.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{});
+            const parsed = try record_reader.parseFromSlice(lease_mod.LeaseRecord, self.alloc, raw, .{});
             defer parsed.deinit();
             try requireReaderLease(parsed.value, session.owner_node_id);
             if (options.guard) |admitted| {
@@ -4933,7 +4934,7 @@ pub const SessionLeaseStore = struct {
         const lease_key = try makeSessionLeaseKey(a, id);
         defer a.free(lease_key);
         const raw = txn.get(lease_key) catch |err| if (err == error.NotFound) return error.SessionLeaseLost else return err;
-        const lease = try std.json.parseFromSlice(lease_mod.LeaseRecord, a, raw, .{});
+        const lease = try record_reader.parseFromSlice(lease_mod.LeaseRecord, a, raw, .{});
         defer lease.deinit();
         try requireReaderLease(lease.value, owner);
         if (lease.value.epoch >= certified_lease_epoch) return false;
@@ -7020,7 +7021,7 @@ pub const SessionRegistry = struct {
         if (candidate.external_preparation) |bytes| {
             var region = std.heap.ArenaAllocator.init(alloc);
             defer region.deinit();
-            const existing = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), bytes, .{});
+            const existing = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), bytes, .{});
             if (!(try existing.identity.owner(alloc)).eql(try seal.identity.owner(alloc))) return error.ExternalTransactionDecisionChanged;
             var plan = try parseExecutionPlan(alloc, candidate.execution_plan orelse return error.InvalidTransactionSessionRecord);
             errdefer plan.deinit();
@@ -7107,7 +7108,7 @@ pub const SessionRegistry = struct {
         const expected = DurableSessionStore.Version.of(candidate);
         var region = std.heap.ArenaAllocator.init(alloc);
         defer region.deinit();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
         if (receipt.kind != .named or seal.identity.kind != .named) return error.ExternalTransactionDecisionChanged;
         receipt.validate() catch return error.ExternalTransactionDecisionChanged;
         try seal.validate(region.allocator(), candidate, candidate.execution_plan);
@@ -7145,7 +7146,7 @@ pub const SessionRegistry = struct {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, a, candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, a, candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
         try seal.validate(a, candidate, candidate.execution_plan);
         receipt.validate() catch return error.ExternalTransactionDecisionChanged;
         if (receipt.kind != .session_commit or seal.identity.kind != .session_commit or receipt.status == .pending or receipt.status == .prepared or
@@ -7213,7 +7214,7 @@ pub const SessionRegistry = struct {
         const expected = DurableSessionStore.Version.of(candidate);
         var region = std.heap.ArenaAllocator.init(alloc);
         defer region.deinit();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), candidate.external_preparation orelse return error.InvalidTransactionSessionRecord, .{});
         if (candidate.external_preparation_prepared or candidate.external_decision != null or candidate.terminal_commit != null or !(try seal.identity.owner(alloc)).eql(owner)) return error.ExternalTransactionDecisionChanged;
         candidate.terminal_abort = true;
         candidate.external_receipt_acknowledged = true;
@@ -7933,7 +7934,7 @@ pub const SessionRegistry = struct {
             error.NotFound => return null,
             else => return err,
         };
-        var parsed = try std.json.parseFromSlice(AuthorizationProjection, alloc, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(AuthorizationProjection, alloc, bytes, .{});
         defer parsed.deinit();
         if (!std.mem.eql(u8, &parsed.value.status.txn_id, &id)) return error.InvalidTransactionSessionRecord;
         if (!principalsEqual(parsed.value.principal, principal)) return null;
@@ -11650,7 +11651,7 @@ fn readLeaseTenure(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.Txn
         error.NotFound => return error.SessionLeaseLost,
         else => return err,
     };
-    const lease = try std.json.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
+    const lease = try record_reader.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
     defer lease.deinit();
     try requireReaderLease(lease.value, owner);
     return leaseStamp(alloc, read, id, lease.value.epoch);
@@ -11700,7 +11701,7 @@ fn sessionPrincipalCandidate(scope: *backend_erased.ReadScope, alloc: std.mem.Al
         error.NotFound => return false,
         else => return err,
     };
-    const parsed = std.json.parseFromSlice(struct { principal: ?[]const u8 = null }, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(struct { principal: ?[]const u8 = null }, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -11806,7 +11807,7 @@ fn matchingLeaseExpiry(txn: anytype, alloc: std.mem.Allocator, id: db_mod.types.
         error.NotFound => return 0,
         else => return err,
     };
-    const lease = try std.json.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
+    const lease = try record_reader.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{});
     defer lease.deinit();
     return if (leaseRecordOwnerNodeId(lease.value.owner_id) == owner_node_id) leaseExpiryNs(lease.value.expires_at_ms) else 0;
 }
@@ -12159,7 +12160,7 @@ fn decodeOwnedSealedRecovery(alloc: std.mem.Allocator, id: db_mod.types.TxnId, b
             repair_required: bool = false,
         } = null,
     };
-    const decoded = std.json.parseFromSlice(Header, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const decoded = record_reader.parseFromSlice(Header, alloc, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -12256,7 +12257,7 @@ fn decodeSessionForListing(alloc: std.mem.Allocator, id: db_mod.types.TxnId, raw
             error.OutOfMemory => return err,
             else => break :decode_summary,
         };
-        summary.* = std.json.parseFromSlice(SessionListingSummary, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        summary.* = record_reader.parseFromSlice(SessionListingSummary, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
         };
@@ -12570,7 +12571,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
     if (obj.get("sequence_state")) |value| {
         const bytes = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(bytes);
-        var decoded = try std.json.parseFromSlice(@import("antfly_local_sources").sql_sequence_session.Snapshot, alloc, bytes, .{});
+        var decoded = try record_reader.parseFromSlice(@import("antfly_local_sources").sql_sequence_session.Snapshot, alloc, bytes, .{});
         defer decoded.deinit();
         session.sequence_state = try decoded.value.clone(alloc);
     }
@@ -12654,7 +12655,7 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
     if (session.external_preparation) |bytes| {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const seal = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, scratch.allocator(), bytes, .{});
+        const seal = try record_reader.parseFromSliceLeaky(ExternalPreparationSeal, scratch.allocator(), bytes, .{});
         try seal.validate(scratch.allocator(), session, session.execution_plan);
     }
     const generation_entries = if (session.sql) |metadata| metadata.catalog_generations.entries.items else &.{};
@@ -12711,7 +12712,7 @@ fn requireFrozenBirths(backing: std.mem.Allocator, request: OwnedTransactionComm
             if (std.mem.eql(u8, &entry.nonce, &group.origin.nonce) and std.mem.eql(u8, &entry.physical, &group.origin.physical)) break entry;
         } else return error.CatalogGenerationChanged;
         const prepared = try entry.prepared(a);
-        const header = try std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, prepared.child.schema_json, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, prepared.child.schema_json, .{ .ignore_unknown_fields = true });
         if (header.version != group.origin.schema_version) return error.CatalogGenerationChanged;
         const binding = for (request.catalog_bindings.items) |binding| {
             if (std.mem.eql(u8, binding.physical, prepared.child.name)) break binding;

@@ -26,6 +26,7 @@
 //! that always mints canonical keys from `key_template`.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const resolver_lib = @import("antfly_resolver");
 const matcher = @import("antfly_matcher");
@@ -1021,7 +1022,7 @@ const MergeState = struct { name: []const u8, aliases: []const resolver_lib.KeyA
 
 /// Validate a portable metadata record before publishing imported state.
 pub fn validateSerializedMergeState(alloc: Allocator, data: []const u8) !void {
-    var parsed = try std.json.parseFromSlice([]const MergeState, alloc, data, .{});
+    var parsed = try record_reader.parseFromSlice([]const MergeState, alloc, data, .{});
     defer parsed.deinit();
     for (parsed.value, 0..) |state, index| {
         if (state.name.len == 0 or state.aliases.len == 0) return error.InvalidResolverMergeState;
@@ -1040,7 +1041,7 @@ pub fn serializeMergeState(alloc: Allocator, configs: []const ResolverConfig) ![
 }
 
 pub fn applyMergeState(alloc: Allocator, configs: []ResolverConfig, data: []const u8) !void {
-    var parsed = try std.json.parseFromSlice([]MergeState, alloc, data, .{});
+    var parsed = try record_reader.parseFromSlice([]MergeState, alloc, data, .{});
     defer parsed.deinit();
     for (parsed.value) |state| {
         var found = false;

@@ -16,6 +16,7 @@
 //! Bounded native reclamation over the existing Antfly transactional engine.
 //! HEAD owns the active job; a captured metadata root owns phase and marks.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("objectstore");
 const tree = @import("../graph_segment/page_tree.zig");
 const Wal = @import("indexed_object_store.zig").IndexedObjectStore;
@@ -341,7 +342,7 @@ pub const Collector = struct {
             if (bytes.len > 8 * 1024 * 1024) return error.CollectionReadBudgetExceeded;
             // The serialized response is freed below; unescaped keys/cursors
             // must not retain borrowed slices into that transport buffer.
-            return (try std.json.parseFromSlice(T, self.arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })).value;
+            return (try record_reader.parseFromSlice(T, self.arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })).value;
         }
         fn open(collector: *Collector, arena: A, namespace: []const u8, hint: *Hint, active: Wal.ActiveCollection, token: objects.CancellationToken) !Run {
             const prefix = try jobPrefix(arena, collector.wal.prefix, namespace, active);
@@ -393,7 +394,7 @@ pub const Collector = struct {
                 return meta;
             }
             if (rows[0][0].value.len > 16 * 1024) return error.InvalidCollectionState;
-            const meta = (try std.json.parseFromSlice(Meta, self.arena, rows[0][0].value, .{})).value;
+            const meta = (try record_reader.parseFromSlice(Meta, self.arena, rows[0][0].value, .{})).value;
             if ((meta.format != 1 and meta.format != 2) or !std.mem.eql(u8, &meta.id, &self.active.id) or meta.retired != self.active.roots.retired_before or meta.versions != self.collector.versions.? or meta.marked > meta.done or
                 meta.done > meta.next or (meta.phase == .mark and meta.done == meta.next) or (meta.phase != .mark and (meta.done != meta.next or meta.child_offset != 0))) return error.InvalidCollectionState;
             if (meta.format == 2 and (meta.physical_marks > meta.marked + @as(u64, @intFromBool(meta.child_offset != 0)) or (meta.marked != 0 and meta.physical_marks == 0))) return error.InvalidCollectionState;
@@ -449,7 +450,7 @@ pub const Collector = struct {
             const frontier = try frontierKey(self.arena, meta.done);
             const pending = (try self.pendingRow(changes.items, frontier)) orelse return error.CollectionStateMissing;
             if (pending.value.len > 2048) return error.CollectionStateMissing;
-            const ref = (try std.json.parseFromSlice(tree.Ref, self.arena, pending.value, .{})).value;
+            const ref = (try record_reader.parseFromSlice(tree.Ref, self.arena, pending.value, .{})).value;
             try ref.validate();
             if (ref.pack != null and meta.format == 1) {
                 meta.format = 2;
@@ -537,7 +538,7 @@ pub const Collector = struct {
                         else => return err,
                     };
                     defer value.deinit(self.collector.alloc);
-                    const head = try std.json.parseFromSlice(Wal.Head, self.arena, value.body, .{});
+                    const head = try record_reader.parseFromSlice(Wal.Head, self.arena, value.body, .{});
                     if (head.value.root_lifetime_ms == null or head.value.root_lifetime_ms.? != Wal.root_lifetime_ms) return error.WalReaderContractMissing;
                     eligible = head.value.write_epoch != 0 and head.value.write_epoch < meta.retired;
                 }
@@ -564,7 +565,7 @@ pub const Collector = struct {
         const a = self.alloc;
         const prefix = try jobsPrefix(a, self.wal.prefix, namespace);
         defer a.free(prefix);
-        var parsed: ?std.json.Parsed(Cursor) = if (hint.cleanup_len != 0) try std.json.parseFromSlice(Cursor, a, hint.cleanup_cursor[0..hint.cleanup_len], .{}) else null;
+        var parsed: ?std.json.Parsed(Cursor) = if (hint.cleanup_len != 0) try record_reader.parseFromSlice(Cursor, a, hint.cleanup_cursor[0..hint.cleanup_len], .{}) else null;
         defer if (parsed) |*value| value.deinit();
         var inventory = try Inventory.load(self, prefix, self.versions.?, if (parsed) |value| value.value else .{}, token);
         defer inventory.deinit(a);

@@ -17,6 +17,7 @@
 //! installed by ALPP. Replay consumes retained intents, never a producer/VM.
 //! The primary terminal batch owns both the real source cut and this outbox.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const source = @import("../../api/replication_source_apply.zig");
 const Position = @import("receipt_position.zig").Position;
 pub const magic = "ALPT\x01\x00\x00\x00";
@@ -201,7 +202,7 @@ pub fn decodeFrame(a: std.mem.Allocator, bytes: []const u8) !Frame {
     var expected: [digest_bytes]u8 = undefined;
     std.crypto.hash.Blake3.hash(bytes[0 .. bytes.len - digest_bytes], &expected, .{});
     if (!std.mem.eql(u8, &expected, bytes[bytes.len - digest_bytes ..])) return error.InvalidLogicalOutbox;
-    const parsed = std.json.parseFromSlice(Command, a, bytes[header_bytes..][0..length], .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Command, a, bytes[header_bytes..][0..length], .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidLogicalOutbox,
     };

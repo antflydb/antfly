@@ -15,6 +15,7 @@
 
 //! Checksummed, bounded publication owner controls in the standby journal.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const capture = @import("../../system_catalog/logical_replication_capture.zig");
 const positions = @import("receipt_position.zig");
@@ -73,7 +74,7 @@ pub const Frame = struct {
         var checksum: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(bytes[0 .. bytes.len - 32], &checksum, .{});
         if (!std.mem.eql(u8, &checksum, bytes[bytes.len - 32 ..])) return error.InvalidLogicalCaptureControl;
-        const control = try std.json.parseFromSliceLeaky(capture.Control, a, bytes[28..][0..len], .{ .ignore_unknown_fields = false });
+        const control = try record_reader.parseFromSliceLeaky(capture.Control, a, bytes[28..][0..len], .{ .ignore_unknown_fields = false });
         try control.validate();
         const canonical = try std.json.Stringify.valueAlloc(a, control, .{});
         defer a.free(canonical);

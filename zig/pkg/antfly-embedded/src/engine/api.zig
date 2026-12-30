@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const embedded_db = @import("embedded_db_surface");
 const support = @import("embedded_support");
 const batch_api = support.batch;
@@ -240,7 +241,7 @@ pub const Api = struct {
     }
 
     pub fn addIndexJson(self: *Api, alloc: Allocator, body: []const u8) ![]u8 {
-        var parsed = try std.json.parseFromSlice(embedded_db.types.IndexConfig, alloc, body, .{
+        var parsed = try record_reader.parseFromSlice(embedded_db.types.IndexConfig, alloc, body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -262,7 +263,7 @@ pub const Api = struct {
     }
 
     pub fn addEnrichmentJson(self: *Api, alloc: Allocator, body: []const u8) ![]u8 {
-        var parsed = try std.json.parseFromSlice(embedded_db.types.EnrichmentConfig, alloc, body, .{
+        var parsed = try record_reader.parseFromSlice(embedded_db.types.EnrichmentConfig, alloc, body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -371,7 +372,7 @@ const OwnedScanRequest = struct {
 fn parseLookupRequest(alloc: Allocator, body: []const u8) !OwnedLookupRequest {
     if (body.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(ParsedLookupRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(ParsedLookupRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -394,7 +395,7 @@ fn parseLookupRequest(alloc: Allocator, body: []const u8) !OwnedLookupRequest {
 fn parseScanRequest(alloc: Allocator, body: []const u8) !OwnedScanRequest {
     if (body.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(ParsedScanRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(ParsedScanRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();

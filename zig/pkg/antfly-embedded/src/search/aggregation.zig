@@ -29,6 +29,7 @@
 //!   - GeohashGridAgg: geohash-based spatial bucketing
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const typed_dv = @import("../section/typed_doc_values.zig");
 const geo = @import("geo.zig");
@@ -66,7 +67,7 @@ fn DateHistogram(comptime Timestamp: type) type {
             const result = try alloc.alloc(Timestamp, self.buckets.count());
             var it = self.buckets.keyIterator();
             for (result) |*key| key.* = it.next().?.*;
-            std.mem.sort(Timestamp, result, {}, std.sort.asc(Timestamp));
+            stable_sort.sort(Timestamp, result, {}, std.sort.asc(Timestamp));
             return result;
         }
     };
@@ -220,7 +221,7 @@ pub const HistogramAgg = struct {
     /// Return all bucket keys sorted.
     pub fn sortedKeys(self: *const HistogramAgg, alloc: Allocator) ![]i64 {
         const keys = try alloc.dupe(i64, self.buckets.keys());
-        std.mem.sort(i64, keys, {}, struct {
+        stable_sort.sort(i64, keys, {}, struct {
             fn cmp(_: void, a: i64, b: i64) bool {
                 return a < b;
             }
@@ -278,7 +279,7 @@ pub const TermsFacet = struct {
             try entries.append(alloc, .{ .term = e.key_ptr.*, .count = e.value_ptr.* });
         }
 
-        std.mem.sort(FacetEntry, entries.items, {}, struct {
+        stable_sort.sort(FacetEntry, entries.items, {}, struct {
             fn cmp(_: void, a: FacetEntry, b: FacetEntry) bool {
                 return a.count > b.count;
             }
@@ -452,7 +453,7 @@ pub const GeohashGridAgg = struct {
             try entries.append(alloc, .{ .geohash = e.key_ptr.*, .count = e.value_ptr.* });
         }
 
-        std.mem.sort(GridEntry, entries.items, {}, struct {
+        stable_sort.sort(GridEntry, entries.items, {}, struct {
             fn cmp(_: void, a: GridEntry, b: GridEntry) bool {
                 return a.count > b.count;
             }

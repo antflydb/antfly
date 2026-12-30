@@ -31,6 +31,8 @@
 //! set is complete or the resolution fails with `ContextBudgetExceeded`.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const ctx = @import("context_sources.zig");
 const store = @import("context_dependency_store.zig");
@@ -595,7 +597,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     // Frontier vector: one opaque position per table identity, never a scalar
     // pretending to order independent tables.
     const frontiers = positions[0..frontier_count];
-    std.mem.sort(Position, frontiers, {}, Position.lt);
+    stable_sort.sort(Position, frontiers, {}, Position.lt);
     var frontier = std.ArrayListUnmanaged(u8).empty;
     try frontier.append(a, '{');
     for (frontiers, 0..) |position, i| {
@@ -790,7 +792,7 @@ fn logicalRow(work: *Workspace, a: Allocator, reader: Reader, source: *const ctx
     if (statement_inputs) |encoded| {
         if (row != .object) return error.InvalidDependencyState;
         const wire = @import("../context_host_wire.zig");
-        const approved = try std.json.parseFromSliceLeaky(wire.ApprovedStatementInputs, a, encoded, .{});
+        const approved = try record_reader.parseFromSliceLeaky(wire.ApprovedStatementInputs, a, encoded, .{});
         const values = try approved.capture.statementValues(a, source.artifact_names);
         try audience.include(work.keep, try approved.capture.resolved(a));
         audience.includeStatement(key, encoded);
@@ -1027,7 +1029,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
     }
     if (source.order_by != null) return top.finish(work, bound, tuples);
     if (key_ordered) return members.items;
-    std.mem.sort(ctx.ConsumedInput, members.items, {}, struct {
+    stable_sort.sort(ctx.ConsumedInput, members.items, {}, struct {
         fn lt(_: void, l: ctx.ConsumedInput, r: ctx.ConsumedInput) bool {
             return std.mem.lessThan(u8, l.key, r.key);
         }
@@ -1080,7 +1082,7 @@ fn resolveGraph(work: *Workspace, reader: Reader, bound: *const ctx.Bound, tuple
     var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
     var order = std.ArrayListUnmanaged(Visit).empty;
     for (visited.values()[1..]) |v| try order.append(a, v);
-    std.mem.sort(Visit, order.items, {}, struct {
+    stable_sort.sort(Visit, order.items, {}, struct {
         fn lt(_: void, l: Visit, r: Visit) bool {
             if (l.depth != r.depth) return l.depth < r.depth;
             return std.mem.lessThan(u8, l.key, r.key);

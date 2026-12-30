@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const filter_predicate = @import("query/predicate.zig");
 const Allocator = std.mem.Allocator;
 /// Shared transient/permanent classification and operator hints for
@@ -935,7 +936,7 @@ pub fn indexPublicationPolicy(alloc: Allocator, cfg: IndexConfig) !IndexPublicat
     const Parsed = struct {
         publication_policy: ?IndexPublicationPolicy = null,
     };
-    var parsed = try std.json.parseFromSlice(Parsed, alloc, cfg.config_json, .{
+    var parsed = try record_reader.parseFromSlice(Parsed, alloc, cfg.config_json, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -2368,7 +2369,7 @@ pub const DocumentArtifactReprocessShardResume = struct {
     }
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return fromCursor(try std.json.innerParse(DocumentArtifactReprocessShardCursor, alloc, source, options));
+        return fromCursor(try record_reader.innerParse(DocumentArtifactReprocessShardCursor, alloc, source, options));
     }
 
     pub fn jsonParseFromValue(alloc: Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {

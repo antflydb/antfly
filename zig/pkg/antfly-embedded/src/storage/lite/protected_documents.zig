@@ -17,6 +17,7 @@
 //! column. Each file purpose fences generic SQL, document, index and backup
 //! access. The private value and public fields share the native row commit.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const db = @import("connection.zig");
 const record = @import("../../common/secret_record.zig");
 const contract = @import("../../common/secret_contract.zig");
@@ -426,7 +427,7 @@ const State = struct {
         if (cfg.provision_field_wrapping_key_id) |id| state.config.provision_field_wrapping_key_id = try scratch.dupe(u8, id);
         state.column_schema = try (definition.Definition{ .issuer = cfg.issuer, .policy = cfg.policy, .relational_schema = schema }).validate(scratch);
         const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
-        state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
+        state.config.policy = try record_reader.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
         if (schema) |bytes| {
             const live_epoch = cfg.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;

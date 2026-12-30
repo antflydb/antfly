@@ -17,6 +17,8 @@
 //! reclamation are distinct. Private runtime proofs certify enrollment, cuts,
 //! page completeness and cleanup; opaque cursors never authorize access.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const Id = [16]u8;
 pub const Digest = [32]u8;
@@ -1238,7 +1240,7 @@ pub const Mutation = union(enum) {
                     .consumer_epoch = epoch,
                     .physical = handoff.successor,
                 };
-                std.mem.sort(Root, roots, {}, struct {
+                stable_sort.sort(Root, roots, {}, struct {
                     fn less(_: void, left: Root, right: Root) bool {
                         return std.mem.order(u8, &left.namespace, &right.namespace) == .lt;
                     }
@@ -1793,7 +1795,7 @@ pub fn encode(a: A, state: State) ![]u8 {
 }
 pub fn parse(a: A, bytes: []const u8) !Parsed {
     if (bytes.len == 0 or bytes.len > max_state_bytes) return error.ChangefeedCorrupt;
-    var envelope = std.json.parseFromSlice(RawEnvelope, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+    var envelope = record_reader.parseFromSlice(RawEnvelope, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ChangefeedCorrupt,
     };
@@ -1825,7 +1827,7 @@ pub fn requiredProtocolEncoded(bytes: []const u8) u16 {
 
 pub fn parseWrite(a: A, bytes: []const u8) !std.json.Parsed(Write) {
     if (bytes.len == 0 or bytes.len > max_state_bytes) return error.InvalidChangefeed;
-    var parsed = std.json.parseFromSlice(Write, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Write, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidChangefeed,
     };
@@ -1851,7 +1853,7 @@ pub fn encodeAuthority(a: A, stamp: Stamp) ![]u8 {
 }
 pub fn parseAuthority(a: A, bytes: []const u8) !Stamp {
     if (bytes.len == 0 or bytes.len > 4096) return error.ChangefeedCorrupt;
-    var parsed = std.json.parseFromSlice(AuthorityRecord, a, bytes, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(AuthorityRecord, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ChangefeedCorrupt,
     };

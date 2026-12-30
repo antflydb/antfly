@@ -17,6 +17,8 @@
 //! one linearizable metadata topology. Begin rechecks every descriptor inside
 //! the metadata transaction; child fence receipts attest the proposed AIC.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const server_mod = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const records = @import("antfly_local_sources").common_topology_records;
@@ -135,7 +137,7 @@ fn ownerFencesCaptured(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocat
                 .relation_owner_minter = try @import("sql/catalog/relation_lifetimes.zig").ownerMinterForRelation(server, context, table.sql_persistence),
             }, .read_index)) orelse return error.TableNotFound;
             defer response.deinit(alloc);
-            break :blk try std.json.parseFromSliceLeaky(Native, alloc, response.json, .{ .ignore_unknown_fields = true });
+            break :blk try record_reader.parseFromSliceLeaky(Native, alloc, response.json, .{ .ignore_unknown_fields = true });
         };
         if (coverage == .checks_v1 and !native.catalog_checks_identity_supported) return error.TableTopologyProtocolUpgradeRequired;
         if (native.namespace.table_id != table.table_id or
@@ -165,7 +167,7 @@ fn childCatalogB64(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, 
     }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
     defer response.deinit(alloc);
     const Envelope = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
-    const observed = try std.json.parseFromSliceLeaky(Envelope, alloc, response.json, .{ .ignore_unknown_fields = true });
+    const observed = try record_reader.parseFromSliceLeaky(Envelope, alloc, response.json, .{ .ignore_unknown_fields = true });
     if ((std.fmt.parseInt(u64, observed.table_id, 10) catch return error.InvalidIntegrityCatalog) != table.table_id or
         observed.schema_version != try tables.schemaVersion(table.schema_json)) return error.CatalogGenerationChanged;
     const size = std.base64.standard.Decoder.calcSizeForSlice(observed.catalog) catch return error.InvalidIntegrityCatalog;
@@ -302,7 +304,7 @@ const RetirementCaptures = struct {
         };
         defer scratch.free(bytes);
         if (bytes.len == 0 or bytes.len > retirement_preparation.max_response_bytes) return error.InvalidCatalogRecord;
-        const response = try std.json.parseFromSliceLeaky(retirement_preparation.Response, scratch, bytes, .{});
+        const response = try record_reader.parseFromSliceLeaky(retirement_preparation.Response, scratch, bytes, .{});
         try response.requireFor(request, descriptor);
         const facts: Facts = .{ .identity = response.identity, .native_binding = response.native_binding, .boot_generation = response.boot_generation, .metadata_incarnation = response.metadata_incarnation, .name_digest = digest(table.name), .schema_digest = digest(table.schema_json), .indexes_digest = digest(table.indexes_json) };
         if (existing) |previous| if (!std.meta.eql(previous, facts)) return error.CatalogGenerationChanged;
@@ -310,7 +312,7 @@ const RetirementCaptures = struct {
         errdefer if (root_base64) |owned| self.alloc.free(owned);
         if (keep_root_catalog) {
             const Envelope = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
-            const envelope = try std.json.parseFromSliceLeaky(Envelope, scratch, response.catalog_json, .{ .ignore_unknown_fields = true });
+            const envelope = try record_reader.parseFromSliceLeaky(Envelope, scratch, response.catalog_json, .{ .ignore_unknown_fields = true });
             if ((std.fmt.parseInt(u64, envelope.table_id, 10) catch return error.InvalidIntegrityCatalog) != table.table_id or envelope.schema_version != try tables.schemaVersion(table.schema_json)) return error.CatalogGenerationChanged;
             root_base64 = try self.alloc.dupe(u8, envelope.catalog);
         }
@@ -467,7 +469,7 @@ fn buildFromCut(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, con
             .transitions = try ParentGroups.transitions(alloc, group),
         });
     }
-    std.mem.sort(publication.Parent, parents.items, {}, publication.Parent.lessByTableId);
+    stable_sort.sort(publication.Parent, parents.items, {}, publication.Parent.lessByTableId);
     const result: publication.Plan = .{
         .historical_reference_coverage = true,
         .table_retirement = if (root) |accepted| accepted.effects else null,

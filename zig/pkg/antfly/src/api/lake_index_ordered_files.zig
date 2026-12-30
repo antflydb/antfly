@@ -16,6 +16,8 @@
 //! Paged file-slot dictionaries. Serving resolves reached slots/names/public
 //! IDs only. Maintenance explicitly materializes slots under its build budget.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
 const A = std.mem.Allocator;
@@ -72,14 +74,14 @@ pub fn file(a: A, store: tree.Store, roots: Roots, slot: u32) !Record {
     if (slot >= roots.count) return error.InvalidNativeLakeRowIndex;
     const bytes = (try lookup(a, store, roots.slots, &slotKey(slot))) orelse return error.InvalidNativeLakeRowIndex;
     defer a.free(bytes);
-    const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
     if (record.file.len == 0) return error.InvalidNativeLakeRowIndex;
     return record;
 }
 pub fn named(a: A, store: tree.Store, roots: Roots, name: []const u8) !?u32 {
     const bytes = (try lookup(a, store, roots.names, &nameKey(name))) orelse return null;
     defer a.free(bytes);
-    const result = try std.json.parseFromSlice(struct { file: []const u8, slot: u32 }, a, bytes, .{});
+    const result = try record_reader.parseFromSlice(struct { file: []const u8, slot: u32 }, a, bytes, .{});
     defer result.deinit();
     if (!std.mem.eql(u8, result.value.file, name) or result.value.slot >= roots.count) return error.InvalidNativeLakeRowIndex;
     return result.value.slot;
@@ -107,7 +109,7 @@ pub fn filesMany(a: A, store: tree.Store, roots: Roots, slots: []const u32) ![]R
     }
     for (entries, result) |entry, *record| {
         const bytes = (entry orelse return error.InvalidNativeLakeRowIndex).value;
-        const decoded = try std.json.parseFromSliceLeaky(Record, sa, bytes, .{});
+        const decoded = try record_reader.parseFromSliceLeaky(Record, sa, bytes, .{});
         if (decoded.file.len == 0) return error.InvalidNativeLakeRowIndex;
         record.* = .{ .file = try a.dupe(u8, decoded.file), .fingerprint = decoded.fingerprint };
         initialized += 1;
@@ -132,7 +134,7 @@ pub fn materialize(a: A, store: tree.Store, roots: Roots) !Materialized {
     for (files, fingerprints, 0..) |*name, *digest, i| {
         const record = (try cursor.next()) orelse return error.InvalidNativeLakeRowIndex;
         if (!std.mem.eql(u8, record.key, &slotKey(@intCast(i)))) return error.InvalidNativeLakeRowIndex;
-        const value = try std.json.parseFromSliceLeaky(Record, a, record.value, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(Record, a, record.value, .{ .allocate = .alloc_always });
         if (value.file.len == 0) return error.InvalidNativeLakeRowIndex;
         name.* = value.file;
         digest.* = value.fingerprint;
@@ -199,7 +201,7 @@ pub fn ensureFree(a: A, store: tree.Store, roots: Roots, public: Public) !Roots 
     defer scratch.deinit();
     while (try cursor.next()) |item| {
         _ = scratch.reset(.retain_capacity);
-        const record = try std.json.parseFromSliceLeaky(Record, scratch.allocator(), item.value, .{});
+        const record = try record_reader.parseFromSliceLeaky(Record, scratch.allocator(), item.value, .{});
         if (std.mem.allEqual(u8, &record.fingerprint, 0) and !try live(scratch.allocator(), store, public, record.file)) try builder.add(item.key, "");
     }
     result.free = try builder.finish();
@@ -368,7 +370,7 @@ fn bulkHashes(a: A, store: tree.Store, source: []const u8, snapshot: []const u8,
             key.* = if (public) local.storage_rowsource_identity.fileDigest(source, snapshot, name) else nameKey(name);
             slot.* = @intCast(i);
         }
-        std.mem.sort(u32, order, keys, struct {
+        stable_sort.sort(u32, order, keys, struct {
             fn less(hashes: [][32]u8, l: u32, r: u32) bool {
                 return std.mem.lessThan(u8, &hashes[l], &hashes[r]);
             }

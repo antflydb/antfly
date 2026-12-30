@@ -17,6 +17,7 @@
 //! A manifest binds two roots: document text and (escaped term, document ID)
 //! postings. Publication touches changed rows; it never loads the full corpus.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const tree = @import("../graph_segment/page_tree.zig");
 const PageStore = @import("../graph_segment/page_store.zig").PageStore;
@@ -41,7 +42,7 @@ pub fn loadRoot(a: A, pages: *PageStore, ref: manifest.ArtifactRef) !std.json.Pa
     if (ref.metadata_version != metadata_version or ref.kind != .text_segment or ref.byte_len > 1024 * 1024) return error.InvalidPagedTextRoot;
     const bytes = try pages.artifacts.getVerifiedAllocWithCancellationUsingAllocator(a, ref.artifact_id, ref.byte_len, ref.checksum, pages.cancellation);
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(Root, a, bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(Root, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     if (parsed.value.format != 1 or !std.mem.eql(u8, &parsed.value.domain, &pages.domain)) return error.InvalidPagedTextRoot;
     if (parsed.value.docs == null and parsed.value.postings != null) return error.InvalidPagedTextRoot;

@@ -16,6 +16,7 @@
 //! Privacy's durable contract. Coordinates are half-open UTF-8 byte offsets
 //! into an immutable source. Matched values never belong in durable findings.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const credential_safety = @import("../common/credential_safety.zig");
 const A = std.mem.Allocator;
 pub const default_model = "fastino/gliner2-privacy-filter-PII-multi";
@@ -144,7 +145,7 @@ pub const Policy = struct {
             .description = category.description,
             .threshold = category.threshold orelse self.threshold(),
         });
-        std.mem.sort(Category, result.items, {}, struct {
+        stable_sort.sort(Category, result.items, {}, struct {
             fn less(_: void, l: Category, r: Category) bool {
                 return std.mem.lessThan(u8, l.name, r.name);
             }
@@ -158,7 +159,7 @@ pub const Policy = struct {
         try self.validate();
         var result = self;
         const fields = try a.dupe([]const u8, self.fields);
-        std.mem.sort([]const u8, fields, {}, bytewiseLess);
+        stable_sort.sort([]const u8, fields, {}, bytewiseLess);
         result.fields = fields;
         result.categories = try self.labels(a);
         result.category_groups = &.{};
@@ -182,7 +183,7 @@ pub const Policy = struct {
         defer a.free(resolved);
         const fields = try a.dupe([]const u8, self.fields);
         defer a.free(fields);
-        std.mem.sort([]const u8, fields, {}, bytewiseLess);
+        stable_sort.sort([]const u8, fields, {}, bytewiseLess);
         const raw = try std.json.Stringify.valueAlloc(a, .{
             .contract_version = contract_version,
             .mode = self.mode,
@@ -280,7 +281,7 @@ fn canonicalize(a: A, value: *std.json.Value) !void {
         .object => |*object| {
             const names = try a.dupe([]const u8, object.keys());
             defer a.free(names);
-            std.mem.sort([]const u8, names, {}, bytewiseLess);
+            stable_sort.sort([]const u8, names, {}, bytewiseLess);
             var sorted: std.json.ObjectMap = .empty;
             errdefer sorted.deinit(a);
             for (names) |name| {
@@ -368,7 +369,7 @@ pub fn redact(a: A, source: []const u8, findings: []const Finding, replacement: 
     const ordered = try a.dupe(Finding, findings);
     defer a.free(ordered);
     for (ordered) |finding| try finding.validate(source, null);
-    std.mem.sort(Finding, ordered, {}, struct {
+    stable_sort.sort(Finding, ordered, {}, struct {
         fn less(_: void, l: Finding, r: Finding) bool {
             if (l.start != r.start) return l.start < r.start;
             if (l.end != r.end) return l.end > r.end;

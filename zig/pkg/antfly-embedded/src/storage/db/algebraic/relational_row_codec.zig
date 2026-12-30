@@ -41,6 +41,7 @@
 //! no schemaless or pre-v2 compatibility path.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const enum_values = @import("../../../common/sql_enum_value.zig");
 const named_types = @import("../../../system_catalog/named_types.zig");
@@ -73,7 +74,7 @@ const sparse_ordinal_mask: u32 = ~sparse_null_flag;
 
 /// All sparse row hash paths must use the same stable bytewise column order.
 pub fn sortCellsByName(cells: []Cell, columns: []const runtime_schema.RelationalColumn) void {
-    std.mem.sort(Cell, cells, columns, struct {
+    stable_sort.sort(Cell, cells, columns, struct {
         fn lessThan(schema: []const runtime_schema.RelationalColumn, lhs: Cell, rhs: Cell) bool {
             return std.mem.lessThan(u8, schema[lhs.ordinal].name, schema[rhs.ordinal].name);
         }
@@ -233,7 +234,7 @@ pub const PhysicalLayout = struct {
                 fixed_pos = std.math.add(usize, fixed_pos, fixedColumnWidth(column)) catch return error.InvalidSchema;
             }
         }
-        std.mem.sort(u32, hash_ordinals, columns, struct {
+        stable_sort.sort(u32, hash_ordinals, columns, struct {
             fn lessThan(schema_columns: []const runtime_schema.RelationalColumn, lhs: u32, rhs: u32) bool {
                 return std.mem.lessThan(u8, schema_columns[lhs].name, schema_columns[rhs].name);
             }

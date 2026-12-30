@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const exa = @import("exa_api").types;
 const tavily = @import("tavily_api").types;
@@ -335,7 +336,7 @@ pub fn parseResults(arena: std.mem.Allocator, config: Config, body: []const u8) 
         }
         break :blk normalized;
     } else blk: {
-        const response = std.json.parseFromSliceLeaky(exa.SearchResponse, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidWebSearchResponse;
+        const response = record_reader.parseFromSliceLeaky(exa.SearchResponse, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidWebSearchResponse;
         const items = response.results orelse return error.InvalidWebSearchResponse;
         const normalized = try arena.alloc(Result, items.len);
         for (items, normalized) |item, *result| result.* = .{

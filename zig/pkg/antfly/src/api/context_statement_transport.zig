@@ -17,6 +17,7 @@
 //! bounded membership keys, authorized row digests, statement audience
 //! and approved artifact inputs return to the shard. Manifests stay local.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const sources = local.storage_db_enrichment_context_sources;
 const StatementAudience = local.storage_db_enrichment_context_dependency_store.StatementAudience;
@@ -212,7 +213,7 @@ pub fn serve(a: Allocator, server: anytype, bytes: []const u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(protected.allocator());
     defer arena.deinit();
     const scratch = arena.allocator();
-    const query = try std.json.parseFromSliceLeaky(Query, scratch, bytes[tag_bytes..], .{});
+    const query = try record_reader.parseFromSliceLeaky(Query, scratch, bytes[tag_bytes..], .{});
     const req = query.request;
     const destination = try req.destination(scratch) orelse return error.Forbidden;
     if (!std.meta.eql(here, destination)) return error.Forbidden;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const builtin = @import("builtin");
 const contract = @import("secret_contract.zig");
@@ -536,7 +537,7 @@ pub const FileStore = struct {
             if (encrypted) {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, native, .{});
                 defer alloc.free(bytes);
-                store.native_config = try std.json.parseFromSlice(Config.Native, alloc, bytes, .{ .allocate = .alloc_always });
+                store.native_config = try record_reader.parseFromSlice(Config.Native, alloc, bytes, .{ .allocate = .alloc_always });
             }
         } else if (cfg.sources.len > 0) {
             store.source_name = try alloc.dupe(u8, cfg.sources[0].name);
@@ -1191,7 +1192,7 @@ fn loadEntriesFromFileWithIo(alloc: std.mem.Allocator, io: std.Io, path: []const
     var content_hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &content_hash, .{});
 
-    var parsed = try std.json.parseFromSlice(PersistedSecretsFile, alloc, raw, .{
+    var parsed = try record_reader.parseFromSlice(PersistedSecretsFile, alloc, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });

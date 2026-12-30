@@ -16,6 +16,8 @@
 //! Durable query generations. Immutable runs are linked, committed WAL
 //! prefixes are copied within a fixed budget, and readers never lock apply.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const backup = @import("native_backup.zig");
 const seal = @import("native_backup_seal.zig");
 const Namespace = @import("doc_identity_namespace.zig").Namespace;
@@ -95,7 +97,7 @@ pub fn renewWarm(allocator: A, io: std.Io, root: []const u8, previous: Request, 
     // requiring that its old deadline still be current.
     const path = try std.fs.path.join(a, &.{ root, "query-cut.json" });
     const bytes = try backup.readFileAlloc(a, io, path, backup.max_manifest_bytes);
-    var manifest = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});
+    var manifest = try record_reader.parseFromSliceLeaky(Manifest, a, bytes, .{});
     try validateManifestBinding(manifest, previous, namespace);
     try cancellation.check();
     manifest.request = request;
@@ -111,7 +113,7 @@ pub fn clone(allocator: A, io: std.Io, source: []const u8, target: []const u8, p
     const a = arena.allocator();
     try validate(a, io, source, previous, namespace, cancellation);
     const bytes = try backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ source, "query-cut.json" }), backup.max_manifest_bytes);
-    const manifest = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});
+    const manifest = try record_reader.parseFromSliceLeaky(Manifest, a, bytes, .{});
     const staging = try std.fmt.allocPrint(a, "{s}.staging", .{target});
     try std.Io.Dir.cwd().deleteTree(io, staging);
     try fs_paths.createDirPathPortable(io, staging);
@@ -163,7 +165,7 @@ pub fn validateRetainedWithSourceProof(a: A, io: std.Io, root: []const u8, reque
         else => return err,
     };
     defer a.free(bytes);
-    var parsed = std.json.parseFromSlice(Manifest, a, bytes, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Manifest, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };
@@ -400,7 +402,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
         defer a.free(bytes);
         metadata_bytes = std.math.add(usize, metadata_bytes, bytes.len) catch return error.QueryCandidateBudgetExceeded;
         if (metadata_bytes > 64 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
-        var parsed = std.json.parseFromSlice(Manifest, a, bytes, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Manifest, a, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 try discardInvalidCache(a, io, parent, entry.name, root);
@@ -452,7 +454,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
     // Evict only idle local copies with a matching durable generation. A cursor
     // retains its remote authority and can reopen it without materializing files.
     // The parent publication guard prevents a new local reader during this check.
-    std.mem.sort(Candidate, candidates.items, {}, struct {
+    stable_sort.sort(Candidate, candidates.items, {}, struct {
         fn less(_: void, left: Candidate, right: Candidate) bool {
             if (left.expires_ms != right.expires_ms) return left.expires_ms < right.expires_ms;
             return std.mem.lessThan(u8, &left.id, &right.id);
@@ -472,7 +474,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
         defer a.free(manifest_path);
         const bytes = try backup.readFileAlloc(a, io, manifest_path, backup.max_manifest_bytes);
         defer a.free(bytes);
-        var manifest = try std.json.parseFromSlice(Manifest, a, bytes, .{});
+        var manifest = try record_reader.parseFromSlice(Manifest, a, bytes, .{});
         defer manifest.deinit();
         if (!try proof.confirm(proof.ptr, io, root, manifest.value, cancellation)) continue;
         try cancellation.check();

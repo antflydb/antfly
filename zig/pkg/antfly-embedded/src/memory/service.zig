@@ -17,6 +17,8 @@
 //! owning Antfly database. Every mutation fences the space control row and
 //! atomically commits records, revision history, operation receipt and work.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const screening = @import("secret_screening.zig");
 pub const types = @import("types.zig");
 pub const generation_policy = @import("generation.zig");
@@ -1347,9 +1349,9 @@ const Run = struct {
         for (changes) |change| {
             if (!std.mem.startsWith(u8, change.key, "lineage-head/") and !std.mem.startsWith(u8, change.key, "lineage-checkpoint/") and !std.mem.startsWith(u8, change.key, "evaluation-dataset/") and !std.mem.startsWith(u8, change.key, "evaluation-dataset-version/") and !std.mem.startsWith(u8, change.key, "evaluation-run/")) continue;
             const Root = struct { root: ?[]const u8 = null };
-            const next = if (change.json) |json| (try std.json.parseFromSliceLeaky(Root, self.a, json, .{ .ignore_unknown_fields = true })).root else null;
+            const next = if (change.json) |json| (try record_reader.parseFromSliceLeaky(Root, self.a, json, .{ .ignore_unknown_fields = true })).root else null;
             const old_row = try self.backendGet(change.key);
-            const old = if (old_row) |row| (try std.json.parseFromSliceLeaky(Root, self.a, row.json, .{ .ignore_unknown_fields = true })).root else null;
+            const old = if (old_row) |row| (try record_reader.parseFromSliceLeaky(Root, self.a, row.json, .{ .ignore_unknown_fields = true })).root else null;
             if (optionalEqual(old, next)) continue;
             try self.persistentIndex().publish(next);
             if (next) |id| try self.nodeReference(id, true);
@@ -1375,7 +1377,7 @@ const Run = struct {
                 const path = try std.fmt.allocPrint(self.a, "lineage-node/{s}", .{id});
                 const Node = struct { left: ?[]const u8 = null, right: ?[]const u8 = null };
                 const raw = (try self.backendGet(path)) orelse return error.MemoryCorruptState;
-                const node = try std.json.parseFromSliceLeaky(Node, self.a, raw.json, .{ .ignore_unknown_fields = true });
+                const node = try record_reader.parseFromSliceLeaky(Node, self.a, raw.json, .{ .ignore_unknown_fields = true });
                 if (node.left) |child| try self.nodeReference(child, false);
                 if (node.right) |child| try self.nodeReference(child, false);
                 try self.remove(path);
@@ -1399,7 +1401,7 @@ const Run = struct {
         try self.stageChange(try std.fmt.allocPrint(self.a, "lineage-node-meta/{s}", .{id}), try self.encode(NativeNodeMeta{ .retired_at = self.service.context.now_ms }));
         self.state.persistent_roots = true;
         const Edges = struct { left: ?[]const u8 = null, right: ?[]const u8 = null };
-        const edges = try std.json.parseFromSliceLeaky(Edges, self.a, json, .{ .ignore_unknown_fields = true });
+        const edges = try record_reader.parseFromSliceLeaky(Edges, self.a, json, .{ .ignore_unknown_fields = true });
         if (edges.left) |child| try self.nodeReference(child, true);
         if (edges.right) |child| try self.nodeReference(child, true);
         try self.queueNodeReclamation(id);
@@ -1753,7 +1755,7 @@ const Run = struct {
                 try feed_candidates.append(self.a, .{ .position = next, .path = try std.fmt.allocPrint(self.a, "change-log/{s}", .{next}) });
             }
         }
-        std.mem.sort(Candidate, feed_candidates.items, {}, struct {
+        stable_sort.sort(Candidate, feed_candidates.items, {}, struct {
             fn less(_: void, x: Candidate, y: Candidate) bool {
                 return std.mem.order(u8, x.position, y.position) == .lt;
             }
@@ -2570,7 +2572,7 @@ const Run = struct {
     fn countValues(self: *Run, map: std.StringArrayHashMapUnmanaged(u32)) ![]const t.Count {
         const out = try self.a.alloc(t.Count, map.count());
         for (map.keys(), map.values(), out) |name, count, *item| item.* = .{ .name = name, .memories = count };
-        std.mem.sort(t.Count, out, {}, struct {
+        stable_sort.sort(t.Count, out, {}, struct {
             fn less(_: void, lhs: t.Count, rhs: t.Count) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
@@ -3297,7 +3299,7 @@ const Run = struct {
             if (!(request.mode != .semantic and lexical_score >= request.lexical_threshold) and !(request.mode != .lexical and semantic != null and semantic.? >= request.semantic_threshold)) continue;
             try items.append(self.a, .{ .view = try self.claimView(record), .lexical_score = lexical_score, .semantic_similarity = semantic });
         }
-        std.mem.sort(t.SupersessionCandidate, items.items, {}, struct {
+        stable_sort.sort(t.SupersessionCandidate, items.items, {}, struct {
             fn less(_: void, left: t.SupersessionCandidate, right: t.SupersessionCandidate) bool {
                 const l = @max(left.lexical_score, left.semantic_similarity orelse 0);
                 const r = @max(right.lexical_score, right.semantic_similarity orelse 0);
@@ -4296,7 +4298,7 @@ const Run = struct {
             more = more or page.next != null;
             for (page.rows) |row| try rows.append(self.a, .{ .key = row.key[root.len..], .json = row.json, .version = row.version, .digest = row.digest });
         }
-        std.mem.sort(Row, rows.items, {}, struct {
+        stable_sort.sort(Row, rows.items, {}, struct {
             fn less(_: void, lhs: Row, rhs: Row) bool {
                 return std.mem.lessThan(u8, lhs.key, rhs.key);
             }
@@ -4474,7 +4476,7 @@ const Run = struct {
         var values = records.valueIterator();
         var i: usize = 0;
         while (values.next()) |record| : (i += 1) result[i] = record.*;
-        std.mem.sort(t.StoredAssertion, result, {}, struct {
+        stable_sort.sort(t.StoredAssertion, result, {}, struct {
             fn less(_: void, lhs: t.StoredAssertion, rhs: t.StoredAssertion) bool {
                 if (lhs.assertion.stability != rhs.assertion.stability) return lhs.assertion.stability == .settled;
                 return if (lhs.recorded_at == rhs.recorded_at) std.mem.lessThan(u8, lhs.assertion.id, rhs.assertion.id) else lhs.recorded_at > rhs.recorded_at;
@@ -5629,7 +5631,7 @@ const Run = struct {
             };
             try matches.append(self.a, .{ .entity = candidate, .view = candidate_view, .match_score = score, .description_score = try description_query.overlap(candidate_view.description), .name_similarity = name_similarity, .view_similarity = view_similarity, .semantic_discovered = semantic_discovered, .predicates = predicates });
         }
-        std.mem.sort(Candidate, matches.items, {}, struct {
+        stable_sort.sort(Candidate, matches.items, {}, struct {
             fn less(_: void, lhs: Candidate, rhs: Candidate) bool {
                 if (lhs.match_score != rhs.match_score) return lhs.match_score > rhs.match_score;
                 if (lhs.description_score != rhs.description_score) return lhs.description_score > rhs.description_score;
@@ -5994,7 +5996,7 @@ const Run = struct {
                 if (added > limit) break;
             };
         }
-        std.mem.sort(Row, rows.items, {}, struct {
+        stable_sort.sort(Row, rows.items, {}, struct {
             fn less(_: void, left: Row, right: Row) bool {
                 return std.mem.lessThan(u8, left.key, right.key);
             }
@@ -7107,7 +7109,7 @@ const Run = struct {
                 }
             }
         } else if (std.mem.startsWith(u8, row.key, "entity-semantic-branch/")) {
-            const target = try std.json.parseFromSliceLeaky(struct { id: ?[]const u8 = null }, self.a, row.json, .{ .ignore_unknown_fields = true });
+            const target = try record_reader.parseFromSliceLeaky(struct { id: ?[]const u8 = null }, self.a, row.json, .{ .ignore_unknown_fields = true });
             if (try self.read(bool, "forgotten-all") != null) {
                 try self.remove(row.key);
             } else if (target.id) |id| {
@@ -7529,7 +7531,7 @@ const Run = struct {
             payload_redacted = payload_redacted or sanitized.report.redactions > 0;
             json = sanitized.value;
             const DeclaredEnvelope = struct { provenance: ?prov.Envelope = null };
-            const declaration: DeclaredEnvelope = std.json.parseFromSliceLeaky(DeclaredEnvelope, self.a, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const declaration: DeclaredEnvelope = record_reader.parseFromSliceLeaky(DeclaredEnvelope, self.a, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => invalid: {
                     self.explanation_incomplete_history = true;
@@ -7937,7 +7939,7 @@ const Run = struct {
         const scores = try graph_recall.rank(self.a, seeds, graph.edges.items, options);
         const order = try self.a.alloc(usize, scores.len);
         for (order, 0..) |*index, i| index.* = i;
-        std.mem.sort(usize, order, scores, struct {
+        stable_sort.sort(usize, order, scores, struct {
             fn less(ranks: []const f64, lhs: usize, rhs: usize) bool {
                 return if (ranks[lhs] == ranks[rhs]) lhs < rhs else ranks[lhs] > ranks[rhs];
             }
@@ -7981,7 +7983,7 @@ const Run = struct {
                 },
             }
         }
-        std.mem.sort(t.RecallHit, hits.items, {}, struct {
+        stable_sort.sort(t.RecallHit, hits.items, {}, struct {
             fn less(_: void, lhs: t.RecallHit, rhs: t.RecallHit) bool {
                 return lhs.score > rhs.score or (lhs.score == rhs.score and std.mem.lessThan(u8, lhs.memory.assertion.id, rhs.memory.assertion.id));
             }
@@ -8157,7 +8159,7 @@ const Run = struct {
                 }
             }
         }
-        std.mem.sort(Hit, hits.items, {}, struct {
+        stable_sort.sort(Hit, hits.items, {}, struct {
             fn less(_: void, left: Hit, right: Hit) bool {
                 return if (left.score == right.score) std.mem.lessThan(u8, left.memory.assertion.id, right.memory.assertion.id) else left.score > right.score;
             }
@@ -8448,14 +8450,14 @@ const Run = struct {
         }
         const items = try self.a.alloc(t.BriefItem, selected.count);
         for (slots[0..selected.count], items) |slot, *item| item.* = slot.candidate.item;
-        std.mem.sort(t.BriefItem, items, {}, struct {
+        stable_sort.sort(t.BriefItem, items, {}, struct {
             fn less(_: void, left: t.BriefItem, right: t.BriefItem) bool {
                 return briefCandidateLess(.{ .item = left, .duplicate_key = "" }, .{ .item = right, .duplicate_key = "" });
             }
         }.less);
         const subjects = try self.a.alloc(t.SubjectCount, selected.subjects.count());
         for (selected.subjects.keys(), selected.subjects.values(), subjects) |name, count, *subject| subject.* = .{ .subject = name, .memories = count };
-        std.mem.sort(t.SubjectCount, subjects, {}, struct {
+        stable_sort.sort(t.SubjectCount, subjects, {}, struct {
             fn less(_: void, left: t.SubjectCount, right: t.SubjectCount) bool {
                 return if (left.memories == right.memories) std.mem.lessThan(u8, left.subject, right.subject) else left.memories > right.memories;
             }
@@ -8541,7 +8543,7 @@ const Run = struct {
         fn sorted(self: @This(), a: A) ![]const t.Finding {
             const out = try a.alloc(t.Finding, self.slots.items.len);
             for (self.slots.items, out) |slot, *finding| finding.* = slot.finding;
-            std.mem.sort(t.Finding, out, {}, struct {
+            stable_sort.sort(t.Finding, out, {}, struct {
                 fn less(_: void, lhs: t.Finding, rhs: t.Finding) bool {
                     return findingLess(lhs, rhs);
                 }
@@ -9221,7 +9223,7 @@ fn publicOperation(input: t.Operation) t.OperationStatus {
 }
 
 fn parse(comptime T: type, a: A, bytes: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, a, if (bytes.len == 0) "{}" else bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    return record_reader.parseFromSliceLeaky(T, a, if (bytes.len == 0) "{}" else bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
 }
 fn textDigest(a: A, bytes: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;

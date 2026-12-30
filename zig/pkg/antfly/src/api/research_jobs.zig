@@ -27,6 +27,7 @@
 //! superseded; its late checkpoint is discarded.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const record_json = @import("antfly-json").internal;
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
@@ -275,7 +276,7 @@ pub const Store = struct {
             if (expected == null) return false;
             outer = try record_json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
             if (!std.mem.eql(u8, outer.owner, next.owner)) return false;
-            const previous = try std.json.parseFromSliceLeaky(@TypeOf(next), a, outer.request, .{});
+            const previous = try record_reader.parseFromSliceLeaky(@TypeOf(next), a, outer.request, .{});
             if (previous.artifact_namespace != null and !std.meta.eql(previous.artifact_namespace, next.artifact_namespace)) return error.DocumentModelRevisionMismatch;
             // Tombstones are permanent fencing records, never reusable IDs.
             if (previous.retired or previous.operation != next.operation or !std.mem.eql(u8, previous.connection, next.connection) or next.retention_until_ms != previous.retention_until_ms) return false;
@@ -366,7 +367,7 @@ pub const Store = struct {
             self.replicated_page = null;
             const encoded = try source.scan(self.alloc, self.replicated_after);
             defer self.alloc.free(encoded);
-            var parsed = try std.json.parseFromSlice(@import("../metadata/job_state.zig").Page, self.alloc, encoded, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(@import("../metadata/job_state.zig").Page, self.alloc, encoded, .{ .allocate = .alloc_always });
             errdefer parsed.deinit();
             if (parsed.value.rows.len > @import("../metadata/job_state.zig").max_page_rows) return error.InvalidDocumentCheckpoint;
             const after = if (parsed.value.next) |next| try self.alloc.dupe(u8, next) else null;
@@ -483,7 +484,7 @@ pub const Store = struct {
                 defer scratch.deinit();
                 const a = scratch.allocator();
                 var record = try record_json.parseFromSliceLeaky(Record, a, entry.value_ptr.*, .{ .allocate = .alloc_always });
-                const run = try std.json.parseFromSliceLeaky(@import("antfly_readers").document_runs.Record, a, record.request, .{});
+                const run = try record_reader.parseFromSliceLeaky(@import("antfly_readers").document_runs.Record, a, record.request, .{});
                 record.expires_at_ms = run.retention_until_ms;
                 record.not_before_ms = run.not_before_ms;
                 record.phase = if (run.retired) "document-retired" else "document";
@@ -1037,7 +1038,7 @@ pub const Store = struct {
                 record.result = null;
                 return record;
             };
-            const chunk = std.json.parseFromSliceLeaky(ResultChunk, work, chunk_bytes, .{ .ignore_unknown_fields = true }) catch |err| {
+            const chunk = record_reader.parseFromSliceLeaky(ResultChunk, work, chunk_bytes, .{ .ignore_unknown_fields = true }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 record.result = null;
                 return record;
@@ -1134,7 +1135,7 @@ pub const Store = struct {
                 const key = try self.chunkKey(&key_buf, record.job_id, stored.result_digest, index);
                 const existing = try source.get(work, key);
                 if (existing) |bytes| {
-                    const previous = try std.json.parseFromSliceLeaky(ResultChunk, work, bytes, .{ .ignore_unknown_fields = true });
+                    const previous = try record_reader.parseFromSliceLeaky(ResultChunk, work, bytes, .{ .ignore_unknown_fields = true });
                     if (previous.expires_at_ms >= stored.expires_at_ms and std.mem.eql(u8, previous.data, data)) {
                         offset = end;
                         continue;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const DomainHandoff = @import("../schema/domain_handoff.zig");
 const ExternalDecisionOwner = @import("../storage/transactions.zig").ExternalDecisionOwner;
 
@@ -901,7 +902,7 @@ pub fn requiresExactPrepareProtocol(request: db_types.BatchRequest) bool {
 pub fn parseInternalBatchRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
     if (!std.mem.startsWith(u8, body, "[\"" ++ exact_prepare_envelope ++ "\","))
         return parsePrivateBatchRequest(alloc, body, false);
-    const envelope = std.json.parseFromSlice([2][]const u8, alloc, body, .{}) catch |err|
+    const envelope = record_reader.parseFromSlice([2][]const u8, alloc, body, .{}) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
     defer envelope.deinit();
     var parsed = try parsePrivateBatchRequest(alloc, envelope.value[1], false);
@@ -1155,7 +1156,7 @@ noinline fn parseTriggerPreparation(alloc: std.mem.Allocator, root: std.json.Obj
     // Structural decoding owns all strings independently of the temporary
     // request DOM. Semantic/canonical validation follows the common codec.
     if (bytes.len > @import("../sql/trigger_handoff.zig").max_bytes) return error.InvalidBatchRequest;
-    out.trigger_receipts = try std.json.parseFromSlice([]const @import("../sql/trigger_handoff.zig").Receipt, alloc, bytes, .{ .allocate = .alloc_always });
+    out.trigger_receipts = try record_reader.parseFromSlice([]const @import("../sql/trigger_handoff.zig").Receipt, alloc, bytes, .{ .allocate = .alloc_always });
     const canonical = try @import("../sql/trigger_handoff.zig").encodeReceipts(alloc, out.trigger_receipts.?.value);
     defer alloc.free(canonical);
     if (out.trigger_receipts.?.value.len == 0) return error.InvalidBatchRequest;

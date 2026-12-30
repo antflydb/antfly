@@ -19,6 +19,7 @@
 //! read never changes underneath its cursor. No LIST or full-log rewrite is
 //! required for append, idempotency lookup, latest LSN, or a bounded tail read.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const tree = @import("../graph_segment/page_tree.zig");
 const codec = @import("record_codec.zig");
@@ -1517,7 +1518,7 @@ pub const IndexedObjectStore = struct {
                 },
             };
             defer result.deinit(a);
-            const parsed = try std.json.parseFromSlice(Head, a, result.body, .{});
+            const parsed = try record_reader.parseFromSlice(Head, a, result.body, .{});
             defer parsed.deinit();
             const head = parsed.value;
             if (head.format < 2 or head.format > 8 or head.latest_lsn == std.math.maxInt(u64)) return error.InvalidWal;

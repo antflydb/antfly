@@ -17,6 +17,7 @@
 //! Retirement HEAD changes reuse the proof; metadata changes require a proof
 //! covering every new root. Immutable inventories survive cold worker restarts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const types = @import("types.zig");
 const metadata = @import("metadata.zig");
@@ -146,7 +147,7 @@ pub const Builder = struct {
         if (try self.get(a, proof_key, 16384)) |value| {
             var object = value;
             defer object.deinit(a);
-            const proof = try std.json.parseFromSliceLeaky(Proof, a, object.body, .{});
+            const proof = try record_reader.parseFromSliceLeaky(Proof, a, object.body, .{});
             if (proof.version != 1 or !std.mem.eql(u8, &proof.metadata_hash, &hash)) return error.InvalidLakeReachability;
             self.index.loadHints() catch {};
             try self.files.context.ensureActive();
@@ -157,7 +158,7 @@ pub const Builder = struct {
         var saved = try self.get(a, progress_key, 64 * 1024 * 1024);
         defer if (saved) |*object| object.deinit(a);
         var progress: Progress = if (saved) |object|
-            try std.json.parseFromSliceLeaky(Progress, a, object.body, .{ .allocate = .alloc_always })
+            try record_reader.parseFromSliceLeaky(Progress, a, object.body, .{ .allocate = .alloc_always })
         else
             .{ .metadata_hash = hash, .roots = try roots(a, table.metadata_json) };
         if (progress.version != 1 or progress.snapshot > progress.roots.snapshots.len or progress.statistic > progress.roots.statistics.len) return error.InvalidLakeReachability;

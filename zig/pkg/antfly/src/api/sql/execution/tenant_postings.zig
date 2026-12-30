@@ -17,6 +17,7 @@
 //! head in the primary transaction. A query checks that head again after
 //! fetching the candidates under the caller's current row policy.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const docs = @import("tenant_documents.zig");
 const engine = local.sql_runtime.tenant_retrieval.document_search;
@@ -31,7 +32,7 @@ const Directory = struct { entries: []const S };
 
 fn list(x: Access, stream: Stream, key: S) ![]const S {
     const doc = try Stream.read(x, stream.name, key) orelse return &.{};
-    const values = try std.json.parseFromSliceLeaky(Directory, x.a, doc.json, .{});
+    const values = try record_reader.parseFromSliceLeaky(Directory, x.a, doc.json, .{});
     if (values.entries.len > 16384) return error.SqlProgramLimitExceeded;
     return values.entries;
 }

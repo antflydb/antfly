@@ -17,6 +17,7 @@
 //! Only the selected table and epoch change; resources, extensions, range and
 //! listing indexes remain in the original transactionally durable store.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const lsm = @import("antfly_local_sources").storage_lsm_backend;
 const erased = @import("antfly_local_sources").storage_backend_erased;
 const files = @import("../common/migration_files.zig");
@@ -88,7 +89,7 @@ pub const Catalog = struct {
             else => return err,
         };
         if (head_bytes) |raw| {
-            var decoded = try std.json.parseFromSlice(format.Head, alloc, raw, .{});
+            var decoded = try record_reader.parseFromSlice(format.Head, alloc, raw, .{});
             defer decoded.deinit();
             if (decoded.value.version != 1 or decoded.value.epoch == 0 or decoded.value.next_id < 3) return error.InvalidCatalogRecord;
             var head = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .allocate = .alloc_always });

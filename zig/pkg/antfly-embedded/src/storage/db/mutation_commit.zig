@@ -71,6 +71,7 @@ const row_policy_bundle_mod = @import("row_policy_bundle.zig");
 const runtime_failure_abi = @import("runtime_failure_abi");
 const schema_registry_mod = @import("schema_registry.zig");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 /// Fails the next primary batch just after it became durable, then disarms.
 /// Exercises every caller's committed-but-failed classification.
 pub var test_fail_after_primary_commit: if (@import("builtin").is_test) ?anyerror else void = if (@import("builtin").is_test) null else {};
@@ -585,7 +586,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try incoming_req.requireTimelineMerge();
             }
             var decoded_prepared = if (incoming_req.prepared_enrichments_json) |json|
-                try std.json.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
+                try record_reader.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
             else
                 null;
             defer if (decoded_prepared) |*packet| packet.deinit();
@@ -6431,7 +6432,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else => return err,
             };
             defer alloc.free(raw);
-            var parsed = try std.json.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
+            var parsed = try record_reader.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
             defer parsed.deinit();
             const pair = parsed.value.schema_pair orelse return null;
             if (expected.phase != .serving_install or parsed.value.phase != .serving_install or
@@ -7390,7 +7391,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try graph_deletes.appendSlice(graph_alloc, graph_batch.graph_deletes);
                 var graph_indexes: std.StringHashMapUnmanaged(@import("prepared_graph_effects.zig").Index) = .empty;
                 for (intents.prepared_graph_effects, 0..) |maybe_effects, row_index| if (maybe_effects) |bytes| {
-                    const effects = try std.json.parseFromSliceLeaky(@import("prepared_graph_effects.zig").Effects, graph_alloc, bytes, .{ .allocate = .alloc_always });
+                    const effects = try record_reader.parseFromSliceLeaky(@import("prepared_graph_effects.zig").Effects, graph_alloc, bytes, .{ .allocate = .alloc_always });
                     try effects.validate(intents.writes[row_index].key);
                     try graph_writes.appendSlice(graph_alloc, effects.writes);
                     try graph_deletes.appendSlice(graph_alloc, effects.deletes);

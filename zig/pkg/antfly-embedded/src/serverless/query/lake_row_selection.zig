@@ -15,6 +15,7 @@
 
 //! Compact physical candidate selection, independent of score/rank order.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const rows = @import("../../storage/rowsource/types.zig");
 const external = @import("../external_source/types.zig");
 const A = std.mem.Allocator;
@@ -68,7 +69,7 @@ pub const Selection = struct {
             // physical ordinal bounds are checked against the opened footer.
             if (inventory.files[index].row_groups.len != 0) try validateGroup(inventory.files[index], coordinate.*);
         }
-        std.mem.sort(Coordinate, coordinates, {}, less);
+        stable_sort.sort(Coordinate, coordinates, {}, less);
         var unique: usize = 0;
         for (coordinates) |coordinate| {
             if (unique != 0 and std.meta.eql(coordinates[unique - 1], coordinate)) continue;

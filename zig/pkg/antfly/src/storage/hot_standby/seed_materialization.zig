@@ -18,6 +18,8 @@
 //! a separate generation that the runtime may mutate after ACTIVE publication.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const data_format = @import("../../common/data_format.zig");
@@ -142,7 +144,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
 
     const topology_json = try readTopologyJson(alloc, io, request.raw_generation_root);
     defer alloc.free(topology_json);
-    var parsed = std.json.parseFromSlice(Topology, alloc, topology_json, .{
+    var parsed = record_reader.parseFromSlice(Topology, alloc, topology_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidSeedTopology;
@@ -385,7 +387,7 @@ pub fn validatePublishedBeforeRuntime(
     const receipt_json = try readFileAlloc(io_impl.io(), alloc, receipt_path, max_materialized_receipt_bytes);
     defer alloc.free(receipt_json);
     try expectSha256(receipt_json, expected_receipt_sha256, error.MaterializedReceiptDigestMismatch);
-    var parsed = std.json.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidMaterializedReceipt;
     defer parsed.deinit();
     if (parsed.value.format_version != 1 or
@@ -415,7 +417,7 @@ fn parseBoundTopology(
     metadata_keys: ?[]const u8,
 ) !std.json.Parsed(Topology) {
     try expectSha256(topology_json, receipt.topology_sha256, error.MaterializedTopologyMismatch);
-    var topology = std.json.parseFromSlice(Topology, alloc, topology_json, .{ .ignore_unknown_fields = false }) catch
+    var topology = record_reader.parseFromSlice(Topology, alloc, topology_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidSeedTopology;
     errdefer topology.deinit();
     try seed_topology.requireMetadataCheckpoint(topology.value, metadata_keys);
@@ -433,7 +435,7 @@ pub fn loadPublishedEvidence(alloc: Allocator, raw_generation_root: []const u8, 
     defer alloc.free(receipt_path);
     const receipt_json = try readFileAlloc(io_impl.io(), alloc, receipt_path, max_materialized_receipt_bytes);
     errdefer alloc.free(receipt_json);
-    var parsed = std.json.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidMaterializedReceipt;
     defer parsed.deinit();
     if (parsed.value.format_version != 1 or !std.mem.eql(u8, parsed.value.generation, expected_generation) or
@@ -483,7 +485,7 @@ fn validateRuntimeIdentityWithMetadataKeyring(
     const receipt_json = try readFileAlloc(io_impl.io(), alloc, receipt_path, max_materialized_receipt_bytes);
     defer alloc.free(receipt_json);
     try expectSha256(receipt_json, expected_receipt_sha256, error.MaterializedReceiptDigestMismatch);
-    var receipt = std.json.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
+    var receipt = record_reader.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidMaterializedReceipt;
     defer receipt.deinit();
     if (receipt.value.format_version != 1 or !std.mem.eql(u8, receipt.value.generation, expected_generation))
@@ -674,7 +676,7 @@ fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../met
         error.OutOfMemory => return err,
         else => return error.SeedMetadataTopologyMismatch,
     };
-    const exported = try std.json.parseFromSliceLeaky(@import("../../system_catalog/projection.zig").Export, scratch, exported_bytes, .{ .allocate = .alloc_always });
+    const exported = try record_reader.parseFromSliceLeaky(@import("../../system_catalog/projection.zig").Export, scratch, exported_bytes, .{ .allocate = .alloc_always });
     const expected_programs = topology.catalog.policy_install_snapshots;
     if (exported.policy_install_snapshots.len != expected_programs.len) return error.SeedMetadataTopologyMismatch;
     for (exported.policy_install_snapshots, expected_programs) |actual_program, expected_program| {
@@ -793,7 +795,7 @@ fn collectMaterializedFiles(alloc: Allocator, io: std.Io, root: []const u8) ![]M
         errdefer alloc.free(owned_path);
         try files.append(alloc, .{ .path = owned_path, .size_bytes = stat.size, .sha256 = digest });
     }
-    std.mem.sort(MaterializedFile, files.items, {}, struct {
+    stable_sort.sort(MaterializedFile, files.items, {}, struct {
         fn lessThan(_: void, left: MaterializedFile, right: MaterializedFile) bool {
             return std.mem.order(u8, left.path, right.path) == .lt;
         }

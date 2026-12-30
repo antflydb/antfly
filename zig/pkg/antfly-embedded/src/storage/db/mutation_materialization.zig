@@ -90,6 +90,8 @@ const sparse_mod = if (builtin.os.tag == .freestanding)
 else
     @import("../../sparse/sparse.zig");
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const template_mod = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or builtin.is_test or build_options.bench_minimal_deps)
     @import("template_stub.zig")
 else
@@ -6085,7 +6087,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try probes.append(ctx.alloc, .{ .issue_key = issue_key, .artifact_key = artifact_key });
             }
             if (probes.items.len == 0) return;
-            std.mem.sort(ArtifactRepairProbe, probes.items, {}, ArtifactRepairProbe.lessThan);
+            stable_sort.sort(ArtifactRepairProbe, probes.items, {}, ArtifactRepairProbe.lessThan);
 
             const keys = try ctx.alloc.alloc([]const u8, probes.items.len);
             defer ctx.alloc.free(keys);
@@ -8745,7 +8747,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             try edit.validatePage(a, bytes, request.doc_key, artifact_name, id, source_url);
                             continue;
                         }
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, a, bytes, .{ .ignore_unknown_fields = true });
+                        const page_header = try record_reader.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, a, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
                         const provenance = page_header.value.provenance;
                         const bounds = provenance.page_bbox orelse return error.ArtifactSeedNotAccepted;
@@ -10843,7 +10845,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try probes.append(ctx.alloc, .{ .artifact_key = artifact_key, .write_index = write_index });
             }
             if (probes.items.len == 0) return;
-            std.mem.sort(ArtifactProbe, probes.items, {}, ArtifactProbe.lessThan);
+            stable_sort.sort(ArtifactProbe, probes.items, {}, ArtifactProbe.lessThan);
 
             const keys = try ctx.alloc.alloc([]const u8, probes.items.len);
             defer ctx.alloc.free(keys);
@@ -13585,7 +13587,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (state == .pending) return error.InvalidBatchRequest;
             const failed = state == .failed;
             const diagnosis = if (failed) blk: {
-                const header = try std.json.parseFromSliceLeaky(struct {
+                const header = try record_reader.parseFromSliceLeaky(struct {
                     last_error: ?std.json.Value = null,
                 }, a, manifest.?, .{ .ignore_unknown_fields = true });
                 if (header.last_error) |detail| if (detail == .object) {

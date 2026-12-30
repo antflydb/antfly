@@ -17,6 +17,7 @@
 //! the existing native HA outbox before the same accepting transaction commits.
 //! It cannot decide P, commit the batch, execute rows, or retain this view.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 pub const Sink = struct {
     ptr: *anyopaque,
     max_bytes: usize,
@@ -85,7 +86,7 @@ pub fn Recording(comptime Batch: type) type {
         pub fn finish(self: *Self, sink: Sink, journal: @import("commit_participant.zig").View) !void {
             const output = try self.alloc.alloc(Change, self.changes.count());
             for (self.changes.keys(), self.changes.values(), output) |key, value, *entry| entry.* = .{ .key = key, .value = value };
-            std.mem.sort(Change, output, {}, struct {
+            stable_sort.sort(Change, output, {}, struct {
                 fn less(_: void, a: Change, b: Change) bool {
                     return std.mem.order(u8, a.key, b.key) == .lt;
                 }

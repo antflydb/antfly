@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_local_sources").api_operation.CancellationToken;
 
@@ -187,7 +188,7 @@ pub const Cache = struct {
             }
             if (self.retained - reclaimable + needed_bytes > max_bytes or self.live_entries - victim_count + needed_entries > max_entries)
                 return .{ .saturated = self.epoch.load(.acquire) };
-            std.mem.sort(*Entry, victims[0..victim_count], {}, struct {
+            stable_sort.sort(*Entry, victims[0..victim_count], {}, struct {
                 fn less(_: void, a: *Entry, b: *Entry) bool {
                     return a.touched < b.touched;
                 }

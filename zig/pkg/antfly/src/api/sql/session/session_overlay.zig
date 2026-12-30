@@ -17,6 +17,7 @@
 //! Owns at most one native page; staged state is borrowed from the serialized
 //! statement. Native rows shadowed by any staged write/delete never leak out.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const transactions = @import("../../transactions.zig");
 const Json = std.json.Value;
@@ -146,7 +147,7 @@ fn openWithGuards(alloc: std.mem.Allocator, native: catalog.Cursor, staged: *con
             }
         }
     }
-    std.mem.sort(catalog.Row, rows.items, {}, struct {
+    stable_sort.sort(catalog.Row, rows.items, {}, struct {
         fn less(_: void, left: catalog.Row, right: catalog.Row) bool {
             return std.mem.lessThan(u8, left.id, right.id);
         }

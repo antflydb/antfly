@@ -15,6 +15,7 @@
 
 //! Lazy authenticated contribution lookup and copy-on-write live-set updates.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -71,7 +72,7 @@ pub const Index = struct {
         defer cursor.deinit();
         const entry = try cursor.next() orelse return null;
         if (!std.mem.eql(u8, entry.key, &key)) return null;
-        const value = try std.json.parseFromSliceLeaky(catalog.FileContribution, a, entry.value, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSliceLeaky(catalog.FileContribution, a, entry.value, .{ .allocate = .alloc_always });
         try validate(value);
         if (!std.mem.eql(u8, &key, &identity(value))) return error.InvalidLakeIndexCatalog;
         return value;

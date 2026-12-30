@@ -17,6 +17,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage_engine = @import("engine_dispatch.zig").implementation;
 pub const scraping = if (builtin.os.tag == .freestanding) @import("db/scraping_stub.zig") else @import("antfly_scraping");
 pub const InferenceConnections = @import("../common/config.zig").Config.ConnectionsConfig;
@@ -247,7 +248,7 @@ pub fn reclaimStaleNativeSnapshotAttempts(
             defer alloc.free(marker_path);
             if (std.Io.Dir.cwd().readFileAlloc(io, marker_path, alloc, .limited(4096)) catch null) |raw| {
                 defer alloc.free(raw);
-                if (std.json.parseFromSlice(NativeSnapshotAttemptMarker, alloc, raw, .{})) |parsed_value| {
+                if (record_reader.parseFromSlice(NativeSnapshotAttemptMarker, alloc, raw, .{})) |parsed_value| {
                     var parsed = parsed_value;
                     defer parsed.deinit();
                     if (std.mem.eql(u8, parsed.value.snapshot_token, token))
@@ -2648,7 +2649,7 @@ pub fn runGraphMetricMaintenanceOrActionJsonAlloc(
     body: []const u8,
 ) ![]u8 {
     if (comptime storage_engine.enabled) return storage_engine.call("writeRunGraphMetricMaintenanceOrActionJsonAlloc", .{ alloc, db, body });
-    var parsed = std.json.parseFromSlice(GraphMetricGroupActionRequest, alloc, body, .{ .ignore_unknown_fields = true }) catch
+    var parsed = record_reader.parseFromSlice(GraphMetricGroupActionRequest, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return try db.runGraphMetricServiceMaintenanceJsonAlloc(alloc, body);
     defer parsed.deinit();
     const operation = parsed.value.operation orelse return try db.runGraphMetricServiceMaintenanceJsonAlloc(alloc, body);

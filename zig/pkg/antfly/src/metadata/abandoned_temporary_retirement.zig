@@ -16,6 +16,7 @@
 //! Metadata source retirement is separate from native image loss. A surviving
 //! native image still traverses the ordinary physical retirement state machine.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scopes = @import("retirement/scope/ledger.zig");
 const sources = @import("../system_catalog/temporary_source_binding.zig");
 const records = @import("schema_validation/publication.zig");
@@ -180,7 +181,7 @@ pub fn readWork(a: A, reader: anytype, selection: Selection) !?Work {
     var key: [512]u8 = undefined;
     const plan_bytes = try reader.get(try table.physical.key(&key, child.lookup, .plan, 0, .source_fenced));
     if (plan_bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.InvalidScopeRetirement;
-    const plan = try std.json.parseFromSliceLeaky(@import("fk_generation_publication.zig").Plan, a, plan_bytes, .{ .allocate = .alloc_always });
+    const plan = try record_reader.parseFromSliceLeaky(@import("fk_generation_publication.zig").Plan, a, plan_bytes, .{ .allocate = .alloc_always });
     try plan.validate(a);
     if (plan.table_retirement == null or !std.meta.eql(plan.table_retirement.?, child.effects) or !std.mem.eql(u8, &try plan.digest(a), &child.physical.?.summary.plan_digest)) return error.InvalidScopeRetirement;
     const source = archive.captured.source orelse return null;
@@ -327,7 +328,7 @@ fn decodeParticipant(a: A, bytes: []const u8) !Participant {
     if (!std.mem.eql(u8, &digest, bytes[bytes.len - 32 ..])) return error.InvalidScopeRetirement;
     // table_name is variable-length. Generic fixed-record decoders cannot
     // return an escaped JSON string allocated in their temporary stack arena.
-    const result = try std.json.parseFromSliceLeaky(Participant, a, bytes[12 .. bytes.len - 32], .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(Participant, a, bytes[12 .. bytes.len - 32], .{ .allocate = .alloc_always });
     const canonical = try ParticipantRecord.init(result);
     if (!std.mem.eql(u8, canonical.slice(), bytes)) return error.InvalidScopeRetirement;
     return result;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const RestoreReadiness = @import("restore_readiness.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const initial_placement = @import("initial_placement.zig");
@@ -1159,7 +1160,7 @@ pub const Reconciler = struct {
 
         const sorted_ranges = try self.alloc.dupe(table_manager.RangeRecord, current.ranges);
         defer self.alloc.free(sorted_ranges);
-        std.mem.sort(table_manager.RangeRecord, sorted_ranges, {}, struct {
+        stable_sort.sort(table_manager.RangeRecord, sorted_ranges, {}, struct {
             fn lessThan(_: void, a: table_manager.RangeRecord, b: table_manager.RangeRecord) bool {
                 if (a.table_id != b.table_id) return a.table_id < b.table_id;
                 return std.mem.order(u8, a.start_key, b.start_key) == .lt;
@@ -2791,7 +2792,7 @@ fn allocUnconvergedPlacementGroups(
             try groups.append(alloc, entry.key_ptr.*);
         }
     }
-    std.mem.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
+    stable_sort.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
     return try groups.toOwnedSlice(alloc);
 }
 
@@ -3051,7 +3052,7 @@ fn allocExpandedTransitionPeerNodeIds(
             try peers.append(alloc, current_intent.record.local_node_id);
         }
     }
-    std.mem.sort(u64, peers.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, peers.items, {}, std.sort.asc(u64));
     return try peers.toOwnedSlice(alloc);
 }
 

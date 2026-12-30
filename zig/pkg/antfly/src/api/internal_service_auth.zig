@@ -16,6 +16,7 @@
 //! Short-lived, audience-bound credentials for node-to-node API calls.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http_common = @import("antfly_local_sources").common_http_http_common;
 const platform_time = @import("antfly_platform").time;
 
@@ -288,12 +289,12 @@ pub fn verifyToken(alloc: std.mem.Allocator, token: []const u8, config: Config, 
     const h = try a.alloc(u8, decoder.calcSizeForSlice(header) catch return error.Unauthorized);
     decoder.decode(h, header) catch return error.Unauthorized;
     const Header = struct { alg: []const u8, typ: []const u8 };
-    const parsed_header = std.json.parseFromSliceLeaky(Header, a, h, .{}) catch return error.Unauthorized;
+    const parsed_header = record_reader.parseFromSliceLeaky(Header, a, h, .{}) catch return error.Unauthorized;
     if (!std.mem.eql(u8, parsed_header.alg, "HS256") or !std.mem.eql(u8, parsed_header.typ, "JWT")) return error.Unauthorized;
     const p = try a.alloc(u8, decoder.calcSizeForSlice(payload) catch return error.Unauthorized);
     decoder.decode(p, payload) catch return error.Unauthorized;
     const Payload = struct { iss: []const u8, sub: []const u8, aud: []const u8, principal_kind: []const u8, admin: bool, iat: i64, exp: i64 };
-    const parsed = std.json.parseFromSliceLeaky(Payload, a, p, .{}) catch return error.Unauthorized;
+    const parsed = record_reader.parseFromSliceLeaky(Payload, a, p, .{}) catch return error.Unauthorized;
     if (!std.mem.eql(u8, parsed.iss, config.issuer) or !std.mem.eql(u8, parsed.aud, audience) or !std.mem.eql(u8, parsed.principal_kind, principal_kind) or parsed.sub.len == 0 or !parsed.admin or parsed.exp < now_seconds or parsed.iat > now_seconds +| 60 or parsed.exp < parsed.iat or parsed.exp -| parsed.iat > token_ttl_seconds) return error.Unauthorized;
 }
 

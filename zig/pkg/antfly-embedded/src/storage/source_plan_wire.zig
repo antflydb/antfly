@@ -17,6 +17,7 @@
 //! This codec grants no source or root authority; authenticated owner ingress
 //! must independently qualify the command's immutable catalog fence.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const control = @import("source_plan_control.zig");
 const storage = control.storage;
 const A = std.mem.Allocator;
@@ -93,7 +94,7 @@ pub const ChunkReply = struct { version: u8, request_digest: storage.Digest, obs
 pub fn decodeObservation(a: A, query: control.Query, bytes: []const u8) !control.Observation {
     try query.validate();
     if (bytes.len > max_observation_bytes) return error.InvalidSourcePlanWire;
-    var parsed = std.json.parseFromSlice(ObservationReply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourcePlanWire;
+    var parsed = record_reader.parseFromSlice(ObservationReply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourcePlanWire;
     defer parsed.deinit();
     if (parsed.value.version != 1 or !std.mem.eql(u8, &parsed.value.query_digest, &query.digest())) return error.InvalidSourcePlanWire;
     try parsed.value.observation.validate(query);
@@ -102,7 +103,7 @@ pub fn decodeObservation(a: A, query: control.Query, bytes: []const u8) !control
 pub fn decodeChunkReply(a: A, request: control.ReadRequest, bytes: []const u8) !control.Read {
     try request.validate();
     if (bytes.len > max_bytes) return error.InvalidSourcePlanWire;
-    var parsed = std.json.parseFromSlice(ChunkReply, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourcePlanWire;
+    var parsed = record_reader.parseFromSlice(ChunkReply, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourcePlanWire;
     defer parsed.deinit();
     const reply = parsed.value;
     if (reply.version != 1 or !std.mem.eql(u8, &reply.request_digest, &request.digest())) return error.InvalidSourcePlanWire;
@@ -138,7 +139,7 @@ fn finish(a: A, parsed: std.json.Parsed(Command)) !Owned {
 }
 pub fn decode(a: A, bytes: []const u8) !Owned {
     if (bytes.len > max_bytes) return error.InvalidSourcePlanWire;
-    var parsed = try std.json.parseFromSlice(Command, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(Command, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     return finish(a, parsed);
 }

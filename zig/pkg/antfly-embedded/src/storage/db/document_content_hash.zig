@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const schema_api = @import("../../schema/mod.zig");
 const runtime_schema = @import("../schema.zig");
 
@@ -51,7 +52,7 @@ pub fn hashRelationalParsedValue(
     const ordinals = try alloc.alloc(u32, table_schema.relational_columns.len);
     defer alloc.free(ordinals);
     for (ordinals, 0..) |*ordinal, index| ordinal.* = @intCast(index);
-    std.mem.sort(u32, ordinals, table_schema.relational_columns, struct {
+    stable_sort.sort(u32, ordinals, table_schema.relational_columns, struct {
         fn lessThan(columns: []const runtime_schema.RelationalColumn, lhs: u32, rhs: u32) bool {
             return std.mem.lessThan(u8, columns[lhs].name, columns[rhs].name);
         }
@@ -634,7 +635,7 @@ fn writeCanonicalJsonValue(alloc: std.mem.Allocator, writer: *std.Io.Writer, val
                     } else {
                         const keys = try alloc.alloc([]const u8, object.count());
                         @memcpy(keys, object.keys());
-                        std.mem.sort([]const u8, keys, {}, lessThanString);
+                        stable_sort.sort([]const u8, keys, {}, lessThanString);
                         frames.append(frame_alloc, .{ .object = .{ .map = object, .keys = keys } }) catch |err| {
                             alloc.free(keys);
                             return err;
@@ -1107,7 +1108,7 @@ fn hashValue(
                 keys[key_index] = entry.key_ptr.*;
                 key_index += 1;
             }
-            std.mem.sort([]const u8, keys, {}, lessThanString);
+            stable_sort.sort([]const u8, keys, {}, lessThanString);
             hashInt(hasher, u64, @intCast(keys.len));
             for (keys) |key| {
                 hashBytes(hasher, key);

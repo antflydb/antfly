@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const store_report_baseline = @import("store_report_baseline.zig");
 const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
@@ -2104,7 +2105,7 @@ pub const MetadataHttpServer = struct {
         const callback = self.source.vtable.provisioning_snapshot orelse return ctx.status(501).text("unsupported");
         const body = (try ctx.body()) orelse return ctx.status(400).text("missing provisioning owner");
         if (body.len > 256) return ctx.status(400).text("invalid provisioning owner");
-        var parsed = std.json.parseFromSlice(@import("restore_staging.zig").ProvisioningRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid provisioning owner");
+        var parsed = record_reader.parseFromSlice(@import("restore_staging.zig").ProvisioningRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid provisioning owner");
         defer parsed.deinit();
         if (parsed.value.node_id == 0) return ctx.status(400).text("invalid provisioning owner");
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
@@ -2117,7 +2118,7 @@ pub const MetadataHttpServer = struct {
         const callback = self.source.vtable.restore_staging_authority orelse return ctx.status(501).text("unsupported");
         const body = (try ctx.body()) orelse return ctx.status(400).text("missing staging owner");
         if (body.len == 0 or body.len > 2048) return ctx.status(400).text("invalid staging owner");
-        var parsed = std.json.parseFromSlice(@import("restore_staging.zig").AuthorityRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid staging owner");
+        var parsed = record_reader.parseFromSlice(@import("restore_staging.zig").AuthorityRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid staging owner");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid staging owner");
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
@@ -2268,7 +2269,7 @@ pub const MetadataHttpServer = struct {
 
     fn parseTableRoutingSnapshotRequest(ctx: *httpx.Context) !std.json.Parsed(metadata_api.CatalogTableRoutingSnapshotRequest) {
         const body = (try ctx.body()) orelse "";
-        const parsed = std.json.parseFromSlice(metadata_api.CatalogTableRoutingSnapshotRequest, ctx.allocator, body, .{
+        const parsed = record_reader.parseFromSlice(metadata_api.CatalogTableRoutingSnapshotRequest, ctx.allocator, body, .{
             .allocate = .alloc_always,
         }) catch return error.InvalidArgument;
         errdefer parsed.deinit();
@@ -2306,7 +2307,7 @@ pub const MetadataHttpServer = struct {
         const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         if (body.len == 0 or body.len > 8192) return ctx.status(400).text("invalid preparation request");
-        var parsed = std.json.parseFromSlice(routes.StatementPreparationRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid preparation request");
+        var parsed = record_reader.parseFromSlice(routes.StatementPreparationRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid preparation request");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid preparation request");
         var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
@@ -2365,7 +2366,7 @@ pub const MetadataHttpServer = struct {
     fn metadataOwnerReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_api.OwnerReadinessRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid owner readiness request");
+        var parsed = record_reader.parseFromSlice(metadata_api.OwnerReadinessRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid owner readiness request");
         defer parsed.deinit();
         if (parsed.value.table_id == 0 or parsed.value.owners.len == 0 or parsed.value.owners.len > 1024) return ctx.status(400).text("invalid owner readiness request");
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
@@ -2419,7 +2420,7 @@ pub const MetadataHttpServer = struct {
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const bytes = (try ctx.body()) orelse return ctx.status(400).text("missing publication operation");
         if (bytes.len > publication.max_transport_bytes) return ctx.status(400).text("publication operation too large");
-        var parsed = std.json.parseFromSlice(publication.Request, ctx.allocator, bytes, .{}) catch
+        var parsed = record_reader.parseFromSlice(publication.Request, ctx.allocator, bytes, .{}) catch
             return ctx.status(400).text("invalid publication operation");
         defer parsed.deinit();
         const input = parsed.value;
@@ -2510,7 +2511,7 @@ pub const MetadataHttpServer = struct {
     fn metadataDecisionAdmission(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_api.DecisionAdmissionRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid decision admission request");
+        var parsed = record_reader.parseFromSlice(metadata_api.DecisionAdmissionRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid decision admission request");
         defer parsed.deinit();
         if (parsed.value.table_id == 0 or parsed.value.table_name.len == 0) return ctx.status(400).text("invalid decision admission request");
         const request = requestContext(ctx);
@@ -2524,7 +2525,7 @@ pub const MetadataHttpServer = struct {
     fn metadataRaftSnapshotPolicy(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(struct { group_id: u64 }, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid snapshot group");
+        var parsed = record_reader.parseFromSlice(struct { group_id: u64 }, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid snapshot group");
         defer parsed.deinit();
         if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(parsed.value.group_id)) return ctx.status(400).text("invalid snapshot group");
         const read = self.source.vtable.raft_snapshot_policy orelse return ctx.status(503).text("snapshot policy unavailable");
@@ -2560,7 +2561,7 @@ pub const MetadataHttpServer = struct {
     fn metadataRoutingChange(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
-        const parsed = std.json.parseFromSlice(metadata_api.CatalogRoutingChangeRequest, ctx.allocator, body, .{}) catch
+        const parsed = record_reader.parseFromSlice(metadata_api.CatalogRoutingChangeRequest, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid routing change request");
         defer parsed.deinit();
         const requested_deadline_ns = ctx.application_deadline_ns orelse return ctx.status(400).text("routing deadline required");
@@ -2597,7 +2598,7 @@ pub const MetadataHttpServer = struct {
     fn metadataAwaitRoute(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
-        const parsed = std.json.parseFromSlice(metadata_api.CatalogRouteResolveRequest, ctx.allocator, body, .{}) catch
+        const parsed = record_reader.parseFromSlice(metadata_api.CatalogRouteResolveRequest, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid catalog route request");
         defer parsed.deinit();
         const deadline_ns = ctx.application_deadline_ns orelse return ctx.status(400).text("routing deadline required");
@@ -2707,7 +2708,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataSnapshotPageWithView(self: *MetadataHttpServer, ctx: *httpx.Context, view: enum { catalog, peers, planning }) !httpx.Response {
-        var parsed = std.json.parseFromSlice(snapshot_transfer.Request, ctx.allocator, (try ctx.body()) orelse "{}", .{}) catch return error.InvalidRequest;
+        var parsed = record_reader.parseFromSlice(snapshot_transfer.Request, ctx.allocator, (try ctx.body()) orelse "{}", .{}) catch return error.InvalidRequest;
         defer parsed.deinit();
         var request = parsed.value;
         if (view != .catalog) request.control = true;
@@ -3005,7 +3006,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataInstallExtension(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const name = extensionName(ctx) catch |err| return extensionError(ctx, err);
-        var parsed = std.json.parseFromSlice(extension_domain.InstallExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
+        var parsed = record_reader.parseFromSlice(extension_domain.InstallExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
             return ctx.status(400).text("invalid extension install request");
         defer parsed.deinit();
         var installed = self.extensionOperations().install(ctx.allocator, requestContext(ctx), name, parsed.value) catch |err| return extensionError(ctx, err);
@@ -3015,7 +3016,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataUpdateExtension(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const name = extensionName(ctx) catch |err| return extensionError(ctx, err);
-        var parsed = std.json.parseFromSlice(extension_domain.UpdateExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
+        var parsed = record_reader.parseFromSlice(extension_domain.UpdateExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
             return ctx.status(400).text("invalid extension update request");
         defer parsed.deinit();
         var installed = self.extensionOperations().update(ctx.allocator, requestContext(ctx), name, parsed.value) catch |err| return extensionError(ctx, err);
@@ -3025,7 +3026,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataDropExtension(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const name = extensionName(ctx) catch |err| return extensionError(ctx, err);
-        var parsed = std.json.parseFromSlice(extension_domain.DropExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
+        var parsed = record_reader.parseFromSlice(extension_domain.DropExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
             return ctx.status(400).text("invalid extension drop request");
         defer parsed.deinit();
         self.extensionOperations().drop(ctx.allocator, requestContext(ctx), name, parsed.value) catch |err| return extensionError(ctx, err);
@@ -3048,7 +3049,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataConfigureExtension(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const name = extensionName(ctx) catch |err| return extensionError(ctx, err);
-        var parsed = std.json.parseFromSlice(extension_domain.ConfigureExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
+        var parsed = record_reader.parseFromSlice(extension_domain.ConfigureExtensionRequest, ctx.allocator, jsonBodyOrEmptyObject((try ctx.body()) orelse ""), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch
             return ctx.status(400).text("invalid extension config request");
         defer parsed.deinit();
         var installed = self.extensionOperations().configure(ctx.allocator, requestContext(ctx), name, parsed.value) catch |err| return extensionError(ctx, err);
@@ -3057,7 +3058,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRestoreExtensions(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        var parsed = std.json.parseFromSlice(RestoreExtensionsRequest, ctx.allocator, (try ctx.body()) orelse "", .{
+        var parsed = record_reader.parseFromSlice(RestoreExtensionsRequest, ctx.allocator, (try ctx.body()) orelse "", .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch return ctx.status(400).text("invalid extension restore request");
@@ -3221,7 +3222,7 @@ pub const MetadataHttpServer = struct {
         const node_id = numericParam(ctx, "node_id", false) catch return ctx.status(404).text("not found");
         const body = (try ctx.body()) orelse return ctx.status(400).text("missing report update");
         if (body.len > store_report_baseline.max_chunk_bytes) return ctx.status(413).text("report chunk exceeds upload budget");
-        var parsed = std.json.parseFromSlice(struct { report: struct { store_id: u64 } }, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch return ctx.status(400).text("invalid report update");
+        var parsed = record_reader.parseFromSlice(struct { report: struct { store_id: u64 } }, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch return ctx.status(400).text("invalid report update");
         defer parsed.deinit();
         if (parsed.value.report.store_id != node_id) return ctx.status(400).text("store identity mismatch");
         const apply = self.source.vtable.report_store_baseline orelse return ctx.status(404).text("unsupported");
@@ -3231,7 +3232,7 @@ pub const MetadataHttpServer = struct {
     fn metadataReportNodeUpdate(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const node_id = numericParam(ctx, "node_id", false) catch return ctx.status(404).text("not found");
         const body = (try ctx.body()) orelse return ctx.status(400).text("missing report update");
-        var parsed = std.json.parseFromSlice(struct { report: struct { store_id: u64 } }, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch return ctx.status(400).text("invalid report update");
+        var parsed = record_reader.parseFromSlice(struct { report: struct { store_id: u64 } }, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch return ctx.status(400).text("invalid report update");
         defer parsed.deinit();
         if (parsed.value.report.store_id != node_id) return ctx.status(400).text("store identity mismatch");
         const apply = self.source.vtable.report_store_update orelse return ctx.status(404).text("unsupported");
@@ -3471,7 +3472,7 @@ pub const MetadataHttpServer = struct {
         const body = (try ctx.body()) orelse "";
         validateForwardedCreateTableBodySize(body.len) catch
             return ctx.status(413).text("table mutation request too large");
-        var forwarded = std.json.parseFromSlice(
+        var forwarded = record_reader.parseFromSlice(
             routes.ForwardedTableMutation,
             ctx.allocator,
             body,
@@ -3596,7 +3597,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataReplaceTableDefinition(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
-        var parsed = std.json.parseFromSlice(ReplaceTableDefinitionRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
+        var parsed = record_reader.parseFromSlice(ReplaceTableDefinitionRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
             return ctx.status(400).text("invalid table definition replacement");
         defer parsed.deinit();
         self.tableOperations().replaceDefinition(requestContext(ctx), table_name, parsed.value.expected, parsed.value.definition) catch |err| switch (err) {
@@ -3618,7 +3619,7 @@ pub const MetadataHttpServer = struct {
         if (self.source.vtable.replace_table_definition_stamped == null and self.source.vtable.replace_table_definition_stamped_with_context == null)
             return ctx.status(405).text("method not allowed");
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
-        var parsed = std.json.parseFromSlice(ReplaceTableDefinitionRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
+        var parsed = record_reader.parseFromSlice(ReplaceTableDefinitionRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
             return ctx.status(400).text("invalid table definition replacement");
         defer parsed.deinit();
         const stamp = self.tableOperations().replaceDefinitionStamped(requestContext(ctx), table_name, parsed.value.expected, parsed.value.definition) catch |err| switch (err) {
@@ -3858,7 +3859,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataRestoreTable(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
-        var parsed = std.json.parseFromSlice(table_operations.RestoreRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
+        var parsed = record_reader.parseFromSlice(table_operations.RestoreRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
             return ctx.status(400).text("invalid restore request");
         defer parsed.deinit();
         self.tableOperations().restore(ctx.allocator, requestContext(ctx), table_name, parsed.value) catch |err| {
@@ -4189,7 +4190,7 @@ fn parseStoreRecord(alloc: std.mem.Allocator, body: []const u8) !metadata_table_
         runtime_statuses: ?[]ParsedRuntimeGroupStatus = null,
     };
 
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.store_id == 0 or parsed.value.node_id == 0) return error.InvalidNodeID;
     if (!parsed.value.schema_reader.validForReporter(parsed.value.reporter_incarnation orelse 0)) return error.InvalidStoreReporterFence;
@@ -4259,7 +4260,7 @@ fn parseNodeRecord(alloc: std.mem.Allocator, body: []const u8) !metadata_table_m
         lifecycle: ?[]const u8 = null,
     };
 
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.node_id == 0) return error.InvalidNodeID;
     if (parsed.value.lifecycle) |lifecycle| {
@@ -4279,7 +4280,7 @@ fn parseNodeRegistrationIncludesStore(alloc: std.mem.Allocator, body: []const u8
         store_id: ?u64 = null,
     };
 
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     return parsed.value.store_id != null;
 }
@@ -4291,7 +4292,7 @@ fn parseNodeShutdownRequest(alloc: std.mem.Allocator, body: []const u8) !void {
         reason: ?[]const u8 = null,
     };
 
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.type) |shutdown_type| {
         if (!std.mem.eql(u8, shutdown_type, "remove")) return error.UnsupportedNodeShutdownType;
@@ -4303,7 +4304,7 @@ fn parseNodeStatusReport(alloc: std.mem.Allocator, body: []const u8, node_id: u6
         store_id: ?u64 = null,
     };
 
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.store_id) |store_id| {
         if (store_id != node_id) return error.NodeStatusStoreMismatch;
@@ -4343,7 +4344,7 @@ fn parseStoreStatusReportWithDefaultStoreID(alloc: std.mem.Allocator, body: []co
         runtime_statuses: ?[]ParsedRuntimeGroupStatus = null,
     };
 
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (!parsed.value.schema_reader.validForReporter(parsed.value.reporter_incarnation orelse 0)) return error.InvalidStoreReporterFence;
     if (!metadata_table_manager.reporterFenceValid(

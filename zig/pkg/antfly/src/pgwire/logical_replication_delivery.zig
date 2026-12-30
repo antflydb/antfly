@@ -17,6 +17,7 @@
 //! offered LSNs; this connection owns only its successfully flushed boundary.
 //! Neither a keepalive nor reading a native feed constitutes client feedback.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const publisher = local.system_catalog_logical_replication_publisher;
 const outbox = local.storage_db_logical_replication_outbox_contract;
@@ -135,7 +136,7 @@ pub const Sender = struct {
             ids[i] = publication.id;
         }
         const selected = ids[0..page.publications.len];
-        std.mem.sort(u64, selected, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, selected, {}, std.sort.asc(u64));
         for (selected[1..], selected[0 .. selected.len - 1]) |id, before| if (id == before) return error.InvalidLogicalPublisher;
         // Validate the complete offered envelope before sending its first byte.
         var expected = self.delivered;

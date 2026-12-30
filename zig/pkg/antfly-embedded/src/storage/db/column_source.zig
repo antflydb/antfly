@@ -16,6 +16,7 @@
 //! Immutable selected column pages retained through final response encoding.
 //! A row lease shares vectors and dictionaries; it never owns a JSON row tree.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const rows = @import("../rowsource/types.zig");
 const projection = @import("document_query.zig");
@@ -1137,7 +1138,7 @@ fn retainedSelectionScenario(a: A) !void {
     try std.testing.expect(null_value.object.get("body").? == .null);
     const encoded = try std.json.Stringify.valueAlloc(a, source, .{});
     defer a.free(encoded);
-    var decoded = try std.json.parseFromSlice(Row, a, encoded, .{});
+    var decoded = try record_reader.parseFromSlice(Row, a, encoded, .{});
     defer decoded.deinit();
     const roundtrip = try decoded.value.value(&scratch);
     try std.testing.expectEqualStrings("needle", roundtrip.object.get("body").?.string);

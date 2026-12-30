@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const db_config = @import("config.zig");
@@ -1666,7 +1667,7 @@ pub const DBCore = struct {
         defer rename_region.deinit();
         const rename_hints: []const @import("../../system_catalog/object_annotations.zig").Rename = if (binding.purpose == .object_rename) blk: {
             const parts = try @import("relational/schema_change/nullability_job.zig").Candidate.parts(candidate.inputs);
-            break :blk try std.json.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
+            break :blk try record_reader.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
         } else &.{};
         if (prepared.base_relational_indexes) |base| {
             const head = base.head.encode();
@@ -1813,7 +1814,7 @@ pub const DBCore = struct {
         defer rename_region.deinit();
         const object_renames: []const @import("../../system_catalog/object_annotations.zig").Rename = if (validated_foreign_key) |candidate| if (candidate.purpose == .object_rename) blk: {
             const parts = try @import("relational/schema_change/nullability_job.zig").Candidate.parts(candidate.inputs);
-            break :blk try std.json.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
+            break :blk try record_reader.parseFromSliceLeaky([]const @import("../../system_catalog/object_annotations.zig").Rename, rename_region.allocator(), parts[3], .{});
         } else &.{} else &.{};
 
         prepared.relational_indexes = declarations: {
@@ -4151,7 +4152,7 @@ pub fn validateLogicalSnapshotManifestIfPresent(alloc: Allocator, io: std.Io, sn
 }
 
 pub fn validateLogicalSnapshotManifest(alloc: Allocator, encoded: []const u8) !void {
-    var parsed = std.json.parseFromSlice(LogicalSnapshotManifest, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(LogicalSnapshotManifest, alloc, encoded, .{
         .ignore_unknown_fields = false,
     }) catch return error.InvalidTableFile;
     defer parsed.deinit();

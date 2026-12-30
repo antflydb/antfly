@@ -17,6 +17,8 @@
 //! Data owners verify ICU versions before opening a table plan. Display names
 //! never enter the schema or require a metadata round-trip on a row path.
 const std = @import("std");
+const stable_sort = @import("stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const records = @import("../system_catalog/collations.zig");
 const native = @import("../sql/native_collation.zig");
 const bindings = @import("../sql/collation_binding.zig");
@@ -42,7 +44,7 @@ pub const Spec = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !Spec {
         if (bytes.len > 16 * 1024) return error.InvalidSqlCollationRecord;
-        var parsed = try std.json.parseFromSlice(Spec, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Spec, a, bytes, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         return parsed.value.clone(a);
     }
@@ -119,7 +121,7 @@ pub fn collectColumnsAlloc(a: A, schema: std.json.Value) ![]Spec {
     var entries = by_id.valueIterator();
     var i: usize = 0;
     while (entries.next()) |spec| : (i += 1) result[i] = spec.*;
-    std.mem.sort(Spec, result, {}, struct {
+    stable_sort.sort(Spec, result, {}, struct {
         fn less(_: void, left: Spec, right: Spec) bool {
             return left.bound.reference.id < right.bound.reference.id;
         }
@@ -230,7 +232,7 @@ pub fn guardsForDefinitionsAlloc(a: A, write: []const u8, read: []const u8) ![]S
         result[initialized] = try spec.clone(a);
         initialized += 1;
     }
-    std.mem.sort(Spec, result, {}, struct {
+    stable_sort.sort(Spec, result, {}, struct {
         fn less(_: void, left: Spec, right: Spec) bool {
             return left.bound.reference.id < right.bound.reference.id;
         }
@@ -256,7 +258,7 @@ pub const DomainFingerprintSet = struct {
         self.len += 1;
     }
     pub fn finish(self: *@This()) [32]u8 {
-        std.mem.sort(Entry, self.entries[0..self.len], {}, struct {
+        stable_sort.sort(Entry, self.entries[0..self.len], {}, struct {
             fn less(_: void, lhs: Entry, rhs: Entry) bool {
                 return lhs.id < rhs.id;
             }

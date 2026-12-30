@@ -17,6 +17,7 @@
 //! ingress, never row shape or public request JSON. Closing this policy is not
 //! proof that old transaction intents or already accepted work have drained.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scope = @import("source_scope.zig");
 const A = std.mem.Allocator;
 pub const key = "\x00\x00__metadata__:source_producer:closure_v1";
@@ -127,7 +128,7 @@ pub fn encodeObservation(a: A, query: Query, observed: Observation) ![]u8 {
 pub fn decodeObservation(a: A, bytes: []const u8, query: Query) !Observation {
     try query.validate();
     if (bytes.len == 0 or bytes.len > max_observation_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Observation, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Observation, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(query);
     return parsed.value;
@@ -151,7 +152,7 @@ pub const Store = struct {
     pub fn readStored(a: A, txn: anytype) !?Closure {
         const bytes = txn.get(key) catch |err| return if (err == error.NotFound) null else err;
         if (bytes.len == 0 or bytes.len > max_bytes) return error.SourceAdmissionCorrupt;
-        var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+        var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
         defer parsed.deinit();
         const closure = parsed.value.closure;
         try closure.validate();

@@ -36,6 +36,7 @@
 //! becoming present.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -686,7 +687,7 @@ pub fn parsePublicValueWith(alloc: Allocator, sources_value: std.json.Value, ref
     while (it.next()) |entry| : (i += 1) {
         sources[i] = try parseSource(a, entry.key_ptr.*, entry.value_ptr.*, opts);
     }
-    std.mem.sort(Source, sources, {}, struct {
+    stable_sort.sort(Source, sources, {}, struct {
         fn lt(_: void, l: Source, r: Source) bool {
             return std.mem.lessThan(u8, l.name, r.name);
         }
@@ -1540,7 +1541,7 @@ fn parseFilter(a: Allocator, value: std.json.Value, opts: ParseOptions) Error!Pa
     }
     // Canonical member order: conjunction is commutative, so sort by field
     // then operator so equivalent declarations share one identity.
-    std.mem.sort(Conjunct, list.items, {}, struct {
+    stable_sort.sort(Conjunct, list.items, {}, struct {
         fn lt(_: void, l: Conjunct, r: Conjunct) bool {
             return switch (std.mem.order(u8, l.field, r.field)) {
                 .lt => true,
@@ -2549,7 +2550,7 @@ pub const TupleCursor = struct {
 };
 
 pub fn sortUniqueTuples(list: *std.ArrayListUnmanaged(SubscriptionTuple)) void {
-    std.mem.sort(SubscriptionTuple, list.items, {}, SubscriptionTuple.lessThan);
+    stable_sort.sort(SubscriptionTuple, list.items, {}, SubscriptionTuple.lessThan);
     var w: usize = 0;
     for (list.items) |item| {
         if (w != 0 and list.items[w - 1].eql(item)) continue;
@@ -2896,7 +2897,7 @@ fn tokenTuple(base: Digest, token: []const u8) Digest {
 }
 
 fn sortDigests(list: []Digest) void {
-    std.mem.sort(Digest, list, {}, struct {
+    stable_sort.sort(Digest, list, {}, struct {
         fn lt(_: void, l: Digest, r: Digest) bool {
             return std.mem.lessThan(u8, &l, &r);
         }

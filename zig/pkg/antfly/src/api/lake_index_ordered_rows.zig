@@ -16,6 +16,8 @@
 //! Native tuple keys in immutable seekable pages. The native publication is
 //! the visibility boundary; neither a cache nor an object-store HEAD is one.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const tuples = local.storage_db_relational_index_keys;
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -724,7 +726,7 @@ pub fn loadRootLazy(a: A, store: stores.ArtifactStore, ref: Ref, cancellation: C
     if (ref.kind != .ordered_row_index or !supportsBuildMetadata(ref.metadata_version) or ref.byte_len > max_root_bytes) return error.InvalidNativeLakeRowIndex;
     const bytes = try artifacts.readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, cancellation, cache);
     defer a.free(bytes);
-    var root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    var root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     try root.validate();
     if (root.version != ref.metadata_version) return error.InvalidNativeLakeRowIndex;
     if (root.file_dictionary == null) try deriveFiles(a, &root);
@@ -755,7 +757,7 @@ fn deriveFiles(a: A, root: *Root) !void {
     root.public_digests = digests;
     const public_slots = try a.alloc(u32, root.files.len);
     for (public_slots, 0..) |*slot, i| slot.* = @intCast(i);
-    std.mem.sort(u32, public_slots, digests, struct {
+    stable_sort.sort(u32, public_slots, digests, struct {
         fn less(values: []const [32]u8, x: u32, y: u32) bool {
             return std.mem.order(u8, &values[x], &values[y]) == .lt;
         }
@@ -763,7 +765,7 @@ fn deriveFiles(a: A, root: *Root) !void {
     root.public_slots = public_slots;
     const slots = try a.alloc(Root.FileSlot, root.files.len);
     for (root.files, slots, 0..) |file, *entry, slot| entry.* = .{ .file = file, .slot = @intCast(slot) };
-    std.mem.sort(Root.FileSlot, slots, {}, struct {
+    stable_sort.sort(Root.FileSlot, slots, {}, struct {
         fn less(_: void, left: Root.FileSlot, right: Root.FileSlot) bool {
             return std.mem.order(u8, left.file, right.file) == .lt;
         }

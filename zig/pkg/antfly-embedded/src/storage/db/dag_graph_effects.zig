@@ -17,6 +17,8 @@
 //! Callers must resolve source precedence and validate the physical write set
 //! before using this adapter.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const authority = @import("../../graph/dag_authority.zig");
 const validation = @import("../../graph/dag_validation.zig");
 const edges = @import("graph_edge_types.zig");
@@ -48,7 +50,7 @@ pub fn collect(
         if (!matches(edge, index, edge_type)) continue;
         try result.append(alloc, .{ .owner = owner(edge), .source = edge.source, .targets = &.{} });
     }
-    std.mem.sort(Replacement, result.items, {}, lessThan);
+    stable_sort.sort(Replacement, result.items, {}, lessThan);
     for (result.items, 0..) |replacement, i| {
         if (i != 0 and !lessThan({}, result.items[i - 1], replacement)) return error.InvalidDagMutation;
     }
@@ -153,7 +155,7 @@ pub fn withFieldChanges(a: A, txn: anytype, namespace: [24]u8, documents: *const
     if (documents.count() == 0) return physical;
     const raw_plan = txn.get(field_plan_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
     try budget.consume(.bytes, raw_plan.len);
-    var fields = try std.json.parseFromSliceLeaky([]const FieldOwner, a, raw_plan, .{ .allocate = .alloc_always });
+    var fields = try record_reader.parseFromSliceLeaky([]const FieldOwner, a, raw_plan, .{ .allocate = .alloc_always });
     // Older field plans recorded only the domain. Recover the tuple identity
     // from the ordered catalog, which uses the same cut on every replica.
     if (mode == .canonical) for (fields) |field| if (field.generation == 0) {
@@ -229,7 +231,7 @@ pub fn withFieldChanges(a: A, txn: anytype, namespace: [24]u8, documents: *const
         }
     }
     for (physical, mirrors) |change, mirror| if (!mirror) try result.append(a, change);
-    std.mem.sort(BoundReplacement, result.items, {}, BoundReplacement.before);
+    stable_sort.sort(BoundReplacement, result.items, {}, BoundReplacement.before);
     return result.toOwnedSlice(a);
 }
 
@@ -317,7 +319,7 @@ pub fn scanAccepted(alloc: A, txn: anytype, request: activation.ScanRequest, sta
         if (try artifactReplacement(alloc, request.index_name, request.edge_type, request.generation, row.key, row.value, true)) |replacement|
             try result.append(alloc, replacement);
     }
-    std.mem.sort(Replacement, result.items, {}, lessThan);
+    stable_sort.sort(Replacement, result.items, {}, lessThan);
     return .{ .next = next, .exhausted = entry == null, .replacements = try result.toOwnedSlice(alloc) };
 }
 
@@ -434,7 +436,7 @@ pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, ch
             }
         }
     }
-    std.mem.sort(BoundReplacement, entries.items, {}, BoundReplacement.before);
+    stable_sort.sort(BoundReplacement, entries.items, {}, BoundReplacement.before);
     return entries.toOwnedSlice(alloc);
 }
 
@@ -908,7 +910,7 @@ fn mergeValidatedSourceDomain(alloc: A, domain: authority.Digest, transaction: a
             try replacements.append(alloc, change.replacement);
         }
     }
-    std.mem.sort(Replacement, replacements.items, {}, lessThan);
+    stable_sort.sort(Replacement, replacements.items, {}, lessThan);
     for (replacements.items, 0..) |next, index| {
         if (index != 0 and !lessThan({}, replacements.items[index - 1], next)) return error.InvalidDagMutation;
     }

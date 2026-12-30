@@ -15,6 +15,7 @@
 
 //! Private, bounded resolver catalog reads. No public request supplies authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const metadata = @import("table_manager.zig");
 pub const QueryHead = struct { table_id: u64, key_template: []const u8, stamp: @import("../metadata/resolver_authority.zig").records.Stamp };
 pub const QueryProfile = struct { name: []const u8, target: []const u8, id: []const u8 };
@@ -24,7 +25,7 @@ pub const QueryProfile = struct { name: []const u8, target: []const u8, id: []co
 pub fn executionIndexesAlloc(store: anytype, alloc: std.mem.Allocator, group: u64, name: []const u8, revision: u64, standalone: bool) ![]u8 {
     const bytes = try store.resolverCatalogRead(alloc, group, .{ .table_name = name, .expected_revision = revision, .standalone = standalone });
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(Page, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Page, alloc, bytes, .{});
     defer parsed.deinit();
     return alloc.dupe(u8, parsed.value.executionIndexes());
 }
@@ -186,7 +187,7 @@ pub const ConsumerReference = struct {
 
 /// Metadata cursors may release or reuse a row at the next seek/advance.
 pub fn decodeConsumerReference(a: std.mem.Allocator, bytes: []const u8) !ConsumerReference {
-    const value = try std.json.parseFromSliceLeaky(ConsumerReference, a, bytes, .{ .allocate = .alloc_always });
+    const value = try record_reader.parseFromSliceLeaky(ConsumerReference, a, bytes, .{ .allocate = .alloc_always });
     if (value.version != 1) return error.InvalidCatalogRecord;
     return value;
 }

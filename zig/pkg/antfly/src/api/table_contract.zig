@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const matcher = @import("antfly_matcher");
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -258,7 +259,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
     // The generated scalar parser and artifact validators use machine
     // numbers. Extract only schema separately so typed literals retain their
     // original tokens instead of rounding before schema validation.
-    var exact_schema = try std.json.parseFromSlice(struct { schema: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    var exact_schema = try record_reader.parseFromSlice(struct { schema: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
     defer exact_schema.deinit();
     if (exact_schema.value.schema) |schema_value| {
         if (schema_value != .null) {

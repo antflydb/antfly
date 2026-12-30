@@ -16,6 +16,7 @@
 //! One bounded, checksummed original-terminal recovery outcome per root.
 //! Superseded receipts prove neither successful recovery nor legacy drainage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const policy = @import("source_producer_policy.zig");
 const scope = @import("source_scope.zig");
 const A = std.mem.Allocator;
@@ -155,7 +156,7 @@ pub fn encodeOutcome(a: A, outcome: Outcome) ![]u8 {
 }
 pub fn decodeOutcome(a: A, bytes: []const u8) !Outcome {
     if (bytes.len == 0 or bytes.len > max_outcome_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Outcome, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Outcome, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try validateOutcome(parsed.value);
     return parsed.value;
@@ -181,7 +182,7 @@ pub fn replay(a: A, txn: anytype, command: policy.LegacyTerminalCommand, entry: 
     if (entry.term == 0 or entry.index == 0) return error.InvalidSourceAdmission;
     const bytes = txn.get(receipt_key) catch |err| return if (err == error.NotFound) .superseded else err;
     if (bytes.len == 0 or bytes.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     const record = parsed.value.record;
     try validateRecord(record);

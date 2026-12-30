@@ -17,6 +17,7 @@
 //! may cross unrelated mutations without a global revision CAS. Retained
 //! outcomes replay exactly; evicted requests expire rather than execute again.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const Meta = @import("antfly_local_sources").system_catalog_domain.Meta;
 pub const retained: u64 = 64;
@@ -413,7 +414,7 @@ pub fn Store(comptime Txn: type) type {
             var buffer: [192]u8 = undefined;
             const bytes = (try self.optional(try self.metaKey(&buffer))) orelse return .{};
             if (bytes.len > 4096) return error.InvalidSequenceOutcome;
-            var value = try std.json.parseFromSlice(Meta, a, bytes, .{});
+            var value = try record_reader.parseFromSlice(Meta, a, bytes, .{});
             defer value.deinit();
             if (value.value.version != 1 or value.value.next_id < 3) return error.InvalidSequenceOutcome;
             return value.value;
@@ -427,7 +428,7 @@ pub fn Store(comptime Txn: type) type {
             var buffer: [192]u8 = undefined;
             const bytes = (try self.optional(try self.slotKey(&buffer, ordinal))) orelse return error.InvalidSequenceOutcome;
             if (bytes.len > max_record_bytes) return error.InvalidSequenceOutcome;
-            var parsed = std.json.parseFromSlice(Record, a, bytes, .{}) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Record, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidSequenceOutcome,
             };
@@ -451,7 +452,7 @@ pub fn Store(comptime Txn: type) type {
                     if (try self.optional(retained_key)) |active| {
                         const policies = @import("antfly_local_sources").system_catalog_policies;
                         if (active.len > policies.max_install_snapshot_bytes) return error.InvalidSequenceOutcome;
-                        var snapshot = try std.json.parseFromSlice(policies.InstallSnapshot, a, active, .{});
+                        var snapshot = try record_reader.parseFromSlice(policies.InstallSnapshot, a, active, .{});
                         defer snapshot.deinit();
                         try snapshot.value.validateShape();
                         const pair = snapshot.value.schema_pair orelse return error.InvalidSequenceOutcome;
@@ -503,7 +504,7 @@ pub fn Store(comptime Txn: type) type {
             var buffer: [256]u8 = undefined;
             const encoded = (try self.optional(try staging.progressKey(&buffer, self.group, work_scope.id))) orelse return null;
             if (encoded.len > 16 * 1024) return error.InvalidSequenceOutcome;
-            var progress = try std.json.parseFromSlice(staging.Progress, a, encoded, .{});
+            var progress = try record_reader.parseFromSlice(staging.Progress, a, encoded, .{});
             defer progress.deinit();
             const proof = progress.value.type_retirement orelse return null;
             if (progress.value.revision == 0 or !std.meta.eql(proof.work, work_scope) or !std.mem.eql(u8, &proof.admission_digest, &digest)) return error.InvalidSequenceOutcome;

@@ -16,6 +16,7 @@
 //! Pure catalog transformations. The caller commits the returned index catalog
 //! with the existing table-definition CAS; no process-local alias state exists.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 pub const key = "_index_aliases";
@@ -805,7 +806,7 @@ pub fn put(a: A, bytes: []const u8, name: []const u8, request: Request, readines
     if (entries.array.items.len >= max_receipts_per_alias) return error.IndexAliasReceiptCapacity;
     const receipt = try std.json.Stringify.valueAlloc(scratch, Receipt{
         .request = request,
-        .response = try std.json.parseFromSliceLeaky(Resource, scratch, encoded, .{}),
+        .response = try record_reader.parseFromSliceLeaky(Resource, scratch, encoded, .{}),
     }, .{});
     try entries.array.append(try std.json.parseFromSliceLeaky(V, scratch, receipt, .{}));
     try ledger.object.put(scratch, name, entries);

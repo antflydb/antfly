@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const antfly = @import("runtime_root.zig");
 const storage_source_options = @import("storage_source_options");
 const kernel_owner_client = @import("../storage/kernel_owner_client.zig");
@@ -1079,7 +1081,7 @@ fn allocMetadataPeerNodeIds(
     var out = try alloc.alloc(u64, cluster_peers.len);
     errdefer alloc.free(out);
     for (cluster_peers, 0..) |peer, index| out[index] = peer.node_id;
-    std.mem.sort(u64, out, {}, comptime std.sort.asc(u64));
+    stable_sort.sort(u64, out, {}, comptime std.sort.asc(u64));
     return out;
 }
 
@@ -1276,7 +1278,7 @@ pub fn runFromIterator(
     const agent_cfg: @FieldType(ServerConfig, "agent_voter") = if (cli.agent_profile_path) |path| blk: {
         const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
         defer alloc.free(raw);
-        agent_profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{ .allocate = .alloc_always });
+        agent_profile = try record_reader.parseFromSlice(agent_voter.Profile, alloc, raw, .{ .allocate = .alloc_always });
         const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
         break :blk .{ .io = setup_io.io(), .profile = agent_profile.?.value, .key = key };
     } else null;
@@ -1478,7 +1480,7 @@ pub fn runFromIterator(
     if (cli.catalog_profile_path) |path| {
         const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
         defer alloc.free(raw);
-        const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
+        const profile = try record_reader.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
         defer profile.deinit();
         if (profile.value.group != group_ids.main_metadata_group_id or
             (profile.value.five_voter_shards and
@@ -1720,7 +1722,7 @@ fn runAgentRecovery(
     const cwd = std.Io.Dir.cwd();
     const raw = try cwd.readFileAlloc(io, path, alloc, .limited(16 * 1024));
     defer alloc.free(raw);
-    const parsed = try std.json.parseFromSlice(Plan, alloc, raw, .{});
+    const parsed = try record_reader.parseFromSlice(Plan, alloc, raw, .{});
     defer parsed.deinit();
     const plan = parsed.value;
     const key = try loadQuePaxaPeerKey(alloc, secret_store);

@@ -15,6 +15,7 @@
 
 //! Durable callable identity, independent of parser trees or execution programs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_arguments = 100;
 pub const max_body_bytes = 64 * 1024;
@@ -232,7 +233,7 @@ pub const Record = struct {
     }
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Record) {
         if (bytes.len > 512 * 1024) return error.InvalidSqlRoutineRecord;
-        var parsed = std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSqlRoutineRecord,
         };
