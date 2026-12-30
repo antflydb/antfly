@@ -702,26 +702,6 @@ static BOOL antfly_metal_lightonocr3_throughput_profile(void) {
         antfly_metal_apple_simdgroup_device_default() != 0;
 }
 
-
-static BOOL antfly_metal_generated_quant_disabled(void) {
-    return antfly_metal_env_bool_default("ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT", NO);
-}
-
-static BOOL antfly_metal_generated_quant_candidate_enabled(const char *env_name) {
-    if (antfly_metal_generated_quant_disabled()) return NO;
-    if (env_name == NULL) return YES;
-    // An explicit per-kernel setting (including =0) overrides the global gates.
-    if (getenv(env_name) != NULL) return antfly_metal_env_bool_default(env_name, NO);
-    return antfly_metal_env_bool_default("ANTFLY_METAL_GENERATED_QUANT", NO) ||
-        antfly_metal_env_bool_default("ANTFLY_METAL_ENABLE_ANTFLY_GENERATED_QUANT", NO);
-}
-
-#define ANTFLY_METAL_GENERATED_GATE_CACHE_CAPACITY 64u
-typedef struct antfly_metal_generated_gate_entry {
-    const char *env_name;
-    BOOL enabled;
-} antfly_metal_generated_gate_entry;
-
 #define ANTFLY_METAL_GRAPH_QUANT_FORMAT_Q4_0 1u
 #define ANTFLY_METAL_GRAPH_QUANT_FORMAT_Q4_1 2u
 #define ANTFLY_METAL_GRAPH_QUANT_FORMAT_Q5_0 3u
@@ -2940,8 +2920,6 @@ typedef struct antfly_metal_decode_runtime {
     BOOL workload_profile_saved_generated_quant_disabled_initialized;
     BOOL generated_quant_disabled;
     BOOL generated_quant_disabled_initialized;
-    antfly_metal_generated_gate_entry generated_gate_cache[ANTFLY_METAL_GENERATED_GATE_CACHE_CAPACITY];
-    size_t generated_gate_cache_len;
     const void *expert_subbuffer_cache_ptrs[ANTFLY_METAL_EXPERT_SUBBUFFER_CACHE_CAPACITY];
     size_t expert_subbuffer_cache_lens[ANTFLY_METAL_EXPERT_SUBBUFFER_CACHE_CAPACITY];
     id<MTLBuffer> expert_subbuffer_cache_buffers[ANTFLY_METAL_EXPERT_SUBBUFFER_CACHE_CAPACITY];
@@ -3327,38 +3305,10 @@ uint64_t antfly_metal_decode_runtime_lighton_frame_policy_snapshots(const antfly
 }
 
 
-// Generated-route env gates are resolved once per decode-runtime instance and
-// cached here: getenv is a linear scan of environ and these gates sit on the
-// per-op decode path. Contracts: (1) in-process env toggles (the runtime-check
-// harness) happen before a runtime's first dispatch; a live runtime does not
-// observe later changes. (2) A decode runtime is dispatched from one thread at
-// a time (the same assumption the plain uint64 dispatch counters make). A full
-// cache falls back to per-call getenv (correct, just slower).
-static BOOL antfly_metal_runtime_generated_gate_lookup(antfly_metal_decode_runtime *runtime, const char *env_name, BOOL *enabled_out) {
-    for (size_t i = 0; i < runtime->generated_gate_cache_len; ++i) {
-        const antfly_metal_generated_gate_entry *entry = &runtime->generated_gate_cache[i];
-        if (entry->env_name == env_name || strcmp(entry->env_name, env_name) == 0) {
-            *enabled_out = entry->enabled;
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static void antfly_metal_runtime_generated_gate_store(antfly_metal_decode_runtime *runtime, const char *env_name, BOOL enabled) {
-    if (runtime->generated_gate_cache_len >= ANTFLY_METAL_GENERATED_GATE_CACHE_CAPACITY) return;
-    runtime->generated_gate_cache[runtime->generated_gate_cache_len].env_name = env_name;
-    runtime->generated_gate_cache[runtime->generated_gate_cache_len].enabled = enabled;
-    runtime->generated_gate_cache_len += 1;
-}
-
+// Generated routes are off only while a workload profile captures the bundled
+// kernels (generated_quant_disabled is set for that capture).
 static BOOL antfly_metal_runtime_generated_quant_disabled(antfly_metal_decode_runtime *runtime) {
-    if (runtime == NULL) return antfly_metal_generated_quant_disabled();
-    if (!runtime->generated_quant_disabled_initialized) {
-        runtime->generated_quant_disabled = antfly_metal_generated_quant_disabled();
-        runtime->generated_quant_disabled_initialized = YES;
-    }
-    return runtime->generated_quant_disabled;
+    return runtime != NULL && runtime->generated_quant_disabled;
 }
 
 static int antfly_metal_jit_exact_route_index(uint32_t raw_slot) {
@@ -3520,46 +3470,6 @@ int antfly_metal_jit_exact_dispatch_stats_probe(
     return snapshot_rc == 0 && reset_rc == 0 && empty_snapshot_rc == 0 ? 0 : -4;
 }
 
-typedef struct antfly_metal_jit_gate_route {
-    const char *env_name;
-    antfly_metal_jit_pipeline_slot slot;
-} antfly_metal_jit_gate_route;
-
-static int antfly_metal_jit_route_slot_for_env(const char *env_name) {
-    static const antfly_metal_jit_gate_route routes[] = {
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU", ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS_GELU},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q4_0},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q4_1},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q5_0},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q5_1},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q2_K},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS", ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU", ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS_GELU},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q3_K},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS", ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU", ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS_GELU},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS", ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q4_K},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q8_0},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS", ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU", ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS_GELU},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU", ANTFLY_METAL_JIT_SLOT_Q8_0_RELU},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q8_1},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q8_K},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q5_K},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS", ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU", ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS_GELU},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH", ANTFLY_METAL_JIT_SLOT_Q6_K},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS", ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS},
-        {"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU", ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS_GELU},
-    };
-    if (env_name == NULL) return -1;
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
-        if (strcmp(routes[i].env_name, env_name) == 0) return (int)routes[i].slot;
-    }
-    return -1;
-}
-
 static BOOL antfly_metal_jit_shape_is_qualified(
     const antfly_metal_jit_qualified_shape shapes[ANTFLY_METAL_JIT_SLOT_COUNT][ANTFLY_METAL_JIT_MAX_QUALIFIED_SHAPES_PER_ROUTE],
     const uint8_t counts[ANTFLY_METAL_JIT_SLOT_COUNT],
@@ -3576,68 +3486,54 @@ static BOOL antfly_metal_jit_shape_is_qualified(
     return NO;
 }
 
+// A generated small-batch candidate runs only where the kernel JIT installed
+// it, and only for the exact shapes its live qualification covered: the
+// installed pipeline replaces the format-wide pointer, so every other matrix
+// keeps the bundled kernel.
 static BOOL antfly_metal_runtime_candidate_gate(
     antfly_metal_decode_runtime *runtime,
-    const char *env_name,
+    antfly_metal_jit_pipeline_slot jit_slot,
     size_t out_dim,
     size_t in_dim
 ) {
-    if (antfly_metal_runtime_generated_quant_disabled(runtime)) return NO;
-    if (env_name == NULL) return YES;
-    if (runtime == NULL) return antfly_metal_generated_quant_candidate_enabled(env_name);
-    const int jit_route_slot = antfly_metal_jit_route_slot_for_env(env_name);
-    if (jit_route_slot >= 0 && (runtime->jit_generated_route_mask & (UINT64_C(1) << jit_route_slot)) != 0) {
-        // A runtime-installed pipeline replaces the format-wide pipeline
-        // pointer, so its route must fail closed for every matrix that was not
-        // part of the exact live-qualified model scope.
-        return antfly_metal_jit_shape_is_qualified(
-            runtime->jit_qualified_shapes,
-            runtime->jit_qualified_shape_counts,
-            (size_t)jit_route_slot,
-            out_dim,
-            in_dim
-        );
-    }
-    BOOL enabled;
-    if (antfly_metal_runtime_generated_gate_lookup(runtime, env_name, &enabled)) return enabled;
-    enabled = antfly_metal_generated_quant_candidate_enabled(env_name);
-    antfly_metal_runtime_generated_gate_store(runtime, env_name, enabled);
-    return enabled;
+    if (runtime == NULL || antfly_metal_runtime_generated_quant_disabled(runtime)) return NO;
+    if ((runtime->jit_generated_route_mask & (UINT64_C(1) << jit_slot)) == 0) return NO;
+    return antfly_metal_jit_shape_is_qualified(
+        runtime->jit_qualified_shapes,
+        runtime->jit_qualified_shape_counts,
+        (size_t)jit_slot,
+        out_dim,
+        in_dim
+    );
 }
 
 static BOOL antfly_metal_provider_candidate_gate(
     antfly_metal_provider *provider,
-    const char *env_name,
+    antfly_metal_jit_pipeline_slot jit_slot,
     size_t out_dim,
     size_t in_dim
 ) {
-    if (antfly_metal_generated_quant_disabled()) return NO;
-    const int jit_route_slot = antfly_metal_jit_route_slot_for_env(env_name);
-    if (provider != NULL && jit_route_slot >= 0 &&
-        (provider->jit_generated_route_mask & (UINT64_C(1) << jit_route_slot)) != 0) {
-        return antfly_metal_jit_shape_is_qualified(
-            provider->jit_qualified_shapes,
-            provider->jit_qualified_shape_counts,
-            (size_t)jit_route_slot,
-            out_dim,
-            in_dim
-        );
-    }
-    return antfly_metal_generated_quant_candidate_enabled(env_name);
+    if (provider == NULL || (provider->jit_generated_route_mask & (UINT64_C(1) << jit_slot)) == 0) return NO;
+    return antfly_metal_jit_shape_is_qualified(
+        provider->jit_qualified_shapes,
+        provider->jit_qualified_shape_counts,
+        (size_t)jit_slot,
+        out_dim,
+        in_dim
+    );
 }
 
-// Pure diagnostic hook used to prove that a runtime-installed route bypasses
-// its legacy opt-in env gate while the global emergency disable remains
-// authoritative. No Metal device is needed.
+// Device-free probe of the installed-route gate: a route installed for
+// raw_slot with one qualified shape, queried for query_slot and a shape.
 int antfly_metal_jit_route_gate_probe(
     uint32_t raw_slot,
-    const char *env_name,
+    uint32_t query_slot,
     size_t qualified_out_dim,
     size_t qualified_in_dim,
     size_t query_out_dim,
     size_t query_in_dim
 ) {
-    if (raw_slot >= ANTFLY_METAL_JIT_SLOT_COUNT || env_name == NULL ||
+    if (raw_slot >= ANTFLY_METAL_JIT_SLOT_COUNT || query_slot >= ANTFLY_METAL_JIT_SLOT_COUNT ||
         qualified_out_dim == 0 || qualified_in_dim == 0 || query_out_dim == 0 || query_in_dim == 0) return -1;
     antfly_metal_decode_runtime runtime = {0};
     runtime.jit_generated_route_mask = UINT64_C(1) << raw_slot;
@@ -3646,7 +3542,49 @@ int antfly_metal_jit_route_gate_probe(
         .in_dim = qualified_in_dim,
     };
     runtime.jit_qualified_shape_counts[raw_slot] = 1;
-    return antfly_metal_runtime_candidate_gate(&runtime, env_name, query_out_dim, query_in_dim) ? 1 : 0;
+    return antfly_metal_runtime_candidate_gate(&runtime, (antfly_metal_jit_pipeline_slot)query_slot, query_out_dim, query_in_dim) ? 1 : 0;
+}
+
+static int antfly_metal_jit_admit_shape(
+    uint64_t *route_mask,
+    antfly_metal_jit_qualified_shape shapes[ANTFLY_METAL_JIT_SLOT_COUNT][ANTFLY_METAL_JIT_MAX_QUALIFIED_SHAPES_PER_ROUTE],
+    uint8_t counts[ANTFLY_METAL_JIT_SLOT_COUNT],
+    uint32_t raw_slot,
+    size_t out_dim,
+    size_t in_dim
+) {
+    if (antfly_metal_jit_shape_is_qualified(shapes, counts, raw_slot, out_dim, in_dim)) return 0;
+    if (counts[raw_slot] >= ANTFLY_METAL_JIT_MAX_QUALIFIED_SHAPES_PER_ROUTE) return -2;
+    shapes[raw_slot][counts[raw_slot]] = (antfly_metal_jit_qualified_shape){ .out_dim = out_dim, .in_dim = in_dim };
+    counts[raw_slot] += 1;
+    *route_mask |= UINT64_C(1) << raw_slot;
+    return 0;
+}
+
+// The generated-kernel correctness harness (quant_kernel_metal_runtime_check)
+// admits one shape to the bundled generated pipeline of raw_slot, as a live
+// JIT qualification would, so it can compare that route with the bundled
+// handwritten kernel. Serving never calls this.
+int antfly_metal_generated_route_admit_shape(
+    antfly_metal_provider *provider,
+    antfly_metal_decode_runtime *runtime,
+    uint32_t raw_slot,
+    size_t out_dim,
+    size_t in_dim
+) {
+    if (raw_slot >= ANTFLY_METAL_JIT_SLOT_COUNT || out_dim == 0 || in_dim == 0 ||
+        (provider == NULL && runtime == NULL)) return -1;
+    if (provider != NULL) {
+        const int rc = antfly_metal_jit_admit_shape(&provider->jit_generated_route_mask,
+            provider->jit_qualified_shapes, provider->jit_qualified_shape_counts, raw_slot, out_dim, in_dim);
+        if (rc != 0) return rc;
+    }
+    if (runtime != NULL) {
+        const int rc = antfly_metal_jit_admit_shape(&runtime->jit_generated_route_mask,
+            runtime->jit_qualified_shapes, runtime->jit_qualified_shape_counts, raw_slot, out_dim, in_dim);
+        if (rc != 0) return rc;
+    }
+    return 0;
 }
 
 typedef struct antfly_metal_attention_gated_block_timing {
@@ -5000,8 +4938,6 @@ int antfly_metal_generated_pipeline_info_get(
 
 int antfly_metal_jit_route_activation_allowed(uint32_t raw_slot) {
     if (raw_slot >= ANTFLY_METAL_JIT_SLOT_COUNT) return -1;
-    // The legacy generated-quant kill switch remains authoritative.
-    if (antfly_metal_generated_quant_disabled()) return 0;
     return 1;
 }
 
@@ -34776,7 +34712,7 @@ static int antfly_metal_encode_quant_matmul_none_on_encoder_family(
         family == ANTFLY_METAL_Q8_0_LINEAR_FAMILY_NONE &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_0, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q8_0_small_batch_pipeline != nil);
     const BOOL use_mmv = (!use_mm_sg_m64 && !use_mm_sg_v2 &&
         !use_mm_sg &&
@@ -35704,7 +35640,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
             descriptor->in_dim)
         : NULL;
     const BOOL antfly_q4_0_small_batch_enabled = exact_q4_0 != NULL ||
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim);
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_0, descriptor->out_dim, descriptor->in_dim);
     if (q4_0_small_batch_shape && antfly_q4_0_small_batch_enabled &&
         (exact_q4_0 != NULL || runtime->antfly_q4_0_small_batch_pipeline != nil)) {
         antfly_metal_generated_quant_launch_shape launch_shape;
@@ -36222,14 +36158,14 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q2_K, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q2_k_small_batch_pipeline != nil);
     const BOOL use_antfly_q3_k_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q3_K &&
         f32_activation_buffers &&
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q3_K, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q3_k_small_batch_pipeline != nil);
     const BOOL use_antfly_q4_0_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
         f32_activation_buffers &&
@@ -36243,42 +36179,42 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_1, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q4_1_small_batch_pipeline != nil);
     const BOOL use_antfly_q5_0_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q5_0 &&
         f32_activation_buffers &&
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q5_0, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q5_0_small_batch_pipeline != nil);
     const BOOL use_antfly_q5_1_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q5_1 &&
         f32_activation_buffers &&
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q5_1, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q5_1_small_batch_pipeline != nil);
     const BOOL use_antfly_q8_1_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q8_1 &&
         f32_activation_buffers &&
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_1, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q8_1_small_batch_pipeline != nil);
     const BOOL use_antfly_q8_k_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q8_K &&
         f32_activation_buffers &&
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_K, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q8_k_small_batch_pipeline != nil);
     const BOOL use_antfly_q8_0_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q8_0 &&
         f32_activation_buffers &&
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_0, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q8_0_small_batch_pipeline != nil);
     const BOOL use_florence_q4_k_mm =
         antfly_metal_q4_k_high_row_mm_enabled(runtime, descriptor->rows, descriptor->in_dim, descriptor->out_dim);
@@ -36299,7 +36235,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         descriptor->rows >= 2u &&
         (exact_q4_k != NULL ||
             (((descriptor->rows <= 64u &&
-                    antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim)) ||
+                    antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_K, descriptor->out_dim, descriptor->in_dim)) ||
                 use_florence_q4_k_mm) &&
                 runtime->antfly_q4_k_small_batch_pipeline != nil)));
     const BOOL use_antfly_q5_k_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q5_K &&
@@ -36307,7 +36243,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         !use_reduce &&
         descriptor->rows >= 2u &&
         descriptor->rows <= 8u &&
-        antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+        antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q5_K, descriptor->out_dim, descriptor->in_dim) &&
         runtime->antfly_q5_k_small_batch_pipeline != nil);
     const BOOL use_antfly_q6_k_small_batch = (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q6_K &&
         f32_activation_buffers &&
@@ -36316,7 +36252,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         (exact_q6_k != NULL ||
             use_q6_k_high_row_mm_matrix ||
             (descriptor->rows <= 64u &&
-                antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH", descriptor->out_dim, descriptor->in_dim) &&
+                antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q6_K, descriptor->out_dim, descriptor->in_dim) &&
                 runtime->antfly_q6_k_small_batch_pipeline != nil)));
     if (use_antfly_q2_k_small_batch || use_antfly_q3_k_small_batch || use_antfly_q4_0_small_batch || use_antfly_q4_1_small_batch || use_antfly_q5_0_small_batch || use_antfly_q5_1_small_batch || use_antfly_q8_0_small_batch || use_antfly_q8_1_small_batch || use_antfly_q8_k_small_batch || use_antfly_q4_k_small_batch || use_antfly_q5_k_small_batch || use_antfly_q6_k_small_batch) {
         antfly_metal_generated_quant_launch_shape launch_shape;
@@ -58758,7 +58694,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_gelu_slot_devic
     size_t output_offset
 ) {
     if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    if (!antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU", out_dim, in_dim)) return -2;
+    if (!antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS_GELU, out_dim, in_dim)) return -2;
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
     if (rows < 2 || rows > 64 || in_dim == 0 || out_dim == 0 || (in_dim & 255u) != 0) return -4;
     if (rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -5;
@@ -58815,7 +58751,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device(
     size_t output_offset
 ) {
     if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    if (!antfly_metal_runtime_candidate_gate(runtime, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS", out_dim, in_dim)) return -2;
+    if (!antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS, out_dim, in_dim)) return -2;
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
     if (rows < 2 || rows > 64 || in_dim == 0 || out_dim == 0 || (in_dim & 255u) != 0) return -4;
     if (rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -5;
@@ -58861,7 +58797,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device(
 static int antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
     antfly_metal_decode_runtime *runtime,
     uint32_t format,
-    const char *env_name,
+    antfly_metal_jit_pipeline_slot jit_slot,
     id<MTLComputePipelineState> pipeline,
     uint64_t *dispatch_counter,
     antfly_metal_generated_quant_epilogue epilogue,
@@ -58877,7 +58813,7 @@ static int antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_s
     size_t output_offset
 ) {
     if (runtime == NULL || dispatch_counter == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    if (!antfly_metal_runtime_candidate_gate(runtime, env_name, out_dim, in_dim)) return -2;
+    if (!antfly_metal_runtime_candidate_gate(runtime, jit_slot, out_dim, in_dim)) return -2;
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
     const size_t max_rows = format == ANTFLY_METAL_QUANT_FORMAT_Q4_K || format == ANTFLY_METAL_QUANT_FORMAT_Q6_K ? 64u : 8u;
     if (rows < 2 || rows > max_rows || in_dim == 0 || out_dim == 0) return -4;
@@ -58924,7 +58860,7 @@ static int antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_s
 static int antfly_metal_decode_runtime_apply_quantized_linear_generated_slot_device(
     antfly_metal_decode_runtime *runtime,
     uint32_t format,
-    const char *env_name,
+    antfly_metal_jit_pipeline_slot jit_slot,
     id<MTLComputePipelineState> pipeline,
     uint64_t *dispatch_counter,
     antfly_metal_generated_quant_epilogue epilogue,
@@ -58938,7 +58874,7 @@ static int antfly_metal_decode_runtime_apply_quantized_linear_generated_slot_dev
     size_t output_offset
 ) {
     if (runtime == NULL || dispatch_counter == NULL || input_handle == NULL || output_handle == NULL) return -1;
-    if (!antfly_metal_runtime_candidate_gate(runtime, env_name, out_dim, in_dim)) return -2;
+    if (!antfly_metal_runtime_candidate_gate(runtime, jit_slot, out_dim, in_dim)) return -2;
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
     if (rows < 2 || rows > 8 || in_dim == 0 || out_dim == 0) return -4;
     if (rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -5;
@@ -58991,7 +58927,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q2_k_bias_slot_device(
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q2_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS",
+        ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS,
         runtime != NULL ? runtime->antfly_q2_k_small_batch_bias_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q2_k_small_batch_bias_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
@@ -59023,7 +58959,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q2_k_bias_gelu_slot_devic
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q2_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU",
+        ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS_GELU,
         runtime != NULL ? runtime->antfly_q2_k_small_batch_bias_gelu_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q2_k_small_batch_bias_gelu_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
@@ -59055,7 +58991,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q3_k_bias_slot_device(
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q3_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS",
+        ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS,
         runtime != NULL ? runtime->antfly_q3_k_small_batch_bias_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q3_k_small_batch_bias_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
@@ -59087,7 +59023,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q3_k_bias_gelu_slot_devic
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q3_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU",
+        ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS_GELU,
         runtime != NULL ? runtime->antfly_q3_k_small_batch_bias_gelu_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q3_k_small_batch_bias_gelu_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
@@ -59119,7 +59055,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q5_k_bias_slot_device(
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q5_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS",
+        ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS,
         runtime != NULL ? runtime->antfly_q5_k_small_batch_bias_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q5_k_small_batch_bias_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
@@ -59151,7 +59087,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q5_k_bias_gelu_slot_devic
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q5_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU",
+        ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS_GELU,
         runtime != NULL ? runtime->antfly_q5_k_small_batch_bias_gelu_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q5_k_small_batch_bias_gelu_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
@@ -59183,7 +59119,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q6_k_bias_slot_device(
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q6_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS",
+        ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS,
         runtime != NULL ? runtime->antfly_q6_k_small_batch_bias_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q6_k_small_batch_bias_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
@@ -59215,7 +59151,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q6_k_bias_gelu_slot_devic
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q6_K,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU",
+        ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS_GELU,
         runtime != NULL ? runtime->antfly_q6_k_small_batch_bias_gelu_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q6_k_small_batch_bias_gelu_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
@@ -59247,7 +59183,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q8_0_bias_slot_device(
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q8_0,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS",
+        ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS,
         runtime != NULL ? runtime->antfly_q8_0_small_batch_bias_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q8_0_small_batch_bias_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
@@ -59279,7 +59215,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q8_0_bias_gelu_slot_devic
     return antfly_metal_decode_runtime_apply_quantized_linear_k_bias_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q8_0,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU",
+        ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS_GELU,
         runtime != NULL ? runtime->antfly_q8_0_small_batch_bias_gelu_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q8_0_small_batch_bias_gelu_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
@@ -59309,7 +59245,7 @@ int antfly_metal_decode_runtime_apply_quantized_linear_q8_0_relu_slot_device(
     return antfly_metal_decode_runtime_apply_quantized_linear_generated_slot_device(
         runtime,
         ANTFLY_METAL_QUANT_FORMAT_Q8_0,
-        "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU",
+        ANTFLY_METAL_JIT_SLOT_Q8_0_RELU,
         runtime != NULL ? runtime->antfly_q8_0_small_batch_relu_pipeline : nil,
         runtime != NULL ? &runtime->antfly_q8_0_small_batch_relu_dispatches : NULL,
         ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU,
@@ -87043,12 +86979,12 @@ static BOOL antfly_metal_q4_k_requires_generic_provider_dispatch(
     const BOOL generated_candidate_enabled = runtime != NULL
         ? antfly_metal_runtime_candidate_gate(
             runtime,
-            "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH",
+            ANTFLY_METAL_JIT_SLOT_Q4_K,
             out_dim,
             in_dim)
         : antfly_metal_provider_candidate_gate(
             provider,
-            "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH",
+            ANTFLY_METAL_JIT_SLOT_Q4_K,
             out_dim,
             in_dim);
     return antfly_metal_q4_k_requires_generic_provider_dispatch_policy(
@@ -87078,8 +87014,8 @@ int antfly_metal_q4_k_generic_provider_dispatch_policy_probe(
         rows) ? 1 : 0;
 }
 
-static int antfly_metal_dispatch_generated_quant_bias(antfly_metal_provider *provider, const char *env_name, id<MTLComputePipelineState> pipeline, uint32_t format, antfly_metal_generated_quant_epilogue epilogue, const float *input, size_t rows, size_t in_dim, size_t values_per_block, size_t bytes_per_block, const uint8_t *weight_raw, size_t weight_bytes, size_t out_dim, const float *bias, float *output) {
-    if (!antfly_metal_provider_candidate_gate(provider, env_name, out_dim, in_dim)) return -9;
+static int antfly_metal_dispatch_generated_quant_bias(antfly_metal_provider *provider, antfly_metal_jit_pipeline_slot jit_slot, id<MTLComputePipelineState> pipeline, uint32_t format, antfly_metal_generated_quant_epilogue epilogue, const float *input, size_t rows, size_t in_dim, size_t values_per_block, size_t bytes_per_block, const uint8_t *weight_raw, size_t weight_bytes, size_t out_dim, const float *bias, float *output) {
+    if (!antfly_metal_provider_candidate_gate(provider, jit_slot, out_dim, in_dim)) return -9;
     if (provider == NULL || pipeline == nil || input == NULL || weight_raw == NULL || bias == NULL || output == NULL) return -1;
     if (values_per_block == 0 || in_dim % values_per_block != 0) return -2;
     if (weight_bytes != out_dim * (in_dim / values_per_block) * bytes_per_block) return -3;
@@ -87124,8 +87060,8 @@ static int antfly_metal_dispatch_generated_quant_bias(antfly_metal_provider *pro
     }
 }
 
-static int antfly_metal_dispatch_generated_quant_relu(antfly_metal_provider *provider, const char *env_name, id<MTLComputePipelineState> pipeline, uint32_t format, antfly_metal_generated_quant_epilogue epilogue, const float *input, size_t rows, size_t in_dim, size_t values_per_block, size_t bytes_per_block, const uint8_t *weight_raw, size_t weight_bytes, size_t out_dim, float *output) {
-    if (!antfly_metal_provider_candidate_gate(provider, env_name, out_dim, in_dim)) return -9;
+static int antfly_metal_dispatch_generated_quant_relu(antfly_metal_provider *provider, antfly_metal_jit_pipeline_slot jit_slot, id<MTLComputePipelineState> pipeline, uint32_t format, antfly_metal_generated_quant_epilogue epilogue, const float *input, size_t rows, size_t in_dim, size_t values_per_block, size_t bytes_per_block, const uint8_t *weight_raw, size_t weight_bytes, size_t out_dim, float *output) {
+    if (!antfly_metal_provider_candidate_gate(provider, jit_slot, out_dim, in_dim)) return -9;
     if (provider == NULL || pipeline == nil || input == NULL || weight_raw == NULL || output == NULL) return -1;
     if (values_per_block == 0 || in_dim % values_per_block != 0) return -2;
     if (weight_bytes != out_dim * (in_dim / values_per_block) * bytes_per_block) return -3;
@@ -87433,17 +87369,17 @@ int antfly_metal_provider_linear_q8_0_planned(antfly_metal_provider *provider, c
 
 int antfly_metal_provider_linear_q8_0_bias(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 32 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS", provider->antfly_q8_0_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q8_0, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 32u, 34u, weight_raw, out_dim * (in_dim / 32u) * 34u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS, provider->antfly_q8_0_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q8_0, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 32u, 34u, weight_raw, out_dim * (in_dim / 32u) * 34u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q8_0_bias_gelu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 32 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU", provider->antfly_q8_0_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q8_0, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 32u, 34u, weight_raw, out_dim * (in_dim / 32u) * 34u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS_GELU, provider->antfly_q8_0_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q8_0, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 32u, 34u, weight_raw, out_dim * (in_dim / 32u) * 34u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q8_0_relu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {
     if (in_dim % 32 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_relu(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU", provider->antfly_q8_0_small_batch_relu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q8_0, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU, input, rows, in_dim, 32u, 34u, weight_raw, out_dim * (in_dim / 32u) * 34u, out_dim, output);
+    return antfly_metal_dispatch_generated_quant_relu(provider, ANTFLY_METAL_JIT_SLOT_Q8_0_RELU, provider->antfly_q8_0_small_batch_relu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q8_0, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU, input, rows, in_dim, 32u, 34u, weight_raw, out_dim * (in_dim / 32u) * 34u, out_dim, output);
 }
 
 int antfly_metal_provider_linear_q2_k(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {
@@ -87453,12 +87389,12 @@ int antfly_metal_provider_linear_q2_k(antfly_metal_provider *provider, const flo
 
 int antfly_metal_provider_linear_q2_k_bias(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS", provider->antfly_q2_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q2_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 84u, weight_raw, out_dim * (in_dim / 256u) * 84u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS, provider->antfly_q2_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q2_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 84u, weight_raw, out_dim * (in_dim / 256u) * 84u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q2_k_bias_gelu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU", provider->antfly_q2_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q2_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 84u, weight_raw, out_dim * (in_dim / 256u) * 84u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS_GELU, provider->antfly_q2_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q2_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 84u, weight_raw, out_dim * (in_dim / 256u) * 84u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q3_k(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {
@@ -87469,12 +87405,12 @@ int antfly_metal_provider_linear_q3_k(antfly_metal_provider *provider, const flo
 
 int antfly_metal_provider_linear_q3_k_bias(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS", provider->antfly_q3_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q3_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 110u, weight_raw, out_dim * (in_dim / 256u) * 110u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS, provider->antfly_q3_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q3_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 110u, weight_raw, out_dim * (in_dim / 256u) * 110u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q3_k_bias_gelu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU", provider->antfly_q3_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q3_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 110u, weight_raw, out_dim * (in_dim / 256u) * 110u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS_GELU, provider->antfly_q3_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q3_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 110u, weight_raw, out_dim * (in_dim / 256u) * 110u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q4_k(antfly_metal_provider *provider, antfly_metal_decode_runtime *runtime, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {
@@ -87493,12 +87429,12 @@ int antfly_metal_provider_linear_q4_k(antfly_metal_provider *provider, antfly_me
 
 int antfly_metal_provider_linear_q4_k_bias(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS", provider->antfly_q4_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 144u, weight_raw, out_dim * (in_dim / 256u) * 144u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS, provider->antfly_q4_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 144u, weight_raw, out_dim * (in_dim / 256u) * 144u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q4_k_bias_gelu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU", provider->antfly_q4_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 144u, weight_raw, out_dim * (in_dim / 256u) * 144u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS_GELU, provider->antfly_q4_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q4_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 144u, weight_raw, out_dim * (in_dim / 256u) * 144u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q5_k(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {
@@ -87509,12 +87445,12 @@ int antfly_metal_provider_linear_q5_k(antfly_metal_provider *provider, const flo
 
 int antfly_metal_provider_linear_q5_k_bias(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS", provider->antfly_q5_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q5_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 176u, weight_raw, out_dim * (in_dim / 256u) * 176u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS, provider->antfly_q5_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q5_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 176u, weight_raw, out_dim * (in_dim / 256u) * 176u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q5_k_bias_gelu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU", provider->antfly_q5_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q5_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 176u, weight_raw, out_dim * (in_dim / 256u) * 176u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS_GELU, provider->antfly_q5_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q5_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 176u, weight_raw, out_dim * (in_dim / 256u) * 176u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q6_k(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {
@@ -87525,12 +87461,12 @@ int antfly_metal_provider_linear_q6_k(antfly_metal_provider *provider, const flo
 
 int antfly_metal_provider_linear_q6_k_bias(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS", provider->antfly_q6_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q6_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 210u, weight_raw, out_dim * (in_dim / 256u) * 210u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS, provider->antfly_q6_k_small_batch_bias_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q6_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS, input, rows, in_dim, 256u, 210u, weight_raw, out_dim * (in_dim / 256u) * 210u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_q6_k_bias_gelu(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, const float *bias, float *output) {
     if (in_dim % 256 != 0) return -2;
-    return antfly_metal_dispatch_generated_quant_bias(provider, "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU", provider->antfly_q6_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q6_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 210u, weight_raw, out_dim * (in_dim / 256u) * 210u, out_dim, bias, output);
+    return antfly_metal_dispatch_generated_quant_bias(provider, ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS_GELU, provider->antfly_q6_k_small_batch_bias_gelu_pipeline, ANTFLY_METAL_QUANT_FORMAT_Q6_K, ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU, input, rows, in_dim, 256u, 210u, weight_raw, out_dim * (in_dim / 256u) * 210u, out_dim, bias, output);
 }
 
 int antfly_metal_provider_linear_iq4_xs(antfly_metal_provider *provider, const float *input, size_t rows, size_t in_dim, const uint8_t *weight_raw, size_t out_dim, float *output) {

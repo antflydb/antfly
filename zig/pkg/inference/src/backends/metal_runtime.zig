@@ -297,7 +297,6 @@ pub const metal_jit_pipeline_slot_count = @typeInfo(MetalJitPipelineSlot).@"enum
 pub const MetalJitRoute = struct {
     slot: MetalJitPipelineSlot,
     kernel_id: []const u8,
-    gate_env: ?[]const u8,
 };
 
 /// Mapping from typed Metal matmul artifacts to existing production dispatch
@@ -305,31 +304,31 @@ pub const MetalJitRoute = struct {
 /// they have model-scope derivation and live qualification; they are not
 /// advertised as runtime-JIT routes.
 pub const metal_jit_routes = [_]MetalJitRoute{
-    .{ .slot = .q4_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_lazy_metal_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q4_0, .kernel_id = quant_kernel_compiler.first_general_metal_q4_0_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH" },
-    .{ .slot = .q4_1, .kernel_id = quant_kernel_compiler.first_general_metal_q4_1_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH" },
-    .{ .slot = .q5_0, .kernel_id = quant_kernel_compiler.first_general_metal_q5_0_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH" },
-    .{ .slot = .q5_1, .kernel_id = quant_kernel_compiler.first_general_metal_q5_1_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH" },
-    .{ .slot = .q2_k, .kernel_id = quant_kernel_compiler.first_general_metal_q2_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH" },
-    .{ .slot = .q2_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q2_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q3_k, .kernel_id = quant_kernel_compiler.first_general_metal_q3_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH" },
-    .{ .slot = .q3_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q3_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q4_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q4_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q4_k, .kernel_id = quant_kernel_compiler.first_general_metal_q4_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH" },
-    .{ .slot = .q8_0, .kernel_id = quant_kernel_compiler.first_general_metal_q8_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH" },
-    .{ .slot = .q8_0_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS" },
-    .{ .slot = .q8_0_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q8_0_relu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_relu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU" },
-    .{ .slot = .q8_1, .kernel_id = quant_kernel_compiler.first_general_metal_q8_1_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH" },
-    .{ .slot = .q8_k, .kernel_id = quant_kernel_compiler.first_general_metal_q8_k_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH" },
-    .{ .slot = .q5_k, .kernel_id = quant_kernel_compiler.first_general_metal_q5_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH" },
-    .{ .slot = .q5_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q5_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q6_k, .kernel_id = quant_kernel_compiler.first_general_metal_q6_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH" },
-    .{ .slot = .q6_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q6_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q4_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_lazy_metal_kernel_id },
+    .{ .slot = .q4_0, .kernel_id = quant_kernel_compiler.first_general_metal_q4_0_kernel_id },
+    .{ .slot = .q4_1, .kernel_id = quant_kernel_compiler.first_general_metal_q4_1_kernel_id },
+    .{ .slot = .q5_0, .kernel_id = quant_kernel_compiler.first_general_metal_q5_0_kernel_id },
+    .{ .slot = .q5_1, .kernel_id = quant_kernel_compiler.first_general_metal_q5_1_kernel_id },
+    .{ .slot = .q2_k, .kernel_id = quant_kernel_compiler.first_general_metal_q2_kernel_id },
+    .{ .slot = .q2_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_kernel_id },
+    .{ .slot = .q2_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_gelu_kernel_id },
+    .{ .slot = .q3_k, .kernel_id = quant_kernel_compiler.first_general_metal_q3_kernel_id },
+    .{ .slot = .q3_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_kernel_id },
+    .{ .slot = .q3_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_gelu_kernel_id },
+    .{ .slot = .q4_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q4_bias_kernel_id },
+    .{ .slot = .q4_k, .kernel_id = quant_kernel_compiler.first_general_metal_q4_kernel_id },
+    .{ .slot = .q8_0, .kernel_id = quant_kernel_compiler.first_general_metal_q8_kernel_id },
+    .{ .slot = .q8_0_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_kernel_id },
+    .{ .slot = .q8_0_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_gelu_kernel_id },
+    .{ .slot = .q8_0_relu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_relu_kernel_id },
+    .{ .slot = .q8_1, .kernel_id = quant_kernel_compiler.first_general_metal_q8_1_kernel_id },
+    .{ .slot = .q8_k, .kernel_id = quant_kernel_compiler.first_general_metal_q8_k_kernel_id },
+    .{ .slot = .q5_k, .kernel_id = quant_kernel_compiler.first_general_metal_q5_kernel_id },
+    .{ .slot = .q5_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_kernel_id },
+    .{ .slot = .q5_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_gelu_kernel_id },
+    .{ .slot = .q6_k, .kernel_id = quant_kernel_compiler.first_general_metal_q6_kernel_id },
+    .{ .slot = .q6_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_kernel_id },
+    .{ .slot = .q6_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_gelu_kernel_id },
 };
 
 pub fn metalJitRouteForArtifact(artifact: quant_kernel_compiler.GeneratedArtifact) ?MetalJitRoute {
@@ -15006,45 +15005,6 @@ test "Metal workload profile captures device and host-provider quant signatures"
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const generated_disable_env = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
-    const generated_enable_env = "ANTFLY_METAL_ENABLE_ANTFLY_GENERATED_QUANT";
-    const q4_0_generated_enable_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH";
-    const original_generated_disable = if (std.c.getenv(generated_disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_generated_enable = if (std.c.getenv(generated_enable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_q4_0_generated_enable = if (std.c.getenv(q4_0_generated_enable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original_generated_disable) |value| {
-            _ = setenv(generated_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(generated_disable_env);
-        }
-        if (original_generated_enable) |value| {
-            _ = setenv(generated_enable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(generated_enable_env);
-        }
-        if (original_q4_0_generated_enable) |value| {
-            _ = setenv(q4_0_generated_enable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(q4_0_generated_enable_env);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), setenv(generated_disable_env, "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv(generated_enable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv(q4_0_generated_enable_env, "1", 1));
-
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -15639,7 +15599,7 @@ pub extern fn antfly_metal_generated_pipeline_info_get(
 pub extern fn antfly_metal_jit_route_activation_allowed(slot: c_uint) c_int;
 pub extern fn antfly_metal_jit_route_gate_probe(
     slot: c_uint,
-    env_name: [*:0]const u8,
+    query_slot: c_uint,
     qualified_out_dim: usize,
     qualified_in_dim: usize,
     query_out_dim: usize,
@@ -18373,14 +18333,7 @@ test "metal runtime JIT maps every typed artifact to one existing slot and full 
         try std.testing.expect(slot_index < seen_slots.len);
         try std.testing.expect(!seen_slots[slot_index]);
         seen_slots[slot_index] = true;
-        if (artifact.production_enabled) {
-            production_count += 1;
-            try std.testing.expect(route.gate_env != null);
-        }
-        const compiler_gate = quant_kernel_compiler.artifactRuntimeGateEnv(
-            quant_kernel_compiler.matmulArtifactView(artifact),
-        ) orelse return error.MissingMetalJitGate;
-        try std.testing.expectEqualStrings(std.mem.span(compiler_gate), route.gate_env.?);
+        if (artifact.production_enabled) production_count += 1;
         const source = quant_kernel_compiler.generatedSourceForArtifact(artifact) orelse
             return error.MissingMetalJitSource;
         try std.testing.expect(metalJitBaselineIdentity(source) != null);
@@ -19920,58 +19873,12 @@ test "metal runtime JIT accepts only eligible qualification at the exact artifac
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;
 
-test "metal runtime JIT activation honors the generated quant kill switch" {
+test "metal runtime JIT installed route serves only its slot and qualified shapes" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const env_name = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
-    const original = if (std.c.getenv(env_name)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original) |value| {
-            _ = setenv(env_name, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), setenv(env_name, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_activation_allowed(@backingInt(MetalJitPipelineSlot.q2_k)));
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(env_name));
     try std.testing.expectEqual(@as(c_int, 1), antfly_metal_jit_route_activation_allowed(@backingInt(MetalJitPipelineSlot.q2_k)));
-}
-
-test "metal runtime JIT installed route bypasses legacy opt-in but not global disable" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const disable_env = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
-    const route_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH";
-    const original_disable = if (std.c.getenv(disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_route = if (std.c.getenv(route_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original_disable) |value| {
-            _ = setenv(disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(disable_env);
-        }
-        if (original_route) |value| {
-            _ = setenv(route_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(route_env);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
-    try std.testing.expectEqual(@as(c_int, 0), setenv(route_env, "0", 1));
     try std.testing.expectEqual(@as(c_int, 1), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q2_k),
-        route_env,
+        @backingInt(MetalJitPipelineSlot.q2_k),
         256,
         512,
         256,
@@ -19982,24 +19889,15 @@ test "metal runtime JIT installed route bypasses legacy opt-in but not global di
     // when the route itself is active.
     try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q2_k),
-        route_env,
+        @backingInt(MetalJitPipelineSlot.q2_k),
         256,
         512,
         262144,
         4096,
     ));
     try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_gate_probe(
-        @backingInt(MetalJitPipelineSlot.q3_k),
-        route_env,
-        256,
-        512,
-        256,
-        512,
-    ));
-    try std.testing.expectEqual(@as(c_int, 0), setenv(disable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q2_k),
-        route_env,
+        @backingInt(MetalJitPipelineSlot.q3_k),
         256,
         512,
         256,
