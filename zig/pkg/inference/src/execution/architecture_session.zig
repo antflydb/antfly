@@ -9262,7 +9262,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 
     if (self.memorilla_profile) |profile| {
         if (memorilla_qualification.role(profile) == .encoder)
-            return try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session) orelse error.PlanUnsupportedOp;
+            return try runPlannedDispatch(self, &cb, allocator, inputs, control, false) orelse error.PlanUnsupportedOp;
     }
     if (planEnabledForDispatch(self)) {
         if (try runPlannedDispatch(self, &cb, allocator, inputs, control, false)) |result| return result;
