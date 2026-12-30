@@ -23,8 +23,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Verification attests to the published literal unit. It never inserts text,
@@ -166,6 +168,11 @@ func bindTranscript(snapshot ocrSnapshot, first, page int, fragment reviewEvent,
 	default:
 		return nil, errors.New("unexpected fragment decision")
 	}
+	// Bind the same reason in qualification and in Admin when the only
+	// outstanding question is the earlier decision itself.
+	if reason == "" && snapshot.Name == correctedUnits {
+		reason = "review_state"
+	}
 	return &pageVerification{
 		Artifact: snapshot.Name, Generation: strconv.FormatUint(snapshot.Generation, 10),
 		Manifest: reviewHash([]byte(snapshot.Raw)), Text: reviewHash([]byte(text)),
@@ -173,9 +180,15 @@ func bindTranscript(snapshot ocrSnapshot, first, page int, fragment reviewEvent,
 	}, nil
 }
 
+type transcriptInspection struct {
+	readOnly      bool
+	priorDecision bool
+}
+
 // Reuse the publication traversal so the reviewer sees exactly what will be
 // checked at cutover, including the mapping from original page to PDF window.
-func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison, readOnly bool) (*pageVerification, string, error) {
+func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison, inspection transcriptInspection) (*pageVerification, string, error) {
+	readOnly := inspection.readOnly
 	first, valid := doc.window(page)
 	if !valid || doc.Metadata.First != first || doc.Metadata.Last-first >= 100 {
 		return nil, "", errors.New("invalid candidate window")
@@ -190,13 +203,25 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		return nil, "", err
 	}
 	record := corpusRecord{ID: id, unitsArtifact: artifact, Document: map[string]any{"url": doc.URL, "version": doc.Version, "metadata": map[string]any{"page_start": float64(first), "page_end": float64(doc.Metadata.Last)}}}
+	var snapshot ocrSnapshot
+	if err = json.Unmarshal(raw, &snapshot); err != nil {
+		return nil, "", err
+	}
+	refresh := snapshot.Refresh
+	rejected := artifact == correctedUnits && refresh.rejected(snapshot.Generation)
+	if rejected {
+		raw, err = retainedEnvelope(raw)
+		if err != nil {
+			return nil, "", err
+		}
+		snapshot.Refresh = nil
+	}
 	var failures []int
 	if err := validatePDFCoverage(raw, record, true, &failures); err != nil {
 		return nil, "", err
 	}
-	var snapshot ocrSnapshot
-	if err = json.Unmarshal(raw, &snapshot); err != nil {
-		return nil, "", err
+	if rejected && !readOnly && !slices.Contains(failures, page-first+1) {
+		return nil, "", errors.New("only a failed page can be corrected after a rejected refresh")
 	}
 	m, err := snapshot.inventory()
 	if err != nil || snapshot.Name != artifact || (artifact == correctedUnits && (snapshot.pinnedPDFDigest() == "" || snapshot.pinnedPDFDigest() != m.PDFDigest)) {
@@ -205,8 +230,12 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	var refs comparisonSet
 	var report *failureReport
 	if artifact == correctedUnits {
-		if len(failures) != 0 {
-			preview := &repairPreview{Generation: strconv.FormatUint(snapshot.Generation, 10)}
+		if len(failures) != 0 || rejected {
+			preview := &repairPreview{
+				Generation:      strconv.FormatUint(snapshot.Generation, 10),
+				RejectedRefresh: rejected,
+				FailedPages:     make([]int, 0, len(failures)),
+			}
 			for _, n := range failures {
 				preview.FailedPages = append(preview.FailedPages, first+(n-1))
 			}
@@ -215,6 +244,18 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report, false)
 		if err != nil {
 			return nil, "", err
+		}
+		// A newer generation can clear the machine warning while the
+		// authenticated decision still needs to be reconciled.
+		if inspection.priorDecision || fragment.Action == "publish" {
+			refs.revisitPage = page - first + 1
+		}
+		// A rejected refresh leaves its predecessor searchable. Show it
+		// read-only even when the selected page itself succeeded. Never
+		// verify a sibling while this refresh is unresolved, even when
+		// every failure was inherited from the serving generation.
+		if rejected {
+			report.canVerifySibling = false
 		}
 	}
 	if report != nil || readOnly && refs.secondary != nil {
@@ -265,6 +306,12 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	if json.Unmarshal(latest, &after) != nil || after.Fingerprint != snapshot.Fingerprint || after.Generation != snapshot.Generation || after.Raw != snapshot.Raw || after.ID != id || after.URL != doc.URL || after.Name != artifact {
 		return nil, "", errors.New("candidate changed during review")
 	}
+	if !refresh.sameAttempt(after.Refresh) {
+		return nil, "", errors.New("refresh changed during review")
+	}
+	if rejected {
+		after.Refresh = nil
+	}
 	if _, err := after.inventory(); err != nil {
 		return nil, "", err
 	}
@@ -307,10 +354,10 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	return binding, literal, nil
 }
 
-// Available coverage also checks for decisions on now-unflagged pages. Hold versions for
+// Both coverage policies check decisions on now-unflagged pages. Hold versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
-	availableV1                              bool
+	checkDecisions                           bool
 	fragments                                map[string]any
 	heads                                    *reviewHeads
 	readError                                error
@@ -466,14 +513,15 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 // Only the selected failed page can receive a repair binding. An intact
 // sibling may receive a separate, journal-only verification binding.
 type repairPreview struct {
-	Binding     *pageVerification `json:"binding,omitempty"`
-	SolidPanel  bool              `json:"solid_panel,omitempty"`
-	comparison  string
-	change      string
-	Generation  string            `json:"generation"`
-	FailedPages []int             `json:"failed_pages"`
-	Text        string            `json:"text"`
-	Suggestions *reviewCandidates `json:"review_evidence,omitempty"`
+	RejectedRefresh bool              `json:"rejected_refresh,omitempty"`
+	Binding         *pageVerification `json:"binding,omitempty"`
+	SolidPanel      bool              `json:"solid_panel,omitempty"`
+	comparison      string
+	change          string
+	Generation      string            `json:"generation"`
+	FailedPages     []int             `json:"failed_pages"`
+	Text            string            `json:"text"`
+	Suggestions     *reviewCandidates `json:"review_evidence,omitempty"`
 }
 
 // Keep witnesses out of the public row and of the journal key. The event
@@ -539,19 +587,69 @@ func validTranscriptDisposition(reason, disposition string, unchanged bool) bool
 	return false
 }
 
+// Apply the native PDF transcript seed constraints to proposed edits and
+// one-click drafts only. Historical OCR can contain marks that the native
+// editor cannot publish. Keep those readings available for comparison.
+func editableLiteral(text string) bool {
+	if len(text) == 0 || len(text) > 65536 || !utf8.ValidString(text) || strings.Contains(text, "![") {
+		return false
+	}
+	// Match pdf_transcript.Edit.decode and hasMeaningfulOcrContent. A
+	// punctuation-only value cannot be an entire replacement transcript.
+	meaningful := false
+	for i, r := range text {
+		if r == utf8.RuneError || r < 32 && r != '\n' && r != '\r' && r != '\t' || r == 127 {
+			return false
+		}
+		if r == '<' {
+			tag := strings.TrimPrefix(text[i+1:], "/")
+			if len(tag) >= 3 && strings.EqualFold(tag[:3], "img") {
+				return false
+			}
+		}
+		if !meaningful {
+			meaningful = '0' <= r && r <= '9' || 'A' <= r && r <= 'Z' || 'a' <= r && r <= 'z' ||
+				0x00c0 <= r && r <= 0x02af || 0x0370 <= r && r <= 0x052f || 0x0590 <= r && r <= 0x0e7f ||
+				0x3040 <= r && r <= 0x30ff || 0x3400 <= r && r <= 0x4dbf || 0x4e00 <= r && r <= 0x9fff ||
+				0xac00 <= r && r <= 0xd7af || 0xf900 <= r && r <= 0xfaff
+		}
+	}
+	return meaningful
+}
+
+// Mirror pdf_evidence.nativeStamp. Only one stand-alone, bounded ASCII
+// identifier binds the repair. Other mentions in prose remain ordinary text.
+func repairStamp(text string) string {
+	found := ""
+	for len(text) > 0 {
+		line := text
+		text = ""
+		if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+			line, text = line[:i], line[i+1:]
+		}
+		line = strings.Trim(line, " \t\v\f")
+		if len(line) <= 32 && literalStamp.MatchString(line) {
+			if found != "" {
+				return ""
+			}
+			found = line
+		}
+	}
+	return found
+}
+
+func preservesRepairStamp(original, edited string) bool {
+	stamp := repairStamp(original)
+	return stamp == "" || repairStamp(edited) == stamp
+}
+
 func (e reviewEvent) replacement(original string, fragments reviewEvent) (*transcriptSeed, error) {
 	b := e.Verification
 	if b == nil || b.Artifact != correctedUnits || !reviewDigest.MatchString(b.Comparison) ||
 		!reviewDigest.MatchString(b.PDF) || !reviewDigest.MatchString(e.Event) ||
 		b.Text != reviewHash([]byte(original)) || b.Page != e.Page || b.First < 1 || b.Page < b.First ||
-		b.Fragment != fragments.Event || !e.validEdit(original) || len(e.Transcript) > 65536 ||
-		strings.TrimSpace(e.Transcript) == "" || strings.ContainsRune(e.Transcript, '\uFFFD') {
+		b.Fragment != fragments.Event || !e.validEdit(original) || !editableLiteral(e.Transcript) {
 		return nil, errors.New("invalid replacement")
-	}
-	for _, r := range e.Transcript {
-		if (r < 32 && r != '\n' && r != '\r' && r != '\t') || r == 127 {
-			return nil, errors.New("invalid control character")
-		}
 	}
 	n := b.Page - b.First + 1
 	if err := candidateEvidence(e.ID, n, e.Transcript); err != nil {
@@ -560,21 +658,7 @@ func (e reviewEvent) replacement(original string, fragments reviewEvent) (*trans
 	if _, err := bindTranscript(ocrSnapshot{}, b.First, b.Page, fragments, e.Transcript, b.Reason); err != nil {
 		return nil, err
 	}
-	// Preserve an unambiguous stand-alone stamp just like the native gate.
-	stamp := func(s string) string {
-		found := ""
-		for _, line := range strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' }) {
-			line = strings.TrimSpace(line)
-			if literalStamp.MatchString(line) {
-				if found != "" {
-					return ""
-				}
-				found = line
-			}
-		}
-		return found
-	}
-	if id := stamp(original); id != "" && stamp(e.Transcript) != id {
+	if !preservesRepairStamp(original, e.Transcript) {
 		return nil, errors.New("stamp mismatch")
 	}
 	gen, err := strconv.ParseUint(b.Generation, 10, 64)
