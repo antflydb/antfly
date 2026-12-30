@@ -24996,13 +24996,13 @@ fn consumerTests() type {
             const group = &owners[0];
             defer group.deinit();
             const part = group.participant();
-            var turn: CaptureQueue.Turn = .{};
+            var turn: ProvisionedTableReadSource.CaptureQueue.Turn = .{ .table = "docs" };
             const options = @import("search_cohort.zig").Options{
                 .table_id = span.table_id,
                 .topology_epoch = span.topology_epoch,
                 .deadline_ns = deadline,
                 .floor_time = span.statement_floor_time,
-                .required_lineage = @splat(1),
+                .required_lineage = @as([16]u8, @splat(1)),
                 .capture_turn = &turn,
             };
             try std.testing.expectError(error.ConnectionRefused, Group.acquire(&owners, a, &span, &.{part}, options));
