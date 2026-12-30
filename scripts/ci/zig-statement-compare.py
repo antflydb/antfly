@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -205,6 +206,46 @@ def qualification_kind(
     return scope if data_control_tick_ms == 5 else "serving_default_" + scope
 
 
+def admission_populations(report):
+    """Pair each server admission with its buffered reply when available."""
+    raw = report.get("read_samples_ns", {})
+    paired = any("delivery" in s for s in raw.values())
+    values = {"normal": [], "forced": []}
+    for key, samples in raw.items():
+        elapsed = samples["client"]
+        replies = samples.get("delivery") if paired else elapsed
+        observed = samples["admission"]
+        if (
+            not isinstance(replies, list)
+            or len(replies) != len(elapsed)
+            or len(observed) != len(elapsed)
+        ):
+            continue
+        population = values[key.partition("/")[0]]
+        for wall, received, ns in zip(elapsed, replies, observed, strict=True):
+            if (
+                type(wall) is int
+                and type(received) is int
+                and type(ns) is int
+                and 0 < ns <= received <= wall
+            ):
+                population.append(ns)
+    return values
+
+
+def fixed_admission_p99_ms(normal, forced):
+    """Weight raw nanoseconds, including ties, with masses 3NF and NF."""
+    n, f = normal.total(), forced.total()
+    if not n or not f:
+        return None
+    rank = (99 * 4 * n * f + 99) // 100
+    for ns in sorted(normal.keys() | forced.keys()):
+        rank -= normal[ns] * 3 * f + forced[ns] * n
+        if rank <= 0:
+            return ns / 1e6
+    raise AssertionError("incomplete admission sample weights")
+
+
 def p99_observations(report):
     """Replay each target from its original nanosecond samples, without logs."""
 
@@ -236,15 +277,12 @@ def p99_observations(report):
     failures = set()
     materialized = []
     identified = exact = True
-    admissions = []
+    populations = admission_populations(report)
+    admissions = populations["normal"] + populations["forced"]
     for key, samples in report.get("read_samples_ns", {}).items():
         kind, route = key.split("/", 1)
         elapsed = samples["client"]
         clients[kind].extend(elapsed)
-        if len(elapsed) == len(samples["admission"]):
-            for wall, ns in zip(elapsed, samples["admission"], strict=True):
-                if type(wall) is int and type(ns) is int and 0 < ns <= wall:
-                    admissions.append(ns)
         scan = route == "scan" or route.startswith("scan_")
         if route == "failed":
             failures.add(kind)
@@ -582,30 +620,51 @@ def release_window_ok(report, period):
         for stream in streams
     ):
         return False
+    populations = admission_populations(report)
     for kind, readers, limit_ms in (("normal", 3, 50), ("forced", 1, 200)):
         issued = sum(s["issued"] for s in streams if s["kind"] == kind)
         offered = readers * slots
         rank = (99 * offered + 99) // 100
         pace = report.get("pacing_by_intent", {}).get(kind, {})
         on_time = pace.get("on_time")
-        # Dispatch delay can only reduce the number meeting the slot deadline.
-        possible = sum(
-            type(ns) is int and 0 < ns < limit_ms * 1_000_000
-            for key, samples in report.get("read_samples_ns", {}).items()
-            if key.startswith(kind + "/")
-            for ns in samples["client"]
-        )
+        # A successful request can still be late for its assigned slot.
+        # Replay the original pair, never two independently sorted tails.
+        seen = timely = 0
+        for key, samples in report.get("read_samples_ns", {}).items():
+            if not key.startswith(kind + "/"):
+                continue
+            delays = samples.get("dispatch_delay")
+            elapsed = samples["client"]
+            if not isinstance(delays, list) or len(delays) != len(elapsed):
+                return False
+            seen += len(delays)
+            for delay, wall in zip(delays, elapsed, strict=True):
+                if (
+                    type(delay) is not int
+                    or not 0 <= delay < period
+                    or type(wall) is not int
+                    or wall <= 0
+                ):
+                    return False
+                if not key.endswith("/failed") and delay + wall < limit_ms * 1_000_000:
+                    timely += 1
+        if len(populations[kind]) != issued:
+            populations[kind] = []
         if (
             pace.get("scheduled") != offered
             or pace.get("issued") != issued
             or pace.get("offered_rank") != rank
             or type(on_time) is not int
-            or not 0 <= on_time <= min(issued, possible)
+            or seen != issued
+            or on_time != timely
             or pace.get("offered_target_met")
             is not (on_time >= rank if issued >= rank else None)
         ):
             return False
-    return True
+    fixed = fixed_admission_p99_ms(
+        Counter(populations["normal"]), Counter(populations["forced"])
+    )
+    return report.get("admission_by_intent", {}).get("fixed_3_to_1_p99_ms") == fixed
 
 
 def workload_mismatches(manifest, arm, metrics):

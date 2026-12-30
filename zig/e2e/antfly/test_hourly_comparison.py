@@ -4602,15 +4602,11 @@ def admission_by_intent(samples, streams):
             else None,
         )
 
-    # Weight exact nanosecond observations, never already-reduced percentiles.
-    # With N normal and F forced samples the two masses are 3NF and NF.
     fixed = None
     if all(result[kind]["p99_ms"] is not None for kind in ("normal", "forced")):
-        normal, forced = samples["normal"], samples["forced"]
-        n, f = normal.total(), forced.total()
-        weighted = Counter({ns: count * 3 * f for ns, count in normal.items()})
-        weighted.update({ns: count * n for ns, count in forced.items()})
-        fixed = percentile_99_ms(weighted) / 1e6
+        fixed = comparison_runner()["fixed_admission_p99_ms"](
+            samples["normal"], samples["forced"]
+        )
     result["fixed_3_to_1_p99_ms"] = fixed
     return result
 
@@ -5029,11 +5025,16 @@ def test_delivery_coverage_requires_verified_matching_routes_on_every_repeat():
     assert "forced/scan" in controls["delivery_comparable_to_fresh"]
     # The original p99 remains valid. Its delivery-only sibling cannot use
     # stale summaries or substitute the ordinary client's fallback samples.
-    runs[1]["metrics"]["read_samples_ns"][route]["delivery"] = [1, 2]
+    paired = runs[1]["metrics"]["read_samples_ns"][route]
+    paired["delivery"] = [21_000_001, 21_000_002]
     controls = coverage(runs, order)["upstream"]
     assert controls["comparable_to_fresh"] == original
     assert route not in controls["delivery_comparable_to_fresh"]
     assert "forced/scan" in controls["delivery_comparable_to_fresh"]
+    # A response preceding its own admission invalidates acquisition too.
+    paired["delivery"] = [1, 2]
+    controls = coverage(runs, order)["upstream"]
+    assert set(controls["comparable_to_fresh"]) == set(original) - {"acquisition"}
     runs[-1]["metrics"]["competing_zig_by_batch"] = {1: 1}
     assert coverage(runs, order)["upstream"]["delivery_comparable_to_fresh"] == []
 
@@ -6905,12 +6906,16 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for (started, finished, _, key), observed, delivered, statement in zip(
+        for (started, finished, slot, key), observed, delivered, statement in zip(
             completions, admissions, deliveries[i], statement_ids[i], strict=True
         ):
             bucket = kind + "/" + (key or "failed")
             samples = read_samples_ns[bucket]
             samples["client"].append(finished - started)
+            if period:
+                samples.setdefault("dispatch_delay", []).append(
+                    started - (clock[0] + (slot - 1) * period)
+                )
             samples["admission"].append(observed)
             samples["delivery"].append(
                 None if delivered is None else delivered - started

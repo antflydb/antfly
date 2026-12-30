@@ -35,7 +35,10 @@ spec.loader.exec_module(compare)
 
 def release_report(arm, rounds=100, *, paced=False):
     def samples(n):
-        return dict(client=[20] * n, admission=[10] * n)
+        clocks = dict(client=[20] * n, admission=[10] * n)
+        if paced:
+            clocks["dispatch_delay"] = [0] * n
+        return clocks
 
     counts = {"normal/materialized_temporal": 300, "forced/scan": 100}
     clocks = {
@@ -932,9 +935,61 @@ class ComparisonTests(unittest.TestCase):
         metrics["pacing_by_intent"]["forced"]["on_time"] = 98
         self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
         metrics["pacing_by_intent"]["forced"]["on_time"] = 99
+        self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+        metrics["read_samples_ns"]["forced/scan"]["client"][0] = 200_000_000
         self.assertTrue(compare.release_window_ok(metrics, 100_000_000))
         metrics["read_samples_ns"]["forced/scan"]["client"][:2] = [200_000_000] * 2
         self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+
+    def test_paced_evidence_pairs_each_request_with_its_dispatch_delay(self):
+        report = release_report("fresh", paced=True)
+        normal = report["read_samples_ns"]["normal/materialized_temporal"]
+        # All 300 requests meet their service target but four miss the slot.
+        normal["client"] = [10_000_000] * 300
+        normal["dispatch_delay"][:4] = [45_000_000] * 4
+        period = report["reader_period_ns"]
+        self.assertFalse(compare.release_window_ok(report, period))
+        report["pacing_by_intent"]["normal"].update(
+            on_time=296, offered_target_met=False
+        )
+        self.assertTrue(compare.release_window_ok(report, period))
+        for bad in (-1, None, True, period):
+            normal["dispatch_delay"][0] = bad
+            self.assertFalse(compare.release_window_ok(report, period))
+        normal["dispatch_delay"].pop(0)
+        self.assertFalse(compare.release_window_ok(report, period))
+        del normal["dispatch_delay"]
+        self.assertFalse(compare.release_window_ok(report, period))
+
+    def test_paced_evidence_replays_the_fixed_mix_from_nanoseconds(self):
+        report = release_report("fresh", paced=True)
+        period = report["reader_period_ns"]
+        report["read_samples_ns"]["forced/scan"]["admission"][-5:] = [17] * 5
+        self.assertFalse(compare.release_window_ok(report, period))
+        report["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 17 / 1e6
+        self.assertTrue(compare.release_window_ok(report, period))
+
+    def test_admission_must_fit_its_own_buffered_http_time(self):
+        report = release_report("fresh")
+
+        def qualified():
+            return compare.p99_observations(report)["acquisition"]["below_target"]
+
+        self.assertTrue(qualified())  # Legacy reports have no delivery clocks.
+        raw = report["read_samples_ns"]
+        for samples in raw.values():
+            samples["delivery"] = list(samples["client"])
+        self.assertTrue(qualified())
+        forced = raw["forced/scan"]
+        for invalid in (9, None, 21, True):
+            forced["delivery"][0] = invalid
+            self.assertIsNone(qualified())
+        forced["delivery"][0] = 10
+        self.assertTrue(qualified())
+        forced["delivery"].pop()
+        self.assertIsNone(qualified())
+        del forced["delivery"]
+        self.assertIsNone(qualified())
 
     def test_release_requires_matching_seed_layout_on_all_arms(self):
         for arm in compare.ARMS:
