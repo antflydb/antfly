@@ -580,6 +580,8 @@ pub const PromptPrefixCache = struct {
         var storage_blocks: std.ArrayListUnmanaged(block.KvBlockId) = .empty;
         defer storage_blocks.deinit(self.allocator);
 
+        var matched_entries: std.ArrayListUnmanaged(usize) = .empty;
+        defer matched_entries.deinit(self.allocator);
         var previous_hash: Hash = zeroHash();
         var matched_tokens: usize = 0;
         while (matched_tokens + page_size <= limit and matched_tokens + page_size <= prompt_tokens.len) {
@@ -595,11 +597,17 @@ pub const PromptPrefixCache = struct {
             if (self.storage != null) {
                 try storage_blocks.append(self.allocator, entry.storage_block_id orelse return error.InvalidPagedKvState);
             }
-            self.tick += 1;
-            entry.last_used = self.tick;
+            try matched_entries.append(self.allocator, entry_idx);
             entry.expires_at_ms = self.refreshedExpiryMs();
             previous_hash = hash;
             matched_tokens += page_size;
+        }
+        // A chain's head stays the most recently used, so a budget eviction
+        // takes a prefix's last blocks first and the rest stays reachable.
+        const base_tick = self.tick;
+        self.tick += matched_entries.items.len;
+        for (matched_entries.items, 0..) |entry_idx, position| {
+            self.block_hash_entries.items[entry_idx].last_used = chainTick(base_tick, matched_entries.items.len, position);
         }
 
         if (matched_tokens == 0) {
@@ -648,6 +656,9 @@ pub const PromptPrefixCache = struct {
             if (storage_blocks.items.len != blocks.items.len) return error.InvalidPagedKvState;
         }
 
+        // Ticks run from the chain's tail up to its head (`chainTick`).
+        const base_tick = self.tick;
+        self.tick += blocks.items.len;
         var previous_hash: Hash = zeroHash();
         while (next_retained_idx < blocks.items.len) {
             const idx = next_retained_idx;
@@ -661,8 +672,7 @@ pub const PromptPrefixCache = struct {
             errdefer if (!current_done) self.releaseRetainedBlockHashBlock(blocks.items, storage_blocks.items, idx);
 
             if (self.block_hash_index.get(hash)) |entry_idx| {
-                self.tick += 1;
-                self.block_hash_entries.items[entry_idx].last_used = self.tick;
+                self.block_hash_entries.items[entry_idx].last_used = chainTick(base_tick, blocks.items.len, idx);
                 self.block_hash_entries.items[entry_idx].expires_at_ms = self.refreshedExpiryMs();
                 if (!std.mem.eql(i64, self.block_hash_entries.items[entry_idx].tokens, token_block)) {
                     self.block_hash_collision_guards += 1;
@@ -677,7 +687,7 @@ pub const PromptPrefixCache = struct {
                 continue;
             }
 
-            try self.insertBlockHashEntry(hash, token_block, blocks.items[idx], storage_block_id);
+            try self.insertBlockHashEntry(hash, token_block, blocks.items[idx], storage_block_id, chainTick(base_tick, blocks.items.len, idx));
             current_done = true;
         }
         self.evictToBudget();
@@ -689,13 +699,13 @@ pub const PromptPrefixCache = struct {
         token_block: []const i64,
         block_id: block.KvBlockId,
         storage_block_id: ?block.KvBlockId,
+        last_used: u64,
     ) !void {
         const owned_tokens = try self.allocator.dupe(i64, token_block);
         errdefer self.allocator.free(owned_tokens);
         const bytes = self.estimateBytes(0, token_block.len, 1, if (storage_block_id == null) 0 else 1);
         try self.block_hash_index.put(self.allocator, hash, self.block_hash_entries.items.len);
         errdefer _ = self.block_hash_index.remove(hash);
-        self.tick += 1;
         try self.block_hash_entries.append(self.allocator, .{
             .hash = hash,
             .tokens = owned_tokens,
@@ -703,10 +713,17 @@ pub const PromptPrefixCache = struct {
             .storage_block_id = storage_block_id,
             .estimated_bytes = bytes,
             .expires_at_ms = self.refreshedExpiryMs(),
-            .last_used = self.tick,
+            .last_used = last_used,
         });
         self.estimated_bytes += bytes;
         self.updateResourceUsage();
+    }
+
+    /// The tick of block `position` of a chain of `len` blocks touched at
+    /// once, after the cache's tick was `base`: the head gets the newest, so
+    /// LRU eviction never strands a chain's later blocks behind a missing head.
+    fn chainTick(base: u64, len: usize, position: usize) u64 {
+        return base + @as(u64, @intCast(len - position));
     }
 
     fn releaseRetainedBlockHashBlock(
@@ -1764,6 +1781,32 @@ test "prompt cache block hash walks chained blocks" {
     const stats_value = cache.stats();
     try std.testing.expectEqual(@as(usize, 3), stats_value.block_hash_cached_blocks);
     try std.testing.expectEqual(@as(u64, 1), stats_value.block_hash_hits);
+}
+
+test "prompt cache block hash evicts a chain from its tail, keeping its head reachable" {
+    const allocator = std.testing.allocator;
+    var cache = PromptPrefixCache.init(allocator);
+    defer cache.deinit();
+    cache.configure(.{ .enabled = true, .mode = .block_hash, .min_tokens = 2, .max_bytes = 1 << 20 });
+    const pool_id = (try cache.ensurePool(.{
+        .backend = .native,
+        .dtype = .f32,
+        .page_size_tokens = 2,
+        .num_layers_packed = 1,
+        .num_kv_heads = 1,
+        .head_dim = 2,
+    })).?;
+    // Room for two of the prompt's three blocks.
+    cache.config.max_bytes = 2 * cache.estimateBytes(0, 2, 1, 0) + 1;
+    const source_id = try cache.manager.attachSequence(pool_id);
+    try cache.manager.appendTokens(source_id, 6);
+    try cache.storeFromSequence("agent", &.{ 1, 2, 3, 4, 5, 6 }, source_id);
+    try cache.manager.releaseSequence(source_id);
+    try std.testing.expectEqual(@as(usize, 2), cache.stats().block_hash_cached_blocks);
+
+    const hit = (try cache.attachLongestPrefix("agent", &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 6)).?;
+    try std.testing.expectEqual(@as(usize, 4), hit.token_count);
+    try cache.manager.releaseSequence(hit.sequence_id);
 }
 
 test "prompt cache block hash evicts retained blocks by budget" {
