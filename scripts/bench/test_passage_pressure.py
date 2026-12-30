@@ -92,6 +92,7 @@ class TestPressure(unittest.TestCase):
             {
                 "full": 3,
                 "planned": 1,
+                "page_planned": 2,
                 "full_bytes": 231,
                 "advice": dict(
                     page=dict(calls=4, bytes=12288),
@@ -187,6 +188,10 @@ class TestPressure(unittest.TestCase):
         self.control.update(setup=self.setup, flags=[])
 
     def test_seeded_checkpoint_scope(self):
+        with self.assertRaisesRegex(ValueError, "already includes"):
+            bench.settings_for(["FLATTEN_PAGE_PLAN", "FLATTEN_STAGES"], False, False)
+        flags, _ = bench.settings_for(["FLATTEN_PAGE_PLAN"], False, False)
+        self.assertEqual(flags, ["ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN"])
         setup = dict(self.setup, seed_rows=61440, route="hbc")
         lines = [
             r.replace('"auto"', '"hbc"').replace(
@@ -209,6 +214,14 @@ class TestPressure(unittest.TestCase):
         no_plan = full.replace("scan_plan_calls=1", "scan_plan_calls=0")
         data = result(seed, no_plan, start, end)
         self.assertEqual(data["publications"]["planned"], 0)
+        self.assertEqual(bench.treatment_evidence({}, data | dict(flags=flags)), [])
+        no_page = full.replace("page_plan_calls=1", "page_plan_calls=0")
+        self.assertEqual(
+            bench.treatment_evidence(
+                {}, result(seed, start, no_page, end) | dict(flags=flags)
+            ),
+            ["no_topology_advice"],
+        )
         self.assertEqual(data["publications"]["full"], 1)
         self.assertEqual(data["rewrite"]["publications"]["full"], 0)
         data = result(seed, start, full, end)

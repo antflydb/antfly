@@ -232,13 +232,19 @@ def validate_navigation(policy, cache_mib, admission):
 
 
 LEGACY_STAGES = ("other", "rerank", "payload")
-DEVICE_STAGES = (
+TRAVERSAL_STAGES = (
     *LEGACY_STAGES,
     "filter",
     "mapping",
     "traversal",
     "identity",
     "projection",
+)
+DEVICE_STAGES = (
+    *TRAVERSAL_STAGES,
+    "centroid_load",
+    "scan_admission",
+    "ordered_postings",
 )
 
 
@@ -247,7 +253,7 @@ def stage_layout(row):
     if stages is None:
         return None
     if isinstance(stages, dict):
-        for layout in (DEVICE_STAGES, LEGACY_STAGES):
+        for layout in (DEVICE_STAGES, TRAVERSAL_STAGES, LEGACY_STAGES):
             if stages.keys() == set(layout):
                 return layout
     raise ValueError("incomplete stage counters")
