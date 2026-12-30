@@ -297,7 +297,8 @@ def harness(tmp_path, monkeypatch):
         "grant",
         "public",
     ):
-        (tmp_path / name).write_text("private-test-material-" + name * 10)
+        marker = "private-test-material-" + name * 10
+        (tmp_path / name).write_text(marker[:32] if name == "operator" else marker)
     (tmp_path / "options.json").write_text(
         json.dumps(dict(file_keyring="file.keys", field_keyring="field.keys"))
     )
@@ -375,9 +376,11 @@ def harness(tmp_path, monkeypatch):
 
 def test_restore_requires_distinct_controller_even_when_secret_copied(harness):
     h = harness
-    secret = os.urandom(32)
-    Path(h.spec["operator_secret"]).write_bytes(secret)
-    advance = _runner(h.adapter.parent, h.spec, secret=secret)
+    # Reuse the fixture's inert 32-byte marker as the controller input.
+    # No actual controller key needs to be written to the operator mount.
+    duplicate = Path(h.spec["operator_secret"]).read_bytes()
+    assert len(duplicate) == 32
+    advance = _runner(h.adapter.parent, h.spec, secret=duplicate)
     with pytest.raises(operations.OperationFailed) as caught:
         advance()
     assert "independent" in str(caught.value.__cause__)
