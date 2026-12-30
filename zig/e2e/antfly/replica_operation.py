@@ -276,6 +276,7 @@ class StagedOperation:
         assert (
             self.publication["job_id"] == self.job_id
             and self.publication["requires_cold_rejoin"]
+            and result["wait_for"] == "cold_rejoin"
         )
         assert (
             self.publication["table_manifest_sha256"]

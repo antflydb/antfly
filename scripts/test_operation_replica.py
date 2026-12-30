@@ -282,6 +282,7 @@ def test_single_job_lost_submission_poll_and_cold_rejoin(case):
     published = h.turn()
     assert published["phase"] == "retire" and len(h.jobs) == 1
     assert published["evidence"]["publish"]["requires_cold_rejoin"]
+    assert published["wait_for"] == "cold_rejoin"
     with pytest.raises(operations.OperationFailed):
         h.turn()
     h.processes["data"] = {"4": 64, "5": 65, "6": 66}

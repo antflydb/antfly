@@ -183,6 +183,7 @@ def operate_detached(
     assert turn()["phase"] == "retire"
     recovered = turn()
     assert recovered["finished"] and recovered["phase"] == "complete"
+    assert recovered["wait_for"] is None
     assert turn("status") == recovered
     confirmed = recovered["evidence"]["publish"]
     assert confirmed == recovered["evidence"]["verify"]

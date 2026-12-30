@@ -212,15 +212,20 @@ def test_lost_post_and_rejoin_on_independent_controller_turns(case):
     published = h.turn()
     assert published["evidence"]["publish"]["requires_cold_rejoin"]
     assert "stopped_verified" not in published["progress"]
+    assert published["wait_for"] == "stopped_recovery"
+    assert h.turn("status")["wait_for"] == "stopped_recovery"
     with pytest.raises(operations.OperationFailed):
         h.turn()
     h.stop()
     stopped = h.turn()
     assert not stopped["finished"] and stopped["progress"]["stopped_verified"]
+    assert stopped["wait_for"] == "cold_rejoin"
+    assert h.turn("status")["wait_for"] == "cold_rejoin"
     h.restart()
     result = h.turn()
     assert result["phase"] == "complete" and len(h.mutate) == 1
     assert "stopped_verified" not in result["progress"]
+    assert result["wait_for"] is None
     assert result["evidence"]["retire"]["successor_only"]
     assert not result["evidence"]["retire"]["key_retired"]
     assert h.turn() == result

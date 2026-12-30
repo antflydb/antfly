@@ -47,6 +47,7 @@ from .evidence import (
 
 PHASES = ("plan", "validate", "prepare", "execute", "verify", "publish", "retire")
 TERMINAL = ("complete", "cancelled")
+GATES = ("resume", "retirement_approval", "stopped_recovery", "cold_rejoin")
 ACTIONS = ("plan", "status", "advance", "pause", "resume", "cancel")
 KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire")
 BACKENDS = ("local", "raft", "quepaxa", "hot_standby")
@@ -410,16 +411,22 @@ class Cursor:
             },
             finished=state["phase"] in TERMINAL,
         )
-        # Stopped recovery and cold rejoin are separate safe boundaries. A
-        # controller which lost the first receipt can recover the next action
-        # without exposing file identities or repeating the offline audit.
-        if (
-            state["phase"] == "retire"
-            and state["plan"]["operation"] == "rotate"
-            and state["plan"]["backend"] in ("raft", "quepaxa")
-            and "stopped" in state["data"]
-        ):
-            report["progress"]["stopped_verified"] = True
+        # Derive the next external requirement solely from durable evidence.
+        # No observer, credentials or live topology are needed after a lost
+        # response. The adapter still has to prove admission on the next turn.
+        gate = None
+        if state["phase"] == "retire":
+            published = state["evidence"]["publish"]
+            if "required_approval" in public:
+                gate = "retirement_approval"
+            elif published.get("requires_cold_rejoin") is True:
+                gate = "cold_rejoin"
+                if published.get("requires_stopped_recovery") is True:
+                    if state["data"].get("stopped_verified") is True:
+                        report["progress"]["stopped_verified"] = True
+                    else:
+                        gate = "stopped_recovery"
+        report["wait_for"] = "resume" if state["paused"] else gate
         return report
 
 

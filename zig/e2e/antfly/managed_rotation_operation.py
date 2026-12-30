@@ -202,8 +202,10 @@ class RotationOperations:
         assert (
             before["phase"] == "retire"
             and before["evidence"]["publish"]["requires_cold_rejoin"]
+            and before["wait_for"] == "stopped_recovery"
         )
         report = self._advance(voter, inventory=inventory)
         assert report and report["phase"] == "retire" and not report["finished"]
         assert report["progress"]["stopped_verified"] is True
+        assert report["wait_for"] == "cold_rejoin"
         assert report["progress_sha256"] != before["progress_sha256"]

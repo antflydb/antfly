@@ -804,6 +804,7 @@ class ManagedReplicaRotationAdapter:
                 selector_sha256=selector,
                 binding=self.target["binding"],
                 requires_cold_rejoin=True,
+                requires_stopped_recovery=True,
             ),
         )
 
@@ -816,6 +817,7 @@ class ManagedReplicaRotationAdapter:
                 selector_sha256=data["selector"],
                 binding=self.target["binding"],
                 requires_cold_rejoin=True,
+                requires_stopped_recovery=True,
             )
             and sample["selector"] == data["selector"],
             "changed selection",
@@ -842,6 +844,7 @@ class ManagedReplicaRotationAdapter:
                 dict(
                     self._progress(data),
                     stopped=receipt,
+                    stopped_verified=True,
                     prior_heartbeat=data["live"][str(self.target["store_id"])],
                 ),
                 done=False,

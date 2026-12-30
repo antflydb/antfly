@@ -129,6 +129,22 @@ deadline. Only `advance` accepts multiple turns, up to 1024 under one deadline.
 Batches stop for cold rejoin or approval. Check the exit status and JSON
 `error` before proceeding.
 
+Read `wait_for` to coordinate with the operator. The controller derives
+this field from the last durable receipt, including after a lost reply.
+The advertised `gates` list contains all possible non-null values.
+
+| `wait_for` | Requirement before another advance |
+|---|---|
+| `null` | No external step is pending. Check `finished`, `claimed`, `phase` and `error` before proceeding. |
+| `resume` | Explicitly resume the paused plan. This can reveal an earlier pending requirement. |
+| `retirement_approval` | Review the recovery and publication receipts. Supply the matching approval. |
+| `stopped_recovery` | After verifying quorum, stop the selected live follower for the successor-only offline recovery check. |
+| `cold_rejoin` | Restart the approved member or cohort under the enrolled configuration and prove recovery to the observer. |
+
+The observer checks membership, leadership and recovery again on each live
+turn. A report alone grants no permission to stop a node. Detached recovery
+has no rejoin step.
+
 | Observation | Operator action |
 |---|---|
 | Need to pause | Use `pause --if-match "$CHECKPOINT"` between turns. When `paused=true`, use `resume` with the latest digest, then advance. Native jobs may still finish. |

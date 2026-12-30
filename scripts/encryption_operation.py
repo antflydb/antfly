@@ -191,6 +191,7 @@ def capabilities():
         phases=list(operations.PHASES),
         actions=list(operations.ACTIONS),
         terminal=list(operations.TERMINAL),
+        gates=list(operations.GATES),
         capabilities=[
             dict(
                 backend=backend,
@@ -285,15 +286,13 @@ def run(argv=None):
             approval=args.retirement_approval,
         )
         expected = observed["checkpoint_sha256"]
-        if (
-            observed["phase"] == "retire"
-            and observed["evidence"].get("publish", {}).get("requires_cold_rejoin")
-            is True
-        ):
-            break
+        gate = observed["wait_for"]
         if observed["finished"] or (
-            "required_approval" in observed
-            and observed["required_approval"] != args.retirement_approval
+            gate is not None
+            and not (
+                gate == "retirement_approval"
+                and observed["required_approval"] == args.retirement_approval
+            )
         ):
             break
     current()

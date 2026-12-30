@@ -154,6 +154,7 @@ def test_control_at_safe_boundaries(case, phase):
         observed = turn()
     stop = turn(action="pause", expected=observed["checkpoint_sha256"])
     assert stop["paused"] and turn(action="pause") == stop
+    assert stop["wait_for"] == "resume"
     with pytest.raises(ValueError, match="paused"):
         turn()
     with pytest.raises(ValueError, match="preview"):
@@ -183,6 +184,9 @@ def test_retirement_requires_checkpoint_bound_evidence(case):
     for _ in range(6):
         observed = turn()
     assert observed["phase"] == "retire"
+    assert observed["wait_for"] == "retirement_approval"
+    assert turn(action="pause")["wait_for"] == "resume"
+    assert turn(action="resume")["wait_for"] == "retirement_approval"
     for approval in (None, observed["checkpoint_sha256"]):
         with pytest.raises(ValueError, match="approval"):
             turn(approval=approval)
@@ -431,6 +435,7 @@ def test_operation_discovery_and_dispatch_are_one_contract(capsys):
     assert report["phases"] == list(ops.PHASES)
     assert report["actions"] == list(ops.ACTIONS)
     assert report["terminal"] == list(ops.TERMINAL)
+    assert report["gates"] == list(ops.GATES)
     rows = report["capabilities"]
     indexed = {(r["backend"], r["operation"], r["spec_scope"] or ""): r for r in rows}
     assert len(rows) == len(indexed) == len(tuple(cli._capabilities()))
