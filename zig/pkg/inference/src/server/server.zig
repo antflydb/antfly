@@ -20006,9 +20006,10 @@ pub const Node = struct {
                 }
             } else if (config.speculation_policy == .force) planned_route: {
                 // A forced Gemma 4 assistant draft for a target on planned
-                // steps decodes as planned greedy steps, with the same
-                // tokens, as the CLI's does (`generation.plannedRoundsRequested`):
-                // the assistant is not loaded.
+                // steps (and any on Metal) decodes as planned greedy steps,
+                // with the same tokens, as the CLI's does
+                // (`generation.plannedRoundsRequested`): the assistant is not
+                // loaded.
                 var draft_manifest = self.loadBoundManifest(ctx.allocator, draft_model_path, false, self.bindModelSelection(draft_model_path_selection, execution_control)) catch break :planned_route;
                 defer draft_manifest.deinit();
                 const draft_cfg = session_factory.loadGptConfigFromModelDir(ctx.allocator, draft_model_path, draft_manifest) catch break :planned_route;
@@ -20017,7 +20018,8 @@ pub const Node = struct {
                     .metal => .metal,
                     .cuda => .cuda,
                 };
-                if (generation.plannedSpeculationRequested(target_kind, gpt_config, draft_cfg, config)) {
+                // On Metal the assistant's non-plan verify route is gone.
+                if ((target_kind == .metal and draft_cfg.gemma4_mtp_assistant) or generation.plannedSpeculationRequested(target_kind, gpt_config, draft_cfg, config)) {
                     draft_gpt_config = draft_cfg;
                     load_draft_backend = false;
                 }

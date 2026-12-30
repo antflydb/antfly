@@ -92,8 +92,12 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
 /// planned greedy steps, with the same tokens, and the assistant is not
 /// loaded at all. `target_planned`: the target takes planned steps
 /// (`generation.plannedStepsRequested`).
+/// On Metal the assistant is never loaded otherwise: its non-plan verify
+/// route is gone.
 fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config, target_planned: bool) bool {
-    if (!draft_cfg.gemma4_mtp_assistant or (opts.planned_rounds and opts.speculation_policy == .force) or !target_planned) return false;
+    if (!draft_cfg.gemma4_mtp_assistant) return false;
+    if (opts.backend == .metal) return !(opts.planned_rounds and opts.speculation_policy == .force and target_planned);
+    if ((opts.planned_rounds and opts.speculation_policy == .force) or !target_planned) return false;
     if (opts.backend != .metal and opts.backend != .cuda) return false;
     if (opts.temperature > 0 or opts.repetition_penalty != 1.0) return false;
     return opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null;
@@ -314,14 +318,12 @@ fn writeKernelJitWorkloadProfile(
     kernel_jit_profile_output.logWriteSummary(path, report);
 }
 
-fn shouldSkipMetalAutoDraftLoadWithGate(opts: Options, draft_is_gemma4_mtp: bool, metal_auto_enabled: bool) bool {
-    return opts.backend == .metal and
-        opts.speculation_policy == .auto and
-        (!draft_is_gemma4_mtp or !metal_auto_enabled);
-}
-
+/// Metal auto speculation loads no draft: a Gemma 4 assistant drafts on
+/// Metal only as planned rounds a measurement asks for
+/// (`shouldSkipPlannedRouteDraftLoad`), and other drafts were never qualified.
 fn shouldSkipMetalAutoDraftLoad(opts: Options, draft_is_gemma4_mtp: bool) bool {
-    return shouldSkipMetalAutoDraftLoadWithGate(opts, draft_is_gemma4_mtp, generation.gemma4MtpMetalAutoEnabled());
+    _ = draft_is_gemma4_mtp;
+    return opts.backend == .metal and opts.speculation_policy == .auto;
 }
 
 fn validateCacheCompactionOption(ratio: ?f32) !void {
@@ -9521,17 +9523,25 @@ test "raw decode bench json includes metal compact stats" {
     try std.testing.expectEqual(@as(i64, 2), metal.get("quant_kernel_plan").?.object.get("top_fallback_count").?.integer);
 }
 
-test "Metal auto draft admission defaults off and stays Gemma4 MTP-only" {
+test "Metal loads a Gemma 4 assistant draft only for planned-round measurements" {
     const opts = Options{
         .model_dir = "model",
         .prompt = "prompt",
         .backend = .metal,
         .speculation_policy = .auto,
     };
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, true, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, true));
-    try std.testing.expect(!shouldSkipMetalAutoDraftLoadWithGate(opts, true, true));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, false));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, true));
+    var forced = opts;
+    forced.speculation_policy = .force;
+    try std.testing.expect(!shouldSkipMetalAutoDraftLoad(forced, true));
+    // A forced assistant draft on Metal decodes as planned greedy steps
+    // unless a measurement asks for planned rounds of a planned target.
+    const assistant = gpt_mod.Config{ .gemma4_mtp_assistant = true };
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, false));
+    forced.planned_rounds = true;
+    try std.testing.expect(!shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
 }
 
 test "draft KV backend follows the loaded draft session" {

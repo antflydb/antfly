@@ -2058,10 +2058,6 @@ fn shouldEnterSpeculativeDecodeLoop(callback_allows_generation: bool, first_is_e
     return callback_allows_generation and !first_is_eos and !grammar_complete;
 }
 
-pub fn gemma4MtpMetalAutoEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO", false);
-}
-
 const gemma4MtpMetalPrefillHiddenCaptureEnabled = decoder_routes.metalPreparedPrefillHiddenCaptureEnabled;
 
 const gemma4MetalDirectGreedyDefault = decoder_forward.metalDirectTailDefault;
@@ -3434,12 +3430,12 @@ pub const NativeGenerationPipeline = struct {
             !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             requested_max_tokens < gemma4MtpAutoMinGenerationTokens();
-        const mtp_metal_auto_disabled =
-            speculation_policy == .auto and
-            !adaptive_planned_rounds and
+        // A Gemma 4 assistant drafts on Metal only as planned rounds
+        // (`plannedRoundsRequested`); its non-plan verify route is gone.
+        const mtp_metal_off_plan =
             draft_is_gemma4_mtp and
             self.cb.kind() == .metal and
-            !gemma4MtpMetalAutoEnabled();
+            !plannedRoundsRequested(config);
         // Planned rounds verify with one-row steps, which a qLen=1-only
         // target decode serves.
         const target_speculative_verification_unavailable =
@@ -3451,15 +3447,11 @@ pub const NativeGenerationPipeline = struct {
             !planned_greedy_preferred and
             !mtp_auto_uncalibrated and
             !mtp_auto_too_short and
-            !mtp_metal_auto_disabled and
+            !mtp_metal_off_plan and
             !target_speculative_verification_unavailable and
             loaded_draft_requested and
             !disable_unshared_gemma4_mtp;
-        const multimodal_mtp = (has_images or has_audio) and use_speculative and draft_is_gemma4_mtp and
-            self.cb.kind() == .metal and self.gpt_config.usesGemma4Channels() and self.gpt_config.hasPle() and
-            self.gguf_projector_path != null and gemma4MtpTargetHiddenSource() == .final and
-            platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_MULTIMODAL", false);
-        if ((has_images or has_audio) and use_speculative and !multimodal_mtp) return error.MultimodalSpeculativeDecodingNotSupported;
+        if ((has_images or has_audio) and use_speculative) return error.MultimodalSpeculativeDecodingNotSupported;
         if (use_speculative and self.speculativeUsesDeepSeekV4CompressedCache()) return error.DeepSeekV4CompressedSpeculativeDecodingNotSupported;
 
         const relevant_draft_config = if (use_speculative) self.draft_gpt_config else null;
@@ -4175,8 +4167,8 @@ pub const NativeGenerationPipeline = struct {
                 speculative_stats.mtp_disabled_reason = "speculation_calibration_required";
             } else if (mtp_auto_too_short) {
                 speculative_stats.mtp_disabled_reason = "mtp_auto_min_tokens";
-            } else if (mtp_metal_auto_disabled) {
-                speculative_stats.mtp_disabled_reason = "metal_mtp_auto_disabled";
+            } else if (mtp_metal_off_plan) {
+                speculative_stats.mtp_disabled_reason = "metal_mtp_planned_greedy";
             } else if (target_speculative_verification_unavailable) {
                 speculative_stats.mtp_disabled_reason = "a4b_metal_speculative_verify_unqualified";
             }
@@ -7694,7 +7686,7 @@ pub const NativeGenerationPipeline = struct {
                 const target_lm_rows = verification.forward_rows;
                 const logit_base_row = target_query_len - target_lm_rows;
                 const suppress_token_ids = self.gpt_config.suppressTokenIds();
-                var target_hidden = try target_decoder.forwardPredictorHidden(&verification, token_ids, hidden_source, suppress_token_ids);
+                var target_hidden = try target_decoder.forwardPredictorHidden(&verification, token_ids, hidden_source);
                 defer target_hidden.deinit();
                 var prepared_tail_choices = target_hidden.prepared_tail_choices;
                 target_hidden.prepared_tail_choices = null;
@@ -7710,7 +7702,6 @@ pub const NativeGenerationPipeline = struct {
                 defer head.deinit();
                 const trace_slice_us = tail_trace.slice_us;
                 const trace_lmw_us = tail_trace.weight_us;
-                try numerical.prepareHeadChoices(&head, target_lm_rows, suppress_token_ids, &prepared_tail_choices);
                 if (cached_first_target_choice) |cached_choice| {
                     const target_tail_choices = try numerical.requireHeadChoices(&head, target_lm_rows, suppress_token_ids, &prepared_tail_choices);
                     defer allocator.free(target_tail_choices);
@@ -13348,7 +13339,6 @@ test "Gemma4 MTP deferred materialization defaults off" {
 }
 
 test "Gemma4 MTP Metal auto defaults off" {
-    try std.testing.expectEqual(false, gemma4MtpMetalAutoEnabled());
     try std.testing.expectEqual(false, gemma4MtpMetalPrefillHiddenCaptureEnabled());
     try std.testing.expectEqual(@as(usize, 2), gemma4MtpAutoMaxK());
     try std.testing.expectEqual(@as(usize, 16), gemma4MtpAutoCostProbeRounds());
