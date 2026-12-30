@@ -236,7 +236,12 @@ class ComparisonTests(unittest.TestCase):
         progress = Path(env["ANTFLY_COMPARISON_PROGRESS"])
         output = progress.parents[1]
         manifest = json.loads((output / "manifest.json").read_text())
-        self.assertEqual(manifest["running"]["arm"], env["ANTFLY_COMPARISON_ARM"])
+        self.assertEqual(
+            manifest["running"]["arm"], Path(env["ANTFLY_BIN"]).parent.name
+        )
+        self.assertEqual(
+            manifest["running"]["fixture_arm"], env["ANTFLY_COMPARISON_ARM"]
+        )
         self.assertEqual(output / manifest["running"]["progress"], progress)
         self.assertEqual(manifest["measurement_timeout_s"], int(cmd[3]))
         self.launches.append(env)
@@ -277,6 +282,160 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(compare.main(), expected)
             self.message = message.getvalue()
         return json.loads((output / "manifest.json").read_text())
+
+    def test_native_main_uses_two_distinct_native_builds_and_mirrored_trials(self):
+        # Native comparisons must also work without the historical checkout.
+        del self.heads[self.root / "disabled"]
+        self.ancestors.remove(compare.DISABLED_COMMIT)
+        self.disabled_ancestors = None
+
+        def report(profile):
+            result = release_report(profile)
+            # A measured control can miss the candidate budget.
+            if Path(self.launches[-1]["ANTFLY_BIN"]).parent.name == "main":
+                result["read_samples_ns"]["forced/scan"]["client"] = [201_000_000] * 100
+                result["p99_observations"] = compare.p99_observations(result)
+            return result
+
+        self.report = report
+        args = ("--native-main", "--size", "release")
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            first = self.invoke("native", *args, disabled=None, expected=0)
+            repeat = self.invoke(
+                "repeated",
+                *args,
+                "--reuse",
+                str(self.root / "native"),
+                disabled=None,
+                expected=0,
+            )
+        self.assertEqual(self.builds, ["main", "fresh"])
+        self.assertEqual(
+            self.sources, {"main": self.root / "base", "fresh": compare.ROOT}
+        )
+        self.assertEqual(first["binaries"], repeat["binaries"])
+        self.assertIsNone(first["disabled_commit"])
+        self.assertIsNone(first["disabled_merge_base"])
+        self.assertEqual(first["upstream"], "base")
+        self.assertTrue(first["build_verified"])
+        self.assertTrue(first["complete"])
+        self.assertFalse(first["missing_comparisons"])
+        self.assertEqual(
+            [r["arm"] for r in first["runs"]], ["main", "fresh", "fresh", "main"]
+        )
+        self.assertEqual(len(self.launches), 8)
+        for run in first["runs"]:
+            self.assertEqual(run["fixture_arm"], "fresh")
+            self.assertEqual(run["metrics"]["arm"], "fresh")
+            self.assertEqual(run["commit"], self.heads[self.sources[run["arm"]]])
+            self.assertEqual(run["issued_p99"], run["metrics"]["p99_observations"])
+            self.assertEqual(
+                run["unmet_targets"], ["exact"] if run["arm"] == "main" else []
+            )
+            command = first["binaries"][run["arm"]]["build"]
+            for flag in (
+                "-Dstrip=true",
+                "-j1",
+                "--release=fast",
+                "-Dstatement-terminal-trace=false",
+            ):
+                self.assertIn(flag, command)
+
+    def test_native_main_rejects_incompatible_controls_and_duplicate_binaries(self):
+        for disabled, args in (
+            ("disabled", ()),
+            (None, ("--base-ref", "origin/v0.3.x")),
+            (None, ("--base-ref", "0e5d52801b")),
+            (None, ("--release-line", "release")),
+        ):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.invoke("bad", "--native-main", *args, disabled=disabled)
+        for candidate in ("base", "unrelated"):
+            self.heads[compare.ROOT] = candidate
+            self.ancestors.discard("base")
+            with self.subTest(candidate=candidate), self.assertRaises(SystemExit):
+                self.invoke("bad", "--native-main", disabled=None)
+        self.assertFalse(self.builds)
+        self.heads[compare.ROOT] = "candidate"
+        self.ancestors.add("base")
+
+        def duplicate(source, dest, cmd, env):
+            (dest / "antfly").write_bytes(b"same")
+            return True
+
+        self.build = duplicate
+        result = self.invoke("duplicate", "--native-main", disabled=None)
+        self.assertFalse(result["build_verified"])
+        self.assertFalse(self.launches)
+
+    def test_native_main_requires_native_proof_on_every_control_repeat(self):
+        for issue in ("legacy", "progress", "clock", "timeout", "overlap"):
+            self.launches.clear()
+
+            def report(profile):
+                result = release_report(profile)
+                if len(self.launches) == 4:
+                    if issue == "legacy":
+                        result["arm"] = "upstream"
+                    elif issue == "progress":
+                        del result["revision_progress"]
+                    elif issue == "clock":
+                        del result["native_phases"]["milliseconds"][
+                            "admission_route_lookup"
+                        ]
+                    elif issue == "timeout":
+                        result["admission"]["counts"]["apply_timeout"] = 1
+                    else:
+                        result["competing_zig_by_batch"] = {"42": 1}
+                return result
+
+            self.report = report
+            with (
+                self.subTest(issue=issue),
+                patch.dict(compare.SIZES, release=(120000, 16, 100)),
+            ):
+                result = self.invoke(
+                    issue, "--native-main", "--size", "release", disabled=None
+                )
+                self.assertIn("acquisition", result["missing_comparisons"]["main"])
+                self.assertNotIn("acquisition", result["runs"][-1]["issued_p99"])
+                self.assertTrue(result["comparison_coverage"]["fresh"]["covered"])
+
+    def test_native_main_missed_offers_keep_issued_timings_only(self):
+        def report(profile):
+            result = release_report(profile, paced=True)
+            if len(self.launches) == 1:
+                # Two additional slots elapsed during the final replacement.
+                result["receipts"][-1]["start_ns"] += 200_000_000
+                result.update(seconds=10.2, host_samples=12)
+                for stream in result["reader_streams"]:
+                    stream.update(scheduled=102, missed=2)
+                for kind, readers in (("normal", 3), ("forced", 1)):
+                    scheduled = readers * 102
+                    result["pacing_by_intent"][kind].update(
+                        scheduled=scheduled,
+                        offered_rank=(99 * scheduled + 99) // 100,
+                        offered_target_met=None,
+                    )
+            return result
+
+        self.report = report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            result = self.invoke(
+                "paced",
+                "--native-main",
+                "--size",
+                "release",
+                "--reader-period-ms",
+                "100",
+                disabled=None,
+            )
+        first = result["runs"][0]
+        self.assertTrue(result["measured_all_arms"])
+        self.assertFalse(first["offered_p99_observable"])
+        self.assertEqual(first["issued_p99"], first["metrics"]["p99_observations"])
+        self.assertFalse(result["comparison_coverage"]["main"]["covered"])
+        self.assertFalse(result["complete"])
 
     def test_historical_control_only_for_diagnostics(self):
         revision = "0e5d52801b" + "0" * 30
