@@ -3,7 +3,7 @@
 ## Release acceptance checklist for main
 
 Qualify the native implementation on main. Record each command, revision
-and result in the [evidence](#current-evidence). Results apply only to the
+and result in the [experiment archive](published-search-reads-evidence.md). Results apply only to the
 tested revision. Historical release-branch comparisons are controls and
 carry no rollout requirement. Distributed document tables require native
 visibility on both Raft and QuePaxa. Verify existing Lite files separately.
@@ -50,70 +50,26 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Recovery ownership](published-search-reads-evidence.md#follow-up-recovery-on-main)
-uses the sealed admission instead of an operation ID alone. A regression
-that entered native retirement on a replacement now stops before the
-first cleanup call. The acceptance check also requires the current owner
-to resume successfully. The [lost vote control](published-search-reads-evidence.md#lost-vote-observation)
-reproduced HTTP 500 after a dropped response. The corrected gateway
-recovered the identical vote from a surviving voter in both trials on
-fb8fee26a3. Each trial required only one client submission.
+**Release remains blocked.** Each row records what a particular build
+proved. Run the [release checks](#required-on-one-candidate) together
+on the same candidate before promoting it.
 
-The [binding pressure control](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection)
-requires one valid write after a rejected cycle on disjoint rosters.
-A temporary storage refusal during discovery may repeat only the
-evidence read. Require an unchanged catalog fence and one client POST
-on both Raft and QuePaxa.
+| Check | Evidence | Remaining verification |
+| --- | --- | --- |
+| [Recovery owner](published-search-reads-evidence.md#follow-up-recovery-on-main) | cbb802bdf1 stopped the stale worker before retirement and allowed the owner to resume. | Repeat lost replies and successor races with both quorum protocols. |
+| [Vote read](published-search-reads-evidence.md#lost-vote-observation) | A dropped reply produced HTTP 500. Both trials on fb8fee26a3 recovered the identical vote from a surviving voter under one client submission. | Verify the full suite with that fault active. |
+| [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | c05aa09e80 rejected a valid reparent after a cycle. Both backends reproduced the forced refusal. | Require one POST and the same catalog fence and read controls on the repeated evidence read. |
+| [Follower delivery](published-search-reads-evidence.md#resolving-a-decision-during-dag-installation) | On c05aa09e80 all 16 common adapter cases passed. The extended suite passed 77 of 79 cases. | Release the prepared follower after declaring a DAG, live and after restart. Preserve the original graph, retire the commit and reject the cycle without exposing keys. |
+| [Provider checks](published-search-reads-evidence.md#sources-and-viewer-checks) | All twelve native Sources tests passed on c05aa09e80. | Run the client and server from one build and verify live permissions independently. |
+| [Measurement](published-search-reads-evidence.md#main-runs-2124-and-2125) | The earlier full profile verified 6,438 reads and 1,200 writes but missed 258 offers and overlapped compilation. | Measure main and the candidate on an idle host and account for every offer. |
 
-The [activation race](published-search-reads-evidence.md#resolving-a-decision-during-dag-installation)
-requires an acknowledged transaction to finish on its original prepared
-catalog even when a new DAG is declared before follower delivery.
-Activation must then report the preexisting cycle and never expose a
-queryable graph or disclose row keys.
+See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
+for failover and topology results. The earlier [medium 504 and ambiguous metadata outcomes](published-search-reads-evidence.md#main-run-2127k4)
+still require a causal explanation and regression.
 
-The public suite passed the common receipt cases, the four schema cases
-and both predicate-only guards. The cold-quorum search check uses the
-same verified `at_least` floor before and after quorum loss. Ordinary
-published reads may serve an already certified prefix. On c7f210bfc4
-both distributed engines passed activation with disjoint source voters
-and stale-fence rejection. See the [race controls](published-search-reads-evidence.md#placement-and-delivery-races)
-for the failed and corrected placement checks.
+### Required on one candidate
 
-[The preceding regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
-require independently versioned vector receipts, one retry owner per
-transaction window and graph admission after a lost reply.
-[Merged main checks](published-search-reads-evidence.md#main-runs-2127m82-through-2127m84)
-cover generated sparse merges after cold restart on both engines,
-loss of a Raft receipt, external sibling retention, and a certified empty
-dense publication. Still require deterministic join/split replay, the
-median handoff, cross-range graph recovery, output-only
-edits, public lifecycle checks and final resource qualification. Only a
-pre-dispatch rejection or a confirmed abort permits a stateless graph retry.
-
-[Main recovery evidence](published-search-reads-evidence.md#main-run-2127m69)
-covers the 12 cold, interrupted, refused-page and lost-receipt cases,
-six disjoint QuePaxa cases and Raft coordinator replacement. The
-[public simulation reruns](published-search-reads-evidence.md#main-runs-2127m67-and-2127m68)
-cover split, restart, leader partition, remote median selection and merge.
-The [follow-up runs](published-search-reads-evidence.md#main-run-2127m73)
-cover two-table Raft recovery and expose a cold QuePaxa admission failure.
-[Retry and cleanup evidence](published-search-reads-evidence.md#main-run-2127m75)
-records all 12 range recovery passes, seven QuePaxa coordinator-loss
-passes and six disjoint-owner histories. The simulations still emitted
-internal errors on that build. [The next run](published-search-reads-evidence.md#main-run-2127m76)
-passed all 45 public simulation cases with no internal transition errors.
-[The following recovery run](published-search-reads-evidence.md#main-runs-2127m76-to-2127m79)
-passed the ten split scenarios and both backends' direct-vector, stale
-donor, lost-receipt and cross-table coordinator-loss cases. The remaining
-cases on that build included generated sparse projection and DAG rejection.
-[Control ownership and replay](published-search-reads-evidence.md#ordered-catalog-and-graph-work)
-lists the negative controls to reproduce with the corrected drivers.
-The [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
-require a correctly labelled frozen packet and a follower with inference
-disabled. Recheck both live delivery and the complete public simulation
-target on the same build before release.
-
-Require the following on the complete main candidate.
+#### Mutation and recovery
 
 - [ ] Require one typed submission for rows and reservations, identical replay through local and forwarded requests, no new proposal after ambiguous delivery, identical conflicts and original terminal outcomes after handoff. Run all 16 common checks, four schema-change cases including a windowed retry, two predicate-only guard cases and both moved and retained source splits on Raft and QuePaxa. Verify incomplete external decisions block the split.
 - [ ] Race reservation removal against commit and cycle rejection. Replay the winner, preserve uncertainty when lookup fails and never abort a replacement owner. Reject invalid publication captures before admission. Recheck QuePaxa policy refusals against the applied prefix on mounted and log-only replicas.
@@ -127,17 +83,7 @@ Require the following on the complete main candidate.
 - [ ] Copy direct and generated dense and sparse vectors on every voter without contacting the producer. Validate producer, definition, generation and source. Reject incompatible input after a partial copy, reopen both parents, remove hidden state and retry with a changed donor. Restart between adoption and publication. Leave a reservation gap on one voter and verify rollback, cold scrubbing and recopy. Check the first deletion after a late index build. A concurrent close or busy signer must preserve the copy attempt. A cold index must prove readiness before the receiver advances its cursor.
 - [ ] Verify clock ownership, replay, split, membership and WAL recovery. Require an unmerged single-shard profile and HTTP 404 for proven absence. Re-elect the source, destination and metadata leaders and replay after coordinator replacement. Lose an acknowledged two-parent install, move both leaders and require the new owner to return the original decision and log position. Include a restart after CREATE and before a table has installed its timeline.
 
-Earlier [recovery experiments](published-search-reads-evidence.md#main-run-2127k4)
-found a medium 504 and ambiguous metadata outcomes. Require a causal
-explanation and regression before clearing either gate. Recheck both
-buffered and typed delivery after revocation.
-
-**Release is blocked** pending the checks below on one revision.
-The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
-verified 6,438 reads and 1,200 indexed replacements on the full skewed
-workload. It missed 258 scheduled slots and overlapped other builds.
-All four optimized latency objectives still need a clean measurement.
-The following checks must pass together on one candidate.
+#### Statement execution and resources
 
 - [ ] Build the merged server, kernel and clients. Run every mandatory
   component case, including workerless vector replay, graph intent
@@ -159,8 +105,14 @@ The following checks must pass together on one candidate.
   apply is blocked. Require the blocked work to complete after resume.
   Reject invalid parent digests, gaps, inconsistent terms and a native
   position ahead of the durable projection during cold replay.
+- [ ] Preserve the [#2165 fixes](https://github.com/antflydb/antfly/pull/2165)
+  integrated in 78218f3a9f. Decline an unpublished algebraic namespace
+  during backfill. Accept an empty result from a published generation.
+  Hold the last complete text reader until the final replay chunk succeeds
+  and verify that an earlier pinned reader keeps its membership.
 - [ ] Confirm #2164, the ranked and hybrid suites, retained pages, joins,
-  permission changes, reclamation, replacement and cold reopen. Require
+  permission changes on both buffered and typed delivery, reclamation,
+  replacement and cold reopen. Require
   the exact histogram and no unpublished reads at each injected barrier.
 - [ ] Exercise the physical tick boundary, stationary and lagging clocks,
   rotating participants and outstanding reservations on both protocols.
@@ -168,6 +120,8 @@ The following checks must pass together on one candidate.
   first decision and none for a covered successor. Require an unchanged
   visible cut during unresolved delivery. Count actual proposals, repeats,
   repins and the latency of minimum revision admission.
+#### Comparison and deployment
+
 - [ ] Compare current main and the candidate with native visibility,
   identical optimized builds and local inference disabled. Record
   acquisition, materialized reads, exact scans and indexed commits
@@ -335,7 +289,7 @@ excludes the trial from the paced comparison. A missing slot has no
 measured latency. A competing compiler, an incomplete transaction or a
 mixed revision disqualifies the affected timing evidence.
 
-### Historical comparisons
+### Historical controls
 
 Use `scripts/ci/zig-statement-compare.py` with a clean upstream checkout,
 a new results directory, `--disabled-root PATH` and `--size release`.
@@ -347,6 +301,8 @@ Compare unmodified, disabled and fresh results separately. Record failures, skip
 host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
 speedup.
+
+### Comparison validity and diagnostics
 
 Use `--reuse PREVIOUS_RESULTS` with a fresh output directory to repeat a
 matrix cell or to change only runtime parameters. A release comparison

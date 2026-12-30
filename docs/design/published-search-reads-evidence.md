@@ -255,6 +255,50 @@ cancellation and reader checks. The catalog pagination test skipped
 without `GREPAF_TEST_BINARY`. All of these checks use synthetic data.
 Live provider consent and search remain separate deployment checks.
 
+## Earlier public recovery and placement checks
+
+The public suite passed the common receipt cases, the four schema cases
+and both predicate-only guards. The cold-quorum search check uses the
+same verified `at_least` floor before and after quorum loss. Ordinary
+published reads may serve an already certified prefix. On c7f210bfc4
+both distributed engines passed activation with disjoint source voters
+and stale-fence rejection. See the [race controls](#placement-and-delivery-races)
+for the failed and corrected placement checks.
+
+[The preceding regression cases](#main-runs-2127m85-and-2127m86)
+require independently versioned vector receipts, one retry owner per
+transaction window and graph admission after a lost reply.
+[Merged main checks](#main-runs-2127m82-through-2127m84)
+cover generated sparse merges after cold restart on both engines,
+loss of a Raft receipt, external sibling retention, and a certified empty
+dense publication. Still require deterministic join/split replay, the
+median handoff, cross-range graph recovery, output-only
+edits, public lifecycle checks and final resource qualification. Only a
+pre-dispatch rejection or a confirmed abort permits a stateless graph retry.
+
+[Main recovery evidence](#main-run-2127m69)
+covers the 12 cold, interrupted, refused-page and lost-receipt cases,
+six disjoint QuePaxa cases and Raft coordinator replacement. The
+[public simulation reruns](#main-runs-2127m67-and-2127m68)
+cover split, restart, leader partition, remote median selection and merge.
+The [follow-up runs](#main-run-2127m73)
+cover two-table Raft recovery and expose a cold QuePaxa admission failure.
+[Retry and cleanup evidence](#main-run-2127m75)
+records all 12 range recovery passes, seven QuePaxa coordinator-loss
+passes and six disjoint-owner histories. The simulations still emitted
+internal errors on that build. [The next run](#main-run-2127m76)
+passed all 45 public simulation cases with no internal transition errors.
+[The following recovery run](#main-runs-2127m76-to-2127m79)
+passed the ten split scenarios and both backends' direct-vector, stale
+donor, lost-receipt and cross-table coordinator-loss cases. The remaining
+cases on that build included generated sparse projection and DAG rejection.
+[Control ownership and replay](#ordered-catalog-and-graph-work)
+lists the negative controls to reproduce with the corrected drivers.
+The [storage and replay checks](#main-runs-2127m71-and-2127m72)
+require a correctly labelled frozen packet and a follower with inference
+disabled. Recheck both live delivery and the complete public simulation
+target on the same build before release.
+
 ## Main runs 2127m93 onward
 
 Use the bounded wrapper in the Zig directory. Each build uses
