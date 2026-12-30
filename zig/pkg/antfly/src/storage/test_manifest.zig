@@ -335,7 +335,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retries;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_source;
-    _ = @import("antfly_local_sources").storage_db_enrichment_statement_audience;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_labels;
     _ = @import("antfly_local_sources").storage_db_context_api;
     _ = @import("antfly_local_sources").storage_db_context_dependency_db;
@@ -491,6 +490,8 @@ comptime {
     _ = @import("antfly_local_sources").storage_leann_replicated;
     _ = @import("antfly_local_sources").storage_hierarchy_navigation;
     _ = @import("antfly_local_sources").storage_internal_keys;
+    _ = @import("antfly_local_sources").storage_db_string_pointer_map;
+    _ = @import("antfly_local_sources").storage_sort_strings;
     _ = @import("kernel_owner_client.zig");
     _ = @import("kernel_wal_wire.zig");
     _ = @import("index_manager_vopr.zig");
