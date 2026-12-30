@@ -47178,6 +47178,65 @@ test "CUDA encoder precision profile preserves model-facing compatibility labels
     try std.testing.expectError(error.InvalidLightOnPrecisionProfile, EncoderPrecisionProfile.resolveWithAttention("typo", false));
 }
 
+test "CUDA batched causal GQA prefill at head width 128 matches an F64 reference" {
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Two right-padded sequences, as a reranker batch: token-major rows.
+    const B = 2;
+    const S = 70;
+    const H = 4;
+    const KH = 2;
+    const D = 128;
+    const q = try a.alloc(f32, B * S * H * D);
+    defer a.free(q);
+    const k = try a.alloc(f32, B * S * KH * D);
+    defer a.free(k);
+    const v = try a.alloc(f32, B * S * KH * D);
+    defer a.free(v);
+    for (q, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 13 % 41)) - 20)) / 41;
+    for (k, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 19 % 43)) - 21)) / 43;
+    for (v, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 23 % 47)) - 23)) / 47;
+    const qct = try cb.fromFloat32Shape(q, &.{ B * S, H * D });
+    defer cb.free(qct);
+    const kct = try cb.fromFloat32Shape(k, &.{ B * S, KH * D });
+    defer cb.free(kct);
+    const vct = try cb.fromFloat32Shape(v, &.{ B * S, KH * D });
+    defer cb.free(vct);
+    const output = try cb.gqaCausalAttention(qct, kct, vct, null, B, S, H, KH, D);
+    defer cb.free(output);
+    const actual = try cb.toFloat32(output, a);
+    defer a.free(actual);
+    var worst: f64 = 0;
+    for (0..B) |b| for (0..S) |row| for (0..H) |h| {
+        const kv = h / (H / KH);
+        var scores: [S]f64 = undefined;
+        var max_score: f64 = -std.math.inf(f64);
+        for (0..row + 1) |col| {
+            var dot: f64 = 0;
+            for (0..D) |d| dot += @as(f64, q[((b * S + row) * H + h) * D + d]) * @as(f64, k[((b * S + col) * KH + kv) * D + d]);
+            scores[col] = dot / @sqrt(@as(f64, D));
+            max_score = @max(max_score, scores[col]);
+        }
+        var total: f64 = 0;
+        for (0..row + 1) |col| {
+            scores[col] = @exp(scores[col] - max_score);
+            total += scores[col];
+        }
+        for (0..D) |d| {
+            var value: f64 = 0;
+            for (0..row + 1) |col| value += scores[col] / total * @as(f64, v[((b * S + col) * KH + kv) * D + d]);
+            worst = @max(worst, @abs(value - actual[((b * S + row) * H + h) * D + d]));
+        }
+    };
+    // BF16 tensor-core products on SM 12.1, F32 elsewhere.
+    try std.testing.expect(worst < 2e-2);
+}
+
 test "CUDA dense attention preserves physical layouts against independent F64" {
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (err) {
