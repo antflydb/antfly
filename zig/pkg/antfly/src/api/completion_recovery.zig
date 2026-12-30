@@ -473,11 +473,18 @@ fn routeRetainedOwnerAtEpoch(session: *catalog_api.RoutingSession, owner: comple
     const table = snapshot.tables[session.table_id_indexes.get(view.table_id) orelse return error.TopologyChanged];
     if (table.storage.engine != .local or table.routing_storage_binding == null) return error.ChangefeedCapabilityUnsupported;
     if (!std.mem.eql(u8, &@import("../metadata/changefeed_control.zig").tableBinding(table), &owner.table_binding)) return error.TopologyChanged;
-    const range = try session.rangeForGroup(view.table_id, owner.group_id, budget);
-    const shard = tables.rangeDocIdentityShardId(range.*);
-    const range_id = tables.rangeDocIdentityRangeId(range.*);
-    if (shard != std.mem.readInt(u64, owner.namespace[8..16], .big) or range_id != std.mem.readInt(u64, owner.namespace[16..24], .big)) return error.TopologyChanged;
-    const fence: metadata.CatalogRouteFence = .{ .metadata_group_id = owner.metadata_group_id, .metadata_incarnation = owner.metadata_incarnation, .catalog_revision = snapshot.catalog_revision, .table_id = view.table_id, .topology_epoch = view.topology_epoch, .route = .{ .group_id = owner.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = view.table_id, .shard_id = shard, .range_id = range_id } }, .admission_deadline_ns = context.deadline_ns, .admission_deadline_io = context.deadline_io, .admission_cancellation = context.cancellation };
+    // The owner pins the participant and its namespace. The pinned
+    // catalog supplies the complete live fence, including statement
+    // activation and the execution mode. Cleanup may refresh the topology
+    // epoch, never the table, group or document identity.
+    var fence = try session.groupFence(owner.group_id) orelse return error.TopologyChanged;
+    const identity = fence.route.identity_namespace;
+    if (fence.table_id != view.table_id or fence.topology_epoch != view.topology_epoch or
+        identity.shard_id != std.mem.readInt(u64, owner.namespace[8..16], .big) or
+        identity.range_id != std.mem.readInt(u64, owner.namespace[16..24], .big)) return error.TopologyChanged;
+    fence.admission_deadline_ns = context.deadline_ns;
+    fence.admission_deadline_io = context.deadline_io;
+    fence.admission_cancellation = context.cancellation;
     try fence.validate();
     try budget.checkpoint();
     return fence;
@@ -487,6 +494,49 @@ fn routeRetainedOwnerAtEpoch(session: *catalog_api.RoutingSession, owner: comple
 // root. Keep the protocol and coordinator tests with the consumer.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "data raft ordered history completion recovery retains the activated catalog fence after an ownership change" {
+        const a = std.testing.allocator;
+        const incarnation = "0123456789abcdef0123456789abcdef".*;
+        var records = [_]tables.TableRecord{.{
+            .table_id = 7,
+            .name = "docs",
+            .schema_json = "{}",
+            .requires_statement_timeline = true,
+            .statement_timeline = try tables.TableRecord.StatementTimeline.derive(incarnation, 7, 1),
+        }};
+        records[0].routing_storage_binding = local.common_topology_records.tableStorageBinding(records[0]);
+        var ranges = [_]tables.RangeRecord{.{ .table_id = 7, .group_id = 9, .range_id = 9, .start_key = "", .doc_identity_shard_id = 9, .doc_identity_range_id = 9 }};
+        const generation = try catalog_api.RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 10, .tables = &records, .ranges = &ranges }, .{});
+        defer generation.release();
+        const session = &generation.indexed;
+        const live = (try session.groupFence(9)).?;
+        var namespace: [24]u8 = undefined;
+        std.mem.writeInt(u64, namespace[0..8], 7, .big);
+        std.mem.writeInt(u64, namespace[8..16], 9, .big);
+        std.mem.writeInt(u64, namespace[16..24], 9, .big);
+        var owner: completion.RoutedOwner = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = incarnation,
+            .namespace = namespace,
+            .table_binding = @import("../metadata/changefeed_control.zig").tableBinding(records[0]),
+            .root_generation = 1,
+            .group_id = 9,
+            .topology_epoch = live.topology_epoch,
+        };
+        const locator = "table2:00000004:docs:9";
+        const request: Context = .{ .deadline_ns = std.math.maxInt(u64) };
+        const current = try routeRetainedOwner(session, owner, locator, .{}, request);
+        try std.testing.expect(current.requires_statement_timeline and current.statement_timeline != null);
+        try std.testing.expect(catalog_api.routeMatchesFence(live, current));
+        try std.testing.expectEqual(request.deadline_ns, current.admission_deadline_ns);
+        owner.topology_epoch = if (live.topology_epoch == 1) 2 else 1;
+        try std.testing.expectError(error.TopologyChanged, routeRetainedOwner(session, owner, locator, .{}, request));
+        const refreshed = try routeRetainedOwnerForCleanup(session, owner, locator, .{}, request);
+        try std.testing.expect(catalog_api.routeMatchesFence(live, refreshed));
+        owner.namespace[23] ^= 1;
+        try std.testing.expectError(error.TopologyChanged, routeRetainedOwnerForCleanup(session, owner, locator, .{}, request));
+    }
+
     test "data raft ordered history completion recovery retains guard checkpoints and reconciles unknown publication" {
         const a = std.testing.allocator;
         var records = [_]tables.TableRecord{.{ .table_id = 7, .name = "docs", .schema_json = "{}" }};
