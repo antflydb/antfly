@@ -100,7 +100,7 @@ def parse(lines, setup, seed):
     (prime,) = events["prime"]
     if type(prime["enabled"]) is not bool:
         raise ValueError("invalid scan flag")
-    for k in ("initial", "after", "elapsed_us"):
+    for k in ("initial", "after", "elapsed_us", "bypassed"):
         pressure.integer(prime[k])
     (opened,) = events["reopen"]
     (quiet,) = events["quiet"]
@@ -204,10 +204,10 @@ def save(root, name, result):
         json.dump(result, f, allow_nan=False)
 
 
-def exercised(row):
+def exercised(row, control_bypasses=0):
     if row["prime"]["enabled"] != (row["setup"]["prime"] and row["arm"] != "no-scan"):
         return False
-    if row["arm"] == "guard" and not row["cache"]["idle"]["bypassed"]:
+    if row["arm"] == "guard" and row["prime"]["bypassed"] <= control_bypasses:
         return False
     if released := return_mib(row["arm"]):
         # The observer releases a private mapping after the indexed pass.
@@ -393,7 +393,12 @@ def run(args):
             for i, r in enumerate(results)
             if r["arm"] == "control" and rejection_reasons(r)
         }
-        bypass = [i for i, r in enumerate(results) if not exercised(r)]
+        control_bypasses = max(
+            r["prime"]["bypassed"] for r in results if r["arm"] == "control"
+        )
+        bypass = [
+            i for i, r in enumerate(results) if not exercised(r, control_bypasses)
+        ]
         save(root, "status", dict(pressure_rejected=failures, policy_bypassed=bypass))
         if failures or bypass:
             raise RuntimeError(

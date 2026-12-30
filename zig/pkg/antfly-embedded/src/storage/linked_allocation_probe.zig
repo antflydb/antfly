@@ -51,24 +51,31 @@ pub const Probe = struct {
     pub threadlocal var current: Origin = .other;
 
     pub threadlocal var one_pass = false;
+    // A known key sweep can revisit one physical block many times
+    // without demonstrating demand. Keep this separate from the
+    // construction allocator's background classification.
+    pub threadlocal var key_sweep = false;
     pub const Scope = struct {
         origin: Origin,
         background: bool,
+        sweep: bool,
         pub fn leave(self: Scope) void {
             current = self.origin;
             one_pass = self.background;
+            key_sweep = self.sweep;
         }
     };
     /// Hint for a synchronous sweep. Preserve the allocation owner even
     /// when the sweep is nested in a query or a maintenance operation.
-    pub fn enterOnePass() Scope {
-        const prev: Scope = .{ .origin = current, .background = one_pass };
-        one_pass = true;
+    pub fn enterKeySweep() Scope {
+        const prev = enter(current);
+        key_sweep = true;
         return prev;
     }
 
     pub fn enter(origin: Origin) Scope {
-        const prev: Scope = .{ .origin = current, .background = one_pass };
+        const prev: Scope = .{ .origin = current, .background = one_pass, .sweep = key_sweep };
+        if (origin == .query) key_sweep = false;
         current = origin;
         one_pass = switch (origin) {
             .dense_replay, .text_replay, .checkpoint, .ingestion => true,
