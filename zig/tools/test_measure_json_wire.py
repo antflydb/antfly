@@ -28,6 +28,7 @@ from measure_json_wire import (
     build_command,
     check_budget,
     confirm_regressions,
+    over_budget,
     paired_change,
     paired_samples,
     timings,
@@ -92,6 +93,21 @@ class MeasurementTests(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             paired_samples(("old", "new"), 1)
+
+    def test_fractional_cleanup_samples_preserve_fast_budget(self):
+        with patch(
+            "measure_json_wire.run",
+            side_effect=["ArenaCleanup 5.990 0", "ArenaCleanup 6.010 0"],
+        ):
+            old, new = paired_samples(("old", "new"), 1)
+        a, b = old["ArenaCleanup"], new["ArenaCleanup"]
+        self.assertEqual((a, b), ([5.99], [6.01]))
+        self.assertEqual(paired_change(a, b)["median_ns"], 0.02)
+        self.assertFalse(over_budget("fast", a * 31, b * 31))
+        self.assertTrue(over_budget("fast", a * 31, [6.06] * 31))
+        with patch("measure_json_wire.run", return_value="ArenaCleanup nan 0"):
+            with self.assertRaises(ValueError):
+                paired_samples(("old", "new"), 1)
 
     def test_paired_change_uses_corresponding_rounds(self):
         self.assertEqual(

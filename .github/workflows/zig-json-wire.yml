@@ -83,16 +83,10 @@ jobs:
             if git grep -q 'pub const openApi =' "$BASE" -- "$probe"; then
               PREVIOUS="$BASE"
             else
-              # Keep comparisons stable across tooling-only pushes and merges
-              # by measuring against the parent of the latest workload change.
-              workload=$(git log --first-parent -1 --format=%H HEAD^2 -- zig/lib/json/bench/records.zig)
-              ref=$(git rev-parse --verify --quiet "${workload:-HEAD^2}^" || true)
-              if [[ -z "$ref" ]] || ! git grep -q 'pub const openApi =' "$ref" -- "$probe"; then
-                ref=$(git rev-parse --verify --quiet HEAD^2^ || true)
-              fi
-              if [[ -n "$ref" ]] && git grep -q 'pub const openApi =' "$ref" -- "$probe"; then
-                PREVIOUS="$ref"
-              fi
+              # Last compatible reader before the generated response changes.
+              # Editing the timing harness must not advance its own reference.
+              PREVIOUS=d3144a713b85c9388deb3cb4c3c3e0a142123fc8
+              git grep -q 'pub const openApi =' "$PREVIOUS" -- "$probe"
             fi
           fi
           if [[ -n "$PREVIOUS" ]]; then flags+=(--previous "$PREVIOUS"); fi

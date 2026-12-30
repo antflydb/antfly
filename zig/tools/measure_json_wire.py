@@ -64,6 +64,14 @@ def previous_sources(ref, dest):
                 (output / name).write_text(run("git", "show", f"{tree}/{name}"))
 
 
+def parse_ns(value):
+    # Arena phase timings retain fractional ns/op. Reject non-finite samples
+    # so that a malformed measurement cannot silently pass the budget check.
+    if not re.fullmatch(r"[0-9]{1,20}(?:\.[0-9]{1,3})?", value):
+        raise ValueError(f"invalid ns/op: {value}")
+    return float(value) if "." in value else int(value)
+
+
 def paired_samples(paths, rounds):
     """Interleave the two binaries, reversing order on alternating rounds."""
     # Executable path length can change process stack layout. Identical
@@ -75,7 +83,7 @@ def paired_samples(paths, rounds):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
             for row in run(paths[side]).splitlines():
                 name, ns, *_ = row.split()
-                results[side].setdefault(name, []).append(int(ns))
+                results[side].setdefault(name, []).append(parse_ns(ns))
     if any(
         not side or any(len(v) != rounds for v in side.values()) for side in results
     ):
@@ -92,7 +100,9 @@ def paired_change(before, after):
     successes in n fair trials stays below 2.5%. Short runs may lack a
     finite two-sided interval. Differences are candidate minus reference.
     """
-    diffs = sorted(b - a for a, b in zip(before, after, strict=True))
+    # The phase probe reports thousandths of a nanosecond. Discard binary
+    # float residue, including when the budget scales both sides by integers.
+    diffs = sorted(round(b - a, 3) for a, b in zip(before, after, strict=True))
     n = len(diffs)
     tail = 0
     interval = None
@@ -213,7 +223,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             key = name.split(".")[-1]
             if hashes.setdefault(key, checksum) != checksum:
                 raise RuntimeError(f"unstable output for {key}")
-            samples.setdefault(key, []).append(int(ns))
+            samples.setdefault(key, []).append(parse_ns(ns))
     if (
         len(samples)
         != {

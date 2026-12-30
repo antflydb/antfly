@@ -244,12 +244,26 @@ fn responseCase(comptime status: u16, comptime raw: []const u8) Case {
     }.run };
 }
 
+const arena_batch = 16;
+
+// Keep the timed loop and its clocks independent of the generated decoder's
+// code layout. Both binaries release the actual arenas populated by the parser.
+noinline fn cleanupArenas(arenas: *const [arena_batch]*std.heap.ArenaAllocator, a: Allocator) align(64) u64 {
+    const start = nowNs();
+    for (0..arena_batch) |i| {
+        const arena = arenas[arena_batch - 1 - i];
+        arena.deinit();
+        a.destroy(arena);
+    }
+    return nowNs() - start;
+}
+
 // Batch the phases so reading the clock is outside the per-request cost.
 // Deinitialize in reverse order to allow the fixed buffer to reclaim storage.
 fn arenaPhases() !void {
     const data = @import("populated.zig");
     const Arena = std.heap.ArenaAllocator;
-    const count = 16;
+    const count = arena_batch;
     const rounds = if (builtin.mode == .debug) 4 else 32;
     var arenas: [count]*Arena = undefined;
     var storage: [1024 * 1024]u8 align(64) = undefined;
@@ -287,18 +301,15 @@ fn arenaPhases() !void {
             std.mem.doNotOptimizeAway(&request);
         }
         const t2 = nowNs();
-        for (0..count) |i| {
-            const arena = arenas[count - 1 - i];
-            arena.deinit();
-            a.destroy(arena);
-        }
-        elapsed[2] += nowNs() - t2;
+        elapsed[2] += cleanupArenas(&arenas, a);
         elapsed[3] += classified - t1;
         elapsed[1] += t2 - classified;
         elapsed[0] += t1 - t0;
     }
     for ([_][]const u8{ "ArenaInit", "ArenaDecode", "ArenaCleanup", "SuccessDispatch" }, elapsed) |label, ns| {
-        std.debug.print("{s} {d} 0\n", .{ label, ns / (count * rounds) });
+        // Whole ns/op would quantize a 5 ns phase in 20% steps.
+        const ops = count * rounds;
+        std.debug.print("{s} {d}.{d:0>3} 0\n", .{ label, ns / ops, (ns % ops) * 1000 / ops });
     }
 }
 
