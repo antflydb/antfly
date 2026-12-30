@@ -12987,19 +12987,19 @@ pub const DocumentArtifactReprocessStatus = struct {
     accepted_sequence: ?u64 = null,
     /// Published has a matching manifest and can include failed pages. Pending awaits publication. Failed means the accepted request ended without publishing its target. The previous generation remains available for inspection or guarded repair. Superseded means the configured producer changed or a newer source revision replaced a pending model input. Unverified means a legacy target was reached without a matching receipt.
     status: []const u8,
-    /// Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests.
-    error_code: ?[]const u8 = null,
     worker: ?DocumentArtifactReprocessWorker = null,
     last_retry: ?DocumentArtifactReprocessRetry = null,
+    /// Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests.
+    error_code: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "requested_generation", "requested_generation", false },
         .{ "accepted_sequence", "accepted_sequence", true },
         .{ "status", "status", false },
-        .{ "error_code", "error_code", true },
         .{ "worker", "worker", true },
         .{ "last_retry", "last_retry", true },
+        .{ "error_code", "error_code", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -13020,16 +13020,16 @@ pub const DocumentArtifactReprocessStatus = struct {
         }
         try jw.objectField("status");
         try jw.write(self.status);
-        if (self.error_code) |value| {
-            try jw.objectField("error_code");
-            try jw.write(value);
-        }
         if (self.worker) |value| {
             try jw.objectField("worker");
             try jw.write(value);
         }
         if (self.last_retry) |value| {
             try jw.objectField("last_retry");
+            try jw.write(value);
+        }
+        if (self.error_code) |value| {
+            try jw.objectField("error_code");
             try jw.write(value);
         }
         try jw.endObject();
