@@ -55,7 +55,17 @@ function reviewQueue(collection) {
   results.before(panel);
 }
 
-function reviewControls(side, original, page, version, pipeline) {
+function reviewLocation(evidence, item) {
+  const detail = item.detail;
+  const raster = evidence.width && evidence.height ? ` on ${evidence.width}×${evidence.height}` : "";
+  const location = `box [${item.box.join(", ")}] in image pixels${raster}`;
+  const render = detail?.dpi ? ` · ${detail.width}×${detail.height} at ${detail.dpi} dpi` : "";
+  const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
+  const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
+  return location + render + angle + barcode + (evidence.incomplete ? " · recovery interrupted after this observation" : "");
+}
+
+function reviewControls(side, original, page, version, pipeline, expectedGeneration) {
   const endpoint = original.replace(/^\/original\?/, "/api/reviews?") + "&page=" + page;
   const token = document.createElement("input"), message = document.createElement("p");
   token.type = "password";
@@ -94,7 +104,7 @@ function reviewControls(side, original, page, version, pipeline) {
       repair: response.headers?.get("X-Antfly-Commit-Status") === "committed_repair_required" };
   }
   if (!admin) side.append(token);
-  button(side, "Load review", async () => {
+  if (!expectedGeneration) button(side, "Load review", async () => {
     const {data} = await request("");
     if (data.version !== version) throw new Error("Source changed. Search again.");
     editor.replaceChildren();
@@ -146,10 +156,27 @@ function reviewControls(side, original, page, version, pipeline) {
       if (id !== loadID) return;
       if (data.version !== version) throw new Error("Source changed. Search again.");
       const failure = data.repair_required;
+      if (expectedGeneration && (failure?.generation || data.verification?.generation) !== expectedGeneration)
+        throw Error("The candidate generation changed. Generate a fresh review queue.");
+      const evidenceMatch = (failure?.review_evidence || data.comparison?.review_evidence)?.v1_match;
+      const matchNote = {
+        exact: "The alternate reading matches v1 exactly. Check it against the original before publishing.",
+        grid_only: "The grid cells match v1. The heading differs. Check the heading, surrounding marks and original page.",
+        grid_and_heading: "The grid and heading match v1. Check all positions, extra PDF text and visible marks against the original."
+      }[evidenceMatch];
+      if (matchNote) {
+        const note = document.createElement("p");
+        note.textContent = matchNote;
+        verification.append(note);
+      }
       if (failure && !failure.binding) {
         const repair = data.repair_required;
-        message.textContent = "Read only. Repair OCR on original pages " + repair.failed_pages.join(", ") +
-          " and reload before correcting or verifying this record.";
+        const failedPages = repair.failed_pages || [];
+        message.textContent = "Read only. " +
+          (repair.rejected_refresh ? "The refresh failed. This is the last published generation. " : "") +
+          (failedPages.length ? "Repair OCR on original pages " + failedPages.join(", ") +
+            " and reload before correcting or verifying this record." :
+            "Resolve the failed refresh and reload before reviewing this record.");
         const reading = (label, value) => {
           const title = document.createElement("strong"), content = document.createElement("pre");
           title.textContent = label;
@@ -159,7 +186,7 @@ function reviewControls(side, original, page, version, pipeline) {
         };
         reading(name + " · page " + page + " · generation " + repair.generation, repair.text);
         for (const item of repair.review_evidence?.candidates || []) {
-          reading("Unverified OCR suggestion · box [" + item.box.join(", ") + "] in image pixels", item.text);
+          reading("Unverified OCR suggestion · " + reviewLocation(repair.review_evidence, item), item.text);
         }
         reading("Compare with v1", data.comparison.v1);
         reading("Compare with v2", data.comparison.v2);
@@ -174,19 +201,21 @@ function reviewControls(side, original, page, version, pipeline) {
       }
       if (!receipt || !data.text) throw new Error("Source changed. Search again.");
       const info = document.createElement("p"), text = document.createElement("pre");
-      info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
+      info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " +
+        (receipt.reason === "review_state" ? "Check the earlier review against the current transcript" : receipt.reason) +
         (data.verified ? " · Verified by " + head.reviewer : data.correction_displaced ? " · Previous correction displaced" : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
       if (failure) {
         const notice = document.createElement("p");
-        notice.textContent = (failure.solid_panel ? "The renderer found a solid panel above a footer. " : "") +
+        notice.textContent = (failure.rejected_refresh ? "The refresh failed. You are reviewing the last published generation. " : "") +
+          (failure.solid_panel ? "The renderer found a solid panel above a footer. " : "") +
           "OCR failed. Check the whole original, including margins, against both readings. Keep all visible text. Never infer what was hidden.";
         verification.append(notice);
         for (const item of failure.review_evidence?.candidates || []) {
           const suggestion = document.createElement("pre");
-          suggestion.textContent = "Unverified suggestion · box [" + item.box.join(", ") + "] in image pixels\n" + item.text;
+          suggestion.textContent = "Unverified suggestion · " + reviewLocation(failure.review_evidence, item) + "\n" + item.text;
           verification.append(suggestion);
         }
       }
@@ -267,11 +296,7 @@ function reviewControls(side, original, page, version, pipeline) {
         for (const [label, content] of [
           ...(displaced ? [["Displaced reading", displaced.candidate_text]] : []),
           ...(evidence?.candidates || []).map(item => {
-            const detail = item.detail;
-            const location = `box ${item.box.join(", ")} on ${evidence.width}×${evidence.height}`;
-            const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
-            const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
-            return [`Alternate reading · verify against the original · ${location}${angle}${barcode}`, item.text];
+            return [`Alternate reading · verify against the original · ${reviewLocation(evidence, item)}`, item.text];
           })
         ]) {
           const hint = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
@@ -343,17 +368,26 @@ function reviewControls(side, original, page, version, pipeline) {
           // Crops remain visible as evidence above. This is a local edit.
           const frame = failure ? failure.review_evidence : data.comparison.review_evidence;
           const item = frame?.candidates?.length === 1 ? frame.candidates[0] : null;
-          if (frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
+          const corroborated = frame?.v1_match === "exact" && item?.text === data.comparison.v1;
+          const projected = frame?.v1_match === "grid_and_heading" && !!frame.draft;
+          const draftText = projected ? frame.draft : item?.text;
+          if (frame?.whole_page && !corroborated && !projected) {
+            const hint = document.createElement("p");
+            hint.textContent = "Comparison only. The alternate reading lacks a verified match to v1. Check the original before editing.";
+            verification.append(hint);
+          }
+          if ((corroborated || projected) && frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
               frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&
-              item.text !== data.text) {
+              draftText !== data.text) {
             button(verification, "Use full-page suggestion as draft", () => {
               if (id !== loadID) return;
-              const differs = item.text !== data.comparison.v1 || item.text !== data.comparison.v2;
+              const differs = draftText !== data.comparison.v1 || draftText !== data.comparison.v2;
               if ((changed() || differs) && !confirm(
                 (changed() ? "Replace your unsaved edits? " : "") +
+                (frame.draft ? "This draft leaves synthetic attachment cells empty. Check the complete reading and any appended PDF text. " : "") +
                 (differs ? "This suggestion differs from an earlier transcript. It may add commentary or guess obscured text. " : "") +
                 "Load it as an unverified draft for comparison with the original?")) return;
-              edit.value = item.text;
+              edit.value = draftText;
               edit.oninput();
               message.textContent = "Draft only. Check every word, table cell and page identifier against the original before publishing.";
             });

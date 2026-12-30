@@ -17585,7 +17585,7 @@ pub const DB = struct {
                 // Keep the accepted sequence inspectable without masking
                 // a different owner after the producer itself is removed.
                 if (reprocess.status == .pending or
-                    (configured_asset and reprocess.status == .superseded and reprocess.accepted_sequence != null))
+                    (configured_asset and (reprocess.status == .failed or reprocess.status == .superseded) and reprocess.accepted_sequence != null))
                 {
                     self.core.unlockApplyShared();
                     apply_locked = false;
@@ -17672,6 +17672,7 @@ pub const DB = struct {
         var result: types.DocumentArtifactReprocessStatus = undefined;
         var requested: [intent.encoded_len]u8 = undefined;
         var selection: ?intent.ModelSelection = null;
+        var check_legacy = false;
         {
             var read = try self.core.store.beginAtomicBatchRead();
             defer read.abort();
@@ -17689,6 +17690,12 @@ pub const DB = struct {
                     result.status = if (published_receipt.superseded) .superseded else .published;
                     return result;
                 }
+                if (intent.terminalError(receipt)) |code| {
+                    result.status = .failed;
+                    result.error_code = code;
+                    return result;
+                }
+                check_legacy = intent.mayHaveLegacyRejection(receipt);
                 selection = intent.modelSelection(receipt);
                 if (selection != null and try intent.sourceSuperseded(alloc, &read, doc_key, receipt, sequence)) {
                     result.status = .superseded;
@@ -17696,6 +17703,22 @@ pub const DB = struct {
                 }
                 result.status = .pending;
             };
+        }
+        if (check_legacy and result.requested_generation -| published_generation == 1) {
+            var failure_read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer failure_read.abort();
+            if (try intent.readPair(alloc, &failure_read, key, doc_key, artifact_name)) |pair| {
+                if (pair.receipt) |receipt| {
+                    const sequence = result.accepted_sequence.?;
+                    if (std.mem.eql(u8, pair.target, &requested) and intent.receiptSequence(receipt, pair.target) == sequence and
+                        try intent.legacyRejection(alloc, &failure_read, doc_key, artifact_name, receipt, sequence))
+                    {
+                        result.status = .failed;
+                        result.error_code = intent.RetryErrorCode.init("OcrEvidenceRegression");
+                        return result;
+                    }
+                }
+            }
         }
         // Do not hold a storage lease while waiting on the catalog.
         self.core.index_manager.catalog_mutex.lockShared();
@@ -85641,11 +85664,15 @@ fn recordEnrichmentRequestFailure(ctx_ptr: *anyopaque, failure: enrichment_runti
 
     const Guard = struct {
         fn validate(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
-            const proof: *const enrichment_runtime_mod.MediaFailureProof = @ptrCast(@alignCast(ptr));
-            try proof.validate(alloc, txn);
+            const proof: *const enrichment_runtime_mod.RequestFailure = @ptrCast(@alignCast(ptr));
+            try proof.stageFailure(alloc, txn);
+        }
+        fn atCommit(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
+            const proof: *const enrichment_runtime_mod.RequestFailure = @ptrCast(@alignCast(ptr));
+            try proof.validateOwner(alloc, txn);
         }
     };
-    var proof = failure.media_proof;
+    var proof = failure;
     try local_mutation.recordArtifactRepairIssueContextDetailedGuarded(
         async_ctx,
         artifact_kind,
@@ -85662,7 +85689,7 @@ fn recordEnrichmentRequestFailure(ctx_ptr: *anyopaque, failure: enrichment_runti
         .enrichment_failed,
         failure.attempts,
         failure.error_name,
-        if (proof) |*value| .{ .ptr = value, .validate = Guard.validate } else null,
+        if (proof.media_proof != null or proof.extraction_proof != null) .{ .ptr = &proof, .validate = Guard.validate, .validate_at_commit = Guard.atCommit } else null,
     );
 }
 
@@ -138484,6 +138511,64 @@ test "db foreign inference provider failure releases enrichment waiter as termin
     );
     try std.testing.expectEqual(@as(usize, 1), failing.calls);
     try std.testing.expectEqual(sequence, reopened.enrichment_runtime.?.stats().applied_sequence);
+}
+
+test "content aware OCR rejection is atomic, fenced and readable across a legacy upgrade" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var deterministic = embedder_mod.DeterministicDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .start_optional_runtime_workers = false,
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .dense_embedder = deterministic.interface(),
+        },
+    });
+    defer db.close();
+    const intent = @import("artifact_reprocess_intent.zig");
+    const key = try intent.keyAlloc(alloc, "doc:a", "pages");
+    defer alloc.free(key);
+    const companion = try intent.receiptKeyAlloc(alloc, "doc:a", "pages");
+    defer alloc.free(companion);
+    const target = intent.encodeExtraction("recipe", 2, false);
+    var receipt = intent.incompleteReceipt(&target);
+    try intent.stampReceipt(&receipt, 10);
+    try db.core.store.put(key, &target);
+    try db.core.store.put(companion, &receipt);
+    const ctx = db.enrichment_append_context.?;
+    var failure: enrichment_runtime_mod.RequestFailure = .{
+        .kind = .asset,
+        .index_name = "text",
+        .artifact_name = "pages",
+        .doc_key = "doc:a",
+        .sequence = 10,
+        .attempts = 1,
+        .error_name = "OcrEvidenceRegression",
+        .extraction_proof = .{ .accepted = 9, .producer = "recipe", .fence = null, .clock = platform_clock.Clock.real() },
+    };
+    try std.testing.expectError(error.EnrichmentSourceChanged, recordEnrichmentRequestFailure(ctx, failure));
+    failure.extraction_proof.?.accepted = 10;
+    try recordEnrichmentRequestFailure(ctx, failure);
+    const raw = try db.core.store.get(alloc, companion);
+    defer alloc.free(raw);
+    try std.testing.expectEqualStrings("OcrEvidenceRegression", (intent.terminalError(raw) orelse return error.ExpectedFailure).slice());
+    // The ticket stays inspectable by sequence but cannot claim a
+    // manifest after its producer has been removed from the catalog.
+    const status = (try db.documentArtifactReprocessStatus(alloc, "doc:a", "pages", 1, .{})).?;
+    try std.testing.expect(status.status == .failed and status.accepted_sequence == 10);
+    try std.testing.expect((try db.getDocumentArtifactManifest(alloc, "doc:a", "pages")) == null);
+    // Simulate an older writer which committed only the ledger.
+    try db.core.store.put(companion, &receipt);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try intent.legacyRejection(alloc, &read, "doc:a", "pages", &receipt, 10));
+    try std.testing.expect(!try intent.legacyRejection(alloc, &read, "doc:a", "other", &receipt, 10));
+    try std.testing.expect(!try intent.legacyRejection(alloc, &read, "doc:b", "pages", &receipt, 10));
+    try std.testing.expect(!try intent.legacyRejection(alloc, &read, "doc:a", "pages", &receipt, 11));
 }
 
 test "db terminal enrichment sequence index survives coalescing and retires with repair debt" {
