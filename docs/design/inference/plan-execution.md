@@ -2670,26 +2670,26 @@ rounding flips it, and the logit then jumps by 7. A router-margin trace at
 those positions should confirm or rule this out. If the trace doesn't settle
 it in this batch, the row-of-eight kernels are deleted, not left unused.
 
-First-token top-20 TVD against vLLM: prefix caching off; on and off are
-row-of-eight on and off, with 2,304-row or 32-row appends. vLLM's own drift
-is chunk64 against eager.
+First-token top-20 TVD against vLLM's default schedule, with prefix caching
+off. Eager gives the same distribution as the default (TVD 0 on all four
+prompts). On and off are row-of-eight on and off, with 2,304-row or 32-row
+appends. vLLM's own drift is the larger TVD of chunked prefill at 64 and at
+256 against the default.
 
-| Prompt (tokens) | vLLM drift | on-2304 | off-2304 | on-32 | off-32 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| long (3,233), against eager | 0.240 | 0.255 | 0.136 | 0.282 | 0.090 |
-| doc0 (2,566), against eager | 0.347 | 0.198 | 0.123 | 0.110 | 0.147 |
-| doc1 (3,797), against eager | 0.069 | 0.040 | 0.046 | 0.037 | 0.040 |
-| doc2 (5,243), against eager | 0.104 | 0.183 | 0.157 | 0.138 | 0.128 |
-| long, against chunk64 | 0.240 | 0.384 | 0.212 | 0.390 | 0.223 |
+| Prompt (tokens) | chunk64 | chunk256 | on-2304 | off-2304 | on-32 | off-32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| long (3,233) | 0.240 | 0.276 | 0.255 | 0.136 | 0.282 | 0.090 |
+| doc0 (2,566) | 0.347 | 0.168 | 0.198 | 0.123 | 0.110 | 0.147 |
+| doc1 (3,797) | 0.069 | 0.032 | 0.040 | 0.046 | 0.037 | 0.040 |
+| doc2 (5,243) | 0.104 | 0.276 | 0.183 | 0.157 | 0.138 | 0.128 |
 
-On the long prompt, row-of-eight on falls outside vLLM's drift and is
-further from vLLM than off against both references. That is why it stays
-off. vLLM's default schedule gives the same distribution as eager (TVD 0
-on all four prompts), so the eager rows are also the default rows.
-
-**Open, separate from row-of-eight:** on doc2, off-2304 is also outside
-vLLM's drift against eager (0.157 against 0.104). This is an open Inkling 2
-text-fidelity item.
+Every arm is within vLLM's drift except on-32 on the long prompt (0.282
+against 0.276). On the long prompt, row-of-eight on is about twice as far
+from vLLM as off at both append widths (0.255 against 0.136, 0.282 against
+0.090). Against chunk64 the gap is the same: 0.384 and 0.390 on, 0.212 and
+0.223 off. That is why it stays off. With the chunk256 reference, off-2304
+on doc2 (0.157) is within drift (0.276), so the doc2 fidelity item opened
+against chunk64 alone is closed.
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
