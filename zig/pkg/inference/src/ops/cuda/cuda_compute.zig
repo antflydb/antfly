@@ -31370,7 +31370,7 @@ fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixReque
     // A decode step's or a verifier's rows mix in stages, the same bits as
     // the fused kernels (`mixStaged`); a prompt's rows fill the device one
     // block a row.
-    if (request.rows <= mix.Module.staged_rows and self.residual_mix.training_schedule == null) {
+    if (mix.Module.staged_enabled and request.rows <= mix.Module.staged_rows and self.residual_mix.training_schedule == null) {
         var lease = try takeOpScratch(self, .depth_mix, try mix.Module.stagedScratchBytes(shape, request.gamma != null), 0);
         defer lease.release(self);
         try self.residual_mix.mixStaged(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, if (request.gamma) |g| tensorFromCt(g).buffer else null, request.norm_epsilon, lease.buffer, output.buffer);
@@ -31991,7 +31991,7 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const shape: residual_mix.Shape = .{ .rows = request.rows, .width = request.width };
     const plane = std.mem.alignForward(usize, rows * width * 4, 256);
     const rank_bytes = std.mem.alignForward(usize, rows * rank * 2, 256);
-    const staged = rows <= residual_mix.Module.staged_rows and self.residual_mix.training_schedule == null;
+    const staged = residual_mix.Module.staged_enabled and rows <= residual_mix.Module.staged_rows and self.residual_mix.training_schedule == null;
     const stats_bytes: usize = if (staged) residual_mix.Module.pairStagedScratchBytes(shape) else 0;
     var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes + stats_bytes, 0);
     defer lease.release(self);

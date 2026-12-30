@@ -303,6 +303,10 @@ pub const Module = struct {
     /// a verifier's, too few for a block per row to fill the device.
     pub const staged_rows = 8;
 
+    /// The development CLI's off arm (`inkling2 generate --fused-residual`):
+    /// a decode step's mixes take the fused one-block kernels.
+    pub var staged_enabled = true;
+
     /// Scratch bytes `mixStaged` takes: the per-source statistics, then
     /// (with a norm) the F32 mix.
     pub fn stagedScratchBytes(shape: Shape, with_norm: bool) !usize {
