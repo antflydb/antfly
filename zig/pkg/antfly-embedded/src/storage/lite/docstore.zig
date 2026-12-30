@@ -11362,6 +11362,46 @@ fn testPath(allocator: Allocator, tmp: std.testing.TmpDir, name: []const u8) ![]
     return try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
 }
 
+test "lite query snapshot seals deferred reclamation before opening its regionless generation reader" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "reclaim-source.aflite");
+    defer a.free(path);
+    const dest = try testPath(a, tmp, "retained.aflite");
+    defer a.free(dest);
+    var store = try Store.createWithOptions(a, path, .{ .exclusive = true, .use_redo_log = true });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    const file = &store.file;
+    file.test_region_unusable = true;
+    for (0..8) |i| {
+        try file.beginTransaction();
+        try file.putDocument("alpha", if (i == 7) "published" else "old");
+        try file.commitTransaction();
+    }
+    try file.checkpointRedoLog();
+    const before = file.durableSequence();
+    _ = try file.reclaimPagesForMaintenanceWithCancel(4096, null, false);
+    const tip = file.committedSequence();
+    try std.testing.expect(tip > before);
+    try std.testing.expectEqual(before, file.durableSequence());
+
+    // Keep the lease across export. Closing or writing again first would
+    // clear the stale visibility hint that made this open return FileBusy.
+    const exported = try store.copyStableSnapshotBounded(dest, false, std.math.maxInt(u64), .none);
+    try std.testing.expectEqual(tip, exported.checkpoint_sequence);
+    try std.testing.expectEqual(tip, file.durableSequence());
+    try file.beginTransaction();
+    try file.putDocument("alpha", "newer");
+    try file.commitTransaction();
+    var snapshot = try native.NativeFile.openWithIo(a, std.testing.io, dest, .{ .read_only = true });
+    defer snapshot.close();
+    const data = (try snapshot.getDocumentAlloc(a, "alpha")) orelse return error.TestUnexpectedResult;
+    defer a.free(data);
+    try std.testing.expectEqualStrings("published", data);
+}
+
 test "lite query snapshot releases the writer during a cancellable export" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

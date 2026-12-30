@@ -14,7 +14,6 @@
 // limitations under the License.
 
 pub const std = @import("std");
-pub const platform_clock = @import("antfly_platform").clock;
 pub const platform_time = @import("antfly_platform").time;
 pub const runtime_io_abi = @import("antfly_runtime_abi").io_abi;
 
@@ -72,7 +71,9 @@ pub const RoutingBudget = struct {
             var receiver = try borrow.receive();
             try receiver.io().sleep(.fromNanoseconds(duration_ns), .awake);
         } else {
-            platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), duration_ns / std.time.ns_per_ms));
+            // A progress notification can leave a fraction of a retry
+            // interval. Preserve that remainder on the native clock too.
+            platform_time.sleepNs(duration_ns);
         }
     }
 

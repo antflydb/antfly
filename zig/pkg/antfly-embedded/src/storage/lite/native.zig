@@ -25511,6 +25511,11 @@ pub const NativeFile = struct {
     pub fn sync(self: *NativeFile) !void {
         if (self.redo_frontier_uncertain) return error.OutcomeUnknown;
         if (self.transaction_header != null) return;
+        // A physical barrier may have synced the slot but failed to publish
+        // its reader watermark. In that case the WAL already looks sealed.
+        // Resolve the recorded slot before a sync or writer handoff can
+        // report success, even when there is no pending group to seal.
+        if (self.checkpoint_publication_uncertain) try self.reconcilePublicationUncertainty();
         // An index flush or closing handle may still hold its own pending
         // roots after a peer appended and sealed a newer group. Complete the
         // shared seal. Republishing this handle's older writer cursor here
@@ -25520,7 +25525,7 @@ pub const NativeFile = struct {
             self.settleSealed();
             return;
         }
-        if (!self.checkpoint_publication_uncertain and self.durable_header == null)
+        if (self.durable_header == null)
             if (self.last_synced_header) |synced| if (std.meta.eql(synced, self.header)) return;
         // Never the group-commit path: a caller reaching here (Store's
         // `syncIndexContents`/`sync`, a bare durability barrier) holds its
