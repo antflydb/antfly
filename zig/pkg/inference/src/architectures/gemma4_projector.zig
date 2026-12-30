@@ -483,8 +483,8 @@ pub fn encodeProjectedVideoWithBudget(
             const gpu: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
             if (self.session) |source| {
                 // The qualified 24-frame schedule is the 1152-wide tower's
-                // (Gemma 4 26B) on SM12.1, whichever decoder runtime serves it.
-                const qualified = frames == 24 and self.run_budget != null and gpu.ctx.info.compute_major == 12 and gpu.ctx.info.compute_minor == 1 and
+                // (Gemma 4 26B), whichever decoder runtime serves it.
+                const qualified = frames == 24 and self.run_budget != null and
                     self.cfg.vision_hidden == 1152 and self.cfg.head_count == 16;
                 self.direct_patch_batches = qualified and self.resample == .torchvision_bicubic and
                     self.cb.vtable.sliceRows2D == gpu.computeBackend().vtable.sliceRows2D and !self.cfg.direct_unified and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_DIRECT_PATCH_BATCH");

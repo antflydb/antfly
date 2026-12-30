@@ -1871,7 +1871,7 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
     const supported = switch (params.head_dim) {
         64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
-        72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null,
+        72 => params.hidden == 1152 and self.kernels.spatial_rms_rope_f32_hd72 != null,
         else => false,
     };
     if (!supported or params.rows == 0 or params.rows > 4 * 3136 or
