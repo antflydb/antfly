@@ -72,7 +72,7 @@ fn packedQwenPrefillItemLimit(backend: ops.BackendKind, wide: bool) usize {
 }
 
 fn cudaReplayLastLogitsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS", true);
+    return true;
 }
 
 fn debugStage(comptime format: []const u8, args: anytype) void {
@@ -1683,8 +1683,8 @@ pub const Executor = struct {
             // floating-point result is selected. Other query/FFN shapes need
             // release-model output and timing qualification before selection.
             if (cuda_packed) {
-                terminal.narrow_attention = platform.env.getenvBoolDefault("ANTFLY_CUDA_PACKED_TERMINAL_QUERIES", !needs_logits);
-                if (terminal.narrow_attention or (needs_logits and platform.env.getenvBool("ANTFLY_CUDA_PACKED_TERMINAL_FFN_ROWS")))
+                terminal.narrow_attention = (!needs_logits);
+                if (terminal.narrow_attention)
                     owned.context.packed_terminal_rows = &terminal;
             } else if (cb.kind() == .metal and !needs_logits) {
                 owned.context.packed_terminal_rows = &terminal;

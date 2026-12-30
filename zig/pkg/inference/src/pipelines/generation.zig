@@ -1594,15 +1594,6 @@ const metalFinalHiddenFrameOwnsResidentPrefix = decoder_forward.metalFinalHidden
 
 const cudaReplayLastLogitsEnabled = decoder_forward.cudaReplayLastLogitsEnabled;
 
-// Promoted default: pending-token readback retains resident token handoff.
-// Resolve EOS before the next submission, then overlap publication with GPU
-// work for a continuing sequence. Exact-output; still guarded by
-// shouldUseCudaPendingTokenReadback (CUDA, pure-greedy, no grammar/speculation
-// /graph runtime). Explicit env values override both ways.
-fn enableCudaGreedyPendingTokenReadback() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK", true);
-}
-
 const shouldUseCudaPendingTokenReadback = decoder_routes.shouldUseCudaPendingTokenReadback;
 
 fn pendingTokenReadbackStreamingArgsValid(
@@ -4233,7 +4224,7 @@ pub const NativeGenerationPipeline = struct {
         // path for the rest of the request.
         const use_cuda_pending_token_readback = shouldUseCudaPendingTokenReadback(
             self.cb.kind(),
-            enableCudaGreedyPendingTokenReadback(),
+            true,
             isPureGreedyConfig(config),
             use_speculative or use_lookup,
             has_any_grammar,
@@ -5759,8 +5750,7 @@ pub const NativeGenerationPipeline = struct {
         if (promptLookupConfigFallback(self.cb.kind(), self.gpt_config, config, media)) |reason| return reason;
         if (decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows) {
             if (self.kv_dtype != .f16) return "unsupported_cache";
-            if (self.cb.kind() == .cuda and (self.cb.vtable.readTokenIds == null or
-                !decoder_forward.deviceTokenHandoffEnabled() or decoder_forward.gatedTokenTensorEnabled()))
+            if (self.cb.kind() == .cuda and (self.cb.vtable.readTokenIds == null))
                 return "target_verification_unavailable";
         }
         // Preserve the ordinary request's numerical route even on a miss.
@@ -6410,7 +6400,6 @@ pub const NativeGenerationPipeline = struct {
         emitted_text: ?*StreamingTextState,
         work_trace: bool,
     ) !?DecodeResult {
-        if (!enableCudaGreedyPendingTokenReadback()) return null;
         if (self.cb.kind() != .cuda) return null;
         if (self.graph_cache != null or self.compiled_partition_backend != null) return null;
         if (!pendingTokenReadbackStreamingArgsValid(on_token_fn, on_token_ctx, emitted_text)) return null;
@@ -9502,8 +9491,7 @@ pub const NativeGenerationPipeline = struct {
         // in their prefill attention; other backends keep the causal mask
         // until they are qualified with it.
         if (image_rows != null and prepared.attn_or_mask == null and (self.cb.kind() == .metal or self.cb.kind() == .cuda) and
-            gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA4_IMAGE_VISIBILITY", true))
+            gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config))
         {
             const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
             const spans = try gemma4_mm.frameVisibleSpans(allocator, expanded_encoded.ids[0..expanded_prompt_tokens], image_id);
@@ -12421,43 +12409,6 @@ const PromotedEnvGuard = struct {
     }
 };
 
-test "cuda prefill scheduling knobs promote tuned defaults with bidirectional env overrides" {
-    const allocator = std.testing.allocator;
-    const names = [_][:0]const u8{
-        "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN",
-        "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS",
-        "ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK",
-    };
-    var guards: [names.len]PromotedEnvGuard = undefined;
-    var guarded: usize = 0;
-    defer for (guards[0..guarded]) |*guard| guard.restore(allocator);
-    for (names) |name| {
-        guards[guarded] = try PromotedEnvGuard.captureAndClear(allocator, name);
-        guarded += 1;
-    }
-
-    // Unset: promoted defaults.
-    try std.testing.expect(enableCudaPrefillFirstToken());
-    try std.testing.expectEqual(@as(usize, 2048), cudaPrefillFirstTokenCoalesceTokenLimit());
-    try std.testing.expect(enableCudaGreedyPendingTokenReadback());
-
-    // Explicit 0 disables.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK", "0", 1));
-    try std.testing.expect(!enableCudaPrefillFirstToken());
-    try std.testing.expectEqual(@as(usize, 0), cudaPrefillFirstTokenCoalesceTokenLimit());
-    try std.testing.expect(!enableCudaGreedyPendingTokenReadback());
-
-    // Explicit values enable/override.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN", "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS", "8", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK", "1", 1));
-    try std.testing.expect(enableCudaPrefillFirstToken());
-    try std.testing.expectEqual(@as(usize, 8), cudaPrefillFirstTokenCoalesceTokenLimit());
-    try std.testing.expect(enableCudaGreedyPendingTokenReadback());
-}
-
 test "cuda prefill first token path supports multi-token pure greedy generation" {
     try std.testing.expect(shouldUsePrefillFirstTokenPath(.cuda, true, false, true));
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.cuda, false, false, true));
@@ -12745,7 +12696,7 @@ test "execution scope KV metadata requires an attached cache and drain capabilit
         var scope = try pipeline.lockKvMetadata(&mutex);
         defer scope.deinit();
     }
-    const enabled = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_METADATA_SCOPE", true);
+    const enabled = true;
     try std.testing.expectEqual(@as(usize, if (enabled) 1 else 2), probe.entries);
     try std.testing.expectEqual(@as(usize, if (enabled) 1 else 0), probe.drains);
     pipeline.cb.execution_batch_drain = null;

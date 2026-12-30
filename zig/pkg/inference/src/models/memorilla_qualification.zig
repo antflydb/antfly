@@ -74,9 +74,6 @@ pub const forbidden_cuda_flags = [_][*:0]const u8{
     "ANTFLY_CUDA_ALLOW_PLANNED_FALLBACK",
     "ANTFLY_CUDA_FORCE_EVAL_SYNC",
     "ANTFLY_GEMMA4_MTP_PROFILE_SYNC",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS",
 };
 
 /// Research-only opt-in, read once per check: with
@@ -140,9 +137,6 @@ pub fn requireCudaEnvironment() !void {
     if (env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE")) |value| {
         if (!std.mem.eql(u8, value, "automatic")) return error.UnsupportedMemorillaCudaPolicy;
     }
-    if (env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_FAST") or
-        env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_TILED") or
-        env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_MMA")) return error.UnsupportedMemorillaCudaPolicy;
     if (env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") != null or
         env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") != null or
         env.getenvBool("ANTFLY_GEMMA4_MTP_UNSAFE_TARGET_REPLAY")) return error.UnsupportedMemorillaCudaPolicy;

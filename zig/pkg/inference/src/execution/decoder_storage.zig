@@ -85,14 +85,6 @@ pub fn pagedRoute(backend: pool.BackendKind) Route {
     return if (backend == .metal) .metal_device else .standard;
 }
 
-/// CUDA keeps only the window's rows of a sliding layer for a request that
-/// owns its KV alone and never reads or shares its history: no prompt cache,
-/// compaction, speculation or draft. The rows it keeps are exact, so sampled
-/// and grammar requests qualify.
-pub fn cudaWindowEnabled() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_WINDOW", true);
-}
-
 /// A model whose sliding layers sit beside global ones: the predicate the
 /// Metal ring uses.
 pub fn cudaWindowConfig(config: Config) bool {
@@ -103,7 +95,7 @@ pub fn cudaWindowConfig(config: Config) bool {
 /// history, zero when the model or the process setting rules it out.
 pub fn cudaWindowRows(config: Config) usize {
     if (comptime !@import("build_options").enable_cuda) return 0;
-    return if (cudaWindowConfig(config) and !slidingTrimForced() and cudaWindowEnabled()) @intCast(config.sliding_window) else 0;
+    return if (cudaWindowConfig(config) and !slidingTrimForced()) @intCast(config.sliding_window) else 0;
 }
 
 /// Whether a request of `prompt_rows` and `output_rows` may replay its decode
@@ -131,7 +123,7 @@ pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType)
     if (comptime !@import("build_options").enable_cuda) return false;
     return dtype == .f16 and cudaWindowConfig(config) and
         !request.prompt_cache and !request.compaction and !request.speculationReadsHistory() and
-        !slidingTrimForced() and cudaWindowEnabled();
+        !slidingTrimForced();
 }
 
 /// Task policy supplies request eligibility; execution owns the physical choice.
@@ -252,7 +244,7 @@ pub fn routeCapacityPolicy(route: Route, config: Config, request: Request, dtype
 
 test "a CUDA request that owns its KV alone keeps a sliding layer's window, whatever its sampling" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (slidingTrimForced() or !cudaWindowEnabled()) return error.SkipZigTest;
+    if (slidingTrimForced()) return error.SkipZigTest;
     const config = Config{
         .family = .gemma,
         .hidden_size = 1536,
@@ -493,8 +485,7 @@ pub fn validateSelectedTokenBudget(selected: bool, max_tokens: usize, protected:
 /// Cooperative metadata scopes require a shared prefix cache and a provider
 /// that can drain its current batch without replacing the execution owner.
 pub fn kvMetadataPhase(backend: *const ComputeBackend, has_prefix_cache: bool) @import("../ops/execution_scope.zig").Phase {
-    return if (has_prefix_cache and backend.execution_batch_drain != null and
-        @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_METADATA_SCOPE", true)) .metadata else .step;
+    return if (has_prefix_cache and backend.execution_batch_drain != null) .metadata else .step;
 }
 
 /// Borrowed request lifetime, not a new execution engine. The loaded runtime

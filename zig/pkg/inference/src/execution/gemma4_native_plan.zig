@@ -166,11 +166,11 @@ pub const Plan = struct {
             .projection = projection,
             .automatic = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null,
             .geometry = Geometry.resolve(config) orelse return null,
-            .wide_f32_vendor = !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_WIDE_F32_VENDOR"),
-            .flash_prefill = !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_PAGED_F16_FLASH"),
-            .capture_prefill = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_PREFILL", platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
+            .wide_f32_vendor = true,
+            .flash_prefill = true,
+            .capture_prefill = (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
             .trace_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_PREFILL_PROGRAM"),
-            .warp_decode = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE", true),
+            .warp_decode = true,
             .vision_f16 = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true),
         };
     }

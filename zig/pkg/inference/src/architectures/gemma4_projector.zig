@@ -123,7 +123,7 @@ pub const PromptImageInput = struct {
     data: union(enum) { empty, host_pending, host: ProjectedImages, resident: ResidentProjectedImages },
 
     pub fn begin(backend: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, images: []const []const u8) !PromptImageInput {
-        const placement = prompt_rows.PromptEmbeddingRows.projectionPlacement(backend, images.len, 8, platform.env.getenvBoolDefault("ANTFLY_GEMMA4_GENERATION_IMAGE_HOST", false));
+        const placement = prompt_rows.PromptEmbeddingRows.projectionPlacement(backend, images.len, 8, false);
         return .{ .backend = backend, .allocator = allocator, .projector = projector, .images = images, .data = switch (placement) {
             .none => .empty,
             .host => .host_pending,

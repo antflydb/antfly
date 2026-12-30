@@ -5038,13 +5038,9 @@ pub const CudaCompute = struct {
     pub fn enableGraphBlas(self: *CudaCompute, imported_dense_projections: bool) !void {
         if (self.graph_blas != null or self.graph_portable_matmul) return;
         const qualified_default = imported_dense_projections and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
-        const async_blas = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GRAPH_ASYNC_BLAS", qualified_default);
-        self.graph_short_row_matmul = async_blas or platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GRAPH_SHORT_ROW_MATMUL");
-        self.graph_fused_attention = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GRAPH_FUSED_ATTENTION", qualified_default);
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GRAPH_PORTABLE_MATMUL") and self.kernels.primitive_batched_dot_f32 != null) {
-            self.graph_portable_matmul = true;
-            return;
-        }
+        const async_blas = qualified_default;
+        self.graph_short_row_matmul = async_blas;
+        self.graph_fused_attention = qualified_default;
         try self.ctx.makeCurrent();
         self.graph_blas = @import("libraries.zig").Cublas.initWithLibrary(self.ctx.stream, null) catch |err| switch (err) {
             error.CudaLibrariesUnavailable, error.CudaLibrariesDisabled => null,
@@ -9256,9 +9252,7 @@ pub const CudaCompute = struct {
         const default_slot_bytes = 1024 * 1024;
         const slot_count = 4;
         if (destination.len < default_slot_bytes or self.ctx.driver.fns.cuMemFreeHost == null) return false;
-        const requested_mib = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PINNED_FILE_SLOT_MIB") orelse 1;
-        const requested_bytes = std.math.clamp(requested_mib, 1, 8) * default_slot_bytes;
-        const slot_bytes = if (destination.len >= requested_bytes * slot_count) requested_bytes else default_slot_bytes;
+        const slot_bytes: usize = default_slot_bytes;
         const staging_bytes = slot_bytes * slot_count;
         _ = try std.math.add(u64, file_offset, destination.len);
         var lease: ?run_memory.AdmissionLease = if (self.ctx.video_cache_budget.admission) |admission|
@@ -11234,18 +11228,6 @@ fn cudaTurboquantKvFormat(dtype: kv_pool_mod.KvDType) ?u32 {
     };
 }
 
-fn cudaTurboquantKvDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_TURBOQUANT_KV", false);
-}
-
-fn cudaTurboquantCompressedVDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_TURBOQUANT_COMPRESSED_V", false);
-}
-
-fn cudaTurboquantInt4ValuesEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_TURBOQUANT_INT4_VALUES", false);
-}
-
 fn cudaKvValueFormatCompressed(value_format: u32) bool {
     return value_format == cuda_kv_value_format_int8_per_head or
         value_format == cuda_kv_value_format_int4_group;
@@ -12697,7 +12679,7 @@ pub fn copyFromHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, 
         // A separately admitted arena retires only its queued copies. Small
         // staging wraps must not drain later encoder/decoder work on SM121.
         // Host-admission denial retains the ordinary ring/arena fallback.
-        const event_eligible = if (bytes.len <= pinned_scalar_upload_slot_size) !cudaPinnedScalarUploadsDisabled() else !cudaPinnedUploadArenaDisabled();
+        const event_eligible = true;
         const arena = if (event_eligible and self.capability_profile == .lightonocr3) if (self.ctx.video_cache_budget.admission != null)
             try self.acquirePinnedMetadataArena()
         else
@@ -12727,19 +12709,8 @@ const pinned_scalar_upload_slot_count: usize = 2048;
 const pinned_upload_arena_capacity: usize = 1024 * 1024;
 const pinned_upload_arena_alignment: usize = 64;
 
-fn cudaPinnedScalarUploadsDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_PINNED_SCALAR_UPLOADS", false);
-}
-
-fn cudaPinnedUploadArenaDisabled() bool {
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_CUDA_DISABLE_PINNED_UPLOAD_ARENA",
-        cudaPinnedScalarUploadsDisabled(),
-    );
-}
-
 pub fn cudaPinnedScalarDownloadsDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_PINNED_SCALAR_DOWNLOADS", false);
+    return false;
 }
 
 fn cudaAsyncI32ScalarDownloadStagingEnabled(self: *const CudaCompute) bool {
@@ -13109,7 +13080,6 @@ fn cudaQ4_0LmHeadQ8_1ArgmaxEnabled(self: *const CudaCompute) bool {
 fn pinnedScalarUploadEligible(self: *CudaCompute, bytes: []const u8) bool {
     return bytes.len != 0 and
         bytes.len <= pinned_scalar_upload_slot_size and
-        !cudaPinnedScalarUploadsDisabled() and
         !self.debug_cuda_graph_capture_active;
 }
 
@@ -13157,7 +13127,6 @@ fn copyFromPinnedScalarUploadRing(self: *CudaCompute, device: buffer_mod.DeviceB
 pub fn copyFromPinnedUploadArena(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8) !bool {
     if (bytes.len <= pinned_scalar_upload_slot_size or
         bytes.len > pinned_upload_arena_capacity or
-        cudaPinnedUploadArenaDisabled() or
         self.debug_cuda_graph_capture_active)
     {
         return false;
@@ -13232,7 +13201,6 @@ fn uploadCachedDecodeScalars(self: *CudaCompute) !void {
 }
 
 fn decodeScalarsAutoAdvanceReplaySlot(self: *const CudaCompute) ?usize {
-    if (!cudaDebugGraphAutoAdvanceDecodeScalarsEnabled()) return null;
     if (!cudaDebugGraphPersistentReplayEnabled(self)) return null;
     if (self.debug_cuda_decode_scalars.ptr == 0) return null;
     const slot_idx = self.debug_cuda_graph_prepared_slot orelse return null;
@@ -14712,11 +14680,11 @@ fn cudaTempArenaAdmissionBudgetBytes(self: *const CudaCompute) usize {
 }
 
 pub fn cudaDeferredFreeEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DEFER_FREE", true);
+    return true;
 }
 
 pub fn cudaDeferredFreeConfiguredBytes() usize {
-    const mb = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DEFER_FREE_BUDGET_MB") orelse 512;
+    const mb = 512;
     return std.math.mul(usize, mb, 1024 * 1024) catch 0;
 }
 pub fn cudaDeferredFreeBudgetBytes(self: *const CudaCompute) usize {
@@ -15271,13 +15239,8 @@ test "LightOnOCR3 CUDA split attention plans logical context and preserves graph
     try std.testing.expectEqual(@as(usize, 5), (capture + 127) / 128);
 }
 
-fn cudaDebugGraphAutoAdvanceDecodeScalarsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_AUTO_ADVANCE_SCALARS", true);
-}
-
 fn cudaDebugGraphCaptureAllowUnpinned(self: *const CudaCompute) bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_ALLOW_UNPINNED", false) or
-        ((cudaRequestDecodeGraphReplayMode(self) != .off) and cudaTempStableReuseEnabled());
+    return ((cudaRequestDecodeGraphReplayMode(self) != .off) and cudaTempStableReuseEnabled());
 }
 
 fn cudaDebugGraphCaptureTensorTraceEnabled() bool {
@@ -17520,7 +17483,6 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     else
         [_]u32{ 1, 1, 1, 1, 0 };
     const use_auto_decode_scalars =
-        cudaDebugGraphAutoAdvanceDecodeScalarsEnabled() and
         cudaDebugGraphPersistentReplayEnabled(self) and
         !self.debug_cuda_decode_scalars_auto_advance_blocked and
         self.kernels.supportsDecodeScalarsAdvance() and
@@ -23368,7 +23330,7 @@ fn groupedAttentionKeysF16Op(ctx: *anyopaque, rows: CT) anyerror!?CT {
 /// or when `ANTFLY_INFERENCE_CUDA_PREFILL_VISIBLE_SPANS=0`.
 fn decoderRuntimeSetPrefillVisibleSpansOp(ctx: *anyopaque, spans: []const [2]u32) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (spans.len != 0 and (self.ctx.info.compute_major < 8 or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_VISIBLE_SPANS", true))) return false;
+    if (spans.len != 0 and (self.ctx.info.compute_major < 8)) return false;
     if (spans.len == 0 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_VISIBLE_SPANS"))
         std.debug.print("prefill_visible_spans: launches={d}\n", .{self.kernels.prefill_visible_span_launches});
     const set = self.kernels.setPrefillVisibleSpans(&self.ctx, self.allocator, spans) catch false;
@@ -32026,7 +31988,7 @@ pub fn sdpaLaunch(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const 
     // (`tile/attention_unmasked.zig`), validated against F64 and the F32
     // schedule's embeddings; ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0
     // restores the F32 kernels.
-    if (bias_mode == 0 and self.capability_profile == .bert_encoder and attentionTilesEnabled()) {
+    if (bias_mode == 0 and self.capability_profile == .bert_encoder) {
         if (try self.kernels.launchAttentionTilesF16(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, mask_device, batch, seq_len, num_heads, head_dim, head_major, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
             self.stats.attention_tiles_f16_launches += 1;
             self.stats.launch_attention += 1;
@@ -32074,7 +32036,7 @@ pub fn tryDenseGroupedSdpa(self: *CudaCompute, key: cudnn_sdpa_mod.Key, inputs: 
     if (!cudnn_sdpa_mod.denseGroupedF16(key) or self.strict_f32_weights or
         self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
         self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active or
-        self.embedding_gemma2.cudnn_unavailable or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GROUPED_SDPA", true)) return false;
+        self.embedding_gemma2.cudnn_unavailable) return false;
     // All extents are bounded by denseGroupedF16 and aligned to 512 bytes.
     const q = key.sequence * key.q_heads * key.dim * 2;
     const kv = key.sequence * key.kv_heads * key.dim * 2;
@@ -32544,7 +32506,7 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
 }
 
 pub fn cudaF32TiledAttentionEnabled(qualified_default: bool) bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F32_TILED_ATTENTION", qualified_default);
+    return qualified_default;
 }
 
 /// Full-precision unmasked attention over strided BSHD views. Reuse the shared
@@ -32763,10 +32725,6 @@ pub fn unmaskedQueryTileAttention(self: *CudaCompute, schedule: QueryTileAttenti
     return output.intoTensor();
 }
 
-fn attentionTilesEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_ATTENTION_TILES", true);
-}
-
 fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, allow_planned_f16: bool, video_batch_after_first: bool) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const f16_shape = batch > 0 and batch <= 4 and seq_len > 0 and seq_len <= 3136 and num_heads == 12 and head_dim == 64 and self.kernels.attention_window_tiles_f16_d64 != null;
@@ -32780,7 +32738,7 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     // Width-72 vision attention takes the F16 tensor-core tiles in place of
     // the F32 vendor products; ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0
     // restores them.
-    if (tiled_vision and attentionTilesEnabled()) {
+    if (tiled_vision) {
         const q = tensorFromCt(q_ct);
         const k = tensorFromCt(k_ct);
         const v = tensorFromCt(v_ct);
@@ -34048,10 +34006,6 @@ fn gqaPagedAttentionWithDeviceKv(
     }
     const h_kv = try checkedMul(num_kv_heads, head_dim);
     const compressed_format = cudaPagedKvFormat(storage.storage.config.dtype);
-    if (cudaTurboquantKvFormat(storage.storage.config.dtype) != null and cudaTurboquantKvDisabled()) {
-        self.stats.device_kv_fail_read += 1;
-        return error.CudaPagedKvUnsupported;
-    }
 
     if (!attention.skip_kv_write)
         try appendDeviceKvRows(self, storage, kv, attention.layer_index, attention.kv_sequence_len, attention.kv_position_offset, attention.query_sequence_len, k_ct, v_ct, num_kv_heads, head_dim, attention.sliding_window);
@@ -35720,7 +35674,7 @@ fn cudaDecoderRuntimeReserveKvTokens(config: gpt_model.Config, current_kv_tokens
 }
 
 fn cudaDecoderRuntimeOverrideLevel() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4;
+    return 4;
 }
 
 fn cudaGemmaPreparedLayers(configured_layers: usize) usize {
@@ -35849,7 +35803,7 @@ fn cudaPrepareGemmaDecoderRuntimeFamily(
     const prepared_layer_count = cudaGemmaPreparedLayers(@min(configured_layer_count, layer_count));
     const override_level = cudaDecoderRuntimeOverrideLevel();
     if (override_level == 0) return false;
-    const prepare_gated_block_slots = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK");
+    const prepare_gated_block_slots = false;
 
     for (0..prepared_layer_count) |layer| {
         var name_buf: [256]u8 = undefined;
@@ -36730,308 +36684,6 @@ fn inferCudaGemmaPleSlotFromQSlot(self: *const CudaCompute, q_slot: usize, compt
     };
 }
 
-fn runGatedDecoderBlockOp(ctx: *anyopaque, request: *const ops.RunGatedDecoderBlockRequest) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK")) {
-        traceCudaGatedBlockDecline("disabled");
-        return null;
-    }
-    if (self.debug_cuda_graph_capture_active) {
-        traceCudaGatedBlockDecline("graph-capture");
-        return null;
-    }
-    if (request.ffn_layer_norm_slot != null) {
-        traceCudaGatedBlockDecline("layer-norm-ffn");
-        return null;
-    }
-
-    var q_for_attention: CT = undefined;
-    var k_for_attention: CT = undefined;
-    var v_for_attention: CT = undefined;
-    var owns_q_for_attention = false;
-    var owns_k_for_attention = false;
-    var owns_v_for_attention = false;
-    var v_normed_flat: ?CT = null;
-    var qkv_first_owner: ?CT = null;
-    var qkv_second_owner: ?CT = null;
-    var qkv_third_owner: ?CT = null;
-    defer if (qkv_third_owner) |tensor| freeTensor(ctx, tensor);
-    defer if (qkv_second_owner) |tensor| freeTensor(ctx, tensor);
-    defer if (qkv_first_owner) |tensor| freeTensor(ctx, tensor);
-    defer if (v_normed_flat) |flat| freeTensor(ctx, flat);
-    defer if (owns_v_for_attention) freeTensor(ctx, v_for_attention);
-    defer if (owns_k_for_attention) freeTensor(ctx, k_for_attention);
-    defer if (owns_q_for_attention) freeTensor(ctx, q_for_attention);
-
-    if (request.attention_input) |attention_input| {
-        const q_slot = request.q_linear_slot orelse {
-            traceCudaGatedBlockDecline("missing-q-slot");
-            return null;
-        };
-        const k_slot = request.k_linear_slot orelse {
-            traceCudaGatedBlockDecline("missing-k-slot");
-            return null;
-        };
-        const v_slot = request.v_linear_slot orelse {
-            traceCudaGatedBlockDecline("missing-v-slot");
-            return null;
-        };
-        const q_head_norm_slot = request.q_head_norm_slot orelse inferCudaGemmaHeadNormSlotFromQSlot(self, q_slot, .q) orelse {
-            traceCudaGatedBlockDecline("missing-q-head-norm");
-            return null;
-        };
-        const k_head_norm_slot = request.k_head_norm_slot orelse inferCudaGemmaHeadNormSlotFromQSlot(self, q_slot, .k) orelse {
-            traceCudaGatedBlockDecline("missing-k-head-norm");
-            return null;
-        };
-        if (request.rope_active_dim == 0) {
-            traceCudaGatedBlockDecline("missing-rope");
-            return null;
-        }
-
-        const rows = decoderRuntimeInputRows(attention_input, request.hidden_size) catch return null;
-        if (rows == 0 or rows != request.attention.query_sequence_len) {
-            traceCudaGatedBlockDecline("rows-mismatch");
-            return null;
-        }
-        const q_dim = try checkedMul(request.num_heads, request.head_dim);
-        const kv_dim = try checkedMul(request.num_kv_heads, request.head_dim);
-        const qkv = (try decoderRuntimeApplyLinearQkvOp(ctx, &.{
-            .q_slot = q_slot,
-            .k_slot = k_slot,
-            .v_slot = v_slot,
-            .input = attention_input,
-            .in_dim = request.hidden_size,
-            .q_out_dim = q_dim,
-            .kv_out_dim = kv_dim,
-        })) orelse {
-            traceCudaGatedBlockDecline("qkv");
-            return null;
-        };
-        qkv_first_owner = qkv.first;
-        qkv_second_owner = qkv.second;
-        qkv_third_owner = qkv.third;
-
-        const position_offset = if (request.attention.total_sequence_len >= request.attention.query_sequence_len)
-            request.attention.total_sequence_len - request.attention.query_sequence_len
-        else
-            request.attention.kv_position_offset;
-        const q_scale: f32 = if (request.global_head_dim != 0)
-            @sqrt(@as(f32, @floatFromInt(request.head_dim)))
-        else
-            1.0;
-        q_for_attention = (try decoderRuntimeApplyHeadNormRopeSlot(
-            ctx,
-            qkv.first,
-            q_head_norm_slot,
-            rows,
-            q_dim,
-            request.head_dim,
-            request.rope_active_dim,
-            request.eps,
-            request.rope_theta,
-            request.rope_freq_scale,
-            position_offset,
-            rows,
-            request.rope_consecutive_pairs,
-            q_scale,
-        )) orelse {
-            traceCudaGatedBlockDecline("q-head-norm-rope");
-            return null;
-        };
-        owns_q_for_attention = true;
-
-        k_for_attention = (try decoderRuntimeApplyHeadNormRopeSlot(
-            ctx,
-            qkv.second,
-            k_head_norm_slot,
-            rows,
-            kv_dim,
-            request.head_dim,
-            request.rope_active_dim,
-            request.eps,
-            request.rope_theta,
-            request.rope_freq_scale,
-            position_offset,
-            rows,
-            request.rope_consecutive_pairs,
-            1.0,
-        )) orelse {
-            traceCudaGatedBlockDecline("k-head-norm-rope");
-            return null;
-        };
-        owns_k_for_attention = true;
-
-        if (request.global_head_dim != 0) {
-            const reshaped_v = try reshape2dOp(ctx, qkv.third, rows * request.num_kv_heads, request.head_dim);
-            defer freeTensor(ctx, reshaped_v);
-            const normed_flat = (try rmsNormBare(ctx, reshaped_v, request.head_dim, request.eps)) orelse {
-                traceCudaGatedBlockDecline("v-rms-bare");
-                return null;
-            };
-            v_normed_flat = normed_flat;
-            v_for_attention = try reshape2dOp(ctx, normed_flat, rows, kv_dim);
-            owns_v_for_attention = true;
-        } else {
-            v_for_attention = qkv.third;
-        }
-    } else {
-        q_for_attention = request.q orelse {
-            traceCudaGatedBlockDecline("missing-q");
-            return null;
-        };
-        k_for_attention = request.k orelse {
-            traceCudaGatedBlockDecline("missing-k");
-            return null;
-        };
-        v_for_attention = request.v orelse {
-            traceCudaGatedBlockDecline("missing-v");
-            return null;
-        };
-    }
-
-    const attention_residual = (try runAttentionResidualOp(ctx, &.{
-        .q = q_for_attention,
-        .k = k_for_attention,
-        .v = v_for_attention,
-        .residual = request.residual,
-        .attention = request.attention,
-        .attention_sink = request.attention.attention_sink,
-        .num_heads = request.num_heads,
-        .num_kv_heads = request.num_kv_heads,
-        .head_dim = request.head_dim,
-        .linear_slot = request.attention_linear_slot,
-        .pre_linear_rms_norm_slot = request.attention_pre_linear_rms_norm_slot,
-        .post_linear_rms_norm_slot = request.attention_post_linear_rms_norm_slot,
-        .hidden_size = request.hidden_size,
-        .eps = request.eps,
-    })) orelse return null;
-    errdefer freeTensor(ctx, attention_residual);
-
-    var ffn_input = attention_residual;
-    var owns_ffn_input = false;
-    if (request.ffn_rms_norm_slot) |slot_id| {
-        const normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
-            .slot = slot_id,
-            .input = attention_residual,
-            .hidden_size = request.hidden_size,
-            .eps = request.eps,
-        })) orelse {
-            freeTensor(ctx, attention_residual);
-            return null;
-        };
-        ffn_input = normed;
-        owns_ffn_input = true;
-    }
-    defer if (owns_ffn_input) freeTensor(ctx, ffn_input);
-
-    const block_output = (try runGatedFfnResidualOp(ctx, &.{
-        .gate_linear_slot = request.gate_ffn_linear_slot,
-        .up_linear_slot = request.up_ffn_linear_slot,
-        .down_linear_slot = request.down_ffn_linear_slot,
-        .input = ffn_input,
-        .residual = attention_residual,
-        .post_gate_rms_norm_slot = request.ffn_post_gate_rms_norm_slot,
-        .post_down_rms_norm_slot = request.ffn_post_down_rms_norm_slot,
-        .output_scale = if (request.ple == null) request.output_scale else null,
-        .hidden_size = request.hidden_size,
-        .intermediate_size = request.intermediate_size,
-        .eps = request.eps,
-        .activation = request.activation,
-        .planned_layer_contract = request.planned_layer_contract,
-    })) orelse {
-        freeTensor(ctx, attention_residual);
-        return null;
-    };
-    freeTensor(ctx, attention_residual);
-    var block_output_owned = true;
-    defer if (block_output_owned) freeTensor(ctx, block_output);
-
-    if (request.ple) |ple| {
-        const q_slot = request.q_linear_slot orelse {
-            traceCudaGatedBlockDecline("ple-missing-q-slot");
-            return null;
-        };
-        const ple_dim = request.ple_hidden_size;
-        if (ple_dim == 0) {
-            traceCudaGatedBlockDecline("ple-missing-dim");
-            return null;
-        }
-        const gate_slot_id = request.ple_gate_linear_slot orelse inferCudaGemmaPleSlotFromQSlot(self, q_slot, .gate) orelse {
-            traceCudaGatedBlockDecline("ple-missing-gate-slot");
-            return null;
-        };
-        const proj_slot_id = request.ple_proj_linear_slot orelse inferCudaGemmaPleSlotFromQSlot(self, q_slot, .proj) orelse {
-            traceCudaGatedBlockDecline("ple-missing-proj-slot");
-            return null;
-        };
-        const post_norm_slot_id = request.ple_post_norm_slot orelse inferCudaGemmaPleSlotFromQSlot(self, q_slot, .post_norm) orelse {
-            traceCudaGatedBlockDecline("ple-missing-post-norm-slot");
-            return null;
-        };
-        const gate_slot = self.decoder_runtime_linear_slots.getPtr(gate_slot_id) orelse {
-            traceCudaGatedBlockDecline("ple-gate-slot-unprepared");
-            return null;
-        };
-        const proj_slot = self.decoder_runtime_linear_slots.getPtr(proj_slot_id) orelse {
-            traceCudaGatedBlockDecline("ple-proj-slot-unprepared");
-            return null;
-        };
-        const post_norm_slot = self.decoder_runtime_rms_norm_slots.getPtr(post_norm_slot_id) orelse {
-            traceCudaGatedBlockDecline("ple-post-norm-unprepared");
-            return null;
-        };
-        if (gate_slot.in_dim != request.hidden_size or gate_slot.out_dim != ple_dim or
-            proj_slot.in_dim != ple_dim or proj_slot.out_dim != request.hidden_size or
-            post_norm_slot.hidden_size != request.hidden_size or gate_slot.bias != null or proj_slot.bias != null)
-        {
-            traceCudaGatedBlockDecline("ple-slot-shape");
-            return null;
-        }
-        const rows = decoderRuntimeInputRows(block_output, request.hidden_size) catch {
-            traceCudaGatedBlockDecline("ple-rows");
-            return null;
-        };
-        const gated = (try linearNoBiasActivationSliceLastDim(
-            ctx,
-            block_output,
-            &gate_slot.weight,
-            ple,
-            rows,
-            request.hidden_size,
-            ple_dim,
-            0,
-            request.activation,
-        )) orelse fallback: {
-            const gate_projected = try linearNoBias(ctx, block_output, &gate_slot.weight, rows, request.hidden_size, ple_dim);
-            defer freeTensor(ctx, gate_projected);
-            break :fallback (try activationMultiply(ctx, gate_projected, ple, request.activation)) orelse {
-                traceCudaGatedBlockDecline("ple-gate-fallback");
-                return null;
-            };
-        };
-        defer freeTensor(ctx, gated);
-        const projected = (try linearNoBias(ctx, gated, &proj_slot.weight, rows, ple_dim, request.hidden_size));
-        defer freeTensor(ctx, projected);
-        const result = if (request.output_scale) |scale|
-            (try rmsNormAddOutputScaleTensor(ctx, projected, &post_norm_slot.weight, block_output, scale, request.hidden_size, request.eps)) orelse {
-                traceCudaGatedBlockDecline("ple-post-scale");
-                return null;
-            }
-        else
-            (try rmsNormAddTensor(ctx, projected, &post_norm_slot.weight, block_output, request.hidden_size, request.eps)) orelse {
-                traceCudaGatedBlockDecline("ple-post");
-                return null;
-            };
-        freeTensor(ctx, block_output);
-        block_output_owned = false;
-        return result;
-    }
-
-    block_output_owned = false;
-    return block_output;
-}
-
 fn runAttentionOutputResidualOp(ctx: *anyopaque, request: *const ops.RunAttentionOutputResidualRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     self.stats.decoder_runtime_attention_residual_attempts += 1;
@@ -37520,7 +37172,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .linearPairInputs = &linearPairInputs,
     .linearTriple = &linearTriple,
     .runGatedFfnResidual = &runGatedFfnResidualOp,
-    .runGatedDecoderBlock = &runGatedDecoderBlockOp,
     .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
     .moeRoutedExperts = &moeRoutedExpertsOp,
     .groupedAttention = &groupedAttentionOp,
@@ -45352,7 +45003,7 @@ test "LightOnOCR3 CUDA metadata upload rollbacks preserve copied bytes without a
     for (got[0..16]) |value| try std.testing.expectEqual(@as(u8, 0x99), value);
     for (got[20..64]) |value| try std.testing.expectEqual(@as(u8, 0x99), value);
     for (got[192..]) |value| try std.testing.expectEqual(@as(u8, 0x99), value);
-    const expected: usize = @intFromBool(!cudaPinnedScalarUploadsDisabled()) + @as(usize, @intFromBool(!cudaPinnedUploadArenaDisabled()));
+    const expected: usize = 2;
     try std.testing.expectEqual(expected, compute.ocr_pinned_metadata_event_uploads);
     try std.testing.expectEqual(expected, compute.ocr_pinned_metadata_uploads);
     try std.testing.expectEqual(expected == 0, compute.ocr_pinned_metadata_arena.host.ptr == null);
@@ -52597,9 +52248,7 @@ const CudaKvCodec = struct {
         };
         const value_format: u32 = if (compressed_format != null and dtype == .f16)
             cuda_kv_value_format_f16
-        else if (compressed_format != null and cudaTurboquantInt4ValuesEnabled())
-            cuda_kv_value_format_int4_group
-        else if (compressed_format != null and !cudaTurboquantCompressedVDisabled())
+        else if (compressed_format != null)
             cuda_kv_value_format_int8_per_head
         else
             cuda_kv_value_format_f32;

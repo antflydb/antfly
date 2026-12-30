@@ -100,9 +100,7 @@ const loadA4bPreparedPackForConfig = CudaCompute.loadA4bPreparedPackForConfig;
 pub fn beginPromptLookupBatch(cb: *const ops.ComputeBackend, config: gpt_model.Config, rows: usize, head: CT) ?CudaCompute.CausalDecodeScope {
     if (!acceptsPhysicalImplementation(cb.vtable)) return null;
     const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK") or
-        (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4) != 4 or
-        !hasLookupProjections(compute, config)) return null;
+    if (!hasLookupProjections(compute, config)) return null;
     return CudaCompute.CausalDecodeScope.begin(cb, rows, head);
 }
 
@@ -580,7 +578,7 @@ fn a4bPackedProjectionLayout(
 /// them back from it. `ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES=0` keeps
 /// them mapped.
 pub fn releaseUploadedPages() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES", true);
+    return true;
 }
 
 const MappedA4bExperts = struct {
@@ -852,13 +850,13 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     self.gemma4.ple_host_enabled = qualified and e4b and @import("ple_host.zig").requested();
     self.gemma4.e4b_sm89_qualified = qualified and e4b and self.ctx.info.compute_major == 8 and self.ctx.info.compute_minor == 9;
     self.kernels.small_q4_q8_decode = self.gemma4.e4b_sm89_qualified and !self.resident_training_cache and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_SMALL_DECODE_TILES", false);
-    self.gemma4.chunked_upload = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_CHUNKED_UPLOAD", true);
+        false;
+    self.gemma4.chunked_upload = self.gemma4.e4b_sm89_qualified;
     self.gemma4.temp_lru = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
     try self.configureGemma4Projector(if (self.gemma4.e4b_sm89_qualified) .sm89 else .disabled);
     self.gemma4.raw_q4_prefill = qualified and cudaTensorCoreQuantRequested() and
         self.kernels.linear_q4_0_raw_bf16_m64n32 != null and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL", self.gemma4.e4b_sm89_qualified);
+        self.gemma4.e4b_sm89_qualified;
     // Model-scoped defaults: unrelated decoder/encoder profiles retain
     // their existing selection, as do explicit diagnostic overrides.
     if (!self.gemma4.e4b_sm89_qualified) return;
@@ -2334,8 +2332,6 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
         try std.testing.expectEqual(.automatic, compute.kernels.gqa_prefill_profile);
         try std.testing.expectEqual(.automatic, compute.kernels.gqa_score_prework_mode);
     }
-    var raw_env = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL");
-    defer raw_env.restore(std.testing.allocator);
     const actual_device = compute.ctx.info;
     defer compute.ctx.info = actual_device;
     compute.ctx.info.compute_major = 12;
@@ -2841,9 +2837,6 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
     try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var slots = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS");
-    defer slots.restore(a);
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS", "0", 1);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);

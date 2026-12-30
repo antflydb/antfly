@@ -966,7 +966,7 @@ pub fn prepareWithOptions(
             // SM89 keeps explicit experimental admission until measured there;
             // other targets retain their original attention schedule.
             const qualified_warp = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
-            const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE");
+            const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and false;
             if (qualified_warp and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true)) {
                 cuda_compute.gemma4.temp_lru = true;
                 cuda_compute.configureBoundedTemporaryReuse();
@@ -990,7 +990,7 @@ pub fn prepareWithOptions(
             if (plan.warp_decode) {
                 cuda_compute.kernels.f16_gqa_warp_split_enabled = true;
                 cuda_compute.kernels.f16_mqa_warp_split_enabled = qualified_warp and
-                    mqa and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_MQA_WARP_SPLIT", automatic_mqa);
+                    mqa and automatic_mqa;
                 cuda_compute.kernels.gqa_score_prework_mode = @import("../ops/cuda/kernels.zig").scorePreworkModeForPartitionedDecode(
                     cuda_compute.kernels.gqa_score_prework_mode,
                     cuda_compute.kernels.gqa_score_prework_consumer_mode,
@@ -1020,7 +1020,7 @@ pub fn prepareWithOptions(
     // Readout requests reuse their per-layer temporaries under their own
     // in-use peak (`request_high_water.zig`).
     cuda_compute.request_high_water.enabled = model_manifest.decider_declared and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
+        true;
     cuda_compute.decider.grouped_chunk16 = model_manifest.decider_declared and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared and !decider_fp32;
@@ -1102,10 +1102,10 @@ pub fn prepareWithOptions(
         a4b_inference != null,
         cuda_compute.ctx.info.compute_major,
         cuda_compute.ctx.info.compute_minor,
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") != null) platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") else null,
+        null,
     );
     cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_partitioned or
-        (dense_q16 and gb10 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT"));
+        (dense_q16 and gb10 and false);
     if (a4b_partitioned) cuda_compute.kernels.gqa_score_prework_mode = @import("../ops/cuda/kernels.zig").scorePreworkModeForPartitionedDecode(
         cuda_compute.kernels.gqa_score_prework_mode,
         cuda_compute.kernels.gqa_score_prework_consumer_mode,

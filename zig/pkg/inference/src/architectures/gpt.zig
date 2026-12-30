@@ -487,12 +487,8 @@ pub const Layer0DecoderOverrides = struct {
     mlp_down_slots: [decoder_override_layer_capacity]?usize = @as([decoder_override_layer_capacity]?usize, @splat(null)),
 };
 
-fn cudaPreparedDecoderSlotsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS", true);
-}
-
 fn cudaDecoderSlotOverrideLevel() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4;
+    return 4;
 }
 
 fn cudaGemmaPreparedLayers(configured_layers: usize) usize {
@@ -587,7 +583,7 @@ fn maybePrepareCudaGemmaDecoderOverrides(
     trace_sink: ?*ActivationTraceSink,
 ) !Layer0DecoderOverrides {
     if (cb.kind() != .cuda or config.family != .gemma) return overrides;
-    if (!cudaPreparedDecoderSlotsEnabled() or trace_sink != null) return overrides;
+    if (trace_sink != null) return overrides;
     if (!layer0DecoderOverridesEmpty(overrides)) return overrides;
 
     const configured_layer_count: usize = @intCast(config.num_hidden_layers);
@@ -2356,8 +2352,7 @@ pub fn forwardPrefillHiddenFromEmbeddingsWithLayer0Overrides(
 ) !HiddenTensorResult {
     const can_prune = switch (cb.kind()) {
         .native => nativeSharedKvPrefillEnabled(config) and layer0DecoderOverridesEmpty(overrides),
-        .cuda => getenvBool("ANTFLY_INFERENCE_CUDA_MULTIMODAL_SHARED_KV_PREFILL") or
-            @import("../ops/cuda/cuda_compute.zig").CudaCompute.nativePrefillPolicySelected(cb) or
+        .cuda => @import("../ops/cuda/cuda_compute.zig").CudaCompute.nativePrefillPolicySelected(cb) or
             (@import("../ops/cuda/cuda_compute.zig").CudaCompute.gemma4SharedKvPrefillEnabled(cb) and
                 preparedSharedKvPrefillEligible(config, overrides, batch, seq_len, decode_context)),
         else => false,
@@ -2927,8 +2922,7 @@ fn cudaCaptureFinalHiddenProbeEnabled(
     seq_len: usize,
     decode_context: ?*const DecodeContext,
 ) bool {
-    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_FINAL_HIDDEN", false) and
-        !cudaDecodeGraphReplayPrefersGraph(cb)) return false;
+    if (!cudaDecodeGraphReplayPrefersGraph(cb)) return false;
     if (cb.kind() != .cuda) return false;
     if (batch != 1) return false;
     return actualQuerySeqLen(seq_len, decode_context) == 1;
@@ -2941,8 +2935,7 @@ fn cudaCaptureGreedyTokenProbeEnabled(
     decode_context: ?*const DecodeContext,
 ) bool {
     if (!cudaCaptureFinalHiddenProbeEnabled(cb, batch, seq_len, decode_context)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_GREEDY_TOKEN", false) or
-        cudaDecodeGraphReplayPrefersGraph(cb);
+    return cudaDecodeGraphReplayPrefersGraph(cb);
 }
 
 fn forwardGreedyLastTokenTensorFromEmbeddingsWithLayer0Overrides(
@@ -7708,7 +7701,7 @@ fn finishGemmaDenseNoPleFfnTail(
 
     const ffn_started_at = monotonicNowNs();
     if (mlp_gate_slot != null and mlp_up_slot != null and mlp_down_slot != null and mlp_sub_norm_slot != null) {
-        const ffn_output_scale = if (config.hasPle() or branchGemma4LayerOutputScaleDebug())
+        const ffn_output_scale = if (config.hasPle())
             null
         else
             try getLayerOutputScaleWeight(cb, config, layer);
@@ -7742,7 +7735,7 @@ fn finishGemmaDenseNoPleFfnTail(
                 layer_result = ple_result;
             }
 
-            const scaled = if (branchGemma4LayerOutputScaleDebug() or layer_result_output_scaled)
+            const scaled = if (layer_result_output_scaled)
                 layer_result
             else
                 try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
@@ -7762,7 +7755,7 @@ fn finishGemmaDenseNoPleFfnTail(
     debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - ffn_started_at);
 
     const ffn_residual = residual_blk: {
-        if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or !branchGemma4LayerOutputScaleDebug())) {
+        if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or true)) {
             if (try applyGemmaFfnPostNormResidual(cb, allocator, config, ffn_out_raw, sa_out, layer, &name_buf)) |fused| {
                 break :residual_blk fused;
             }
@@ -7771,7 +7764,7 @@ fn finishGemmaDenseNoPleFfnTail(
         defer if (ffn_out != ffn_out_raw) cb.free(ffn_out);
         try maybeDumpGatedLayerStageStats(cb, allocator, layer, "ffn-post", ffn_out, hidden_size);
         try maybeCaptureActivationTrace(trace_sink, cb, allocator, "ffn_post", layer, ffn_out, hidden_size);
-        if (config.hasPle() or !branchGemma4LayerOutputScaleDebug()) {
+        {
             break :residual_blk try cb.residualAdd(ffn_out, sa_out);
         }
         break :residual_blk try addLayerOutputScaledBranch(cb, allocator, config, ffn_out, sa_out, total, hidden_size, layer);
@@ -7791,7 +7784,7 @@ fn finishGemmaDenseNoPleFfnTail(
         layer_result = ple_result;
     }
 
-    const scaled = if (branchGemma4LayerOutputScaleDebug() or layer_result_output_scaled)
+    const scaled = if (layer_result_output_scaled)
         layer_result
     else
         try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
@@ -8125,7 +8118,7 @@ fn decoderBlockImpl(
         attn_q_slot != null and attn_k_slot != null and attn_v_slot != null and
         attn_out_proj_linear_slot != null and mlp_gate_slot != null and
         mlp_up_slot != null and mlp_down_slot != null and
-        (!config.hasPle() or cb.kind() != .cuda or platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK")))
+        (!config.hasPle() or cb.kind() != .cuda))
     {
         if (prefillTraceEnabled() and decode_context != null and decode_context.?.attention_mode == .paged_prefill and layer == 0) {
             debugPrint("prefill-trace: gpt layer0 gated block attempt input path\n", .{});
@@ -9046,7 +9039,7 @@ fn decoderBlockImpl(
                 }
 
                 var layer_result_output_scaled = false;
-                const use_branch_output_scale = config.family == .gemma and branchGemma4LayerOutputScaleDebug();
+                const use_branch_output_scale = false;
                 norm_started_at = monotonicNowNs();
                 var layer_result = blk_parallel_post: {
                     if (allowGemmaRmsNormAddResidualFusion(trace_sink) and
@@ -9109,7 +9102,7 @@ fn decoderBlockImpl(
             const ffn_residual = residual_blk: {
                 const ffn_started_at = monotonicNowNs();
                 if (allowGemmaRmsNormAddResidualFusion(trace_sink) and
-                    (config.hasPle() or !branchGemma4LayerOutputScaleDebug()) and
+                    (config.hasPle() or true) and
                     mlp_gate_slot != null and mlp_up_slot != null and mlp_down_slot != null)
                 {
                     if (try cb.runGatedFfnResidual(&.{
@@ -9138,7 +9131,7 @@ fn decoderBlockImpl(
                 debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - ffn_started_at);
 
                 if (block_ple == null) {
-                    if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or !branchGemma4LayerOutputScaleDebug())) {
+                    if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or true)) {
                         if (try applyGemmaFfnPostNormResidual(cb, allocator, config, ffn_out_raw, sa_out, layer, &name_buf)) |fused| {
                             break :residual_blk fused;
                         }
@@ -9147,7 +9140,7 @@ fn decoderBlockImpl(
                     defer if (ffn_out != ffn_out_raw) freeTensorWithCleanup(cb, ffn_out, raw_overrides.cleanup);
                     try maybeDumpGatedLayerStageStats(cb, allocator, layer, "ffn-post", ffn_out, hidden_size);
                     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "ffn_post", layer, ffn_out, hidden_size);
-                    if (config.hasPle() or !branchGemma4LayerOutputScaleDebug()) {
+                    {
                         break :residual_blk try cb.residualAdd(ffn_out, sa_out);
                     }
                     break :residual_blk try addLayerOutputScaledBranch(cb, allocator, config, ffn_out, sa_out, total, hidden_size, layer);
@@ -9182,7 +9175,7 @@ fn decoderBlockImpl(
             }
             try maybeDumpGatedLayerStageStats(cb, allocator, layer, "ple", layer_result, hidden_size);
             try maybeCaptureActivationTrace(trace_sink, cb, allocator, "ple", layer, layer_result, hidden_size);
-            const scaled = if (layer_result_output_scaled or (!config.hasPle() and branchGemma4LayerOutputScaleDebug())) layer_result else try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
+            const scaled = if (layer_result_output_scaled or (!config.hasPle() and false)) layer_result else try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
             try maybeDumpGatedLayerStageStats(cb, allocator, layer, "output-scale", scaled, hidden_size);
             try maybeCaptureActivationTrace(trace_sink, cb, allocator, "output_scale", layer, scaled, hidden_size);
             try dumpLayerLastRowStats(cb, allocator, layer, scaled, hidden_size);
@@ -9787,7 +9780,7 @@ pub const FinalLogitTransform = struct { scale: f32 = 1, softcap: f32 = 0 };
 
 pub fn finalLogitTransform(config: Config) FinalLogitTransform {
     return .{
-        .scale = if (config.family == .gemma and config.weight_tying and scaleGemma4TiedLogitsDebug()) 1.0 / config.tokenEmbeddingScale() else 1,
+        .scale = 1,
         .softcap = config.final_logit_softcapping,
     };
 }
@@ -10034,7 +10027,7 @@ fn disablePleDebug() bool {
 }
 
 fn disablePreparedDecoderSlotsDebug() bool {
-    return getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_PREPARED_DECODER_SLOTS");
+    return false;
 }
 
 fn allowDenseBlockFastPath(decode_context: ?*const DecodeContext) bool {
@@ -10097,25 +10090,12 @@ fn shouldSnapshotGemma4PromptLayer(config: Config, layer: usize) bool {
         layer + 1 == config.num_hidden_layers;
 }
 
-fn disableGemma4LayerOutputScaleDebug() bool {
-    return getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE") or
-        getenvBool("ANTFLY_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE");
-}
-
-fn branchGemma4LayerOutputScaleDebug() bool {
-    return getenvBool("ANTFLY_INFERENCE_GEMMA4_BRANCH_LAYER_OUTPUT_SCALE");
-}
-
 fn allowGemmaRmsNormAddResidualFusion(trace_sink: ?*ActivationTraceSink) bool {
     if (trace_sink != null) return false;
     if (debugTensorStatsEnabled()) return false;
     if (debugTensorSampleIndex() != null) return false;
     if (dumpGatedLayerTarget() != null) return false;
     return true;
-}
-
-fn scaleGemma4TiedLogitsDebug() bool {
-    return getenvBool("ANTFLY_INFERENCE_GEMMA4_SCALE_TIED_LOGITS");
 }
 
 fn debugDenseFfnCompareEnabled() bool {
@@ -15822,8 +15802,6 @@ pub fn applyLayerOutputScale(
     hidden_size: usize,
     layer: usize,
 ) !CT {
-    if (config.family == .gemma and disableGemma4LayerOutputScaleDebug()) return hidden;
-
     const scale_w = (try getLayerOutputScaleWeight(cb, config, layer)) orelse return hidden;
 
     if (cb.kind() == .graph) {
@@ -15875,8 +15853,6 @@ pub fn addLayerOutputScaledBranch(
     hidden_size: usize,
     layer: usize,
 ) !CT {
-    if (config.family == .gemma and disableGemma4LayerOutputScaleDebug()) return cb.residualAdd(branch, residual);
-
     const scale_w = (try getLayerOutputScaleWeight(cb, config, layer)) orelse return cb.residualAdd(branch, residual);
     defer cb.free(scale_w);
 
