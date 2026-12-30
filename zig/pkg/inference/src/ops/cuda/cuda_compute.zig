@@ -31412,14 +31412,7 @@ fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixReque
     const addend: buffer_mod.DeviceBuffer = if (request.addend) |t| tensorFromCt(t).buffer else .{};
     var output = try bf16Output(self, request.rows, request.width, request.gamma == null);
     defer output.deinit();
-    // A decode step's or a verifier's rows mix in stages, the same bits as
-    // the fused kernels (`mixStaged`); a prompt's rows fill the device one
-    // block a row.
-    if (request.rows <= mix.Module.staged_rows and self.residual_mix.training_schedule == null) {
-        var lease = try takeOpScratch(self, .depth_mix, try mix.Module.stagedScratchBytes(shape, request.gamma != null), 0);
-        defer lease.release(self);
-        try self.residual_mix.mixStaged(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, if (request.gamma) |g| tensorFromCt(g).buffer else null, request.norm_epsilon, lease.buffer, output.buffer);
-    } else if (request.gamma) |gamma| {
+    if (request.gamma) |gamma| {
         try self.residual_mix.mixAndNorm(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, tensorFromCt(gamma).buffer, request.norm_epsilon, output.buffer);
     } else {
         try self.residual_mix.mix(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, output.buffer);
@@ -31783,7 +31776,7 @@ pub fn fixedLayout(self: *const CudaCompute) bool {
     return plan_arena.active(self) or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
 }
 
-pub const OpScratch = enum { gated_residual, routed_experts, relative_attention, depth_mix };
+pub const OpScratch = enum { gated_residual, routed_experts, relative_attention };
 
 /// Scratch an op needs only during its own call (`takeOpScratch`).
 pub const OpScratchLease = struct {
