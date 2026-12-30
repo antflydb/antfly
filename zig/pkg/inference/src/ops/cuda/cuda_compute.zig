@@ -31775,32 +31775,6 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const pair = try scratch.borrowRange(plane, plane);
     const gate_values = try scratch.borrowRange(2 * plane, 2 * plane);
     const rank_rows = try scratch.borrowRange(4 * plane, rank_bytes);
-    if (self.residual_mix.row8 and residual_mix.Module.controllerAdmits(request.width, request.rank)) row8: {
-        var output = try bf16Output(self, rows, width, false);
-        defer output.deinit();
-        self.residual_mix.controller(&self.ctx, .{
-            .shape = shape,
-            .rank = request.rank,
-            .first = tensorFromCt(request.bank_first).buffer,
-            .second = tensorFromCt(request.bank_second).buffer,
-            .query = tensorFromCt(request.query).buffer,
-            .destination = tensorFromCt(request.destination).buffer,
-            .down = tensorFromCt(request.down).buffer,
-            .gates = tensorFromCt(request.gates).buffer,
-            .gamma = tensorFromCt(request.gamma).buffer,
-            .epsilon = request.epsilon,
-            .rank_rows = try rank_rows.borrowRange(0, rows * rank * 2),
-            .message = try message.borrowRange(0, rows * width * 4),
-            .blended = try pair.borrowRange(0, rows * width * 4),
-            .output = output.buffer,
-        }) catch |err| switch (err) {
-            error.InvalidShape => break :row8,
-            else => return err,
-        };
-        const result = output.intoTensor();
-        tensorFromCt(result).dtype = .bf16;
-        return result;
-    }
     var output = try bf16Output(self, rows, width, false);
     defer output.deinit();
     const destination = tensorFromCt(request.destination).buffer;
@@ -31839,41 +31813,6 @@ fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeR
     const group: mix.RowGroup = .{ .width = request.width, .broadcast_destination = true };
     var messages = try allocDeviceBuffer(self, 3 * width * 4);
     defer releaseDeviceBuffer(self, &messages);
-    if (self.residual_mix.row8 and mix.Module.controllerAdmits(request.width, request.rank)) row8: {
-        var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
-        defer releaseDeviceBuffer(self, &rank_rows);
-        var blended = try allocDeviceBuffer(self, 3 * width * 4);
-        defer releaseDeviceBuffer(self, &blended);
-        var output = try bf16Output(self, 3, width, false);
-        defer output.deinit();
-        const b = struct {
-            fn of(t: CT) buffer_mod.DeviceBuffer {
-                return tensorFromCt(t).buffer;
-            }
-        }.of;
-        self.residual_mix.controllerThree(&self.ctx, .{
-            .width = request.width,
-            .rank = request.rank,
-            .first = b(request.bank_first),
-            .second = b(request.bank_second),
-            .destination = b(request.destination),
-            .queries = .{ b(request.query0), b(request.query1), b(request.query2) },
-            .downs = .{ b(request.down0), b(request.down1), b(request.down2) },
-            .gates = .{ b(request.gates0), b(request.gates1), b(request.gates2) },
-            .gammas = .{ b(request.gamma0), b(request.gamma1), b(request.gamma2) },
-            .epsilon = request.epsilon,
-            .rank_rows = rank_rows,
-            .messages = messages,
-            .blended = blended,
-            .output = output.buffer,
-        }) catch |err| switch (err) {
-            error.InvalidShape => break :row8,
-            else => return err,
-        };
-        const result = output.intoTensor();
-        tensorFromCt(result).dtype = .bf16;
-        return result;
-    }
     var pairs = try allocDeviceBuffer(self, 3 * 2 * width * 2);
     defer releaseDeviceBuffer(self, &pairs);
     var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
