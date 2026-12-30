@@ -19934,7 +19934,8 @@ pub const NativeFile = struct {
         defer pages.deinit();
         var builder = ExtentAppender{ .file = &writer, .pages = &pages, .tail = undefined, .batch = .{ .file = &writer } };
         defer builder.deinit();
-        const chain_root = next_page.*;
+        const chain_root = if (tree) 0 else try pages.allocate();
+        var chain_page = chain_root;
         var buffer: [65536]u8 = undefined;
         const chunk_size = writer.maxValuePagePayloadBytes();
         var buffered: usize = 0;
@@ -19951,11 +19952,14 @@ pub const NativeFile = struct {
                     if (tree) {
                         try builder.pushValue(buffer[value_page_header_size..][0..buffered]);
                     } else {
-                        const page = try pages.allocate();
-                        const next = if (written + buffered < len) page + 1 else 0;
-                        try pages.noteValue(page, len - written);
+                        // As in writeValuePagesAllocated, reserve the successor
+                        // before retaining its incoming edge. During indexed
+                        // vacuum catch-up, reserveTail requires a zero count.
+                        const next = if (written + buffered < len) try pages.allocate() else 0;
+                        try pages.noteValue(chain_page, len - written);
                         if (next != 0) try pages.retainValue(next);
-                        try builder.batch.appendValue(page, next, buffer[value_page_header_size..][0..buffered]);
+                        try builder.batch.appendValue(chain_page, next, buffer[value_page_header_size..][0..buffered]);
+                        chain_page = next;
                     }
                     written += buffered;
                     buffered = 0;
@@ -33342,6 +33346,46 @@ test "lite deferred durability preserves the durable roots until a shared barrie
     defer alloc.free(durable);
     try std.testing.expectEqualStrings("first++++", durable);
     try std.testing.expect((try reopened.check()).valid);
+}
+
+test "lite indexed vacuum catchup reserves document chain pages before retaining them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(alloc, tmp, "catchup-document-chain.aflite");
+    defer alloc.free(path);
+    var file = try NativeFile.createWithIo(alloc, std.testing.io, path, .{ .indexed_reclamation = true, .no_sync = true });
+    defer file.close();
+    var image = try file.prepareVacuum(null);
+    defer image.deinit();
+    var capture = ChangeCapture{};
+    defer capture.deinit(alloc);
+    file.change_capture = &capture;
+    defer file.change_capture = null;
+
+    // Stay below the extent-tree threshold and force physical chain copies
+    // into the prepared image while its allocator ledger is active.
+    const chunk = image.prepared.maxValuePagePayloadBytes();
+    const value = try alloc.alloc(u8, 3 * chunk + 1);
+    defer alloc.free(value);
+    for (value, 0..) |*byte, i| byte.* = @truncate(i);
+    const cases = [_]struct { key: []const u8, len: usize }{
+        .{ .key = "single", .len = chunk },
+        .{ .key = "exact", .len = 2 * chunk },
+        .{ .key = "partial", .len = value.len },
+    };
+    for (cases) |item| try file.putDocument(item.key, value[0..item.len]);
+    try file.applyCapturedChanges(&image.prepared, &capture, &image.report, null);
+    // check() compares the ledger counts with the incoming edges in the
+    // on-disk graph, including the record's ownership of the chain root.
+    try std.testing.expect((try image.prepared.check()).valid);
+    try file.publishVacuum(&image);
+    for (cases) |item| {
+        const got = (try file.getDocumentAlloc(alloc, item.key)).?;
+        defer alloc.free(got);
+        try std.testing.expectEqualSlices(u8, value[0..item.len], got);
+    }
+    try std.testing.expect((try file.check()).valid);
 }
 
 test "lite compaction catches final mutations across all roots and streams large values" {
