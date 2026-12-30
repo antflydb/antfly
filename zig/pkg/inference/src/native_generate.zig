@@ -6356,8 +6356,8 @@ fn dumpGenerateLogits(
 
 fn traceGenerateTopLogits(label: []const u8, step: usize, logits: []const f32) void {
     if (!traceGenerateTopLogitsEnabled()) return;
-    var top_ids = @as([8]usize, @splat(0));
-    var top_vals = @as([8]f32, @splat(-std.math.inf(f32)));
+    var top_ids = @as([20]usize, @splat(0));
+    var top_vals = @as([20]f32, @splat(-std.math.inf(f32)));
     for (logits, 0..) |logit, idx| {
         var insert_at: ?usize = null;
         for (top_vals, 0..) |current, slot| {
@@ -6696,7 +6696,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
         std.debug.print("\n", .{});
     }
     const use_runtime_token_decode = runtimeTokenDecodeEnabled() and !diagnostic_host_logits;
-    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config);
+    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config) and !traceGenerateTopLogitsEnabled();
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;

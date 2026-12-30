@@ -38,6 +38,7 @@ const Options = struct {
     speculation_unpipelined: bool = false,
     ignore_eos: bool = false,
     print_token_ids: bool = false,
+    print_prompt_token_ids: bool = false,
     /// `--image`, `--audio` and `--video` flags with their paths, in order.
     media: [16][]const u8 = undefined,
     media_count: usize = 0,
@@ -58,6 +59,8 @@ const Options = struct {
                 result.ignore_eos = true;
             } else if (std.mem.eql(u8, arg, "--print-token-ids")) {
                 result.print_token_ids = true;
+            } else if (std.mem.eql(u8, arg, "--print-prompt-token-ids")) {
+                result.print_prompt_token_ids = true;
             } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio") or std.mem.eql(u8, arg, "--video")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgument;
@@ -134,6 +137,7 @@ fn servedArguments(
     if (common.raw) try argv.append(allocator, "--no-chat-template");
     if (opts.ignore_eos) try argv.append(allocator, "--ignore-eos");
     if (opts.print_token_ids) try argv.append(allocator, "--print-token-ids");
+    if (opts.print_prompt_token_ids) try argv.append(allocator, "--print-prompt-token-ids");
     if (opts.draft_model) |draft| {
         try argv.appendSlice(allocator, &.{ "--draft-model", draft });
         try argv.appendSlice(allocator, &.{ "--speculative-k", try std.fmt.bufPrint(&number_buffers[1], "{d}", .{opts.speculative_k}) });
