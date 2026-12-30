@@ -1212,6 +1212,7 @@ const AgentQueryRunner = struct {
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.
 const AgentGenerationRunner = struct {
+    server: ?*ApiHttpServer = null,
     admission: ?ApiHttpServer.ManagedReadFence = null,
     chatgpt: ?*@import("antfly_local_sources").chatgpt_manager.Manager = null,
     personal_owner: ?[]const u8 = null,
@@ -1228,7 +1229,7 @@ const AgentGenerationRunner = struct {
     fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
         return .{
             .ptr = runner,
-            .vtable = &.{ .execute_chain = executeChain, .check = check },
+            .vtable = &.{ .execute_chain = executeChain, .check = check, .memory_module = generateWithMemoryModule },
         };
     }
 
@@ -1236,6 +1237,29 @@ const AgentGenerationRunner = struct {
         const runner: *@This() = @ptrCast(@alignCast(raw));
         try runner.request_context.check();
         if (runner.admission) |admission| try admission.checkAgent();
+    }
+
+    fn generateWithMemoryModule(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]const u8 {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const server = runner.server orelse return error.MissingGenerationConfig;
+        const connection = if (server.cfg.local_inference_connection_target != null) common_config.local_inference_connection_id else common_config.default_inference_connection_id;
+        const operation = "generate";
+        const owner = try server.inferenceConnectionAdmissionOwner(connection, operation);
+        if (owner == .caller and !server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
+        defer if (owner == .caller) server.releaseInference();
+        const cancellation = if (runner.request_context.cancellation) |token| httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) else null;
+        var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 }, .equivalent_route = try common_config.provider_transport_route.configured() });
+        defer client.deinit();
+        try check(ptr);
+        var result = try connections_api.invokeInferenceConnectionWithMethod(a, if (owner == .target) null else &client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, body, cancellation, runner.request_context.deadline_ns orelse connections_api.inferenceInvocationDeadlineNs(), .{}, .post);
+        defer result.deinit(a);
+        try check(ptr);
+        return switch (result.status) {
+            200 => try a.dupe(u8, result.body),
+            400, 404, 413 => error.InvalidRetrievalAgentRequest,
+            429, 503 => error.InferenceCapacityUnavailable,
+            else => error.GenerationFailed,
+        };
     }
 
     fn executeChain(
@@ -12142,6 +12166,7 @@ pub const AntflyApiHandler = struct {
         const personal_owner = self.personalOwner(ctx, authenticated_identity) catch null;
         defer if (personal_owner) |owner| ctx.allocator.free(owner);
         var generation_runner = RetrievalGenerationRunner{
+            .server = self.api_server,
             .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity),
             .chatgpt = if (self.api_server.connectorCapabilities().chatgpt.enabled) self.api_server.cfg.chatgpt else null,
             .personal_owner = personal_owner,
@@ -12288,6 +12313,7 @@ pub const AntflyApiHandler = struct {
                 .request_context = request_context,
             },
             .generation = .{
+                .server = self.api_server,
                 .admission = ApiHttpServer.ManagedReadFence.agent(identity),
                 .antfly_provider = self.api_server.antfly_provider,
                 .secret_store = self.api_server.cfg.secret_store,

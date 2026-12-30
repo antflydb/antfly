@@ -412,6 +412,8 @@ pub const GenerationResult = struct {
 
 /// Configuration for the generation step. This step generates the final response from retrieved documents using the reasoning as context.
 pub const GenerationStepConfig = struct {
+    /// Condition the Antfly generator on ranked passages. Incompatible with generator chains.
+    memory_module: ?MemoryModuleConfig = null,
     /// Canonical generator configuration for this step. When omitted, the top-level request generator is used.
     generator: ?antfly_generating_openapi.GeneratorConfig = null,
     /// Chain of generators to try in order. Mutually exclusive with 'generator'.
@@ -423,6 +425,7 @@ pub const GenerationStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "memory_module", "memory_module", true },
         .{ "generator", "generator", false },
         .{ "chain", "chain", true },
         .{ "system_prompt", "system_prompt", true },
@@ -439,6 +442,10 @@ pub const GenerationStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.memory_module) |value| {
+            try jw.objectField("memory_module");
+            try jw.write(value);
+        }
         if (self.generator) |value| {
             try jw.objectField("generator");
             try jw.write(value);
@@ -456,6 +463,51 @@ pub const GenerationStepConfig = struct {
         }
         if (self.generation_context) |value| {
             try jw.objectField("generation_context");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Use a trained memory module for the final answer from ranked passages. The step generator selects the Antfly decoder. The module and embedder must be installed on the same inference worker. The field must contain the original passage text on the authorized hits.
+pub const MemoryModuleConfig = struct {
+    model: []const u8,
+    embedder: []const u8,
+    field: []const u8,
+    read_mode: ?[]const u8 = null,
+    max_tokens: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", false },
+        .{ "embedder", "embedder", false },
+        .{ "field", "field", false },
+        .{ "read_mode", "read_mode", true },
+        .{ "max_tokens", "max_tokens", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("model");
+        try jw.write(self.model);
+        try jw.objectField("embedder");
+        try jw.write(self.embedder);
+        try jw.objectField("field");
+        try jw.write(self.field);
+        if (self.read_mode) |value| {
+            try jw.objectField("read_mode");
+            try jw.write(value);
+        }
+        if (self.max_tokens) |value| {
+            try jw.objectField("max_tokens");
             try jw.write(value);
         }
         try jw.endObject();

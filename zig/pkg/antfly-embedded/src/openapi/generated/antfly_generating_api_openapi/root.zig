@@ -20,6 +20,7 @@ pub const GenerateResult = types.GenerateResult;
 pub const GenerationConfidence = types.GenerationConfidence;
 pub const GenerationResult = types.GenerationResult;
 pub const GenerationStepConfig = types.GenerationStepConfig;
+pub const MemoryModuleConfig = types.MemoryModuleConfig;
 pub const QueryStrategy = types.QueryStrategy;
 pub const RetryConfig = types.RetryConfig;
 pub const RouteType = types.RouteType;

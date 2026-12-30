@@ -50,10 +50,9 @@ pub fn main(init: std.process.Init) !void {
     const cap = try std.math.mul(usize, try std.fmt.parseInt(usize, args.next() orelse return error.MissingMemoryBudget, 10), gib);
     if (cap == 0) return error.InvalidMemoryBudget;
     const mode = args.next() orelse return error.MissingReaderKind;
-    const kind: common.Profile.ReaderKind = if (std.mem.eql(u8, mode, "--released")) .released else if (std.mem.eql(u8, mode, "--copy")) .encoder_lora_research else if (std.mem.eql(u8, mode, "--hybrid")) .hybrid_research else return error.InvalidArgument;
+    const kind: common.ResolvedModule.ReaderKind = if (std.mem.eql(u8, mode, "--released")) .released else if (std.mem.eql(u8, mode, "--copy")) .encoder_lora_research else if (std.mem.eql(u8, mode, "--hybrid")) .hybrid_research else return error.InvalidArgument;
     if (backend == .metal and kind != .hybrid_research) return error.UnsupportedMemorillaBackend;
-    const profile = common.Profile{
-        .name = @tagName(kind),
+    const resolved = common.ResolvedModule{
         .reader_kind = kind,
         .encoder = args.next() orelse return error.MissingEncoder,
         .decoder = args.next() orelse return error.MissingDecoder,
@@ -64,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
         if (kind != .hybrid_research or !std.mem.eql(u8, option, "--playground") or args.next() != null) return error.InvalidArgument;
         break :blk true;
     } else false;
-    const reader = try dispatch.Reader.open(a, io, profile, backend);
+    const reader = try dispatch.Reader.open(a, io, resolved, backend);
     defer reader.close();
     const limits = Limits{
         .host_limit_bytes = cap,

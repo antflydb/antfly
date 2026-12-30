@@ -42,7 +42,7 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
 };
 const A = std.mem.Allocator;
 
-pub const Profile = common.Profile;
+pub const ResolvedModule = common.ResolvedModule;
 pub const Paths = common.Paths;
 pub const Options = common.Options;
 pub const encoder_profile: qualified.Profile = .qwen3_encoder_lora_research_f32_v1;
@@ -173,7 +173,7 @@ pub const OwnedResult = struct {
 
 /// Validate before model admission. Only policy and
 /// shape; no model, reader or GPU state is consulted.
-pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
+pub fn validateInputs(profile: ResolvedModule, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
     try profile.validate();
     if (profile.reader_kind != .encoder_lora_research) return error.UnsupportedMemorillaProfile;
     if (question.len > common.max_document_bytes) return error.MemorillaTextLimitExceeded;
@@ -229,7 +229,7 @@ fn preflightQuestion(a: A, io: std.Io, manager: *manager_mod.ModelManager, selec
     return ids.len + 1;
 }
 
-pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
+pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
     var options = options_in;
     options.request_limits = request_limits;
     var result = try generateImpl(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, options);
@@ -371,7 +371,7 @@ fn copyAndSnapOps(a: A, owner: *research.Owner, decoder_cb: *const ops.ComputeBa
     return .{ .a = a, .completed_ids = completed_ids, .spans = completed.spans, .rows = rows, .copy_spans = copy_spans, .cosines = cosines };
 }
 
-fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
+fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
     try control.check();
     try validateInputs(profile, question, documents, identity, max_new_tokens);
     try common.validateRequestLimits(options.request_limits, documents.len, max_new_tokens);
@@ -570,7 +570,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
 }
 
 test "Memorilla research validation rejects kind identity bounds and texts before models" {
-    const released = Profile{ .name = "stage3", .encoder = "encoder", .decoder = "decoder", .memory_module_path = "reader" };
+    const released = ResolvedModule{ .encoder = "encoder", .decoder = "decoder", .memory_module_path = "reader" };
     var p = released;
     p.reader_kind = .encoder_lora_research;
     const identity = qualified.executionIdentity(encoder_profile);

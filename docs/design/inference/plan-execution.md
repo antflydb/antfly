@@ -18416,8 +18416,9 @@ still queued behind the GPU lock when this was written.
   call the eager forward and use it. It goes when their owners move those
   callers onto plans.
 - `archEmbeddingProgramForward` (the captured model program) and the
-  `preparedText` callers in `web/embedding_decisions.zig` and
-  `server/gemmarilla_service.zig` still run eagerly.
+  `preparedText` caller in `web/embedding_decisions.zig` still run eagerly.
+  Gemmarilla now uses shared plans for text. See
+  [Memory modules](memory-modules.md) for how generation selects them.
 - A pruned `-Ddev-architectures=embedding_gemma2` build failed to create
   the session (fixed separately on plan-2106-prunefix). These rows are from
   full builds.

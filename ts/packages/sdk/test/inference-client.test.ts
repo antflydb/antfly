@@ -305,26 +305,25 @@ describe("InferenceClient with mock fetch", () => {
       messages: [{ role: "user" as const, content: "hello" }],
     };
 
-    it("preserves question and passage order for text-only Memorilla generation", async () => {
-      const messages = [
-        {
-          role: "user" as const,
-          content: [
-            { type: "text" as const, text: "Who holds the key?" },
-            { type: "text" as const, text: "The key holder is Jo." },
-          ],
-        },
-      ];
+    it("sends memory module options through ordinary generation and returns citations", async () => {
+      const memory_module = {
+        model: "lab/m",
+        embedder: "lab/e",
+        read_mode: "auto" as const,
+        passages: [{ id: "p1", text: "Jo holds the key." }],
+      };
+      const messages = [{ role: "user" as const, content: "Who holds the key?" }];
+      const citations = [{ passage_id: "p1", start_byte: 0, end_byte: 2, text: "Jo" }];
       vi.mocked(fetch).mockResolvedValueOnce(
-        new Response(JSON.stringify({ choices: [] }), {
+        new Response(JSON.stringify({ choices: [], citations }), {
           headers: { "Content-Type": "application/json" },
         })
       );
       const client = new InferenceClient({ baseUrl: "http://localhost:8080" });
-      await client.generate({ model: "memory:notes", messages });
+      const response = await client.generate({ model: "lab/g", messages, memory_module });
       const wire = await lastFetchJSONBody();
-      expect(wire).toMatchObject({ model: "memory:notes", messages, stream: false });
-      expect(wire).not.toHaveProperty("document_embeddings");
+      expect(wire).toMatchObject({ model: "lab/g", messages, memory_module, stream: false });
+      expect(response.citations).toEqual(citations);
     });
 
     it("forwards developer instructions during context preparation and returns diagnostics", async () => {

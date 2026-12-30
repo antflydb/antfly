@@ -9894,6 +9894,15 @@ components:
             - `Title: {{{this.fields.title}}}`
           example: "{{encodeToon this.fields}}"
 
+    MemoryModuleCitation:
+      type: object
+      required: [hit_index, field, start_byte, end_byte, text]
+      properties:
+        hit_index: {type: integer, minimum: 0, description: Zero-based index into hits.}
+        field: {type: string}
+        start_byte: {type: integer, minimum: 0}
+        end_byte: {type: integer, minimum: 0}
+        text: {type: string}
     RetrievalAgentResult:
       type: object
       description: Result from the retrieval agent
@@ -9927,6 +9936,11 @@ components:
         usage:
           $ref: "#/components/schemas/RetrievalAgentUsage"
           description: Token usage and resource statistics from this execution
+        memory_citations:
+          type: array
+          description: Supporting UTF-8 spans in the returned source fields, with exclusive end offsets.
+          items:
+            $ref: "#/components/schemas/MemoryModuleCitation"
         hits:
           type: array
           items:
@@ -10120,6 +10134,9 @@ components:
         agent run over the request's authorized queries. `tools` narrows the
         top-level tools policy and cannot widen it.
       properties:
+        memory_module:
+          $ref: "generating.yaml#/components/schemas/MemoryModuleConfig"
+          description: Generate each finding from ranked passages. Unsupported findings remain evidence gaps.
         generator:
           $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
           description: Generator for researchers. Defaults to the top-level generator.

@@ -121,6 +121,7 @@ pub const ModelType = enum {
     rewriter,
     classifier,
     reader,
+    memory_module,
     transcriber,
 };
 
