@@ -241,21 +241,18 @@ __device__ __forceinline__ void top1_partial(const Input *x, const unsigned shor
   Head tile;
   tile.run(shared, w, x, m0, 0, rows, K, N);
   const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, warp_m = warp % Head::warps_m, warp_n = warp / Head::warps_m;
-  // A suppressed feature has one owning accumulator row per thread group:
-  // drop it there (as -inf, which the admission test rejects) rather than
-  // testing every accumulator against the list.
+  // A suppressed feature has one owning accumulator row per thread group.
+  // Each thread owns frag_m * 2 rows of the tile; mark the suppressed ones
+  // in a bit set and test it in the admission pass, so the accumulators
+  // are never rewritten (the 128-row tile keeps them in registers).
+  static_assert(Head::frag_m * 2 <= 32, "suppression bit set holds a thread's rows");
+  unsigned suppressed = 0;
   for (unsigned s = 0; s < suppress_count; ++s) {
     const unsigned id = suppress[s];
     if (id < m0 || id >= m0 + 256) continue;
     const unsigned local = id - m0, within = local % (Head::frag_m * 16);
     if (local / (Head::frag_m * 16) != warp_m || (within & 7u) != (lane >> 2)) continue;
-#pragma unroll
-    for (unsigned i = 0; i < Head::frag_m; ++i)
-#pragma unroll
-      for (unsigned j = 0; j < Head::frag_n; ++j)
-#pragma unroll
-        for (unsigned e = 0; e < 4; ++e)
-          if (within == i * 16 + (e >> 1) * 8 + (lane >> 2)) tile.acc[i][j][e] = -INFINITY;
+    suppressed |= 1u << (within >> 3);
   }
   constexpr unsigned per_n = Head::frag_n * 2;
   float best[per_n];
@@ -273,7 +270,7 @@ __device__ __forceinline__ void top1_partial(const Input *x, const unsigned shor
       for (unsigned e = 0; e < 4; ++e) {
         const unsigned m = m0 + warp_m * (Head::frag_m * 16) + i * 16 + (lane >> 2) + (e >> 1) * 8;
         const float v = tile.acc[i][j][e];
-        bool ok = m < N && v == v && v >= lowest;
+        bool ok = m < N && v == v && v >= lowest && !((suppressed >> (i * 2 + (e >> 1))) & 1u);
         const unsigned slot = j * 2 + (e & 1u);
         if (ok && better(v, m, best[slot], best_i[slot])) {
           best[slot] = v;
