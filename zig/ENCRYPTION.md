@@ -220,6 +220,14 @@ A recovered partial upload grants no read or publication rights. Activation
 still checks the complete cover against enrolled signers. A retry may
 skip writing identical pages after checking the complete page digest.
 
+The [statement installer](pkg/antfly/src/api/distributed_txn.zig) checks
+the direct witness against the enrolled issuer and the requested range
+before sending a reply and again on receipt. A malformed witness, failed
+enrollment or permission denial ends that attempt. Only a routing or
+availability failure can justify asking another voter. If a reply is lost
+after a write may have committed, an unauthorized status probe leaves the
+outcome unknown. It cannot authorize replay or abort.
+
 New durable proof formats require an ML-DSA-87 signature, including
 the post-quantum component of every hybrid proof. Encrypted native
 primary backup manifests also require SLH-DSA-SHA2-256s. Retain the
@@ -884,6 +892,28 @@ and checks the captured table identity. Regranting a permission cannot
 authorize delivery under an earlier revision. The [architecture tests](../scripts/ci/test_zig_scratch_policy.py)
 check that operators do not own encryption pins and that storage releases
 its reference after closing the physical reader.
+
+At shutdown the database releases its cached text and hybrid cuts while
+the index manager is live. The primary closes admission and drains active
+reads, including forks, replay scans and row-heap probes. Each cursor
+releases its private decoded payloads before the last reference to the
+underlying key. A cancelled caller cannot skip this drain.
+
+A [QuePaxa reader](pkg/antfly/src/data/quepaxa_table.zig) on a surviving
+host may keep an immutable statement across one ordered voter handoff.
+The host must observe the predecessor seal before unmounting. A fresh
+successor quorum must verify that exact seal and the earlier applied
+prefix in the same history. The receipt is local to the host. A restart,
+an unrelated remount, a second handoff or missing history ends this
+exception. New captures and physical interval checks still require their
+original mount. Every result remains subject to the current grant.
+
+When a restored document table needs SQL range tracking, the backend
+orders an isolated capability marker before capturing observations. Its
+marker and apply receipt commit together. It carries no user changes,
+producer identity or row timestamp. The controller retries an interrupted
+operation from its last verified checkpoint. A live query cannot replace
+its existing snapshot to recover a failed read.
 
 ### Document lookup authorization
 
@@ -16838,6 +16868,13 @@ later appends without assigning them committed status. The frame verifier
 reports `checkpoint_at_eof` from the authenticated boundary during that
 same pass. When the value is false, the physical audit returns the WAL
 path for writer recovery. An exact inventory still rejects the suffix.
+A mounted [posting index](pkg/antfly-embedded/src/storage/hbc_adapter.zig)
+may need to recover a private sidecar on open, even when another owner
+supplies its mutations. Both ordinary and externally replayed writers
+publish the authenticated WAL boundary at idle and close. This does not
+transfer mutation authority. An observer cannot create, repair or seal the
+sidecar through a borrowed writable adapter.
+
 Repair directories can retain nonempty WALs after a control advances.
 For these files the [physical frame check](../docs/reference/backup-preflight.md)
 authenticates the generation, offsets and contents through EOF. It does

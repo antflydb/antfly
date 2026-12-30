@@ -19,6 +19,44 @@ The [storage and authorization checks](#december-30-utc-storage-and-authorizatio
 and [statement and recovery results](#december-30-utc-statement-proofs-and-retained-recovery)
 identify the builds tested. Earlier results stay attached to those builds.
 
+### Qualification after the JSON wire merge
+
+Merge `60f12d25ad` includes main through `7c57786b03`. The
+[release runner](../../scripts/recovery/encryption_release.py) requires
+29 engine regressions, including bounded proof recovery for 4,096 ranges
+and independent tests of storage ownership, revocation and expiry. A
+successful compile or a skipped case cannot supply a passing receipt.
+The [declaration check](../../scripts/ci/test_zig_scratch_policy.py)
+checks the full statement ladder for stale, partial and duplicate names
+before a release build.
+
+The [six migration cases](../../scripts/recovery/encryption_qualification.py)
+cross each backend with document and relational storage. The
+[reader fixture](../../zig/e2e/antfly/retained_statement_qualification.py)
+compares a retained read with a fresh one after the underlying rows change.
+On a voter, keep one repeatable-read transaction across the handoff.
+Allow up to three initial attempts only for an explicit temporary
+admission refusal (HTTP 503, SQLSTATE 53300), with confirmed rollback
+and close before each retry. Once the first read succeeds, a new
+connection or transaction invalidates the test. A second query on the
+released connection must match the new rows. On standby, resume the exact
+page token across replay and rewrap, then require both sides to reject the
+old token after promotion.
+
+The combined architecture, fixture and release checks passed 2,866
+cases at `2b39699b40`. The fixture also passed on the earlier stripped
+Debug CLI `70d0909bfa58` for Raft relational storage. The retained
+reader returned the original four rows through rewrap. Across replacement
+and rejoin it kept five rows while the new reader saw eight. Rollback
+and reuse of the connection returned the same eight as the fresh read.
+This fixture check predates the merged package.
+
+The offline controller tests passed 6,959 cases. Provider and inventory
+tests passed 3,631 cases and 293 subtests. These runs skipped 63 and 11
+cases respectively that require installed binaries. The operation plan
+and checkpoint schemas passed eight and eleven tests respectively.
+These counts exclude live provider checks.
+
 ### Engine correctness
 
 | Area | Implemented and checked locally | Remaining verification |
