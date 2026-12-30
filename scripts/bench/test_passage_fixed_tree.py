@@ -56,6 +56,7 @@ class FixedTree(unittest.TestCase):
                     },
                 )
                 # Alternate two sets of pages to force returns, not just misses.
+                emit("rss", phase=phase, quarter=q, anon=130)
                 mask = (1 << 50) - 1
                 samples.append((phase, q, 100, mask if q % 2 else mask << 50))
             if phase != "open":
@@ -84,6 +85,7 @@ class FixedTree(unittest.TestCase):
                 )
                 emit("residency", phase=phase, hot_bytes=0)
         for event in probe.transitions(samples):
+            emit("vectors", **event)
             emit("pages", **event)
 
     def row(self):
@@ -158,7 +160,7 @@ class FixedTree(unittest.TestCase):
                 fixture.parse(self.lines, self.setup, {**self.seed, field: value})
 
     def test_counter_integrity(self):
-        for event in ("io", "pages", "cache", "pass", "residency"):
+        for event in ("io", "pages", "vectors", "rss", "cache", "pass", "residency"):
             with self.subTest(event=event), self.assertRaises(ValueError):
                 partial = self.lines.copy()
                 partial.pop(
@@ -181,6 +183,34 @@ class FixedTree(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "transitions"):
             self.row()
+
+    def test_distinguish_child_from_container_and_handle_exit(self):
+        self.assertEqual(130, self.row()["child_rss"][1]["anon"])
+        self.assertEqual(200, self.row()["totals"]["idle"]["last_anon"])
+        rss = [
+            i for i, line in enumerate(self.lines) if line.startswith("passage_rss ")
+        ]
+
+        def omit(index):
+            record = json.loads(self.lines[index].split(" ", 1)[1])
+            self.lines[index] = "passage_rss " + json.dumps({**record, "anon": None})
+
+        omit(rss[-1])
+        self.assertIsNone(self.row()["child_rss"][-1]["anon"])
+        omit(rss[1])
+        with self.assertRaises(ValueError):
+            self.row()
+
+    def test_vector_files_must_be_cold_and_returns_require_prior_eviction(self):
+        samples = self.row()["vector_pages"]
+        want = [(s["phase"], s["quarter"]) for s in samples[1:]]
+        samples[0]["resident"] = 2
+        with self.assertRaisesRegex(ValueError, "still warm"):
+            fixture.check_pages(samples, want, "vector")
+        samples[0]["resident"] = 0
+        samples[1]["returned"] = 1
+        with self.assertRaisesRegex(ValueError, "transitions"):
+            fixture.check_pages(samples, want, "vector")
 
     def test_return_requires_three_observations(self):
         changes = list(

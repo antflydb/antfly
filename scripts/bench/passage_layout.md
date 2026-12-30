@@ -833,18 +833,27 @@ or changed hit digest fails the trial.
   ineffective intervention. It does not identify a database allocator.
 
 The observer advises eviction of clean fixture files only. It samples
-posting residency with Linux `mincore` at the start and as the child
-reports each interval. It sees page returns when the same page was
+posting and exact-vector block files separately with Linux `mincore`
+at the start and as the child reports each interval. The `posting_pages`
+and `vector_pages` counters describe whole files, including metadata.
+The observer sees page returns when the same page was
 present, absent and present again. It can miss transitions between
 samples. Device I/O and file refaults include all work in the container.
 Logical request bytes, page returns and physical reads are distinct.
+
+`child_rss` records the generated DB process's Linux `RssAnon` in bytes.
+The cgroup's `anon` counter also includes the observer's held memory.
+Both are approximate. Compare them with resource-manager charges at idle
+and after each pass. These measurements overlap and sample at slightly
+different times. The last child sample can be null if the process has
+exited. A missing earlier sample invalidates the run.
 
 The first and last arms must be controls. Both must pass the pressure
 screen above, show device reads and file refaults on the repeat, and
 show sampled posting returns equivalent to at least 10% of the file's
 pages during the repeat. This last threshold is a fixture guard. The
 same page can count more than once. Reject warm starts above 1% of
-posting pages and check that each requested treatment actually ran.
+posting or vector pages and check that each requested treatment actually ran.
 Inspect `status.json` before comparing results. Preserve rejected
 calibrations separately. Only controls need to remain under pressure.
 
