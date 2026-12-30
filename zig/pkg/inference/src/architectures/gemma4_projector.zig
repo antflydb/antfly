@@ -14891,6 +14891,9 @@ fn plannedAudioLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, s
     };
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
+    // As for the vision tower: the backend's norm and residual fusions
+    // change the encoder's bits.
+    options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67346175);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.audio_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, inputs.valid_mask.len, inputs.segments.len, @backingInt(cb.kind()) }));
     const forward = Forward{ .store = store, .allocator = allocator, .cfg = cfg, .hidden = hidden, .inputs = inputs };
