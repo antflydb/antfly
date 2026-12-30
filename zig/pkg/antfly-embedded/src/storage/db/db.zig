@@ -17574,8 +17574,8 @@ pub const DB = struct {
                 // A model ticket can be retired before its first output.
                 // Keep the accepted sequence inspectable without masking
                 // a different owner after the producer itself is removed.
-                if (reprocess.status == .pending or reprocess.status == .failed or
-                    (configured_asset and reprocess.status == .superseded and reprocess.accepted_sequence != null))
+                if (reprocess.status == .pending or
+                    (configured_asset and (reprocess.status == .failed or reprocess.status == .superseded) and reprocess.accepted_sequence != null))
                 {
                     self.core.unlockApplyShared();
                     apply_locked = false;
@@ -17662,6 +17662,7 @@ pub const DB = struct {
         var result: types.DocumentArtifactReprocessStatus = undefined;
         var requested: [intent.encoded_len]u8 = undefined;
         var selection: ?intent.ModelSelection = null;
+        var check_legacy = false;
         {
             var read = try self.core.store.beginAtomicBatchRead();
             defer read.abort();
@@ -17684,6 +17685,7 @@ pub const DB = struct {
                     result.error_code = code;
                     return result;
                 }
+                check_legacy = intent.mayHaveLegacyRejection(receipt);
                 selection = intent.modelSelection(receipt);
                 if (selection != null and try intent.sourceSuperseded(alloc, &read, doc_key, receipt, sequence)) {
                     result.status = .superseded;
@@ -17692,9 +17694,7 @@ pub const DB = struct {
                 result.status = .pending;
             };
         }
-        if (result.status == .pending and result.accepted_sequence != null and
-            result.requested_generation -| published_generation == 1 and selection == null)
-        {
+        if (check_legacy and result.requested_generation -| published_generation == 1) {
             var failure_read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer failure_read.abort();
             if (try intent.readPair(alloc, &failure_read, key, doc_key, artifact_name)) |pair| {
@@ -138477,6 +138477,11 @@ test "content aware OCR rejection is atomic, fenced and readable across a legacy
     const raw = try db.core.store.get(alloc, companion);
     defer alloc.free(raw);
     try std.testing.expectEqualStrings("OcrEvidenceRegression", (intent.terminalError(raw) orelse return error.ExpectedFailure).slice());
+    // The ticket stays inspectable by sequence but cannot claim a
+    // manifest after its producer has been removed from the catalog.
+    const status = (try db.documentArtifactReprocessStatus(alloc, "doc:a", "pages", 1, .{})).?;
+    try std.testing.expect(status.status == .failed and status.accepted_sequence == 10);
+    try std.testing.expect((try db.getDocumentArtifactManifest(alloc, "doc:a", "pages")) == null);
     // Simulate an older writer which committed only the ledger.
     try db.core.store.put(companion, &receipt);
     var read = try db.core.store.beginReadTxn();

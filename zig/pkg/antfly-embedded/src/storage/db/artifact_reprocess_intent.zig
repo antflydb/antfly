@@ -748,14 +748,19 @@ test "content aware OCR model rotation receipt rejects lost or stale selection o
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &receipt));
 }
 
+pub fn mayHaveLegacyRejection(receipt: []const u8) bool {
+    if (!incompleteOnly(receipt) or hasModel(receipt) or digestOnly(receipt) or reviewOnly(receipt)) return false;
+    if (orderedDigest(receipt) != null) return false;
+    return receipt[52] != failure_marker;
+}
+
 /// Before terminal receipts, an evidence rejection parked the exact
 /// request in the repair ledger. A cursor watermark alone proves nothing.
 /// Read at most one retirement page under the caller's snapshot. Any
 /// missing, stale or ambiguous witness leaves the slot unavailable.
 pub fn legacyRejection(a: std.mem.Allocator, txn: anytype, doc: []const u8, name: []const u8, receipt: []const u8, sequence: u64) !bool {
     if (comptime !@hasDecl(@TypeOf(txn.*), "openPhysicalCursorAdapter")) return false;
-    if (!incompleteOnly(receipt) or hasModel(receipt) or digestOnly(receipt) or reviewOnly(receipt)) return false;
-    if (orderedDigest(receipt) != null) return false;
+    if (!mayHaveLegacyRejection(receipt)) return false;
     if (txn.get(@import("artifact_publication.zig").authority_key)) |_| return false else |err| if (err != error.NotFound) return err;
     const res = @import("execution_resources.zig");
     const lower = try keys.enrichmentTerminalFailureSequencePrefixAlloc(a, sequence);

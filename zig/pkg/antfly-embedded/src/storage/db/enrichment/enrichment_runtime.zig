@@ -24058,6 +24058,7 @@ const ExtractionReprocess = struct {
     model: ?reprocess_intent.ModelSelection = null,
     local_primary: ?u64 = null,
     rejected: bool = false,
+    legacy_rejected: bool = false,
     review_only: bool = false,
     review_mask: u8 = 0,
     only_incomplete: bool = false,
@@ -24089,18 +24090,28 @@ const ExtractionReplayRead = struct {
     }
 
     fn read(self: @This(), runtime: *EnrichmentRuntime, key: []const u8) !ExtractionReprocess {
+        // Only legacy incomplete retries can require the physical failure
+        // index. Release the probe before reading both records and the
+        // witness together in a single native snapshot.
+        if (try self.probePair(runtime, key)) |result| return result;
+        var snapshot = try runtime.artifact_store.?.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer snapshot.abort();
+        return (try self.pair(runtime.alloc, &snapshot, key, false)).?;
+    }
+
+    fn probePair(self: @This(), runtime: *EnrichmentRuntime, key: []const u8) !?ExtractionReprocess {
         {
             var probe = try runtime.store.beginProbe();
             defer probe.abort();
             if (!try probe.contains(key)) return .{};
-            if (probe.vtable.get_many_sorted_is_atomic) return self.pair(runtime.alloc, &probe, key);
+            if (probe.vtable.get_many_sorted_is_atomic) return self.pair(runtime.alloc, &probe, key, runtime.artifact_store != null);
         }
         var snapshot = try runtime.store.beginRead();
         defer snapshot.abort();
-        return self.pair(runtime.alloc, &snapshot, key);
+        return self.pair(runtime.alloc, &snapshot, key, runtime.artifact_store != null);
     }
 
-    fn pair(self: @This(), a: Allocator, txn: anytype, key: []const u8) !ExtractionReprocess {
+    fn pair(self: @This(), a: Allocator, txn: anytype, key: []const u8, probe_legacy: bool) !?ExtractionReprocess {
         const pair_value = try reprocess_intent.readPair(a, txn, key, self.doc_key, self.artifact) orelse return .{};
         const requested = pair_value.target;
         const receipt = pair_value.receipt;
@@ -24116,6 +24127,11 @@ const ExtractionReplayRead = struct {
             const revision = try @import("../artifact_producer_readiness.zig").localPrimaryRevision(a, txn, self.doc_key);
             return .{ .sequence = sequence, .rejected = true, .local_primary = revision };
         }
+        if (target -| published.generation == 1 and reprocess_intent.mayHaveLegacyRejection(receipt.?)) {
+            if (probe_legacy) return null;
+            if (try reprocess_intent.legacyRejection(a, txn, self.doc_key, self.artifact, receipt.?, sequence))
+                return .{ .sequence = sequence, .legacy_rejected = true };
+        }
         var result = ExtractionReprocess.fromReceipt(receipt.?, sequence);
         // Reuse the short-lived lease and the stack-sized revision key.
         // A concurrent replacement still invalidates the publication fence.
@@ -24129,6 +24145,64 @@ fn extractionReceiptSequence(runtime: *EnrichmentRuntime, doc_key: []const u8, a
     const read = ExtractionReplayRead{ .doc_key = doc_key, .artifact = artifact_name, .producer = producer_json };
     const sequence = (try read.load(runtime)).sequence;
     return if (sequence == 0) null else sequence;
+}
+
+test "content aware OCR does not replay a legacy evidence rejection after reopen" {
+    const a = std.testing.allocator;
+    const intent = reprocess_intent;
+    const res = @import("../execution_resources.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/rejected", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    const key = try intent.keyAlloc(a, "doc", "ocr");
+    defer a.free(key);
+    const companion = try intent.receiptKeyAlloc(a, "doc", "ocr");
+    defer a.free(companion);
+    const target = intent.encodeExtraction("recipe", 2, false);
+    var receipt = intent.incompleteReceipt(&target);
+    try intent.stampReceipt(&receipt, 10);
+    {
+        var store = try docstore_mod.DocStore.open(a, path, .{});
+        defer store.close();
+        try store.put(key, &target);
+        try store.put(companion, &receipt);
+        const issue = try internal_keys.artifactRepairIssueKeyAlloc(a, "text", "asset", "id");
+        defer a.free(issue);
+        var marker = try res.EnrichmentTerminalFailureMarkerPair.init(a, issue, 10);
+        defer marker.deinit(a);
+        const incarnation = try internal_keys.enrichmentTerminalFailureGenerationKeyAlloc(a, issue);
+        defer a.free(incarnation);
+        const encoded = try res.encodeEnrichmentTerminalFailureMarkerValueAlloc(a, issue, 1);
+        defer a.free(encoded);
+        var gen: [8]u8 = undefined;
+        res.encodeEnrichmentTerminalFailureGeneration(&gen, 1);
+        try store.put(incarnation, &gen);
+        try store.put(marker.sequence_key, encoded);
+        try store.put(marker.issue_key, marker.sequence_key);
+        try store.put(issue,
+            \\{"artifact_kind":"asset","reason":"enrichment_failed","doc_key":"doc","artifact_name":"ocr","generation_error":"OcrEvidenceRegression","sequence":10}
+        );
+    }
+    var docs = try docstore_mod.DocStore.open(a, path, .{});
+    defer docs.close();
+    var runtime: EnrichmentRuntime = undefined;
+    runtime.alloc = a;
+    runtime.store = docs.runtime_store;
+    runtime.artifact_store = &docs;
+    const rejected = try runtimeDocumentExtractionReprocess(&runtime, "doc", "ocr", "recipe", .{ .generation = 1 });
+    try std.testing.expect(!rejected.pending and rejected.legacy_rejected and rejected.sequence == 10);
+    const primary = try @import("../artifact_producer_readiness.zig").localPrimaryRevisionKeyAlloc(a, "doc");
+    defer a.free(primary);
+    var revision: [8]u8 = undefined;
+    std.mem.writeInt(u64, &revision, 11, .little);
+    try docs.put(primary, &revision);
+    const changed = try runtimeDocumentExtractionReprocess(&runtime, "doc", "ocr", "recipe", .{ .generation = 1 });
+    try std.testing.expect(!changed.legacy_rejected);
+    try intent.stampReceipt(&receipt, 11);
+    try docs.put(companion, &receipt);
+    const retry = try runtimeDocumentExtractionReprocess(&runtime, "doc", "ocr", "recipe", .{ .generation = 1 });
+    try std.testing.expect(retry.pending and !retry.legacy_rejected and retry.sequence == 11);
 }
 
 test "content aware OCR schedules and executes one committed model replay during replacement" {
@@ -24198,6 +24272,7 @@ test "content aware OCR schedules and executes one committed model replay during
     var replacing = Replacing{ .primary = primary, .key = key, .companion = companion, .first = &first, .second = &second, .receipt = &receipt };
     std.mem.writeInt(u64, &replacing.revision, 43, .little);
     var runtime: EnrichmentRuntime = undefined;
+    runtime.artifact_store = null;
     runtime.alloc = a;
     runtime.store = .{ .allocator = a, .ptr = &replacing, .vtable = &.{
         .begin_probe = Replacing.begin,
@@ -24905,7 +24980,7 @@ fn processDocumentExtractionAsset(
     // A wakeup cannot reopen a rejected request. Only a new accepted
     // request or a new primary may replace the retained evidence. Consumers
     // can still bind a receipt to a verified predecessor.
-    if (reprocess.rejected and (reprocess.local_primary orelse 0) <= reprocess.sequence and !receipt_only)
+    if (!receipt_only and (reprocess.legacy_rejected or (reprocess.rejected and (reprocess.local_primary orelse 0) <= reprocess.sequence)))
         return false;
     const metadata_fingerprint = document_extraction_mod.metadataFingerprintAlloc(runtime.alloc, source_url, config_json, config) catch |err| {
         if (receipt_only and err == error.InvalidChecksumDigest) return error.ExtractionReprocessRequired;

@@ -83,6 +83,14 @@ func TestReviewDraftGridAndCrops(t *testing.T) {
 	// A second reader can return empty photo cells directly. The
 	// projection still requires a validated sequential legacy grid.
 	clean := c.Draft
+	for _, layer := range []string{"A2.JPG\nA2.JPG", "A1.JPG\nNew note", "□ ++", ""} {
+		old := *ref
+		old.pages = []string{text + embeddedRows + layer}
+		c.compareOriginal(id, 1, &old, "prior EFTA00000027")
+		if c.Draftable || c.Draft != "" || c.Match != "grid_and_heading" {
+			t.Fatal("a draft could drop evidence from the embedded layer")
+		}
+	}
 	for _, full := range []bool{true, false} {
 		ready := &reviewCandidates{WholePage: full, Items: []reviewCandidate{{Text: clean}}}
 		ready.compareOriginal(id, 1, ref, "prior EFTA00000027")

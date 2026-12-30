@@ -293,6 +293,10 @@ only from the exact live repair issue, sequence, document, producer and
 both marker directions at the current ledger incarnation. Limit the search
 to one retirement page. Missing evidence leaves the request pending. A
 worker's progress or latest error cannot establish a request outcome.
+Workers recheck the ticket and the legacy witness in a single snapshot
+after releasing the ordinary probe. They can bind missing consumer
+receipts to the verified predecessor without repeating the rejected read.
+A newer primary or a fresh ticket invalidates the old witness.
 
 An explicit review retry reuses the published primary only after verifying
 the source bytes, position and geometry. Match the saved route, pinned

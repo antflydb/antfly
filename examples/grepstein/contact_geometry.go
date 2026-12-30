@@ -79,6 +79,12 @@ func positionedSheet(old, text string, regions, pageBox json.RawMessage, hybrid 
 	if !ok || !sheetPreserved(grid, text, regions, pageBox) {
 		return false
 	}
+	return sheetLayerCovered(grid, extra, true)
+}
+
+// For a private draft a subset of the grid can repeat in the PDF layer.
+// Qualification requires an exact multiset. Neither can drop a unique line.
+func sheetLayerCovered(grid, extra string, exact bool) bool {
 	cells := make(map[string]int)
 	for {
 		_, tail, seen := strings.Cut(grid, "<td>")
@@ -86,6 +92,7 @@ func positionedSheet(old, text string, regions, pageBox json.RawMessage, hybrid 
 			break
 		}
 		var cell string
+		var ok bool
 		cell, grid, ok = strings.Cut(tail, "</td>")
 		if !ok {
 			return false
@@ -105,6 +112,9 @@ func positionedSheet(old, text string, regions, pageBox json.RawMessage, hybrid 
 			return false
 		}
 		cells[line]--
+	}
+	if !exact {
+		return true
 	}
 	for _, n := range cells {
 		if n != 0 {

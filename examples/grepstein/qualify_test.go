@@ -931,6 +931,18 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				return
 			}
 			if inherited {
+				if problem == "inherited_changed" {
+					var available []literalIssue
+					_, scanErr := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, nil, true, corpusUnits, &available)
+					if scanErr != nil || len(available) == 0 {
+						t.Fatalf("missing available queue: %v", scanErr)
+					}
+					for _, issue := range available {
+						if issue.VerificationOnly {
+							t.Fatal("offered sibling verification across changed evidence")
+						}
+					}
+				}
 				if err != nil || q.Complete || q.OCRFailed != 1 {
 					t.Fatalf("unexpected queue %+v %v", q, err)
 				}

@@ -306,7 +306,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			for offset, hit := range hits {
 				p := hit.Source.Provenance
 				preview := len(comparisons) != 0 && comparisons[0].previewPage == units+offset+1
-				if preview && (slices.Contains(p.Quality.Reasons, "footer_only") || p.Recovery.Outcome == "review" || p.Method == "ocr_retained") ||
+				if preview && (slices.Contains(p.Quality.Reasons, "footer_only") || p.observedCrops() > 0 || p.Method == "ocr_retained") ||
 					needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) || needsScanProof(p.Method, p.Quality.Status, p.Trigger) {
 					fetchAlternate = true
 					break
@@ -508,12 +508,15 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
+						if comparisons[0].previewPage == units+1 {
+							proof.Suggestions = p.reviewCandidates()
+						}
 						if comparisons[0].previewPage == units+1 && !comparisons[0].report.includes(units+1) {
 							if reason == "footer_only" {
 								proof.Detection = p.reviewDetection()
 							}
 							geometry := pageGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
-							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
+							proof.Retained = geometry.retainedReading()
 							if proof.Retained != nil && geometry.alternateDisagrees(text) {
 								proof.Retained.Disputed = true
 							}
@@ -547,8 +550,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							report.preview.comparison, report.preview.change = binding, change
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
-							report.preview.Suggestions = p.reviewCandidates()
-							report.preview.Suggestions.compareOriginal(id, units+1, comparisons[0].primary, text)
+							report.preview.Suggestions = proof.Suggestions
 							if report.includes(units+1) || !report.canVerifySibling {
 								units++
 								continue
@@ -557,16 +559,16 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						// Inherited failures keep the journal and fragment checks
 						// of the serving-v1 policy, even during diagnostics.
 						failed := report.includes(units + 1)
+						// The review endpoint requires identical failed siblings even
+						// when availability allows an additive text change.
+						if failed && report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
+							report.canVerifySibling = false
+						}
 						if failed && comparisons[0].availableV1 {
 							_, fresh := slices.BinarySearch(comparisons[0].primary.newFailures, units+1)
 							failed = fresh || issue != "" || human
 						}
 						if failed {
-							// The normal failed-page checks above require retained, nonempty
-							// native text. Even additions to that text require separate review.
-							if report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
-								report.canVerifySibling = false
-							}
 							// The terminal failure and a possible loss of literal
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.

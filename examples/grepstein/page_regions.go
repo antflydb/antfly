@@ -170,7 +170,7 @@ func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBase
 	if !ref.sheets[page] || len(old) > maxSheetBytes {
 		return
 	}
-	prior, _, layer := strings.Cut(old, embeddedRows)
+	prior, extra, layer := strings.Cut(old, embeddedRows)
 	if layer != ref.hybrids[page] {
 		return
 	}
@@ -205,10 +205,23 @@ func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBase
 		return
 	}
 	c.Match = "grid_and_heading"
-	if c.WholePage && preservesRepairStamp(current, value) {
+	if c.WholePage && preservesRepairStamp(current, value) && (!layer || sheetLayerCovered(grid, extra, false)) {
 		c.Draftable = true
 		c.Draft = value
 	}
+}
+
+// The lightweight traversal must request the same completed slots that
+// the private preview accepts, including a partially completed retry.
+func (g alternateEvidence) observedCrops() int {
+	if g.Recovery.Outcome == "review" {
+		return g.Recovery.Calls
+	}
+	if g.Recovery.Route != "detected" {
+		return 0
+	}
+	_, completed := recoveryProgress(g.Warning, g.Recovery)
+	return completed
 }
 
 func (g alternateEvidence) reviewCandidates() *reviewCandidates {
@@ -224,15 +237,11 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	// Detected crops can resume at the interrupted slot. The failed
 	// receipt belongs to the retry cursor. Preserve it, and expose only
 	// observations from earlier completed slots to the private preview.
-	observed := receipt.Calls
-	incomplete := receipt.Outcome != "review"
-	if incomplete {
-		code, completed := recoveryProgress(g.Warning, receipt)
-		if receipt.Route != "detected" || code == "" || completed == 0 {
-			return nil
-		}
-		observed = completed
+	observed := g.observedCrops()
+	if observed == 0 {
+		return nil
 	}
+	incomplete := receipt.Outcome != "review"
 	var page struct {
 		Version int `json:"version"`
 		reviewCandidates
