@@ -63439,9 +63439,21 @@ pub const ApplyStore = struct {
     }
 
     pub fn resolverCatalogRead(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../resolver_catalog_read.zig").Request) ![]u8 {
+        return self.resolverCatalogReadWithBudget(alloc, group_id, input, .{}, .{});
+    }
+
+    pub fn resolverCatalogReadWithBudget(
+        self: *ApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        input: @import("../resolver_catalog_read.zig").Request,
+        budget: ProjectionBudget,
+        captured: @import("../resolver_catalog_read.zig").Capture,
+    ) ![]u8 {
         var read = try self.captureResolverCatalog(group_id, input);
         defer read.deinit();
-        return read.encode(alloc, .{});
+        if (captured.notify) |notify| notify(captured.ctx);
+        return read.encode(alloc, budget);
     }
 
     /// The request borrows its names and options for the lifetime of the read.
@@ -102481,20 +102493,31 @@ test "resolver curation namespace propagation owns Lite query descriptors across
     // publish must neither block nor change the previously admitted read.
     const request = wire.Request{ .table_name = "source", .standalone = true, .policy_descriptors = true, .expected_revision = expected_revision };
     {
-        var stopped = try store.captureResolverCatalog(group, request);
-        defer stopped.deinit();
         const Probe = struct {
             calls: u32 = 0,
+            captures: u32 = 0,
+
+            fn captured(ctx: ?*anyopaque) callconv(.c) void {
+                const state: *@This() = @ptrCast(@alignCast(ctx.?));
+                state.captures += 1;
+            }
+
             fn poll(raw: *const anyopaque) bool {
                 const state: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                std.debug.assert(state.captures == 1);
                 state.calls += 1;
                 return state.calls >= 3;
             }
         };
         var probe: Probe = .{};
-        try t.expectError(error.Canceled, stopped.encode(t.allocator, .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.poll } }));
+        const capture: wire.Capture = .{ .ctx = &probe, .notify = Probe.captured };
+        try t.expectError(error.InvalidResolverCurationRequest, store.resolverCatalogReadWithBudget(t.allocator, group, .{ .table_name = "" }, .{}, capture));
+        try t.expectEqual(@as(u32, 0), probe.captures);
+        try t.expectError(error.Canceled, store.resolverCatalogReadWithBudget(t.allocator, group, request, .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.poll } }, capture));
         try t.expectEqual(@as(u32, 3), probe.calls);
-        try t.expectError(error.CatalogRoutingSnapshotTimeout, stopped.encode(t.allocator, .{ .deadline_ns = 0 }));
+        try t.expectEqual(@as(u32, 1), probe.captures);
+        try t.expectError(error.CatalogRoutingSnapshotTimeout, store.resolverCatalogReadWithBudget(t.allocator, group, request, .{ .deadline_ns = 0 }, capture));
+        try t.expectEqual(@as(u32, 2), probe.captures);
     }
     var read = try store.captureResolverCatalog(group, request);
     defer read.deinit();

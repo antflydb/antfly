@@ -2522,6 +2522,20 @@ const LocalStandaloneMetadata = struct {
         return catalogTableRoutingWithBudget(ptr, table_name, .{ .deadline_ns = deadline_ns }, true);
     }
 
+    /// The provider calls back synchronously on the acquiring thread after
+    /// taking the native reader and before expanding any descriptor pages.
+    const CatalogGuard = struct {
+        mutex: *std.atomic.Mutex,
+        locked: *bool,
+
+        fn release(ctx: ?*anyopaque) callconv(.c) void {
+            const guard: *const @This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(guard.locked.*);
+            guard.locked.* = false;
+            guard.mutex.unlock();
+        }
+    };
+
     fn catalogTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, _: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked_budget = budget;
@@ -2572,17 +2586,12 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.MissingMetadataStore;
                 // Pin the definition under the same barrier as the copied
                 // ranges. Expanding the resolver manifest needs only that cut.
-                var read = try store.captureResolverCatalog(group_ids.main_metadata_group_id, .{
+                var guard: CatalogGuard = .{ .mutex = &self.mutex, .locked = &locked };
+                const bytes = try store.resolverCatalogReadWithBudget(self.alloc, group_ids.main_metadata_group_id, .{
                     .table_name = tables[0].name,
                     .expected_revision = snapshot.catalog_revision,
                     .standalone = true,
-                });
-                self.mutex.unlock();
-                locked = false;
-                const bytes = blk: {
-                    defer read.deinit();
-                    break :blk try read.encode(self.alloc, budget);
-                };
+                }, budget, .{ .ctx = &guard, .notify = CatalogGuard.release });
                 defer self.alloc.free(bytes);
                 const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesFromPageAlloc(self.alloc, bytes);
                 self.alloc.free(tables[0].indexes_json);
@@ -4216,15 +4225,12 @@ const LocalStandaloneMetadata = struct {
                 _ = try self.ensureNativeOwnerBindingLocked();
                 var read = input;
                 read.standalone = true;
-                var captured = try self.lifecycle_store.?.captureResolverCatalog(group_ids.main_metadata_group_id, read);
-                self.mutex.unlock();
-                locked = false;
-                defer captured.deinit();
-                return captured.encode(alloc, .{
+                var guard: CatalogGuard = .{ .mutex = &self.mutex, .locked = &locked };
+                return self.lifecycle_store.?.resolverCatalogReadWithBudget(alloc, group_ids.main_metadata_group_id, read, .{
                     .cancellation = receiving_context.cancellation,
                     .deadline_ns = receiving_context.deadline_ns,
                     .io = receiving_context.deadline_io,
-                });
+                }, .{ .ctx = &guard, .notify = CatalogGuard.release });
             },
             .fk_initial_retirement_page,
             .fk_initial_retirement_signed_page,

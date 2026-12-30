@@ -2110,25 +2110,33 @@ pub const RaftApplyStore = struct {
         return self.captureCatalogWithBudget(alloc, group_id, .catalog_projection, "", budget);
     }
 
-    fn captureCatalogWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, kind: abi.MetadataProjectionKind, name: []const u8, budget: ProjectionBudget) !CatalogProjectionSnapshot {
-        try budget.checkpoint();
+    fn projectionControl(budget: *const ProjectionBudget) abi.ControlledJsonOperationRequest {
+        const deadline = (ProjectionBudget{}).deadlineFrom(budget.*);
         const Callback = struct {
             fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
                 const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
                 return @intFromBool(token.isCancelled());
             }
         };
+        return .{
+            .execution_deadline_ns = deadline orelse 0,
+            .has_execution_deadline = @intFromBool(deadline != null),
+            .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)),
+            .cancellation_fn = if (budget.cancellation.is_cancelled_fn != null) Callback.canceled else null,
+        };
+    }
+
+    fn captureCatalogWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, kind: abi.MetadataProjectionKind, name: []const u8, budget: ProjectionBudget) !CatalogProjectionSnapshot {
+        try budget.checkpoint();
+        const control = projectionControl(&budget);
         // Older providers still take the native deadline in arg0. The
         // synchronous request borrows only a nonblocking probe.
         const snapshot = self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
             .kind = kind,
             .group_id = group_id,
             .key = .fromSlice(name),
-            .arg0 = (ProjectionBudget{}).deadlineFrom(budget) orelse 0,
-            .control = if (budget.cancellation.is_cancelled_fn != null) .{
-                .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)),
-                .cancellation_fn = Callback.canceled,
-            } else .{},
+            .arg0 = control.execution_deadline_ns,
+            .control = control,
         }) catch |err| return switch (err) {
             error.InvalidArgument => if (kind == .catalog_projection) err else error.InvalidDerivedCatalogIndex,
             error.Timeout => error.CatalogRoutingSnapshotTimeout,
@@ -2171,10 +2179,28 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn resolverCatalogRead(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../metadata/resolver_catalog_read.zig").Request) ![]u8 {
+        return self.resolverCatalogReadWithBudget(alloc, group_id, input, .{}, .{});
+    }
+
+    pub fn resolverCatalogReadWithBudget(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        input: @import("../metadata/resolver_catalog_read.zig").Request,
+        budget: ProjectionBudget,
+        captured: @import("../metadata/resolver_catalog_read.zig").Capture,
+    ) ![]u8 {
         const bytes = try std.json.Stringify.valueAlloc(alloc, input, .{});
         defer alloc.free(bytes);
         var response: abi.OwnedBytes = .{};
-        try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .resolver_catalog_read, .group_id = group_id, .key = .fromSlice(bytes) }, &response));
+        statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{
+            .kind = .resolver_catalog_read,
+            .group_id = group_id,
+            .key = .fromSlice(bytes),
+            .control = projectionControl(&budget),
+            .captured_ctx = captured.ctx,
+            .captured_fn = captured.notify,
+        }, &response)) catch |err| return if (err == error.Timeout) error.CatalogRoutingSnapshotTimeout else err;
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return alloc.dupe(u8, response.slice());
     }
