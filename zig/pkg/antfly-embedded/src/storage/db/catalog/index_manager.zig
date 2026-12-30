@@ -15185,7 +15185,14 @@ pub const IndexManager = struct {
         entry.config.coverage_config_fingerprint = null;
         errdefer entry.config = old;
         try populateCoverageConfigFingerprint(self.alloc, &entry.config);
-        try self.persistCatalog(store);
+        // The catalog and the checkpoint must survive a restart together.
+        // DAG activation changes the replay identity even though it retains
+        // the same generation and the same materialized edge set.
+        try self.persistCatalogWithAtomicMutation(store, null, null, .{
+            .name = cfg.name,
+            .previous = types.indexConfigHash(old),
+            .next = types.indexConfigHash(entry.config),
+        });
         self.alloc.free(old.config_json);
         return true;
     }
@@ -15767,7 +15774,7 @@ pub const IndexManager = struct {
             if (status) |removal| removal.commit(self);
         } else {
             const scanned = if (backfill == .retained_external) backfill.retained_external.count else null;
-            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .name = stored_cfg.name, .value = value } else null);
+            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .name = stored_cfg.name, .value = value } else null, null);
         }
         admission_committed = true;
         if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
@@ -29179,7 +29186,7 @@ pub const IndexManager = struct {
     }
 
     fn persistCatalog(self: *IndexManager, store: anytype) !void {
-        try self.persistCatalogWithAtomicMutation(store, null, null);
+        try self.persistCatalogWithAtomicMutation(store, null, null, null);
     }
 
     fn persistCatalogWithAtomicMutation(
@@ -29187,6 +29194,7 @@ pub const IndexManager = struct {
         store: anytype,
         atomic_mutation: ?AtomicCatalogMutation,
         dense_target: ?struct { name: []const u8, value: u64 },
+        graph_policy: ?struct { name: []const u8, previous: u64, next: u64 },
     ) !void {
         const data = try serializeCatalog(self.alloc, self);
         defer self.alloc.free(data);
@@ -29196,6 +29204,7 @@ pub const IndexManager = struct {
         errdefer txn.abort();
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try txn.put(index_catalog_key, data);
+        if (graph_policy) |policy| try apply_state.promoteGraphPolicyTxn(&txn, policy.name, policy.previous, policy.next);
         if (dense_target) |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value);
         if (atomic_mutation) |mutation| switch (mutation) {
             .batch => |batch| {

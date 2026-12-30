@@ -682,6 +682,29 @@ fn applyProgressUpdateTxn(txn: anytype, update: AppliedSequenceUpdate, mode: Met
     });
 }
 
+/// A certified graph-to-DAG policy change preserves the edge projection
+/// and its replay position. Only a checkpoint for the exact previous
+/// configuration can be rebound. Keep any outstanding repair state.
+pub fn promoteGraphPolicyTxn(txn: anytype, name: []const u8, previous_hash: u64, next_hash: u64) !void {
+    const record = try loadProgressTxn(txn, name);
+    if (record) |prior| {
+        if (prior.config_hash != 0 and prior.config_hash != previous_hash) return error.ArtifactRepairRequired;
+        if (prior.config_hash != 0) {
+            _ = try contributeProgressTxn(txn, .{
+                .consumer = name,
+                .sequence = prior.applied_sequence,
+                .status = prior.status,
+                .generation = prior.generation,
+                .config_hash = next_hash,
+                .published_count = prior.published_count,
+                .lsm_wal_checkpointed_through = prior.lsm_wal_checkpointed_through,
+            });
+        }
+    }
+    try clearPartialReplayCursorTxn(txn, name);
+    try artifact_projection_epoch.revoke(txn);
+}
+
 fn mergeSequenceMetadata(
     checkpoint: *ProjectionCheckpoint,
     update: AppliedSequenceUpdate,
@@ -1222,6 +1245,45 @@ test "max replay updates preserve newer projection identity and set updates are 
     // older cut.
     try saveAppliedSequenceUpdate(runtime, .{ .index_name = "text", .sequence = 99, .generation = 4, .config_hash = 44, .published_count = 2 });
     try std.testing.expectEqualDeep(ProjectionCheckpoint{ .applied_sequence = 99, .generation = 4, .config_hash = 44, .published_count = 2 }, try loadProjectionCheckpoint(std.testing.allocator, runtime, "text"));
+}
+
+test "db DAG catalog activation rebinds only matching replay progress in the catalog transaction" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(a, .{ .name = "docs" });
+    defer runtime.deinit();
+    try contributeProgress(a, runtime, &.{.{
+        .consumer = "links",
+        .sequence = 27,
+        .status = .degraded,
+        .generation = 5,
+        .config_hash = 17,
+        .published_count = 10,
+        .lsm_wal_checkpointed_through = 23,
+    }}, &.{});
+    const prior = (try loadProgress(a, runtime, "links")).?;
+    try savePartialReplayCursor(a, runtime, "links", .{ .sequence = 28, .offset = 19, .config_hash = 17 });
+    {
+        var txn = try runtime.beginWrite();
+        defer txn.abort();
+        try std.testing.expectError(error.ArtifactRepairRequired, promoteGraphPolicyTxn(&txn, "links", 18, 19));
+        try promoteGraphPolicyTxn(&txn, "links", 17, 19);
+    }
+    try std.testing.expectEqual(prior, (try loadProgress(a, runtime, "links")).?);
+    try std.testing.expect((try loadPartialReplayCursor(a, runtime, "links")) != null);
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try promoteGraphPolicyTxn(&txn, "links", 17, 19);
+        try promoteGraphPolicyTxn(&txn, "other", 17, 19);
+        try txn.commit();
+    }
+    var expected = prior;
+    expected.config_hash = 19;
+    try std.testing.expectEqual(expected, (try loadProgress(a, runtime, "links")).?);
+    try std.testing.expect((try loadProgress(a, runtime, "other")) == null);
+    try std.testing.expect((try loadPartialReplayCursor(a, runtime, "links")) == null);
 }
 
 test "projection checkpoint replacement revokes serving-certificate completion" {

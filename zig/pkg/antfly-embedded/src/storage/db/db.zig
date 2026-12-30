@@ -47448,6 +47448,10 @@ pub const DB = struct {
         };
         if (replaces == null and cfg.kind == .graph and admission_mode == .managed) {
             const promoted = promote: {
+                // Drain any worker that could still publish a checkpoint
+                // with the previous graph policy after the catalog commit.
+                const paused = try self.executor.pauseWorker(cfg.name);
+                defer if (paused) self.executor.resumeWorker(cfg.name);
                 try self.lockApplyForPortableRuntime();
                 defer self.core.unlockApply();
                 if (self.core.graphIndex(cfg.name) == null) break :promote false;
@@ -221986,7 +221990,12 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         try std.testing.expect(try inventory.awaitingDagProjection(&read));
     }
     if (promote) {
+        const prior = try apply_state.loadProjectionCheckpoint(a, db.core.store, cfg.name);
+        try std.testing.expectEqual(types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*), prior.config_hash);
         try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
+        var expected = prior;
+        expected.config_hash = types.indexConfigHash(cfg);
+        try std.testing.expectEqual(expected, try apply_state.loadProjectionCheckpoint(a, db.core.store, cfg.name));
     } else try db.addIndex(cfg);
     db.close();
     db = try DB.open(alloc, source_path, options);
