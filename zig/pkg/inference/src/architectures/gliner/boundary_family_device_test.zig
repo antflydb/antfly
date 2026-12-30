@@ -165,11 +165,9 @@ fn parity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
 /// tensor-core boundary attention and TF32 projections
 /// (`cuda_weights.zig`), whose outputs differ past these tolerances.
 fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
-    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
-    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
-    defer for (names) |name| {
-        _ = unsetenv(name);
-    };
+    const weights = @import("../../models/cuda_weights.zig");
+    weights.test_exact_f32_gliner_boundary = true;
+    defer weights.test_exact_f32_gliner_boundary = false;
     return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
 }
 

@@ -735,6 +735,11 @@ pub fn prepare(
     return prepareWithOptions(allocator, requested_model_path, override, config, load_context, a4b_request, required_profile_override, gliner_precision, selected_manifest, .{});
 }
 
+/// Test-only precision oracle: F32 GLiNER boundary parity tests keep F32
+/// boundary attention and projections instead of the F16 tensor-core boundary
+/// attention and TF32 projections that serving uses.
+pub var test_exact_f32_gliner_boundary: bool = false;
+
 pub fn prepareWithOptions(
     allocator: std.mem.Allocator,
     requested_model_path: []const u8,
@@ -1064,9 +1069,9 @@ pub fn prepareWithOptions(
     const reduced_boundary = cuda_compute.gliner.boundary_inference and
         host_weights_owner.decision_identity == null and !cuda_compute.qualified_span_fp32 and !cuda_compute.qualified_decide_fp32 and
         cuda_compute.ctx.info.compute_major >= 8;
-    cuda_compute.gliner.tensor_core_boundary_attention = reduced_boundary and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", true);
-    if (reduced_boundary and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TF32", true)) cuda_compute.tf32_projections = true;
+    const reduced_arithmetic = reduced_boundary and !(@import("builtin").is_test and test_exact_f32_gliner_boundary);
+    cuda_compute.gliner.tensor_core_boundary_attention = reduced_arithmetic;
+    if (reduced_arithmetic) cuda_compute.tf32_projections = true;
     if (cuda_compute.gliner.boundary_inference) std.log.info("gliner_boundary_cuda_arithmetic tensor_core_attention={any} tf32_projections={any}", .{ cuda_compute.gliner.tensor_core_boundary_attention, cuda_compute.tf32_projections });
     cuda_compute.gliner.q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner.encoder_attention and
         host_weights_owner.decision_identity != null and !host_weights_owner.decision_identity.?.inventory.all_f32 and
