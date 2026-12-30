@@ -2291,7 +2291,8 @@ pub fn servesConfig(config: gpt_mod.Config) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
     if (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null) return false;
     return switch (config.family) {
-        .gemma, .qwen3_vl, .deepseek_v4 => true,
+        // DeepSeek V4 never reaches here: `supportsSession` declines it.
+        .gemma, .qwen3_vl => true,
         else => false,
     };
 }

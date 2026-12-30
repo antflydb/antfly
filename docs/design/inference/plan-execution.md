@@ -18801,12 +18801,13 @@ plus planned decode, "whole-model" is the non-plan compiled route):
 |---|---|---|---|---|
 | E2B 4k | 590 / 831 | 546 / 1129 | 583, 569 / 830 | 582, 582 / 1132 |
 | E2B 18k | 3307 / 921 | 2950 / 1249 | 3163, 2989 / 922 | 3064, 3056 / 1250 |
-| E2B 124k | 67260 / 1371 | 52342 / 1415 | PENDING124E2B |
+| E2B 124k | 67260 / 1371 | 52342 / 1415 | 51413 / 1376 | 55164 / 1415 |
 | E4B 4k | 1875 / 1230 | 1797 / 1737 | 1860, 1884 / 1194 | 1862, 1844 / 1738 |
 | E4B 18k | 9841 / 1443 | 9197 / 2086 | 9385, 9401 / 1458–1473 | 9367, 9350 / 2087 |
-| E4B 124k | 131830 / 2804 | 115823 / 2838 | PENDING124E4B |
+| E4B 124k | 131830 / 2804 | 115823 / 2838 | 115801 / 2754 | 119785 / 2839 |
 
-bin6 ran on stinkbug, bin7 on wolfspider, two interleaved rounds.
+bin6 ran on stinkbug, bin7 on wolfspider: two interleaved rounds at 4k and
+18k, one at 124k.
 PENDINGN5
 
 Decode is unchanged by this work: E2B 4k 139.0/144.3 against
@@ -18831,10 +18832,15 @@ native-skip cases). The other sub-binaries exit 1 because no test matched.
 - Decode: E2B planned decode matches or beats the whole-model route at
   4k, 18k and 124k. E4B is within 0–2%, and the gap is first-step warm-up
   (58–66 ms against 19 ms at 18k). In steady state the plan is ahead.
-- Prefill: plan it (above), then delete the whole-model route, the live
-  executor and the decoder runtime's prefill.
-- The planned Metal route's KV admission estimate (full history) refuses
-  E4B at 124k under memory pressure where the whole-model route runs.
+- Deletion: E2B and E4B text no longer take the whole-model route, the live
+  executor or the decoder runtime's shared-KV prefill by default. All three
+  stay: the prepared runtime serves E2B/E4B media, A4B, Qwen3-VL and
+  DeepSeek V4, and the E2B shared-KV prefill serves eager requests that
+  are not planned (prompt cache, drafts, shared server requests without
+  turn-taking). Removing them needs planned media prefill and those
+  requests on plans.
+- A planned prefill's last chunk (a new row count) records again, and its
+  first chunk's optional entries are asked eagerly (above).
 - The first planned step still costs 25–58 ms more than the whole-model
   route's (recording and slot preparation). A server pays it on every
   request, because a sequence's plan has no shared guides.
