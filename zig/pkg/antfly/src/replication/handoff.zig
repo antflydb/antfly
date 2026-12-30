@@ -314,11 +314,12 @@ pub const ReturnPlan = struct {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         // Old nonempty exports have no lifetime proof in their stored rows.
         // Bind the projection rule in the plan itself, including on remount.
-        // A legacy empty export had no executed commands and remains valid.
+        // Only a legacy empty clear export can omit the replay domain.
+        // Protected captures always bind the projection, even with zero rows.
         if (self.scoped_outcomes_sha256) |results| {
             hash.update("Antfly opaque replay with scoped outcomes v1");
             hash.update(&results);
-        } else if (!std.mem.eql(u8, &self.receipts_sha256, &try replayReceiptHash(&.{}, self.cut))) {
+        } else if (self.protected_native or !std.mem.eql(u8, &self.receipts_sha256, &try replayReceiptHash(&.{}, self.cut))) {
             hash.update("Antfly opaque replay v1");
         }
         if (self.image_source) |node| {
@@ -729,7 +730,7 @@ test "QuePaxa protected native return commits source-ordered receipts in Raft re
     const ordered = try OrderedReceipts.forProtectedReturn(&rows, 5, &slots);
     try t.expectEqualSlices(u32, &.{ 1, 0 }, ordered.slots);
     try t.expect(ordered.identified);
-    const first_size = @sizeOf(wire.Key) + wire.max_record_len - @sizeOf(request_identity.Digest);
+    const first_size = @sizeOf(wire.Key) + wire.max_record_len - @sizeOf(request_envelope.Digest);
     var sink: [first_size + @sizeOf(wire.Key) + wire.max_record_len]u8 = undefined;
     var short = std.Io.Writer.fixed(sink[0 .. sink.len - 1]);
     try t.expectError(error.WriteFailed, ordered.write(&short, Copy.control));
@@ -804,15 +805,29 @@ test "QuePaxa protected native return pins cannot change modes, source identity 
     plan.capture_pin = null;
     const original = try clear.value.digest();
     try std.testing.expectEqual(original, try plan.digest());
-    try std.testing.expectEqualStrings("be2033f51f2502d17d917f09920aae90bb2a7dfbf0b6c901b241dcc58ccf6679", &std.fmt.bytesToHex(original, .lower));
+    try std.testing.expectEqualStrings("04ba01fca2c93266833a2978da0e1af81c9c5961722bacaaed79220d869e38f8", &std.fmt.bytesToHex(original, .lower));
     plan.protected_native = true;
     try std.testing.expectError(error.InvalidHandoffPlan, plan.digest());
     const key = voterKey(@splat(7), 2, 3);
     plan.capture_pin = try plan.captureAuthenticator(key);
     const approved = try plan.digest();
-    try std.testing.expectEqualStrings("64ee57a06ed2a23c8338b54cbbf318070e67f80ecbb933eacf457b4c517308ee", &std.fmt.bytesToHex(approved, .lower));
+    try std.testing.expectEqualStrings("3a62274ed13b1e8fc2f6d1dc47f483a21bcc7c90570d2970080514a0736fcb1c", &std.fmt.bytesToHex(plan.capture_pin.?, .lower));
+    try std.testing.expectEqualStrings("f5977e59b120bbd6333cf0e78def7983151b2573662b9a802436ae17e2abf44f", &std.fmt.bytesToHex(approved, .lower));
     try std.testing.expect(!std.mem.eql(u8, &original, &approved));
     try plan.requireCapture(key);
+
+    // Also consumed by scripts/test_native_return_inventory.py. A plan with
+    // the same imported receipts cannot add or drop scoped outcomes.
+    var scoped = plan;
+    scoped.scoped_outcomes_sha256 = @as([32]u8, @splat('o'));
+    try std.testing.expectError(error.InvalidHandoffReceipt, scoped.requireCapture(key));
+    scoped.capture_pin = try scoped.captureAuthenticator(key);
+    try std.testing.expectEqualStrings("0391ae7b43ddfb4dc022e595a622b27f08fd025cd2022a7c7e5c1fa5934dfa28", &std.fmt.bytesToHex(scoped.capture_pin.?, .lower));
+    try std.testing.expectEqualStrings("7fcc4cad657d7f0ee17e43017d3a1e5efa0c8e3791de201148bf1274413d0ca8", &std.fmt.bytesToHex(try scoped.digest(), .lower));
+    try scoped.requireCapture(key);
+    scoped.scoped_outcomes_sha256 = null;
+    try std.testing.expectError(error.InvalidHandoffReceipt, scoped.requireCapture(key));
+
     var crossed = plan;
     crossed.protected_native = false;
     try std.testing.expectError(error.InvalidHandoffPlan, crossed.digest());
@@ -1010,7 +1025,14 @@ test "QuePaxa return keeps only opaque IDs but witnesses every scoped outcome" {
             return if (index == 4) rejection else [4]u8{ 0, 0, 0, 0 };
         }
 
-        pub fn prepareRaftReturnSnapshot(self: *@This(), _: u64, _: u64) !checkpoint.Pin {
+        pub fn raftReturnProtected(_: *const @This()) !bool {
+            return false;
+        }
+
+        pub fn prepareReturnSource(self: *@This(), group: u64, index: u64, protected: bool) !checkpoint.Pin {
+            try std.testing.expectEqual(41, group);
+            try std.testing.expectEqual(self.applied, index);
+            try std.testing.expect(!protected);
             return .{ .ptr = self, .vtable = &.{ .materialize = materialize, .deinit = deinit } };
         }
 

@@ -226,6 +226,12 @@ pub fn validBatchBarrier(version: u16) bool {
     return (version != 0 and version <= raft_portable_native_snapshot_protocol_version) or isMountedStatementFloor(version);
 }
 
+/// Native witnesses also cover catalog-only snapshots predating portable
+/// directories. Their controls must still name an activated batch protocol.
+pub fn isManagedNativeMarker(version: u16) bool {
+    return version >= native_managed_snapshot_protocol_version and validBatchBarrier(version);
+}
+
 /// A durable statement group can produce a directory checkpoint under
 /// separate live transfer admission. This never certifies a peer decoder.
 pub fn isRaftDirectoryMarker(version: u16) bool {

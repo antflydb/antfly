@@ -50,7 +50,7 @@ DESTINATION = "23" * 16
 TRANSFER = "34" * 16
 FIELD = retained_return.FIELD
 # v4 pin for approved_plan(Shard(12, 91)) with target voters [2, 5].
-OVERLAPPING = "54ac9e25dffe0369eb2d6dc6f1d98f1dee7da36dc8c4b765cc1afbdbbf053974"
+OVERLAPPING = "e9533fe10b119c8a765d757805b312754fb47d34ade4226905e7fd9261c2354b"
 
 
 def approved_plan(shard):
@@ -68,6 +68,7 @@ def approved_plan(shard):
         prefix_hash="ab" * 32,
         snapshot_sha256="ac" * 32,
         receipts_sha256="ad" * 32,
+        scoped_outcomes_sha256=None,
         capture_pin="ae" * 32,
         image_source=4,
         identified_rows=True,

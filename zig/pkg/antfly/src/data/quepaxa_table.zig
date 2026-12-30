@@ -154,7 +154,31 @@ pub fn artifactReaderCapabilities(reader: @import("batch_requirements.zig").Arti
 }
 
 fn validActivatedWriteProtocol(version: u16) bool {
-    return version <= decoder_version or version == protected_snapshot_decoder_version or protocol.isMountedStatementFloor(version);
+    return version <= decoder_version or protocol.isQuePaxaDirectoryMarker(version);
+}
+
+/// Only after the live transfer probe. Preserve restored Raft and statement
+/// markers. Probe-only decoders and reserved gaps are never durable floors.
+fn needsProtectedCompactionBarrier(active: u16) !bool {
+    if (protocol.isQuePaxaDirectoryMarker(active)) return false;
+    if (active > decoder_version) return error.WrongHandoffApplication;
+    return true;
+}
+
+test "QuePaxa mounted protected compaction preserves backend markers after live transfer admission" {
+    const t = std.testing;
+    try t.expect(try needsProtectedCompactionBarrier(0));
+    try t.expect(try needsProtectedCompactionBarrier(protocol.batch_protocol_version));
+    for ([_]u16{ protected_snapshot_decoder_version, protocol.raft_portable_native_snapshot_protocol_version, protocol.statement_version }) |version| {
+        try t.expect(validActivatedWriteProtocol(version));
+        try t.expect(!try needsProtectedCompactionBarrier(version));
+    }
+    for (protocol.quepaxa_generation_successor_decoder_version..protocol.statement_version) |candidate| {
+        const version: u16 = @intCast(candidate);
+        try t.expect(!validActivatedWriteProtocol(version));
+        try t.expectError(error.WrongHandoffApplication, needsProtectedCompactionBarrier(version));
+    }
+    try t.expectError(error.WrongHandoffApplication, needsProtectedCompactionBarrier(protocol.statement_version + 1));
 }
 
 pub const five_voter_successor_decoder_version: u16 = protocol.quepaxa_five_voter_merge_decoder_version + 1;
@@ -4366,8 +4390,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try context.ensureActive();
                 const prefix = try self.peer.readBarrier(self.sink, random, self.max_entries, self.max_rounds);
                 const active = try projection.raftBatchProtocolVersionForRequest(group);
-                if (active > protected_snapshot_decoder_version) return error.WrongHandoffApplication;
-                if (active == protected_snapshot_decoder_version) return prefix;
+                if (!try needsProtectedCompactionBarrier(active)) return prefix;
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, protected_snapshot_decoder_version);
                 defer self.peer.alloc.free(barrier);
                 _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.max_rounds) catch |err| switch (err) {

@@ -1028,7 +1028,7 @@ pub const NativeInput = struct {
         if (self.state.streamed_native_size != self.size) return error.InvalidGroupStateSnapshot;
         self.projection_summary = try shard_state.inspectGroupStateSnapshotStream(a, group, self.state);
         const version = self.projection_summary.protocol_version;
-        if (version < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+        if (!protocol.isManagedNativeMarker(version)) return error.UnsupportedSnapshotFormat;
 
         errdefer std.crypto.secureZero(u8, &self.prefix);
         const header = self.prefix[0..native_snapshot.header_size];
@@ -1471,7 +1471,7 @@ const FrameInput = struct {
             const is_protocol = try self.matches(try self.int(u32), protocol_key);
             const length = try self.int(u32);
             if (is_protocol) {
-                if (found or length != 2 or try self.int(u16) < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+                if (found or length != 2 or !protocol.isManagedNativeMarker(try self.int(u16))) return error.UnsupportedSnapshotFormat;
                 found = true;
             } else _ = try self.matches(length, "");
         }
@@ -1546,7 +1546,7 @@ pub const Opened = struct {
 
     pub fn requireNativeIdentity(self: Opened, state: shard_state.GroupStateSnapshotStream) !void {
         const native = state.native_primary orelse return;
-        if (try state.batchProtocolVersion(self.group_id) < protocol.native_managed_snapshot_protocol_version or
+        if (!protocol.isManagedNativeMarker(try state.batchProtocolVersion(self.group_id)) or
             !std.mem.startsWith(u8, native, native_snapshot.managed_magic)) return error.UnsupportedSnapshotFormat;
         const actual = try native_snapshot.identity(native);
         if (actual.group_id != self.group_id or actual.through_index != self.applied_index) return error.InvalidSnapshot;
@@ -1561,6 +1561,11 @@ pub const Opened = struct {
 
 test "data raft apply store verifies transfer keys against durable directory markers and exact handoff floors" {
     const t = std.testing;
+    try t.expect(!protocol.isManagedNativeMarker(protocol.native_managed_snapshot_protocol_version - 1));
+    try t.expect(protocol.isManagedNativeMarker(protocol.native_managed_snapshot_protocol_version));
+    try t.expect(protocol.isManagedNativeMarker(protocol.statement_version));
+    try t.expect(!protocol.isManagedNativeMarker(protocol.statement_version + 1));
+    for (126..137) |version| try t.expect(!protocol.isManagedNativeMarker(@intCast(version)));
     const Case = struct { version: u16, raft: bool, quepaxa: bool };
     for ([_]Case{
         .{ .version = protocol.batch_protocol_version, .raft = false, .quepaxa = false },

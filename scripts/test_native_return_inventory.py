@@ -55,14 +55,15 @@ PLAN = {
     "identified_rows": True,
     "snapshot_sha256": [115] * 32,
     "receipts_sha256": "r" * 32,
+    "scoped_outcomes_sha256": None,
     "protected_native": True,
     "capture_pin": list(
         bytes.fromhex(
-            "679e7021bef1e87e45bb58360a5bd2108194a717c371b84902033aaf8c029545"
+            "3a62274ed13b1e8fc2f6d1dc47f483a21bcc7c90570d2970080514a0736fcb1c"
         )
     ),
 }
-APPROVED = "64ee57a06ed2a23c8338b54cbbf318070e67f80ecbb933eacf457b4c517308ee"
+APPROVED = "f5977e59b120bbd6333cf0e78def7983151b2573662b9a802436ae17e2abf44f"
 SCOPE = "ab" * 16
 
 
@@ -141,6 +142,37 @@ def audit(
     return code, json.loads(capsys.readouterr().out)
 
 
+def test_scoped_outcomes_bind_protected_approval_and_retained_copy(donor):
+    root, approvals = donor
+    # The independent scoped vector lives beside the null vector in handoff.zig.
+    plan = dict(
+        PLAN,
+        scoped_outcomes_sha256=[ord("o")] * 32,
+        capture_pin=list(
+            bytes.fromhex(
+                "0391ae7b43ddfb4dc022e595a622b27f08fd025cd2022a7c7e5c1fa5934dfa28"
+            )
+        ),
+    )
+    digest = "7fcc4cad657d7f0ee17e43017d3a1e5efa0c8e3791de201148bf1274413d0ca8"
+    assert plan_digest(plan) == digest
+    approvals.write_text(json.dumps([dict(plan=plan, authorized=digest)]))
+    normalized = approved_return(approvals, 2, digest)
+    assert normalized["scoped_outcomes_sha256"] == (b"o" * 32).hex()
+    assert plan_digest(normalized) == digest
+    document = collector.collect(root, approvals, digest, 2, SCOPE, "cold")
+    (item,) = document["copies"]
+    assert item["plan"] == normalized
+    inventory(json.dumps(document))
+    for changed in (None, "af" * 32):
+        item["plan"]["scoped_outcomes_sha256"] = changed
+        with pytest.raises(ValueError, match="differs from approved plan"):
+            inventory(json.dumps(document))
+    del plan["scoped_outcomes_sha256"]
+    with pytest.raises(ValueError, match="plan fields"):
+        normalize_plan(plan)
+
+
 def test_approved_digest_and_canonical_collection(donor, monkeypatch, capsys):
     root, approvals = donor
     plan = approved_return(approvals, 2, APPROVED)
@@ -194,6 +226,10 @@ def test_approved_digest_and_canonical_collection(donor, monkeypatch, capsys):
         {"target_voters": [6, 5, 4]},
         {"source_incarnation": "2" * 32},
         {"capture_pin": None},
+        {"scoped_outcomes_sha256": "o" * 32},
+        {"scoped_outcomes_sha256": "00" * 32},
+        {"scoped_outcomes_sha256": [True] * 32},
+        {"scoped_outcomes_sha256": [1] * 31},
         {"identified_rows": False},
         {"protected_native": False},
         {"receipts_sha256": "g" * 32},
@@ -212,8 +248,8 @@ def test_malformed_or_wrong_plan(donor, change):
 @pytest.mark.parametrize(
     "voter, digest",
     [
-        (3, "b978c9d2963b7535d8c78843b04c9f2ec8022ab84ac439319f68fd034e8b2472"),
-        (1, "624ed0336dd231d780856b9f894a975c413fbe166f260c8c45ad2bbdd99c975a"),
+        (3, "13d0106388c2c0b33862bf52f13270d2645f26985abd2053a7803cd8d95759e0"),
+        (1, "b74f578dd5c14d938e85112ab9939156748d4ea822568c6680cc4fd1794861a3"),
     ],
     ids=["producer", "witness"],
 )

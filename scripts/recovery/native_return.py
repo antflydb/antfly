@@ -70,6 +70,7 @@ def normalize_plan(raw):
         "identified_rows",
         "protected_native",
         "capture_pin",
+        "scoped_outcomes_sha256",
     }:
         raise ValueError("invalid protected return plan fields")
     plan = dict(raw)
@@ -106,8 +107,10 @@ def normalize_plan(raw):
         plan[key] = incarnation
     if plan["source_incarnation"] == plan["target_incarnation"]:
         raise ValueError("return requires a fresh incarnation")
-    for key in (*_DIGESTS, "capture_pin"):
+    for key in (*_DIGESTS, "capture_pin", "scoped_outcomes_sha256"):
         value = plan[key]
+        if key == "scoped_outcomes_sha256" and value is None:
+            continue
         if not valid_nonempty_pin(value):
             value = _fixed_bytes(value).hex()
             if not valid_nonempty_pin(value):
@@ -119,7 +122,16 @@ def normalize_plan(raw):
 def plan_digest(plan):
     """Match handoff.ReturnPlan.digest, including the ordered voter rosters."""
     plan = normalize_plan(plan)
-    sha = hashlib.sha256(b"Antfly QuePaxa to Raft cold handoff v4")
+    sha = hashlib.sha256()
+    # Only durable requests are imported. The source also commits to the
+    # outcomes of any slot-bound and windowed requests outside that set.
+    scoped = plan["scoped_outcomes_sha256"]
+    if scoped is None:
+        sha.update(b"Antfly opaque replay v1")
+    else:
+        sha.update(b"Antfly opaque replay with scoped outcomes v1")
+        sha.update(bytes.fromhex(scoped))
+    sha.update(b"Antfly QuePaxa to Raft cold handoff v4")
     sha.update(plan["image_source"].to_bytes(8, "little"))
     sha.update(plan["migration"].to_bytes(16, "little"))
     for key in _NUMBERS:

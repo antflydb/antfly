@@ -2813,7 +2813,7 @@ pub const ApplyStore = struct {
             if (self.native) |native| {
                 const protocol = @import("../../common/data_raft_protocol.zig");
                 const marker = self.group_protocol_version;
-                if (marker < protocol.native_managed_snapshot_protocol_version or !protocol.validBatchBarrier(marker))
+                if (!protocol.isManagedNativeMarker(marker))
                     return error.UnsupportedSnapshotFormat;
                 if (protocol.isRaftDirectoryMarker(marker) and native.application_manifest == null)
                     return error.InvalidSnapshot;
@@ -5414,8 +5414,8 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
         try std.testing.expectError(error.UnsupportedSnapshotFormat, with_native.materializeFile(a));
         with_native.native.?.application_manifest = null;
         defer with_native.native.?.application_manifest = Native.witness;
-        for ([_]u16{ protocol.raft_portable_native_snapshot_protocol_version, protocol.statement_version }) |marker| {
-            with_native.group_protocol_version = marker;
+        for ([_]u16{ protocol.raft_portable_native_snapshot_protocol_version, protocol.statement_version }) |directory_marker| {
+            with_native.group_protocol_version = directory_marker;
             try std.testing.expectError(error.InvalidSnapshot, with_native.materializeFile(a));
         }
     }

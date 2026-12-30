@@ -5750,7 +5750,7 @@ test "wal replica state protected native return resumes the original ciphertext 
             self.activations += 1;
         }
 
-        fn outcome(_: *anyopaque, _: std.mem.Allocator, _: u64, _: [32]u8, _: u128, _: admission.Invocation) !?@import("../../common/replicated_write.zig").CommandResult {
+        fn lookup(_: *anyopaque, _: std.mem.Allocator, _: u64, _: [32]u8, _: u128, _: admission.Invocation) !?admission.ReturnedRequest {
             unreachable;
         }
 
@@ -5759,7 +5759,7 @@ test "wal replica state protected native return resumes the original ciphertext 
                 .verify = checkReady,
                 .verify_staged = checkStaged,
                 .verify_checkpoint = checkTransfer,
-                .outcome = outcome,
+                .lookup = lookup,
             } };
         }
     };
