@@ -264,7 +264,27 @@ pub fn runOnceUncaptured(allocator: std.mem.Allocator, backend: ops.ComputeBacke
             Forward.discard(ctx, result);
         }
     };
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, false);
+}
+
+/// `runOnceUncaptured` for one long forward (a prefill of many layers):
+/// besides carrying command frames across borrowed attention, it absorbs
+/// the forward's `evalTensor` hints (`Options.absorb_eval_tensor`), so the
+/// forward streams to the device instead of submitting and waiting per
+/// layer.
+pub fn runOnceStreamed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const Finish = struct {
+        fn keep(_: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: anytype) !@TypeOf(result) {
+            _ = ctx;
+            _ = forward;
+            return result;
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: anytype) void {
+            _ = forward;
+            Forward.discard(ctx, result);
+        }
+    };
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, true);
 }
 
 /// `runDetached` with options the caller chose (from `optionsFor`): a
@@ -288,10 +308,10 @@ pub fn runDetachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64
 }
 
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true, false);
 }
 
-fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool, streamed: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     _ = allocator;
     var options = optionsFor(&backend);
     if (!frames and backend.vtable.regions.plan_segment.begin != null) options.frames = false;
@@ -300,6 +320,7 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     // way around every attention layer.
     if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = !carryFramesDisabled();
     options.regions = regions;
+    options.absorb_eval_tensor = streamed;
     // The resident encoders run here, and their eager forwards take no
     // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on
     // Metal (15 rows) otherwise took the four-row GEMV and differed from the
@@ -3239,6 +3260,33 @@ test "plan compute defers an optional entry at a new shape when the model's plan
         try std.testing.expectEqual(@as(u64, 2), plan.stats.eager_calls);
         try std.testing.expectEqual(@as(u64, 0), plan.stats.shared_answers);
     }
+}
+
+test "plan compute absorbs evalTensor hints of a streamed forward" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var segments: [2]u64 = undefined;
+    for ([_]bool{ false, true }, &segments) |absorb, *count| {
+        const plan = try PlanCompute.create(a, native.cb, .{ .absorb_eval_tensor = absorb });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("eval", &.{@intFromBool(absorb)}));
+        const x = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+        defer cb.free(x);
+        const once = try cb.add(x, x);
+        defer cb.free(once);
+        try cb.evalTensor(once);
+        const twice = try cb.add(once, x);
+        defer cb.free(twice);
+        const out = try cb.toFloat32(twice, a);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 3, 6, 9, 12 }, out);
+        count.* = plan.stats.segments;
+    }
+    // Absorbed, the hint ends no segment: one fewer than without.
+    try std.testing.expectEqual(segments[0] - 1, segments[1]);
 }
 
 test "plan compute releases a failed segment's tensors once, after their last reader" {

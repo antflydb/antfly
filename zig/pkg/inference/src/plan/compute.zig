@@ -525,6 +525,12 @@ pub const Options = struct {
     /// frames a Decider forward). Only with `frames`, for backends whose
     /// frames batch submissions (Metal).
     carry_frames: bool = false,
+    /// `evalTensor` neither ends the pending segment nor reaches the
+    /// backend: a forward's per-layer materialization hint (the eager
+    /// prefill bounds its lazy graph with it) would otherwise submit and
+    /// wait once per layer. The plan's own segments order the device work
+    /// and every host read still flushes.
+    absorb_eval_tensor: bool = false,
     /// A Metal frame lets single rows and short row counts take the
     /// parallel row kernels (`decoderRuntimeSetParallelRowKernels`). An
     /// encoder whose eager forward runs without them turns this off, so its
@@ -4001,6 +4007,12 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             }
             const self: *PlanCompute = @ptrCast(@alignCast(args[0]));
+            if (comptime op == .evalTensor) {
+                if (self.options.absorb_eval_tensor) {
+                    _ = try self.operandHandle(args[1]);
+                    return;
+                }
+            }
             if (comptime (class == .lazy or class == .effect) and borrowsHost()) {
                 if (self.options.preserve_host_identity) {
                     const sig = try signature(self, &args);
