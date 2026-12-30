@@ -1560,7 +1560,7 @@ pub fn loadA4bResidentFromHostStore(
     // kernel: 75 against 118 ms at 35 tokens, but 8 of 16 short prompts
     // matching llama.cpp for 64 tokens where the Q4_0 kernel matches 13.
     // `ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS=2` takes the speed.
-    if (self.gemma4.prefill_weight_mirrors and platform.env.getenv("ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC") == null)
+    if (self.gemma4.prefill_weight_mirrors)
         self.bf16_mirror_row_selector = .{ .diagnostic_min_rows = @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_BF16_MIRROR_MIN_ROWS") orelse 128) };
     var runtime_live = true;
     errdefer if (runtime_live) runtime.deinit(self);
