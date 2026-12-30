@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const count_trace = @import("primary_count_trace.zig");
 const docstore_mod = @import("../docstore.zig");
 const internal_keys = @import("../internal_keys.zig");
 const types = @import("types.zig");
@@ -95,7 +96,7 @@ pub fn countWithArtifacts(
 ) !u64 {
     var txn = try store.beginReadTxn();
     defer txn.abort();
-    return try countPrimaryDocumentsFromTxn(alloc, store, &txn, byte_range, visitor);
+    return try countPrimaryDocumentsFromTxn(alloc, store, &txn, byte_range, visitor, .range_audit);
 }
 
 fn countPrimaryDocumentsFromTxn(
@@ -104,6 +105,7 @@ fn countPrimaryDocumentsFromTxn(
     txn: *docstore_mod.DocStore.Txn,
     byte_range: types.ByteRange,
     visitor: anytype,
+    source: count_trace.Source,
 ) !u64 {
     const lower = try internal_keys.documentRangeLowerAlloc(alloc, byte_range.start);
     defer alloc.free(lower);
@@ -126,7 +128,11 @@ fn countPrimaryDocumentsFromTxn(
     };
 
     var state = CountState{ .artifacts = visitor };
+    const timer = count_trace.Timer.start(source);
+    const reason: count_trace.Reason = if (source == .range_audit) .audit else .missing;
+    errdefer timer.scan(reason, false);
     try store.scanReadTxnWithContext(txn, lower, if (upper) |key| key else "", .{}, &state, CountState.scanEntry);
+    timer.scan(reason, true);
     return state.count;
 }
 
@@ -146,7 +152,7 @@ pub fn loadOrCountFromTxn(
     txn: *docstore_mod.DocStore.Txn,
     byte_range: types.ByteRange,
 ) !u64 {
-    return (try loadFromTxn(txn)) orelse try countPrimaryDocumentsFromTxn(alloc, store, txn, byte_range, {});
+    return (try loadFromTxn(txn)) orelse try countPrimaryDocumentsFromTxn(alloc, store, txn, byte_range, {}, .range_missing);
 }
 
 /// Appends the range-local cardinality transition to the caller's atomic
