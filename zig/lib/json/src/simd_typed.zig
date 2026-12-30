@@ -248,11 +248,17 @@ pub const Parser = struct {
     fn scanKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!ParsedString {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != '"') return error.UnexpectedToken;
+        if ((builtin.mode == .fast or debug_vector_keys) and builtin.target.cpu.arch.endian() == .little) {
+            if (try self.shortKey(limit)) |name| return name;
+        }
+        if (builtin.mode == .debug and !debug_vector_keys) return @call(.always_inline, slowKey, .{ self, limit });
+        return self.slowKey(limit);
+    }
+
+    inline fn shortKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!?ParsedString {
         // Short unescaped keys, including dynamic map keys, can consume the
         // colon in the same pass. Indexed readers must advance quote_cursor.
-        if ((builtin.mode == .fast or debug_vector_keys) and builtin.target.cpu.arch.endian() == .little and
-            self.quote_offsets.len == 0 and self.input.len - self.pos >= 18)
-        {
+        if (self.quote_offsets.len == 0 and self.input.len - self.pos >= 18) {
             const start = self.pos + 1;
             const V = @Vector(16, u8);
             const bytes: V = self.input[start..][0..16].*;
@@ -268,8 +274,7 @@ pub const Parser = struct {
                 return .{ .direct = self.input[start..end] };
             }
         }
-        if (builtin.mode == .debug and !debug_vector_keys) return @call(.always_inline, slowKey, .{ self, limit });
-        return self.slowKey(limit);
+        return null;
     }
 
     fn slowKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!ParsedString {
@@ -359,6 +364,7 @@ pub const Parser = struct {
 
     inline fn skipKey(self: *Parser) json.ParseError(json.Scanner)!void {
         if (self.atEnd() or self.input[self.pos] != '"') return error.SyntaxError;
+        if (x86_fast and try self.shortKey(self.max_value_len) != null) return;
         try self.skipString();
         if (!self.consume(':')) {
             self.skipWhitespace();
