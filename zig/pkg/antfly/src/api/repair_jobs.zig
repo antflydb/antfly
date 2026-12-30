@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_json = @import("antfly-json").internal;
 const builtin = @import("builtin");
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
@@ -330,7 +331,7 @@ pub const Store = struct {
                     self.pending_maintenance_head;
                 continue;
             };
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
+            var parsed = record_json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 self.removePendingMaintenanceLocked(job_id);
                 job_id_opt = if (next_job_id) |next|
@@ -465,7 +466,7 @@ pub const Store = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const current_encoded = (try self.loadJobLocked(previous.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (!jobStateTransitionTokenMatches(current, previous)) {
@@ -558,7 +559,7 @@ pub const Store = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const current_encoded = (try self.loadJobLocked(previous.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (!jobStateTransitionTokenMatches(current, previous) or isTerminalPhase(current.phase)) {
@@ -659,7 +660,7 @@ pub const Store = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const current_encoded = (try self.loadJobLocked(previous.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (!jobStateTransitionTokenMatches(current, previous_state)) return try alloc.dupe(u8, current_encoded);
@@ -844,7 +845,7 @@ pub const Store = struct {
         defer self.mutex.unlock();
 
         const current_encoded = (try self.loadJobLocked(expected.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (isTerminalPhase(current.phase)) {
@@ -913,7 +914,7 @@ pub const Store = struct {
         defer self.mutex.unlock();
 
         const current_encoded = (try self.loadJobLocked(job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (!std.mem.eql(u8, current.phase, phaseString(.running))) return;
@@ -960,7 +961,7 @@ pub const Store = struct {
         defer self.mutex.unlock();
 
         const current_encoded = (try self.loadJobLocked(expected.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (isTerminalPhase(current.phase)) return try alloc.dupe(u8, current_encoded);
@@ -1025,7 +1026,7 @@ pub const Store = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const current_encoded = (try self.loadJobLocked(previous.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
+        var parsed_current = try record_json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
         defer parsed_current.deinit();
         const current = parsed_current.value;
         if (!jobStateTransitionTokenMatches(current, previous)) return try alloc.dupe(u8, current_encoded);
@@ -1085,7 +1086,7 @@ pub const Store = struct {
         defer expired.deinit(self.alloc);
         var it = self.jobs.iterator();
         while (it.next()) |entry| {
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch continue;
+            var parsed = record_json.parseFromSlice(JobState, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch continue;
             defer parsed.deinit();
             if (requiresAutomaticAdvance(parsed.value)) continue;
             if (parsed.value.expires_at_millis == 0 or parsed.value.expires_at_millis > now_ms) continue;
@@ -1110,7 +1111,7 @@ pub const Store = struct {
             defer self.advanceDurableCleanupCursorLocked(durable_results);
 
             for (durable_results) |kv| {
-                var parsed = std.json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch continue;
+                var parsed = record_json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch continue;
                 defer parsed.deinit();
                 if (requiresAutomaticAdvance(parsed.value)) continue;
                 if (parsed.value.expires_at_millis == 0 or parsed.value.expires_at_millis > now_ms) continue;
@@ -1166,7 +1167,7 @@ pub const Store = struct {
                     previous_job_id = job_id;
                     live_epoch = null;
                     if (try self.loadJobLocked(job_id)) |encoded| {
-                        var parsed = try std.json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
+                        var parsed = try record_json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
                         defer parsed.deinit();
                         if (!parsed.value.cancel_requested and !isTerminalPhase(parsed.value.phase))
                             live_epoch = parsed.value.document_page_epoch;
@@ -1309,7 +1310,7 @@ pub const Store = struct {
         if (encoded.len > max_job_record_bytes) return error.InvalidRepairJobState;
         const owned = try self.alloc.dupe(u8, encoded);
         errdefer self.alloc.free(owned);
-        var parsed = try std.json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.job_id != job_id) return error.InvalidRepairJobState;
         try validateJobState(parsed.value);
@@ -1633,7 +1634,7 @@ fn jobStateTransitionTokenMatches(current: JobState, expected: JobState) bool {
 }
 
 pub fn encodeState(alloc: std.mem.Allocator, state: JobState) ![]u8 {
-    return try std.json.Stringify.valueAlloc(alloc, state, .{ .emit_null_optional_fields = false });
+    return try record_json.valueAlloc(alloc, state, .{ .emit_null_optional_fields = false });
 }
 
 pub fn phaseString(phase: JobPhase) []const u8 {
@@ -1658,7 +1659,7 @@ fn jobPhaseFromString(phase: []const u8) ?JobPhase {
 // leave both the primary and its scheduler marker available for a retry.
 fn parseRecoveryJob(alloc: std.mem.Allocator, primary: []const u8, marker_job_id: u64) !std.json.Parsed(JobState) {
     if (primary.len > max_job_record_bytes) return error.InvalidRepairJobState;
-    const parsed = std.json.parseFromSlice(JobState, alloc, primary, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_json.parseFromSlice(JobState, alloc, primary, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidRepairJobState,
     };
@@ -1865,6 +1866,28 @@ fn encodeQuarantineRecord(
     offset += key_sample_len;
     @memcpy(payload[offset..][0..value_sample_len], source_value[0..value_sample_len]);
     return payload;
+}
+
+test "persisted repair jobs preserve standard JSON bytes" {
+    const a = std.testing.allocator;
+    const state: JobState = .{
+        .job_id = 2,
+        .table_name = "docs",
+        .phase = "ready",
+        .repair_status = "active",
+        .target = "all",
+        .limit = 20,
+        .created_at_millis = 1,
+        .last_updated_at_millis = 2,
+        .expires_at_millis = 3,
+    };
+    const original = try std.json.Stringify.valueAlloc(a, state, .{ .emit_null_optional_fields = false });
+    defer a.free(original);
+    const restored = try record_json.parseFromSlice(JobState, a, original, .{ .allocate = .alloc_always });
+    defer restored.deinit();
+    const encoded = try encodeState(a, restored.value);
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings(original, encoded);
 }
 
 test "table repair job records bounded pass and continuation" {

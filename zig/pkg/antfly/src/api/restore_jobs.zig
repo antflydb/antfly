@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_json = @import("antfly-json").internal;
 const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
 
 /// Captured before planning. A request cannot use a subsequently prepared
@@ -753,7 +754,7 @@ pub const Store = struct {
                     diagnoseRestoreJobBound("attach_file", row.value.len, max_restore_job_record_bytes);
                     return error.RestoreJobRecordTooLarge;
                 }
-                var parsed = std.json.parseFromSlice(JobState, self.alloc, row.value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+                var parsed = record_json.parseFromSlice(JobState, self.alloc, row.value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
                 defer parsed.deinit();
                 try validateProgressState(parsed.value);
                 try self.validateRowKeyLocked(row.key, parsed.value.job_id);
@@ -922,7 +923,7 @@ pub const Store = struct {
             diagnoseRestoreJobBound("attach_replicated", value.len, max_restore_job_record_bytes);
             return error.RestoreJobRecordTooLarge;
         }
-        var parsed = std.json.parseFromSlice(JobState, self.alloc, value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+        var parsed = record_json.parseFromSlice(JobState, self.alloc, value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
         defer parsed.deinit();
         try validateProgressState(parsed.value);
         try self.validateRowKeyLocked(key, parsed.value.job_id);
@@ -1012,7 +1013,7 @@ pub const Store = struct {
         defer running.deinit(alloc);
         var it = self.jobs.iterator();
         while (it.next()) |entry| {
-            var parsed = try std.json.parseFromSlice(JobState, alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true });
+            var parsed = try record_json.parseFromSlice(JobState, alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             if (parsed.value.phase == .running) try running.append(alloc, parsed.value.job_id);
         }
@@ -1023,7 +1024,7 @@ pub const Store = struct {
         try self.pending.ensureUnusedCapacity(self.alloc, running.items.len);
         for (running.items) |job_id| {
             const current = self.jobs.get(job_id) orelse continue;
-            var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+            var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             if (parsed.value.cancel_requested and !stagingNeedsExecution(parsed.value)) {
                 const encoded = try self.updateLocked(alloc, parsed.value, .{
@@ -1082,7 +1083,7 @@ pub const Store = struct {
             diagnoseRestoreJobBound("replicated_expiry", value.len, max_restore_job_record_bytes);
             return error.RestoreJobRecordTooLarge;
         }
-        var parsed = std.json.parseFromSlice(JobState, alloc, value, .{ .ignore_unknown_fields = true }) catch
+        var parsed = record_json.parseFromSlice(JobState, alloc, value, .{ .ignore_unknown_fields = true }) catch
             return error.CorruptRestoreJobStore;
         defer parsed.deinit();
         try validateProgressState(parsed.value);
@@ -1094,7 +1095,7 @@ pub const Store = struct {
             diagnoseRestoreJobBound("attach_row", value.len, max_restore_job_record_bytes);
             return error.RestoreJobRecordTooLarge;
         }
-        var parsed = std.json.parseFromSlice(JobState, self.alloc, value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+        var parsed = record_json.parseFromSlice(JobState, self.alloc, value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
         defer parsed.deinit();
         try validateProgressState(parsed.value);
         try self.validateRowKeyLocked(key, parsed.value.job_id);
@@ -1324,7 +1325,7 @@ pub const Store = struct {
             existing: {
                 const job_id = self.idempotency.get(map_key) orelse break :existing;
                 const encoded = self.jobs.get(job_id) orelse return error.CorruptRestoreJobStore;
-                var parsed = try std.json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true });
+                var parsed = try record_json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 // A bounded periodic prune may not have reached this key yet.
                 if (isTerminal(parsed.value.phase) and parsed.value.expires_at_ms <= nowMillis()) {
@@ -1512,7 +1513,7 @@ pub const Store = struct {
                     },
                     else => return .{ .unknown = encoded },
                 };
-                var state = std.json.parseFromSlice(JobState, alloc, committed, .{ .ignore_unknown_fields = true }) catch {
+                var state = record_json.parseFromSlice(JobState, alloc, committed, .{ .ignore_unknown_fields = true }) catch {
                     alloc.free(committed);
                     return .{ .unknown = encoded };
                 };
@@ -1557,7 +1558,7 @@ pub const Store = struct {
                 break;
             }
         }
-        var admitted = std.json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
+        var admitted = record_json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
             if (self.replicated != null) return .{ .unknown = encoded };
             return err;
         };
@@ -1597,7 +1598,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
         if (tableAttempted(parsed.value, table_index)) return try alloc.dupe(u8, current);
@@ -1612,7 +1613,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (attempt_id == 0 or parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
         if (parsed.value.staging_attempt_id != 0) return alloc.dupe(u8, current);
@@ -1627,7 +1628,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (attempt_id == 0 or parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or
             staging_attempt_id == 0 or parsed.value.staging_attempt_id != staging_attempt_id) return error.RestoreJobFenced;
@@ -1643,7 +1644,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
         if (phase < parsed.value.staging_validation_phase or (phase == parsed.value.staging_validation_phase and owner < parsed.value.staging_validation_owner)) return error.RestoreJobCheckpointOrder;
@@ -1657,7 +1658,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
         const previous = parsed.value.rewrite_progress;
@@ -1673,7 +1674,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
         if (parsed.value.staging_owner_phase == phase and owner < parsed.value.staging_owner_cursor) return error.RestoreJobCheckpointOrder;
@@ -1688,7 +1689,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
         if (parsed.value.staging_failure.len != 0) return alloc.dupe(u8, current);
@@ -1699,7 +1700,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
         if (parsed.value.active_table_index != table_index) return error.RestoreJobCheckpointOrder;
@@ -1722,7 +1723,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
         if (parsed.value.active_table_index != table_index) return error.RestoreJobCheckpointOrder;
@@ -1736,7 +1737,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
         const current_ranges = parsed.value.published_table_ranges orelse &.{};
@@ -1759,7 +1760,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
         if (!containsTableIndex(parsed.value.published_table_ranges orelse &.{}, table_index)) return error.RestoreJobCheckpointOrder;
@@ -1795,7 +1796,7 @@ pub const Store = struct {
         const id = try jobIdForIdempotency(alloc, req.idempotency_namespace, key);
         const encoded = (try self.loadAssigned(alloc, id, owner)) orelse return null;
         errdefer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(JobState, alloc, encoded, .{});
+        const parsed = try record_json.parseFromSlice(JobState, alloc, encoded, .{});
         defer parsed.deinit();
         const expected = try requestFingerprintAlloc(alloc, req);
         defer alloc.free(expected);
@@ -1813,7 +1814,7 @@ pub const Store = struct {
         const id = try jobIdForIdempotency(alloc, req.idempotency_namespace, key);
         const encoded = ((try self.observeRecordAssigned(alloc, id, owner)) orelse return null).record;
         errdefer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(JobState, alloc, encoded, .{});
+        const parsed = try record_json.parseFromSlice(JobState, alloc, encoded, .{});
         defer parsed.deinit();
         const state = parsed.value;
         const pin = state.native_backup orelse return error.IdempotencyConflict;
@@ -1957,7 +1958,7 @@ pub const Store = struct {
         if (!self.refreshObservationMatchesLocked(job_id, observation)) return;
         if (fresh_inputs) |bytes| _ = try self.captureInputRowLocked(input_key.?, bytes);
         if (fresh) |value| {
-            var parsed = std.json.parseFromSlice(JobState, alloc, value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+            var parsed = record_json.parseFromSlice(JobState, alloc, value, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             if (parsed.value.job_id != job_id) return error.CorruptRestoreJobStore;
             try validateProgressState(parsed.value);
@@ -2021,7 +2022,7 @@ pub const Store = struct {
                 owned_map_key = null;
             }
         } else if (self.jobs.get(job_id)) |current| {
-            var parsed = std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+            var parsed = record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             try validateProgressState(parsed.value);
             const map_key = if (parsed.value.idempotency_explicit)
@@ -2093,7 +2094,7 @@ pub const Store = struct {
                 index += 1;
                 continue;
             };
-            var parsed = std.json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+            var parsed = record_json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             if (!self.pendingMatchesLocked(parsed.value, pending)) {
                 index += 1;
@@ -2172,7 +2173,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const encoded = self.jobs.get(job_id) orelse return;
-        var parsed = try std.json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (self.continuations.get(job_id)) |continuation| {
             if (self.pendingMatchesLocked(parsed.value, continuation.pending)) {
@@ -2217,7 +2218,7 @@ pub const Store = struct {
         // Otherwise dispatcher recovery sees attempt zero and strands it.
         if (self.continuations.get(job_id)) |continuation|
             attempt_id_out.* = continuation.attempt_id;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (isTerminal(parsed.value.phase)) {
             attempt_id_out.* = 0;
@@ -2363,7 +2364,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return false;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (attempt_id == 0 or parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return false;
         // Once yielded, the dispatcher owns this attempt again. A scheduling
@@ -2462,7 +2463,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(expected.job_id) orelse return error.NotFound;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.attempt_id != expected.attempt_id or parsed.value.phase != .running) return try alloc.dupe(u8, current);
         // Cancellation is cooperative and may race the final irreversible
@@ -2505,7 +2506,7 @@ pub const Store = struct {
     }
 
     fn cancelLocked(self: *Store, alloc: std.mem.Allocator, current: []const u8) ![]u8 {
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (isTerminal(parsed.value.phase) or parsed.value.cancel_requested) return try alloc.dupe(u8, current);
         return try self.updateLocked(alloc, parsed.value, .{
@@ -2519,7 +2520,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         const current = self.jobs.get(job_id) orelse return .fenced;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
+        var parsed = try record_json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.attempt_id != attempt_id or parsed.value.phase != .running) return .fenced;
         return if (parsed.value.cancel_requested) .cancelled else .active;
@@ -2705,7 +2706,7 @@ pub const Store = struct {
         var more_expired = false;
         var it = self.jobs.iterator();
         while (it.next()) |entry| {
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+            var parsed = record_json.parseFromSlice(JobState, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             if (isTerminal(parsed.value.phase) and parsed.value.expires_at_ms <= now_ms) {
                 if (expired.items.len < limit) {
@@ -2732,7 +2733,7 @@ pub const Store = struct {
         for (expired.items) |job_id| {
             self.releaseReservationLocked(job_id);
             const current = self.jobs.get(job_id) orelse continue;
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, current, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+            var parsed = record_json.parseFromSlice(JobState, self.alloc, current, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             const map_key = if (parsed.value.idempotency_explicit)
                 try idempotencyMapKeyAlloc(self.alloc, parsed.value.idempotency_namespace, parsed.value.idempotency_key)
@@ -3304,6 +3305,33 @@ pub fn stagingNeedsResolution(state: JobState) bool {
     return state.staging_attempt_id != 0 and state.staging_resolution == .active;
 }
 
+test "persisted restore jobs preserve standard JSON bytes" {
+    const a = std.testing.allocator;
+    const state: JobState = .{
+        .format_version = 1,
+        .job_id = 2,
+        .enqueue_sequence = 1,
+        .dispatch_sequence = 1,
+        .scope = .table,
+        .backup_id = "backup",
+        .location = "file:///archive",
+        .connection = "local",
+        .idempotency_namespace = "restore:table",
+        .idempotency_key = "request",
+        .request_fingerprint = "abc",
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .expires_at_ms = 3,
+    };
+    const original = try std.json.Stringify.valueAlloc(a, state, .{ .emit_null_optional_fields = false });
+    defer a.free(original);
+    const restored = try record_json.parseFromSlice(JobState, a, original, .{ .allocate = .alloc_always });
+    defer restored.deinit();
+    const encoded = try encode(a, restored.value);
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings(original, encoded);
+}
+
 test "restore staging terminal failures preserve durable causes through cleanup and recovery" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |emergency| {
@@ -3777,13 +3805,13 @@ pub fn isTerminal(phase: Phase) bool {
 }
 
 fn encode(alloc: std.mem.Allocator, state: JobState) ![]u8 {
-    return try std.json.Stringify.valueAlloc(alloc, state, .{ .emit_null_optional_fields = false });
+    return try record_json.valueAlloc(alloc, state, .{ .emit_null_optional_fields = false });
 }
 
 /// Encode the terminal job row at the metadata publication position.
 /// This function runs during Raft apply and never reads the local clock.
 pub fn completeNativeBackupAlloc(a: std.mem.Allocator, encoded: []const u8, completed_at_ms: u64) ![]u8 {
-    const parsed = try std.json.parseFromSlice(JobState, a, encoded, .{});
+    const parsed = try record_json.parseFromSlice(JobState, a, encoded, .{});
     defer parsed.deinit();
     var next = parsed.value;
     try validateProgressState(next);
