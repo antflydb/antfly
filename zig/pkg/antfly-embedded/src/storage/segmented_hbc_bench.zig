@@ -1188,7 +1188,9 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     if (base < k or base >= rows or (rows - base) % 4 != 0) return error.UnequalCheckpoints;
     const windows = if (platform.env.getenv("ANTFLY_BENCH_WINDOWS")) |value| try std.fmt.parseInt(usize, value, 10) else 1;
     if (windows == 0 or windows > 32 or (rows - base) % (4 * windows) != 0) return error.UnequalCheckpoints;
-    const rounds = 4 * windows;
+    const tier = platform.env.getenvBool("ANTFLY_BENCH_TIER_BOUNDARY");
+    const rounds = if (tier) @as(usize, 9) else 4 * windows;
+    if (tier and (windows != 1 or (rows - base) % rounds != 0)) return error.UnequalCheckpoints;
     const step = (rows - base) / rounds;
     const items = try alloc.alloc(hbc.BatchInsertItem, rows);
     defer alloc.free(items);
@@ -1271,7 +1273,8 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
     const cold_rows = platform.env.getenvBool("ANTFLY_BENCH_COLD_ROW_CHAIN");
     const transition = platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION");
     const cold_chain = platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
-    if (flatten_chain and (lifecycle or cold_rows or cold_chain or transition or native_base or measure_idle or rounds != 4 or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_EVICT_SERVING_POSTINGS"))) return error.InvalidFlattenProfile;
+    if (tier and (!flatten_chain or prime_suffix != null or logical_only)) return error.InvalidFlattenProfile;
+    if (flatten_chain and (lifecycle or cold_rows or cold_chain or transition or native_base or measure_idle or (!tier and rounds != 4) or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE") or platform.env.getenvBool("ANTFLY_BENCH_EVICT_SERVING_POSTINGS"))) return error.InvalidFlattenProfile;
     if (transition and (lifecycle or cold_chain or cold_rows or native_base or measure_idle or rounds != 4 or platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidTransitionProfile;
     if (cold_chain and (lifecycle or cold_rows or native_base or measure_idle or windows != 1 or
         platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_BASE"))) return error.InvalidColdChainProfile;
@@ -1345,7 +1348,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
         var ingest = ServingProbe.Summary{ .extended = times };
         var suffix: CheckpointCost = .{};
         var apply_ns: u64 = 0;
-        var probe_ns: [4 * 8]u64 = undefined;
+        var probe_ns: [9 * 8]u64 = undefined;
         {
             const idx = if (pass == 0) try slot.open(alloc, config, runtime.io(), batch) else &slot.index;
             if (pass == 0) {
@@ -1357,7 +1360,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
             var offset: usize = if (pass == 0) 0 else base + pass * 4 * step;
             const end_window = if (paired_windows) pass + 1 else windows;
             for (pass..end_window) |window| {
-                const last = (window + 1) * 4;
+                const last = if (tier) rounds else (window + 1) * 4;
                 const boundary = base + last * step;
                 if (lifecycle) std.debug.print("checkpoint_window arm={s} window={} through={}\n", .{ label, window + 1, boundary });
                 if (window != 0) {
@@ -1616,7 +1619,7 @@ pub fn checkpoints(comptime Layout: type, comptime Driver: type) !void {
                 std.debug.print("checkpoint_recovery arm={s} inserted={} close_ns={} reopen_ns={} recall_hits={} recall_total={} ordered=true\n", .{ recovery_arm, rows - base, open_start - close_start, opened - open_start, correct, count * k });
                 continue;
             }
-            const probes = probe_ns[0 .. count * 4];
+            const probes = probe_ns[0 .. count * rounds];
             std.mem.sort(u64, probes, {}, std.sort.asc(u64));
             std.debug.print("checkpoint_suffix arm={s} inserted={} apply_ns={} build_ns={} publish_ns={} wal={} written={} bytes_per_row={} probes={} probe_p95_ns={} close_ns={} reopen_ns={} recall_hits={} recall_total={}\n", .{
                 label, rows - base, apply_ns, suffix.build_ns, suffix.publish_ns, suffix.wal, suffix.segment, (suffix.wal + suffix.segment) / (rows - base), probes.len, probes[(probes.len * 95 - 1) / 100], open_start - close_start, opened - open_start, correct, count * k,

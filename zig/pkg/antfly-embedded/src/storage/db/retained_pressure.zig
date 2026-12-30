@@ -22,6 +22,63 @@ const Device = @import("../benchmark_device_io.zig").Device;
 const SearchIo = @import("../benchmark_device_io.zig").SearchIo;
 const now = platform.time.monotonicNs;
 const Allocator = std.mem.Allocator;
+const Probe = @import("../linked_allocation_probe.zig").Probe;
+const Cache = @import("../lsm_backend/mod.zig").Cache;
+const Manager = @import("../resource_manager.zig").ResourceManager;
+const Event = @import("../lifetime_memory.zig").Event;
+const hbc = @import("../hbc_adapter.zig");
+
+// Keep the allocator ledger out of the default timing arm. Sample only
+// after request teardown. These domains overlap and must not be summed.
+fn observe(db: anytype, ledger: ?*Probe, completed: usize) void {
+    const index = db.core.index_manager;
+    const manager = index.resource_manager;
+    const stats = if (ledger) |active| active.snapshot() else null;
+    if (index.lsm_cache) |cache| {
+        const counters = manager.?.lifetimes.snapshot();
+        const blocks = cache.snapshotStats();
+        const logical = blocks.run_table_block;
+        const physical = blocks.run_table_physical_block;
+        const tables = blocks.run_table_index;
+        std.debug.print("retained_admission {f}\n", .{std.json.fmt(.{
+            .completed = completed,
+            .high_io = counters.events[@backingInt(Event.high_io)],
+            .high_memory = counters.events[@backingInt(Event.high_memory)],
+            .first = counters.events[@backingInt(Event.transient_first)],
+            .reuse = counters.events[@backingInt(Event.reuse)],
+            .scan = counters.events[@backingInt(Event.transient_scan)],
+            .hits = logical.hits + physical.hits,
+            .misses = logical.misses + physical.misses,
+            .transient = logical.transient_serves + physical.transient_serves,
+            // Cold data misses and repeated reconstruction of SST indexes
+            // have different costs. A block can miss while its index is hot.
+            .table = .{
+                .hits = tables.hits,
+                .misses = tables.misses,
+                .loads = tables.inserts + tables.transient_serves,
+                .evictions = tables.evictions,
+                .bytes = tables.used_bytes,
+                .data_bytes = blocks.data_block_used_bytes,
+            },
+        }, .{})});
+    }
+    std.debug.print("retained_memory {f}\n", .{std.json.fmt(.{
+        .completed = completed,
+        .live = if (stats) |s| s.live else null,
+        .small = if (stats) |s| s.by_size[0] else null,
+        .medium = if (stats) |s| s.by_size[1] else null,
+        .large = if (stats) |s| s.by_size[2] else null,
+        .origins = if (stats) |s| s.origins else null,
+        .unclassified = if (stats) |s| s.origin_missed else null,
+        .charged = if (manager) |m| m.snapshot().memory.used_bytes else null,
+        .lsm = if (index.lsm_cache) |c| c.currentBytes() else null,
+        .maps = if (manager) |m| m.ordinal_maps.total.load(.monotonic) else null,
+        .hbc = if (manager) |m| m.sliceStats(.hbc_node_metadata_cache).used_bytes else null,
+        .workspace = hbc.retainedWorkspaceBytes(),
+        .postings = hbc.hotPostingBytes(),
+        .directory = @import("../vector_block_store.zig").retainedMetadataBytes(),
+    }, .{})});
+}
 
 const Query = struct {
     vector: [768]f32,
@@ -148,7 +205,28 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const passes = platform.env.getenvUsize("ANTFLY_BENCH_RETAINED_PASSES") orelse 2;
     if (count == 0 or count > all.len or all.len > 4096 or passes == 0 or passes > 8) return error.InvalidSample;
     const start = now();
-    const db = try DB.openOwned(a, path, .{
+    const stride = platform.env.getenvUsize("ANTFLY_BENCH_RETAINED_MEMORY_STRIDE") orelse 0;
+    const tracking = platform.env.getenvBool("ANTFLY_BENCH_RETAINED_ALLOCATIONS");
+    if (stride > count or (tracking and stride == 0)) return error.InvalidSample;
+    var probe_alloc = Probe{ .backing = a };
+    const ledger = if (tracking) &probe_alloc else null;
+    if (ledger) |l| try l.enableOrigins(a);
+    defer if (ledger) |l| l.releaseOrigins(a);
+    const storage_alloc = if (ledger) |l| l.allocator() else a;
+    // The read-only fixture normally has no shared cache or maintenance
+    // worker. Bind both sides of a cache comparison to the same envelope.
+    const mib = platform.env.getenvUsize("ANTFLY_BENCH_RETAINED_CACHE_MIB") orelse 0;
+    if (mib > 1024 or (mib != 0 and stride == 0)) return error.InvalidCacheProfile;
+    const manager = if (mib == 0) null else try a.create(Manager);
+    defer if (manager) |m| a.destroy(m);
+    if (manager) |m| m.* = Manager.init(@import("db.zig").standaloneResourceManagerOptions(storage_alloc));
+    defer if (manager) |m| m.deinit(storage_alloc);
+    var cache = if (mib == 0) null else try Cache.initFallible(storage_alloc, mib * 1024 * 1024);
+    defer if (cache) |*c| c.deinit();
+    if (cache) |*c| c.attachResourceManager(manager.?);
+    const db = try DB.openOwned(storage_alloc, path, .{
+        .lsm_cache = if (cache) |*c| c else null,
+        .resource_manager = manager,
         .open_mode = .query_readonly,
         .start_optional_runtimes = false,
         .start_index_workers = false,
@@ -165,12 +243,21 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         text = cfg.name;
     }
     const text_name = text orelse return error.MissingTextIndex;
-    std.debug.print("retained_open {d}\n", .{now() -| start});
+    const open_ns = now() -| start;
+    if (stride != 0) observe(db, ledger, 0);
+    std.debug.print("retained_open {d}\n", .{open_ns});
     try fence();
     var changed: usize = 0;
-    for (0..passes) |_| {
+    for (0..passes) |pass| {
         for (0..count) |i| {
+            // Drive the production pressure sampler between requests, never
+            // within timed scoring. It rate-limits its own cgroup reads.
+            if (manager) |m| _ = m.trimDuringQueries();
+            const scope = if (tracking) Probe.enter(.query) else null;
+            defer if (scope) |s| s.leave();
             if (!try probe(db, text_name, all[i * all.len / count])) changed += 1;
+            if (stride != 0 and ((i + 1) % stride == 0 or i + 1 == count))
+                observe(db, ledger, pass * count + i + 1);
             try fence();
         }
     }
