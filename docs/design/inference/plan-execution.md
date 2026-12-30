@@ -2643,6 +2643,54 @@ against at least 0.65 ms plus vLLM's controller GEMMs. Next steps:
   block is 16 blocks a row);
 - fold the norm into the gate kernel.
 
+**Row-of-eight is off (`residual.Module.row8 = false`).** After a 3,233-token
+prompt, a 2,304-row append with the row-of-eight kernels answered "The user
+has pasted…" where the old kernels answered "do not describe…". The
+prefill-width check (`CUDA Inkling 2 runs the fixed loop`, token 152524 at
+position 65, reference schedule of width 16) narrowed the cause. One kernel
+was switched at a time:
+
+| Kernels on row-of-eight | w1 | w2 | w8 (= w16, reference) | w32 | w64 | mixed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| none | −1.14 | −2.13 | −1.43 | −1.52 | −2.15 | 0.61 |
+| depth mix with RMS norm only | −0.40 | 1.39 | 5.29 | −0.47 | −1.89 | −0.42 |
+| all | −0.17 | 2.24 | 5.27 | −0.20 | −2.14 | −0.99 |
+
+The width-8 and width-16 runs (bit-equal in both arms) are the outlier, not
+the other widths. The jump appears only at position 65. At positions
+134 and 269 the maximum deltas are the same in every arm (0.1 to 2.5).
+
+The row-of-eight depth mix with norm computes the same thing as
+`antfly_mix_residual_blocks_rms_bf16`. Only the reduction order differs. It
+matches F64 at 33 rows and gives the same bits at every row count up to
+2,304. The working hypothesis is a near-tie at positions 57 to 64 in the
+width-8/16 chunk path, most likely in the MoE top-k routing (see the BF16
+router ties in the DiffusionGemma section). A change at the level of
+rounding flips it, and the logit then jumps by 7. A router-margin trace at
+those positions should confirm or rule this out. If the trace doesn't settle
+it in this batch, the row-of-eight kernels are deleted, not left unused.
+
+First-token top-20 TVD against vLLM: prefix caching off; on and off are
+row-of-eight on and off, with 2,304-row or 32-row appends. vLLM's own drift
+is chunk64 against eager.
+
+| Prompt (tokens) | vLLM drift | on-2304 | off-2304 | on-32 | off-32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| long (3,233), against eager | 0.240 | 0.255 | 0.136 | 0.282 | 0.090 |
+| doc0 (2,566), against eager | 0.347 | 0.198 | 0.123 | 0.110 | 0.147 |
+| doc1 (3,797), against eager | 0.069 | 0.040 | 0.046 | 0.037 | 0.040 |
+| doc2 (5,243), against eager | 0.104 | 0.183 | 0.157 | 0.138 | 0.128 |
+| long, against chunk64 | 0.240 | 0.384 | 0.212 | 0.390 | 0.223 |
+
+On the long prompt, row-of-eight on falls outside vLLM's drift and is
+further from vLLM than off against both references. That is why it stays
+off. The vLLM default and chunk-256 references failed on vLLM's
+memory-profiling check and are being rerun.
+
+**Open, separate from row-of-eight:** on doc2, off-2304 is also outside
+vLLM's drift against eager (0.157 against 0.104). This is an open Inkling 2
+text-fidelity item.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
