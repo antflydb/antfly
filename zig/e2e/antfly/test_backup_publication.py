@@ -82,11 +82,13 @@ def test_publication_proxy_propagates_handler_assertions():
             assert self.headers.get("If-Match"), "missing decision precondition"
 
     # A successful client response must not hide an assertion on the worker.
-    with pytest.raises(ExceptionGroup) as caught:
-        with publication_proxy(Handler) as endpoint:
-            with requests.Session() as session:
-                session.trust_env = False
-                response = session.put(endpoint, timeout=5)
+    with (
+        pytest.raises(ExceptionGroup) as caught,
+        publication_proxy(Handler) as endpoint,
+        requests.Session() as session,
+    ):
+        session.trust_env = False
+        response = session.put(endpoint, timeout=5)
     assert response.status_code == 204
     (failure,) = caught.value.exceptions
     assert isinstance(failure, AssertionError)
@@ -140,10 +142,13 @@ def test_publication_proxy_propagates_upstream_disconnect():
             self.end_headers()
             raise BrokenPipeError("upstream disconnected")
 
-    with pytest.raises(ExceptionGroup) as caught:
-        with publication_proxy(Handler) as endpoint, requests.Session() as session:
-            session.trust_env = False
-            assert session.get(endpoint, timeout=5).status_code == 204
+    with (
+        pytest.raises(ExceptionGroup) as caught,
+        publication_proxy(Handler) as endpoint,
+        requests.Session() as session,
+    ):
+        session.trust_env = False
+        assert session.get(endpoint, timeout=5).status_code == 204
     (failure,) = caught.value.exceptions
     assert isinstance(failure, BrokenPipeError)
     assert str(failure) == "upstream disconnected"
