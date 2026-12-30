@@ -444,6 +444,28 @@ pub const Sequence = struct {
     /// The last upload, kept until the next step's so its copy completes.
     token_upload: ?CT = null,
 
+    /// Device bytes `initAppend` allocates for these sizes: the KV planes,
+    /// histories, stack, prelude, bank and token rows, and for several-row
+    /// steps the attention and lane rows and the row windows. Not the
+    /// temporaries of a step or append.
+    pub fn deviceBytes(text: checkpoint.TextConfig, max_tokens: u32, max_rows: u32, max_append_rows: u32) !usize {
+        const hidden: usize = text.hidden_size;
+        const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
+        const layout: kv.Layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = max_append_rows };
+        var elements: usize = 0;
+        for ([_]Group{ .full, .sliding }, [_]usize{ checkpoint.full_slot_count, checkpoint.sliding_slot_count }) |group, slots|
+            elements += 2 * slots * try layout.pageCapacity(group) * page_tokens * kv_width;
+        elements += visit_count * 3 * (2 * kv_width + 2 * hidden);
+        const block_rows: usize = max_append_rows;
+        elements += (block_slots + 1 + 2 + 1) * block_rows * hidden;
+        if (max_rows > 1) {
+            const rows: usize = max_rows;
+            elements += rows * @as(usize, text.num_attention_heads) * text.head_dim + 2 * rows * hidden;
+            elements += 2 * visit_count * (3 + rows) * (2 * kv_width + 2 * hidden);
+        }
+        return elements * 2;
+    }
+
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
         return initRows(cb, allocator, model, max_tokens, 1);
     }
@@ -1948,12 +1970,14 @@ fn appendRows(state: *Step, forward: *const ComputeBackend, input: Input, framed
         {
             defer if (scoped) forward.decoderRuntimeEndPlannedComputeScope();
             try state.advance(visit);
+            try state.captureTap(ordinal);
             try state.visitLayer(visit, ordinal);
         }
         if (framed) forward.decoderRuntimeStreamFrame();
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    if (state.features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, state.rows);
     // Only the last row's logits are read: the token after the append.
     const last = if (state.rows == 1) normalized else try state.rowsView(normalized, state.rows - 1, 1, text.hidden_size);
     defer Profile.mark(forward, .head);
@@ -1982,11 +2006,18 @@ fn adoptHistories(cb: *const ComputeBackend, seq: *Sequence, next: *[visit_count
 /// (soft-capped). Unlike `stepRows`, attention runs once over every row
 /// and no row prefix can be dropped. The caller frees the logits.
 pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
+    return appendCapturing(cb, allocator, model, seq, input, null);
+}
+
+/// `append` that also copies the DSpark drafter's target features of every
+/// row into `features` (planes of at least the append's rows), so the
+/// drafter can stage the prompt's context.
+pub fn appendCapturing(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input, features: ?*const Features) !CT {
     const rows = try validateInput(model, seq, input);
     var kv_append = try seq.pages.prepareAppend(rows);
     // `abort` after a commit releases the staging metadata only.
     defer kv_append.abort();
-    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(seq.position()), .rows = rows, .wide = true };
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(seq.position()), .rows = rows, .wide = true, .features = features };
     defer state.deinit();
     try state.uploadPageIds();
     const framed = try cb.decoderRuntimeBeginFrame();
@@ -2003,13 +2034,24 @@ pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
 /// rarely recur at the same width, so a caller may `PlanCompute.forget`
 /// it once the prompt is in, releasing the recording's device arena.
 pub fn appendKey(rows: u32, input_rows: bool) u64 {
-    return plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input_rows) });
+    return appendKeyCapturing(rows, input_rows, false);
+}
+
+/// The plan key of an `appendPlannedCapturing`.
+pub fn appendKeyCapturing(rows: u32, input_rows: bool, capturing: bool) u64 {
+    if (!capturing) return plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input_rows) });
+    return plan_mod.key("inkling2-ops-append-features", &.{ rows, @intFromBool(input_rows) });
 }
 
 /// `append` through a recorded plan (see `stepPlanned`). The plan key
 /// carries the row count and the input kind, so each append width keeps
 /// its own recording. Retries a declined frame as `stepRowsPlanned` does.
 pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
+    return appendPlannedCapturing(cb, plan, allocator, model, seq, input, null);
+}
+
+/// `appendCapturing` through a recorded plan.
+pub fn appendPlannedCapturing(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input, features: ?*const Features) !CT {
     const text = model.text;
     const rows = try validateInput(model, seq, input);
     var kv_append = try seq.pages.prepareAppend(rows);
@@ -2018,9 +2060,9 @@ pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, all
     const position: usize = seq.position();
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        plan.beginStepWithExtra(appendKey(rows, input == .rows), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
+        plan.beginStepWithExtra(appendKeyCapturing(rows, input == .rows, features != null), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
-        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true };
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true, .features = features };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
             const raw_logits = appendPlannedOnce(&forward, cb, plan, &state, input, &detached) catch |err| break :blk err;
