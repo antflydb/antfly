@@ -189,6 +189,19 @@ pub const Runtime = struct {
         self.model = try inkling2.Model.loadGguf(&self.opened.cb, allocator, &source);
         errdefer self.model.deinit(&self.opened.cb);
         self.resident_bytes = source.reader.mapped.data.len;
+        // A drafter beside the GGUF (`mtp.safetensors` and the checkpoint's
+        // config for its geometry) drafts against the Q8_0 head.
+        if (manifest.inkling2_draft_path) |draft_path| if (manifest.config_path) |config_path| {
+            const bytes = try @import("../util/c_file.zig").readFileMax(allocator, config_path, 64 * 1024);
+            defer allocator.free(bytes);
+            var config = try checkpoint.Config.parse(allocator, bytes);
+            defer config.deinit();
+            if (config.value.mtp_config) |draft_config| {
+                self.draft = try dspark.Draft.load(&self.opened.cb, allocator, std.fs.path.dirname(draft_path) orelse ".", draft_config, &self.model);
+                self.resident_bytes +|= dspark.weightBytes(self.model.text.vocab_size);
+            }
+        };
+        errdefer if (self.draft) |*draft| draft.deinit(&self.opened.cb);
         self.plan = createPlan(allocator, &self.opened.cb);
         return .{ .ptr = self, .vtable = &vtable };
     }
