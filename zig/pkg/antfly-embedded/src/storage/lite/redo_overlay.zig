@@ -1445,38 +1445,22 @@ pub const SharedRedoOverlay = struct {
 
     /// Removes exactly one live pin at `sequence` (the one `pin` added),
     /// not every pin that happens to share that value.
+    /// Every owner (native view, file or document transaction) releases
+    /// through this path. Reclaim only when the oldest reader moves past
+    /// folded history or the last pin protecting a folded head disappears.
     pub fn unpin(self: *SharedRedoOverlay, io: std.Io, sequence: u64) void {
         self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
         for (self.pins.items, 0..) |value, i| {
-            if (value == sequence) {
-                _ = self.pins.swapRemove(i);
-                return;
-            }
+            if (value != sequence) continue;
+            _ = self.pins.swapRemove(i);
+            const advanced = sequence < self.durable_checkpoint_sequence and
+                (self.minPinLocked() orelse std.math.maxInt(u64)) > sequence;
+            const last = self.pins.items.len == 0 and self.retained_folded_heads;
+            self.mutex.unlock(io);
+            if (advanced or last) self.reclaim(owned_allocator, io, 0);
+            return;
         }
-    }
-
-    /// Walk retained history only when the oldest pin moves the floor
-    /// or the last reader releases a previously pinned checkpoint. An
-    /// ordinary short-lived reader of the current tip does neither.
-    pub fn unpinAndReclaimIfNeeded(self: *SharedRedoOverlay, allocator: Allocator, io: std.Io, sequence: u64) void {
-        self.mutex.lockUncancelable(io);
-        const min_before = self.minPinLocked();
-        var removed = false;
-        for (self.pins.items, 0..) |value, i| {
-            if (value == sequence) {
-                _ = self.pins.swapRemove(i);
-                removed = true;
-                break;
-            }
-        }
-        const moved_floor = if (min_before) |before|
-            before < self.durable_checkpoint_sequence and (self.minPinLocked() orelse std.math.maxInt(u64)) > before
-        else
-            false;
-        const needs_reclaim = removed and (moved_floor or (self.pins.items.len == 0 and self.retained_folded_heads));
         self.mutex.unlock(io);
-        if (needs_reclaim) self.reclaim(allocator, io, 0);
     }
 
     /// `minPinLocked`, taking the mutex: the oldest mark any in-process
@@ -1873,6 +1857,24 @@ test "redo overlay reclaim keeps versions a live pin still needs and drops the r
     overlay.reclaim(a, std.testing.io, 3);
     try std.testing.expectEqual(@as(?VersionedOverlayEntry, null), try overlay.resolveAlloc(a, std.testing.io, 2, "k", 3));
     try std.testing.expectEqual(@as(usize, 0), overlay.count(std.testing.io, 2));
+}
+
+test "redo overlay releases folded heads at the final equal mark and keeps later writes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay: SharedRedoOverlay = .{};
+    defer overlay.deinit(a);
+    try overlay.appendVersion(a, io, 2, "old", 1, try owned_allocator.dupe(u8, "pinned"), false, 0, 0);
+    try overlay.pin(a, io, 1);
+    try overlay.pin(a, io, 1);
+    overlay.reclaim(a, io, 1);
+    try overlay.appendVersion(a, io, 2, "new", 2, try owned_allocator.dupe(u8, "pending"), false, 0, 0);
+    overlay.unpin(io, 1);
+    try std.testing.expectEqual(@as(usize, 2), overlay.count(io, 2));
+    overlay.unpin(io, 1);
+    try std.testing.expectEqual(@as(usize, 1), overlay.count(io, 2));
+    try std.testing.expect((try overlay.resolveAlloc(a, io, 2, "old", 1)) == null);
+    try std.testing.expect(overlay.foldWork(io, 1).pending());
 }
 
 test "redo overlay reclaim leaves no tombstones behind in its key maps" {

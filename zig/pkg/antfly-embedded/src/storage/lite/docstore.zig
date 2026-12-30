@@ -4911,7 +4911,7 @@ pub const Store = struct {
         // soon as we unlink. Redo reclamation stays outside read_mutex.
         if (@import("builtin").is_test) if (pin.before_unpin) |hook| hook.run(hook.ptr);
         if (pin.inode_entry) |entry| inode_lock.unpinReader(entry, io, .{ .data = pin.sequence, .metadata = pin.sequence });
-        if (generation.file.redo) |*redo| redo.shared.unpinAndReclaimIfNeeded(std.heap.page_allocator, io, pin.sequence);
+        if (generation.file.redo) |*redo| redo.shared.unpin(io, pin.sequence);
 
         self.read_mutex.lockUncancelable(io);
         std.debug.assert(generation.references > 0);
