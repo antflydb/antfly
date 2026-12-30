@@ -611,3 +611,123 @@ test "Inkling 2 ops image prompt in one wide append agrees with one-row appends"
 }
 
 const built_architectures = @import("architectures/built.zig");
+
+/// First-token log-probabilities from `log_softmax` over the logits.
+fn logSoftmax(values: []f32) void {
+    var best: f32 = -std.math.inf(f32);
+    for (values) |v| best = @max(best, v);
+    var sum: f64 = 0;
+    for (values) |v| sum += @exp(@as(f64, v - best));
+    const log_sum: f32 = @floatCast(@log(sum));
+    for (values) |*v| v.* = v.* - best - log_sum;
+}
+
+const FirstToken = struct { best: usize, margin: f64, distance: f64, top_two: [2]f64 };
+
+/// One prefill of `prompt` in appends of `rows` and its first token against
+/// vLLM's top k (`top`, descending `[id, logprob]`): our winner, vLLM's
+/// margin over it, the total variation distance over vLLM's top k, and our
+/// probabilities of vLLM's top two.
+fn firstTokenAgainst(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: *const vision_ops.Vision, plan: ?*plan_mod.PlanCompute, prompt: @import("architectures/inkling2_chat.zig").Prompt, rows: u32, vocab: usize, top: []const [2]f64) !FirstToken {
+    const prompt_ops = @import("architectures/inkling2_ops_prompt.zig");
+    const capacity: u32 = @intCast(prompt.count() + 1);
+    var seq = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, 1, @min(rows, capacity));
+    defer seq.deinit(cb);
+    var timing: prompt_ops.Timing = .{};
+    const values = try hostLogits(cb, allocator, try prompt_ops.prefill(cb, plan, allocator, model, tower, &seq, prompt, rows, &timing), vocab);
+    defer allocator.free(values);
+    logSoftmax(values[0..vocab]);
+    var best: usize = 0;
+    for (values[0..vocab], 0..) |v, i| {
+        if (v > values[best]) best = i;
+    }
+    // Log-probabilities far in the tail (vLLM's k-th is near -9) differ by
+    // nats between engines without moving probability, so the distance is
+    // taken on probabilities.
+    var distance: f64 = 0;
+    var ours_in_reference: ?f64 = null;
+    for (top) |entry| {
+        const id: usize = @intFromFloat(entry[0]);
+        distance += @abs(@exp(@as(f64, values[id])) - @exp(entry[1]));
+        if (id == best) ours_in_reference = entry[1];
+    }
+    return .{
+        .best = best,
+        .margin = if (ours_in_reference) |lp| top[0][1] - lp else std.math.inf(f64),
+        .distance = distance / 2,
+        .top_two = .{ @exp(values[@as(usize, @intFromFloat(top[0][0]))]), @exp(values[@as(usize, @intFromFloat(top[1][0]))]) },
+    };
+}
+
+test "Inkling 2 ops image prompts agree with vLLM's first token" {
+    // Reference: scripts/inkling2/vllm_first_token.py, whose JSON lists
+    // each image prompt's vLLM first-token top-k log-probabilities. The
+    // prompt goes in as the served session sends it: planned wide appends
+    // of up to 2,304 rows.
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const reference_path = platform.env.getenv("ANTFLY_INKLING2_VLLM_FIRST_TOKEN") orelse return error.SkipZigTest;
+    const chat = @import("architectures/inkling2_chat.zig");
+    const generation = @import("pipelines/generation.zig");
+    const io = std.testing.io;
+    const reference_bytes = try std.Io.Dir.cwd().readFileAlloc(io, reference_path, allocator, .unlimited);
+    defer allocator.free(reference_bytes);
+    const Case = struct { image: []const u8, text: []const u8, prompt_tokens: usize, top: []const [2]f64, drift: f64 };
+    const parsed = try std.json.parseFromSlice([]const Case, allocator, reference_bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    const tokenizer_path = try std.fs.path.join(allocator, &.{ dir, "tokenizer.json" });
+    defer allocator.free(tokenizer_path);
+    const tokenizer_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tokenizer_path, allocator, .unlimited);
+    defer allocator.free(tokenizer_bytes);
+    const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(allocator, tokenizer_bytes);
+    defer hf.deinitSelf();
+    var tower = try vision_ops.Vision.load(cb, &h.source);
+    defer tower.deinit(cb);
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+
+    var failures: usize = 0;
+    for (parsed.value) |case| {
+        const png = try std.Io.Dir.cwd().readFileAlloc(io, case.image, allocator, .unlimited);
+        defer allocator.free(png);
+        const images = [_][]const u8{png};
+        const messages = [_]generation.Message{.{ .role = "user", .content = case.text, .image_bytes = &images }};
+        const prompt = try chat.Prompt.init(allocator, hf.tokenizer(), &messages, .{}, false);
+        defer prompt.deinit(allocator);
+        try std.testing.expectEqual(case.prompt_tokens, prompt.count());
+        // The served shape (planned appends of up to 2,304 rows) is the one
+        // checked; eager and narrower appends are printed beside it to show
+        // where a difference from vLLM comes from.
+        const arms = [_]struct { name: []const u8, rows: u32, planned: bool }{
+            .{ .name = "planned 2304-row appends", .rows = 2304, .planned = true },
+            .{ .name = "eager 2304-row appends", .rows = 2304, .planned = false },
+            .{ .name = "eager 8-row appends", .rows = 8, .planned = false },
+            .{ .name = "eager one-row appends", .rows = 1, .planned = false },
+        };
+        for (arms, 0..) |arm, arm_index| {
+            // One-row appends of a long prompt take minutes in Debug.
+            if (arm.rows == 1 and prompt.count() > 900) continue;
+            const result = try firstTokenAgainst(cb, allocator, &h.model, &tower, if (arm.planned) plan else null, prompt, arm.rows, vocab, case.top);
+            std.debug.print("Inkling ops against vLLM first token ({s}, {d} tokens, {s}): winners {d}/{d}, vLLM margin {d:.4}, total variation over vLLM's top {d} {d:.4} (vLLM's own drift {d:.4}), probabilities of vLLM's top two {d:.4}/{d:.4} against {d:.4}/{d:.4}\n", .{
+                std.fs.path.basename(case.image), prompt.count(),       arm.name,             result.best, @as(usize, @intFromFloat(case.top[0][0])),
+                result.margin,                    case.top.len,         result.distance,      case.drift,  result.top_two[0],
+                result.top_two[1],                @exp(case.top[0][1]), @exp(case.top[1][1]),
+            });
+            if (arm_index != 0) continue;
+            // The same winner, or vLLM's own near tie (0.25 nats), and no
+            // more probability moved than between two vLLM runs of this
+            // prompt (`drift`: first_token_drift.py over vLLM's default
+            // schedule against chunked prefill and eager, the larger).
+            const agrees = (result.best == @as(usize, @intFromFloat(case.top[0][0])) or result.margin <= 0.25) and result.distance <= case.drift;
+            if (!agrees) failures += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
