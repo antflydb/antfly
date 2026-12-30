@@ -32329,6 +32329,11 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
     return output.intoTensor();
 }
 
+/// The longest sequence `tryUnmaskedTiledF32Attention` takes. Its score
+/// tiles are bounded by the workspace whatever the length; the row softmax
+/// strides a row in global memory.
+const max_tiled_attention_sequence = 32768;
+
 pub fn cudaF32TiledAttentionEnabled(qualified_default: bool) bool {
     return qualified_default;
 }
@@ -32340,7 +32345,7 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     if (self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         (if (sequence <= 1024) self.kernels.gliner25_softmax_f32 == null else self.kernels.attention_score_softmax_f32_t32 == null) or
-        batch == 0 or batch > 16 or sequence == 0 or sequence > 8192 or heads == 0 or heads > 64 or (dim != 64 and dim != 72 and dim != 128)) return null;
+        batch == 0 or batch > 16 or sequence == 0 or sequence > max_tiled_attention_sequence or heads == 0 or heads > 64 or (dim != 64 and dim != 72 and dim != 128)) return null;
     // The scalar token-major schedule used above 512 keys accumulates its
     // denominator and value products in increasing key order. Preserve that
     // association for 72-wide heads, including the final division.
@@ -32587,7 +32592,11 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
             return output.intoTensor();
         }
     }
-    if (!planned_f16 and cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) and seq_len >= 512) {
+    // Past 8,192 keys the tiled products are the only full-precision route
+    // other than the generic kernel, which recomputes every score for each
+    // output channel (an E2B image at 1,098 tokens, 9,882 patches: 190 s on
+    // a GB10).
+    if (!planned_f16 and (cudaF32TiledAttentionEnabled(sm121 and (self.gemma4.native_plan != null or tiled_vision)) or seq_len > 8192) and seq_len >= 512) {
         if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, video_batch_after_first, false)) |result| return result;
     }
     // Reuse the full-precision encoder kernel's warp-reduced scores. The
@@ -63503,6 +63512,61 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
         }
     }
     try std.testing.expectEqual(@as(usize, 12), compute.stats.f32_tiled_attention_calls);
+}
+
+test "CUDA tiled F32 unmasked attention takes sequences past 8192 keys and matches F64" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (compute.cublaslt == null) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    // An E2B image at its largest budget: 1,098 tokens, 9,882 patches.
+    const sequence = 9882;
+    const heads = 2;
+    const dim = 64;
+    const hidden = heads * dim;
+    const count = sequence * hidden;
+    const q_data = try a.alloc(f32, count);
+    defer a.free(q_data);
+    const k_data = try a.alloc(f32, count);
+    defer a.free(k_data);
+    const v_data = try a.alloc(f32, count);
+    defer a.free(v_data);
+    for (q_data, k_data, v_data, 0..) |*q, *k, *v, i| {
+        q.* = @sin(@as(f32, @floatFromInt(i)) * 0.113) * 0.75;
+        k.* = @cos(@as(f32, @floatFromInt(i * 3)) * 0.071) * 0.5;
+        v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 127)) - 63)) / 64;
+    }
+    const shape = [_]i32{ sequence, hidden };
+    const q = try cb.fromFloat32Shape(q_data, &shape);
+    defer cb.free(q);
+    const k = try cb.fromFloat32Shape(k_data, &shape);
+    defer cb.free(k);
+    const v = try cb.fromFloat32Shape(v_data, &shape);
+    defer cb.free(v);
+    const result = (try tryUnmaskedTiledF32Attention(&compute, q, k, v, 1, sequence, heads, dim, false, false)) orelse return error.MissingF32Attention;
+    defer cb.free(result);
+    const actual = try cb.toFloat32(result, a);
+    defer a.free(actual);
+    const scores = try a.alloc(f64, sequence);
+    defer a.free(scores);
+    for (0..heads) |head| for ([_]usize{ 0, sequence / 2, sequence - 1 }) |row| {
+        var maximum: f64 = -std.math.inf(f64);
+        for (scores, 0..) |*score, key| {
+            score.* = 0;
+            for (0..dim) |column| score.* += @as(f64, q_data[row * hidden + head * dim + column]) * @as(f64, k_data[key * hidden + head * dim + column]);
+            score.* /= @sqrt(@as(f64, @floatFromInt(dim)));
+            maximum = @max(maximum, score.*);
+        }
+        var denominator: f64 = 0;
+        for (scores) |score| denominator += @exp(score - maximum);
+        for (0..dim) |column| {
+            var expected: f64 = 0;
+            for (scores, 0..) |score, key| expected += @exp(score - maximum) / denominator * @as(f64, v_data[key * hidden + head * dim + column]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), actual[row * hidden + head * dim + column], 0.00002);
+        }
+    };
 }
 
 test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode" {

@@ -11768,7 +11768,9 @@ pub const KernelModule = struct {
 
     pub fn launchRowSoftmaxF32WithWideSchedule(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize, wide_schedule: WideSoftmaxSchedule) !usize {
         if (wide_schedule == .register_block_1024 and (width <= 1024 or width > 3072)) return error.InvalidCudaState;
-        if (rows == 0 or width == 0 or width > 8192) return error.InvalidCudaState;
+        // The warp schedule strides each row in global memory: any width
+        // whose plane fits a u32 count (vision attention over 9,882 patches).
+        if (rows == 0 or width == 0 or (width > 8192 and wide_schedule != .warp_32)) return error.InvalidCudaState;
         const count = try checkedTensorElements(rows, width);
         _ = try toU32(count);
         try checkBytes(output, count);
