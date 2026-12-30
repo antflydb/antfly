@@ -4,7 +4,9 @@ on:
   pull_request:
     paths:
       - '.github/workflows/zig-json-wire.yml'
-      - 'zig/json_wire.build.zig'
+      - 'zig/build_support/json_wire.build.zig'
+      - 'zig/build_support/openapi.zig'
+      - 'zig/build_support/build.zig.zon'
       - 'zig/lib/json/bench/*.zig'
       - 'zig/lib/json/src/record_layout.zig'
       - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'

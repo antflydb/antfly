@@ -19,11 +19,10 @@
 import argparse
 import json
 import re
-import sys
 from collections import Counter
 from pathlib import Path
 
-from measure_json_wire import ROOT, run
+from measure_json_wire import ROOT, build_command, run
 
 FAMILIES = (
     "OpenApiScanner(",
@@ -120,12 +119,7 @@ def main():
             else [f"-Dreader={args.reader}", f"-Dsample={args.sample}"]
         )
         run(
-            sys.executable,
-            "tools/run_bounded_zig_build.py",
-            "--",
-            "build",
-            "--build-file",
-            "json_wire.build.zig",
+            *build_command(),
             "-Dstrip=false",
             "-Doptimize=debug",
             *flags,

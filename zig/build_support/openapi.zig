@@ -370,6 +370,8 @@ pub fn addOpenApiSourceSteps(
 
 /// Configure each runtime's schema modules while sharing the committed source tree.
 pub const CommittedOptions = struct {
+    // Composed builds share the decision module with inference and Wasm.
+    create_decision_api: *const fn (*std.Build, std.Build.LazyPath, *std.Build.Module) *std.Build.Module,
     root: std.Build.LazyPath,
     client_root: std.Build.LazyPath,
     server_root: std.Build.LazyPath,
@@ -470,7 +472,7 @@ pub fn createCommittedModules(b: *std.Build, options: CommittedOptions) Committe
     const provider_openapi_mod = committedModule(b, options, "antfly_provider_openapi", false);
     const common_openapi_mod = committedModule(b, options, "antfly_common_openapi", false);
     const generating_openapi_mod = committedModule(b, options, "antfly_generating_openapi", false);
-    const decision_openapi_mod = @import("../lib/decisions/build.zig").createOpenApi(b, options.root.path(b, "antfly_decision_openapi/root.zig"), generating_openapi_mod);
+    const decision_openapi_mod = options.create_decision_api(b, options.root.path(b, "antfly_decision_openapi/root.zig"), generating_openapi_mod);
     const reranking_openapi_mod = committedModule(b, options, "antfly_reranking_openapi", false);
     embeddings_openapi_mod.addImport("antfly_provider_openapi", provider_openapi_mod);
     generating_openapi_mod.addImport("antfly_provider_openapi", provider_openapi_mod);

@@ -552,6 +552,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const openapi_root_check = addOpenApiRootCheckStep(b);
     openapi_check_step.dependOn(&openapi_root_check.step);
     const openapi_modules = pkg_antfly_build_codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
@@ -606,6 +607,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     openapi_check_httpx.addImport("antfly-json", openapi_check_json);
     const openapi_check_modules = pkg_antfly_build_codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
