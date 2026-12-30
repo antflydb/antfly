@@ -2623,26 +2623,52 @@ def test_graph_endpoint_cleanup_drains_large_fan_in(three_by_three_backup_cluste
 
 @pytest.mark.fresh_antfly_process
 def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
-    api = dag_raft_api
+    _activate_over_cycle(dag_raft_api)
+
+
+@pytest.mark.fresh_antfly_process
+def test_dag_activation_drains_a_prepared_follower(request, monkeypatch, tmp_path):
+    """The new graph cannot certify its input before the older decision drains."""
+    if os.getenv("ANTFLY_HOURLY_RETIREMENT") != "1" or os.getenv("ANTFLY_STATEFUL_URL"):
+        pytest.skip("requires a test-owned process with delivery faults")
+    marker = tmp_path / "hold-follower"
+    monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+    api = request.getfixturevalue("dag_raft_api")
+    assert api.uses_stateful_raft
+    _activate_over_cycle(api, marker)
+
+
+def _activate_over_cycle(api, marker=None):
     table = f"dag_cycle_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
-    _batch_write_stateful(
-        api,
-        table,
-        inserts={
-            "00-node": {"parents": "f0-node"},
-            "f0-node": {"parents": "00-node"},
-        },
-    )
-    _create_index(
-        api,
-        table,
-        "taxonomy",
-        {
-            "type": "graph",
-            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-        },
-    )
+    rows = {
+        "00-node": {"parents": "f0-node"},
+        "f0-node": {"parents": "00-node"},
+    }
+    if marker is not None:
+        marker.touch()
+    try:
+        if marker is None:
+            _batch_write_stateful(api, table, inserts=rows)
+        else:
+            # One proposal. Whichever participant becomes coordinator, the
+            # cycle is invisible until the other shard materializes its vote.
+            receipt = api.batch_write(table, inserts=rows, sync_level="propose")
+            assert receipt["status"] == "committed_pending", receipt
+        _create_index(
+            api,
+            table,
+            "taxonomy",
+            {
+                "type": "graph",
+                "edge_types": [
+                    {"name": "broader", "field": "parents", "topology": "dag"}
+                ],
+            },
+        )
+    finally:
+        if marker is not None:
+            marker.unlink()
 
     def failure():
         response = api._request("GET", f"/tables/{table}/indexes/taxonomy")

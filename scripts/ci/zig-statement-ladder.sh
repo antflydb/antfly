@@ -952,6 +952,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then
         ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting graph-authority test_graph
+        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_reports_preexisting_cycle graph-cycle test_graph
+        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_dag_activation_drains_a_prepared_follower graph-follower test_graph
         run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
