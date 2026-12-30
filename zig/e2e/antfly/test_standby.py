@@ -729,6 +729,18 @@ class HACluster:
             setup.callback(self.standby.close)
             setup.pop_all()
 
+    def remount_stopped_volume(self, volume_offline):
+        """Release both writers and their diagnostics before remounting the HA roots."""
+        nodes = self.primary, self.standby
+        assert all(node.proc is None for node in nodes)
+        for node in nodes:
+            node.log_file.close()
+        with volume_offline():
+            assert not self.root.exists()
+        assert self.root.parent.is_mount() and self.root.is_dir()
+        for node in nodes:
+            node.log_file = node.log_path.open("a")
+
     def configure_table_identity(self, *, shard_id: int, table_id: int) -> None:
         for node in (self.primary, self.standby):
             node.shard_id = shard_id

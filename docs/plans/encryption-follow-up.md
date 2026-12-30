@@ -51,6 +51,14 @@ and rejoin it kept five rows while the new reader saw eight. Rollback
 and reuse of the connection returned the same eight as the fresh read.
 This fixture check predates the merged package.
 
+On that same CLI, both hot-standby workloads passed after detaching and
+remounting the APFS volume with both processes stopped. The run verified
+two remounts on arm64, Darwin 27.0.0, in 142.56 seconds. Each promoted
+writer reopened without its upstream, returned the original acknowledgement
+for a retry and preserved the fence. The release runner now requires a
+verified remount for each of the six migration cases. It checks the volume
+profile, kernel and architecture across migration, takeover and promotion.
+
 The offline controller tests passed 6,959 cases. Provider and inventory
 tests passed 3,631 cases and 293 subtests. These runs skipped 63 and 11
 cases respectively that require installed binaries. The operation plan

@@ -686,7 +686,9 @@ def results(path, names, *, volume=False):
             )
         if volume:
             marker = "encrypted_checkpoint_volume"
-            if name in local.ARCHIVE_REMOUNT_CASES:
+            if name in local.migration.NODES:
+                marker = "encrypted_migration_remount"
+            elif name in local.ARCHIVE_REMOUNT_CASES:
                 marker = "encrypted_archive_destination_remount"
             elif name == f"test_standby.py::{local.STANDBY_METADATA_CASE}":
                 marker = "encrypted_standby_metadata_key_remount"
@@ -3424,6 +3426,7 @@ def volume_evidence(case):
                 "encrypted_archive_destination_remount",
                 "encrypted_standby_verifier_remount",
                 "encrypted_standby_metadata_key_remount",
+                "encrypted_migration_remount",
             }:
                 return properties, marker
     raise AssertionError("missing volume fixture")
@@ -3604,6 +3607,21 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
         local.verify_results(path, matrix, require_volume=True)
 
 
+@pytest.mark.parametrize("name", sorted(local.migration.NODES))
+def test_selected_migration_requires_a_cold_remount(tmp_path, name):
+    path = tmp_path / "migration.xml"
+    matrix = local.FOCUSED[local.migration.FOCUS]
+    suite = results(path, [name], volume=True)
+    passed, _ = local.verify_results(path, matrix, selection=[name])
+    assert set(passed) == {name}
+    _, marker = volume_evidence(suite[0])
+    assert marker.get("name") == "encrypted_migration_remount"
+    marker.set("name", "encrypted_checkpoint_volume")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, selection=[name])
+
+
 @pytest.mark.parametrize(
     "change",
     ["checkpoint-only", "unverified", "duplicate", "conflicting", "other-archive"],
@@ -3615,14 +3633,14 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
         local.TRANSFER_UPGRADE_FOCUS,
         local.STANDBY_FOCUS,
         local.STANDBY_UPGRADE_FOCUS,
+        local.migration.FOCUS,
     ],
 )
 def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix), volume=True)
-    properties = suite[0].find("properties")
-    marker = properties.find("property")
+    properties, marker = volume_evidence(suite[0])
     if change == "checkpoint-only":
         marker.set("name", "encrypted_checkpoint_volume")
     elif change == "other-archive":
@@ -5835,6 +5853,7 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "float-count",
         "takeover-kernel",
         "float-remounts",
+        "missing-migration-remount",
         "float-owner-status",
         "selected",
         "omitted-compaction",
@@ -5889,7 +5908,11 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         scope=f"local-loopback/{local.migration.FOCUS}",
         passed=cases.copy(),
         sha256={"antfly": digest},
-        volume_recovery={**local.volume_environment(), "verified_cases": len(cases)},
+        volume_recovery={
+            **local.volume_environment(),
+            "verified_cases": len(cases),
+            "verified_remounts": len(cases),
+        },
         encryption_migrations={case: migration_evidence(case) for case in cases},
     )
     enrollment = dict(
@@ -5920,6 +5943,8 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         del migration["volume_recovery"]["architecture"]
     elif fault == "float-count":
         migration["volume_recovery"]["verified_cases"] = float(len(cases))
+    elif fault == "missing-migration-remount":
+        del migration["volume_recovery"]["verified_remounts"]
     elif fault == "selected":
         migration["selection"] = {"requested": cases}
     elif fault == "omitted-compaction":

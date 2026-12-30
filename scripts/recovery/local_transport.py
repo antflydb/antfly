@@ -2517,7 +2517,14 @@ ARCHIVE_MARKER = "encrypted_archive_destination_remount"
 CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
 STANDBY_MARKER = "encrypted_standby_verifier_remount"
 METADATA_MARKER = "encrypted_standby_metadata_key_remount"
-VOLUME_MARKERS = {ARCHIVE_MARKER, CHECKPOINT_MARKER, STANDBY_MARKER, METADATA_MARKER}
+MIGRATION_MARKER = "encrypted_migration_remount"
+VOLUME_MARKERS = {
+    ARCHIVE_MARKER,
+    CHECKPOINT_MARKER,
+    STANDBY_MARKER,
+    METADATA_MARKER,
+    MIGRATION_MARKER,
+}
 DERIVED_MARKERS = {"raft_derived_storage", "quepaxa_derived_storage"}
 CASE_MEASUREMENTS = {
     *VOLUME_MARKERS,
@@ -2634,7 +2641,9 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         expected_marker = (
             CHECKPOINT_MARKER if mounted or name in VOLUME_ONLY_CASES else None
         )
-        if name in ARCHIVE_REMOUNT_CASES:
+        if name in migration.NODES:
+            expected_marker = MIGRATION_MARKER
+        elif name in ARCHIVE_REMOUNT_CASES:
             expected_marker = ARCHIVE_MARKER
         elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
             expected_marker = METADATA_MARKER
@@ -3226,6 +3235,7 @@ def qualify_focused(
             "verified_cases": len(cases),
         }
         if focus in (
+            migration.FOCUS,
             NATIVE_FOCUS,
             TRANSFER_UPGRADE_FOCUS,
             STANDBY_FOCUS,

@@ -215,7 +215,7 @@ def qualify(binary, component_log):
         contract.NODES,
         "encryption_migrations",
     )
-    _require_volumes(migration, contract.NODES)
+    _require_volumes(migration, contract.NODES, remounted=True)
     for node, record in migration["encryption_migrations"].items():
         contract.validate(node, record)
 

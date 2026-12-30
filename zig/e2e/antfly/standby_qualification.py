@@ -582,7 +582,9 @@ def _replay(backend, workload, monkeypatch, evidence):
     )
 
 
-def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidence):
+def _promote(
+    backend, workload, acknowledged, primary_ring, monkeypatch, evidence, offline
+):
     cluster = backend.owner
     key, batch, lsn = acknowledged.key, acknowledged.batch, acknowledged.lsn
     committed, receipt = acknowledged.committed, acknowledged.receipt
@@ -633,6 +635,7 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
         batch,
         receipt,
         primary_ring=primary_ring,
+        volume_offline=offline,
     )
     check()
     from standby_migration import _assert_index
@@ -770,7 +773,7 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
     )
 
 
-def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
+def qualify_standby(cluster, ring, monkeypatch, workload, evidence, offline):
     """Qualify an already restored single-table primary on its original backend."""
     primary, standby = cluster.primary, cluster.standby
     assert primary.shard_id and primary.table_id
@@ -866,7 +869,7 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
             primary_successor="metadata-primary",
             standby_successor="metadata-standby",
         )
-        _promote(backend, workload, acknowledged, first, monkeypatch, evidence)
+        _promote(backend, workload, acknowledged, first, monkeypatch, evidence, offline)
     standby.stop()
     journals = [
         primary.ha_root / "primary.wal",

@@ -50,6 +50,33 @@ in a cache comparison. This changes Zig’s scheduling reservation.
 Measure peak memory separately and keep the default reservations when
 qualifying the packaged build.
 
+### Verify a cold migration
+
+From the worktree root, run the [migration matrix](e2e/antfly/test_encryption_qualification.py)
+against a packaged CLI with the E2E environment installed.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus encrypted-migration --binary zig/zig-out/bin/antfly
+```
+
+Each case uses one replication mode throughout. Raft, QuePaxa and hot
+standby each run a document workload and a relational workload. Released
+writers have their own fixtures for the modes supported by that release.
+
+The fixture stops the processes and closes their logs before detaching
+the disposable APFS or LUKS2 volume. It checks that the data paths
+disappear, then reopens the same volume. Voters reopen restored data
+before replacement and rejoin. Hot standby reopens the promoted writer
+with the old primary offline and checks the original acknowledgement,
+promotion fence, rows and index. The subsequent archive inventory still
+includes both roles.
+
+The report must include six verified cases and six verified remounts.
+A mounted volume alone cannot establish recovery. The [release check](../scripts/recovery/encryption_release.py)
+also requires migration, controller takeover and standby checks to use
+the same filesystem profile, kernel and architecture.
+
 ### Who can read maintenance jobs
 
 Repair and artifact reprocessing reports can include document keys, failure
