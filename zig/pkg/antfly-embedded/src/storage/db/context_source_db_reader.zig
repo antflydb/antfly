@@ -329,6 +329,9 @@ pub fn Registry(comptime DB: type) type {
         own_table_id: []const u8,
         own_name: []const u8,
         resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?Target,
+        /// A local host can record the primary row image without negotiating
+        /// a replicated protocol. Preserve the choice on every catalog bind.
+        capture_document_rows: bool = false,
         /// Host query engine for snapshot sources declaring a full public
         /// `QueryRequest` (parsing it needs the API layer).
         request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, name: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
@@ -347,7 +350,7 @@ pub fn Registry(comptime DB: type) type {
         const Impl = Adapter(DB);
 
         pub fn reader(self: *Self) context_resolution.Reader {
-            return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .scan_fn = scanImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
+            return .{ .ptr = self, .own_table_id = self.own_table_id, .capture_document_rows = self.capture_document_rows, .lookup_fn = lookupImpl, .query_fn = queryImpl, .scan_fn = scanImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
         }
 
         fn requestImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page {

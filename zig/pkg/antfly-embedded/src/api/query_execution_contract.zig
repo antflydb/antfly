@@ -38,11 +38,7 @@ pub fn bindDocumentAuthorityToGroup(req: db_mod.types.SearchRequest, group_id: u
 }
 
 pub fn checkQueryDeadline(req: db_mod.types.SearchRequest) !void {
-    if (req.cancellation) |value| {
-        if (value.isCancelled()) return error.Cancelled;
-    }
-    const deadline_ns = req.execution_deadline_ns orelse return;
-    if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+    return @import("query_response.zig").checkDeadline(&req);
 }
 
 pub const algebraic_law = db_mod.algebraic.law;

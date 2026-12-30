@@ -21,6 +21,11 @@ const std = @import("std");
 const types = @import("antfly_local_sources").storage_db_types;
 const Request = types.SearchRequest;
 
+pub const checkCoordinator = response.checkCoordinator;
+pub const coordinatorFailure = response.coordinatorFailure;
+pub const permissionFailure = response.permissionFailure;
+pub const ownerRequest = response.ownerRequest;
+
 pub const Membership = enum {
     /// Candidate membership and final hydration use the admitted retrieval
     /// predicate, which already includes row authorization.

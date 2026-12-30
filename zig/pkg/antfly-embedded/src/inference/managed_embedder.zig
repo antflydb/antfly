@@ -1639,7 +1639,7 @@ pub const ManagedEmbedder = struct {
         request_id: []const u8,
         retry_not_before_ns: ?*u64,
     ) !PreparedQueryEmbedding {
-        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, .generic);
+        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, .generic, null);
     }
 
     pub fn prepareQueryEmbeddingForInvocation(
@@ -1652,7 +1652,23 @@ pub const ManagedEmbedder = struct {
         retry_not_before_ns: ?*u64,
         uses_template: bool,
     ) !PreparedQueryEmbedding {
-        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, if (uses_template) .after_render else .text);
+        return self.prepareAdmittedQueryEmbedding(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, uses_template, null);
+    }
+
+    /// Shared provider configurations outlive individual callers. Install
+    /// their read grant only on the overlay, before capability discovery.
+    pub fn prepareAdmittedQueryEmbedding(
+        self: *const ManagedEmbedder,
+        alloc: std.mem.Allocator,
+        index_name: []const u8,
+        deadline_ns: u64,
+        cancellation: ?CancellationToken,
+        request_id: []const u8,
+        retry_not_before_ns: ?*u64,
+        uses_template: bool,
+        admission: ?provider_limits.AdmissionGuard,
+    ) !PreparedQueryEmbedding {
+        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, if (uses_template) .after_render else .text, admission);
     }
 
     fn prepareQueryEmbeddingWithPlacement(
@@ -1664,11 +1680,20 @@ pub const ManagedEmbedder = struct {
         request_id: []const u8,
         retry_not_before_ns: ?*u64,
         placement: enum { generic, text, after_render },
+        admission: ?provider_limits.AdmissionGuard,
     ) !PreparedQueryEmbedding {
         const configured = self.findQueryEntry(index_name) orelse return error.EmbeddingIndexNotFound;
         if (configured.attribution_denied) return error.InferenceAttributionDenied;
         var entry = configured.requestOverlay(alloc);
         errdefer entry.auth_header_cache.deinit(alloc);
+        if (admission) |grant| {
+            if (entry.guarded_attempt) |bound| {
+                if (bound.guard.ptr != grant.ptr or bound.guard.check != grant.check) return error.Forbidden;
+            } else {
+                entry.guarded_attempt = .{ .guard = grant, .quota = if (entry.quota) |quota| quota.limiter() else null };
+            }
+            try grant.revalidate();
+        }
         entry.deadline_ns = deadline_ns;
         if (cancellation) |token| entry.cancellation = token;
         entry.request_id = request_id;

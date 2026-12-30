@@ -130,6 +130,10 @@ pub const Worker = struct {
         scope: GraphEdgesRequest.ArtifactScope,
     };
     coordinator_release: ?db_mod.types.SearchRequest.DerivedRelease = null,
+    // A single traversal can visit several foreign owners before its next
+    // named operation. The coordinator checks the grants already consumed by
+    // this attempt at the same boundaries as the original source grant.
+    foreign_grants: ?struct { alloc: std.mem.Allocator, reads: *const query_authorization.ForeignReads } = null,
     artifact_source: ?ArtifactSource = null,
     hydration_target: ?struct { table: []const u8, audience: db_mod.types.RecordedContextAudience } = null,
     ptr: *anyopaque,
@@ -190,17 +194,23 @@ pub const Worker = struct {
     }
 
     fn revalidate(self: Worker) !void {
-        if (self.coordinator_release) |release| try release.revalidate();
+        try self.ensureActive();
+        if (self.foreign_grants) |foreign| if (!foreign.reads.empty()) {
+            try foreign.reads.revalidate(foreign.alloc);
+            try self.ensureActive();
+        };
+        if (self.coordinator_release) |release| {
+            try release.revalidate();
+            // Authorization itself can block. Use the worker's translated
+            // fanout clock before handing work or results to another owner.
+            try self.ensureActive();
+        }
     }
 
-    // Foreign authorization can resolve catalog identities and retained
-    // publications before a hydration RPC exists. A live grant check can
-    // itself wait, so check the owner again before entering the callback.
-    fn beforeTargetAuthorization(self: Worker) !void {
-        try self.ensureActive();
-        if (self.coordinator_release == null) return;
-        try self.revalidate();
-        try self.ensureActive();
+    fn failureAfterRead(self: Worker, failure: anyerror) anyerror {
+        if (query_authorization.permissionFailure(failure)) return failure;
+        self.revalidate() catch |err| return err;
+        return failure;
     }
 
     // The release callback borrows coordinator state. Check it on the
@@ -209,6 +219,7 @@ pub const Worker = struct {
         try self.revalidate();
         var child = self;
         child.coordinator_release = null;
+        child.foreign_grants = null;
         return child;
     }
 
@@ -1609,6 +1620,38 @@ const GraphHydrateBatchEntry = struct {
     keys: []const []const u8,
 };
 
+/// Join every owner before a graph plan can accept data, consume a fallback
+/// budget or retry. A denied sibling takes precedence over transient errors
+/// and cancellation, even if the coordinator was interrupted during the join.
+fn GraphReadWave(comptime Slots: type) type {
+    return struct {
+        owners: Slots,
+        tasks: std.Io.Group = .init,
+
+        fn async(self: *@This(), io: std.Io, comptime task: anytype, args: std.meta.ArgsTuple(@TypeOf(task))) void {
+            self.tasks.async(io, task, args);
+        }
+
+        fn await(self: *@This(), io: std.Io) !void {
+            var stopped: ?anyerror = null;
+            self.tasks.await(io) catch |err| {
+                stopped = err;
+            };
+            for (self.owners) |*slot| {
+                const owner = if (comptime @TypeOf(slot.*) == ?*CanonicalBatchSlot) slot.*.? else slot;
+                const failure = owner.err orelse continue;
+                if (query_authorization.permissionFailure(failure)) return failure;
+                if (failure == error.Cancelled or failure == error.Canceled) stopped = stopped orelse failure;
+            }
+            if (stopped) |err| return err;
+        }
+    };
+}
+
+fn graphReadWave(owners: anytype) GraphReadWave(@TypeOf(owners)) {
+    return .{ .owners = owners };
+}
+
 const GraphExpandFanoutSlot = struct {
     arena: std.heap.ArenaAllocator,
     result: ?GraphExpandResponse = null,
@@ -2311,11 +2354,12 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
         .group_count = base_result.shard_identity_read_generations.len,
     });
 
-    return executeCrossRangeOnce(alloc, catalog, request_worker, table_name, timed_req, base_result, match_anchor_source, consistency) catch |err| {
+    const results = executeCrossRangeOnce(alloc, catalog, request_worker, table_name, timed_req, base_result, match_anchor_source, consistency) catch |err| {
         request_worker.reachLifecycle(.{
             .phase = .attempt_failed,
             .error_code = @intFromError(err),
         });
+        if (!query_authorization.permissionFailure(err)) try request_worker.ensureActive();
         return switch (err) {
             // UnknownGroup is topology churn from the coordinator's
             // perspective. Let the outer table-read attempt refresh the
@@ -2325,6 +2369,12 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
             else => err,
         };
     };
+    errdefer {
+        for (results) |*result| result.deinit(alloc);
+        alloc.free(results);
+    }
+    try request_worker.ensureActive();
+    return results;
 }
 
 fn executeCrossRangeOnce(
@@ -2389,8 +2439,10 @@ fn executeCrossRangeOnce(
         // of the root release callback. Recheck earlier reads in either case.
         if (i != 0) try grants.revalidate(alloc);
         if (req.derived_release) |release| try release.revalidate();
+        try worker.ensureActive();
         const graph_query = req.graph_queries[query_index];
         var query_worker = worker.admitted(req);
+        query_worker.foreign_grants = .{ .alloc = alloc, .reads = &grants };
         if (req.recorded_context_audience != null)
             query_worker.artifact_source = try artifactSourceForQuery(req, table_name, graph_query.query.index_name);
         results[i] = executeSingleCrossRange(
@@ -2407,7 +2459,11 @@ fn executeCrossRangeOnce(
             &request_work_budget,
             &request_distinct_budget,
         ) catch |failure| {
-            const err = if (failure == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else failure;
+            // A transient failure can cause a complete routing retry. Never
+            // let it reuse authority that changed during traversal, or
+            // report details of the failed operation to a revoked reader.
+            const original = if (failure == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else failure;
+            const err = query_worker.failureAfterRead(original);
             if (graph_path_weight_diagnostic.isDomainError(err)) {
                 graph_path_weight_diagnostic.record(graph_query.name, graph_query.query, err);
             }
@@ -2986,7 +3042,7 @@ const GraphNodeAdmissionContext = struct {
                 .table_name = table_name,
                 .cancellation = self.worker.cancellation,
             });
-            try self.worker.beforeTargetAuthorization();
+            try self.worker.revalidate();
             var authorization = if (self.source.table_authorizer) |authorizer|
                 try authorizer.authorize(self.alloc, table_name)
             else
@@ -4137,7 +4193,7 @@ const CanonicalEdgeBatch = struct {
             }
             var worker = try reader.worker.forFanout();
             worker.work_cost_port = null;
-            var group: std.Io.Group = .init;
+            var group = graphReadWave(slots[0..count]);
             for (slots[0..count]) |slot| group.async(io, CanonicalBatchSlot.run, .{ slot.?, worker, entry.physical, reader.consistency });
             try group.await(io);
             try reader.worker.revalidate();
@@ -4696,7 +4752,7 @@ const DistributedEdgeReader = struct {
                     const remaining_bytes = max_owned_bytes -| owned_bytes;
                     const fair_edges = @max(@as(usize, 1), std.math.divCeil(usize, remaining_edges, wave_len) catch 1);
                     const fair_bytes = @max(@as(usize, 1), std.math.divCeil(usize, remaining_bytes, wave_len) catch 1);
-                    var group: std.Io.Group = .init;
+                    var group = graphReadWave(slots[0..wave_len]);
                     var child = self;
                     child.worker = try self.worker.forFanout();
                     for (candidate_group_ids.items[start..end], 0..) |group_id, i| {
@@ -9657,7 +9713,7 @@ fn executeGraphExpandBatchesParallel(
     var start: usize = 0;
     while (start < entries.len) : (start += width) {
         const end = @min(start + width, entries.len);
-        var group: std.Io.Group = .init;
+        var group = graphReadWave(slots[start..end]);
         const child = try worker.forFanout();
         for (entries[start..end], start..end) |entry, i| {
             group.async(io, Fiber.run, .{
@@ -9921,7 +9977,7 @@ fn hydrateHitsForResultNodes(
             const state = try admission.ensureTable(name);
             if (!state.allowed) continue;
             // A cached table grant does not admit a new generated projection.
-            try admission.worker.beforeTargetAuthorization();
+            try admission.worker.revalidate();
             const audience = try authorizer.authorizeProjection(state.table_name, fields);
             try admission.worker.ensureActive();
             try audiences.put(alloc, name, audience);
@@ -10150,7 +10206,7 @@ fn hydrateHitsForKeys(
         var start: usize = 0;
         while (start < entries.len) : (start += graph_fanout_plan.width) {
             const end = @min(start + graph_fanout_plan.width, entries.len);
-            var group: std.Io.Group = .init;
+            var group = graphReadWave(slots[start..end]);
             const child = try worker.forFanout();
             for (entries[start..end], start..end) |entry, i| {
                 group.async(io, Fiber.run, .{ child, &slots[i], table_name, entry, topology_epoch, filter_query_json, exclusion_query_json, resolved_doc_filter, resolved_doc_filter_wire_context, include_stored, include_all_fields, fields, consistency });
@@ -14274,6 +14330,76 @@ pub fn testHydrateIdentityGenerationAndCrossRangeOrdinalBoundary(alloc: std.mem.
 
 pub fn testCrossTableHydrateAppliesTargetAuthorizationAndClearsOrdinals(alloc: std.mem.Allocator) !void {
     try testCrossTableHydration(alloc, false, true);
+}
+
+test "artifact graph expansion stops a transient owner fallback on any sibling denial" {
+    const Slot = struct {
+        err: ?anyerror = null,
+
+        fn run(slot: *@This(), failure: anyerror) void {
+            slot.err = failure;
+        }
+    };
+    var slots = [_]Slot{ .{}, .{}, .{} };
+    var group = graphReadWave(&slots);
+    group.async(std.testing.io, Slot.run, .{ &slots[0], error.TopologyChanged });
+    group.async(std.testing.io, Slot.run, .{ &slots[1], error.Cancelled });
+    group.async(std.testing.io, Slot.run, .{ &slots[2], error.RowPolicyDenied });
+    try std.testing.expectError(error.RowPolicyDenied, group.await(std.testing.io));
+    var stopped = graphReadWave(slots[0..2]);
+    try std.testing.expectError(error.Cancelled, stopped.await(std.testing.io));
+    var retry = graphReadWave(slots[0..1]);
+    try retry.await(std.testing.io);
+}
+
+test "artifact graph expansion rejects cancellation during authorization and revoked targets before retry" {
+    const Probe = struct {
+        stopped: std.atomic.Value(bool) = .init(false),
+        allow_target: bool = true,
+        stop_during_check: bool = false,
+        calls: usize = 0,
+
+        fn target(ctx: ?*const anyopaque, _: std.mem.Allocator, _: []const u8) !db_mod.types.GraphTableReadAuthorization {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            return .{ .allowed = self.allow_target };
+        }
+
+        fn check(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.stop_during_check) self.stopped.store(true, .release);
+        }
+    };
+    const a = std.testing.allocator;
+    var probe = Probe{};
+    var grants = query_authorization.ForeignReads.init(a, .{ .ctx = &probe, .authorize_table = Probe.target });
+    defer grants.deinit();
+    var target = try grants.authorizer().?.authorize(a, "targets");
+    defer target.deinit(a);
+    const worker = Worker{
+        .ptr = &probe,
+        .vtable = &.{ .execute_graph_expand = undefined, .execute_graph_hydrate = undefined },
+        .coordinator_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check),
+        .foreign_grants = .{ .alloc = a, .reads = &grants },
+        .cancellation = CancellationToken.fromAtomic(&probe.stopped),
+    };
+    try std.testing.expectEqual(error.TopologyChanged, worker.failureAfterRead(error.TopologyChanged));
+    try std.testing.expectEqual(1, probe.calls);
+    const child = try worker.forFanout();
+    try std.testing.expect(child.coordinator_release == null and child.foreign_grants == null);
+    probe.allow_target = false;
+    // Target access changed between owner waves, before any retry or
+    // second named query. Only the coordinator may touch the authorizer.
+    try child.revalidate();
+    try std.testing.expectError(error.Forbidden, worker.revalidate());
+    try std.testing.expectError(error.Forbidden, worker.forFanout());
+    try std.testing.expectEqual(error.Forbidden, worker.failureAfterRead(error.TopologyChanged));
+    probe.allow_target = true;
+    probe.stop_during_check = true;
+    try std.testing.expectError(error.Cancelled, worker.forFanout());
+    try std.testing.expectEqual(error.RowPolicyDenied, worker.failureAfterRead(error.RowPolicyDenied));
+    try std.testing.expectEqual(error.Cancelled, worker.failureAfterRead(error.TopologyChanged));
+    try std.testing.expectEqual(3, probe.calls);
 }
 
 test "artifact graph expansion rechecks row grants around serial and parallel hydration before caching" {

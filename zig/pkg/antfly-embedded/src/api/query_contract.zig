@@ -5239,7 +5239,7 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         const empty = try alloc.alloc(u8, 0);
         errdefer alloc.free(empty);
         try checkResponseActivity(req);
-        try validateHandoff(validation, delivery);
+        try validateHandoff(&req, validation, delivery);
         try sink.start(plan.length);
         var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
         output.init(sink);
@@ -5517,10 +5517,15 @@ fn deliveryFailure(err: anyerror) anyerror {
     };
 }
 
-fn validateHandoff(validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
+fn validateHandoff(req: *const db_mod.types.SearchRequest, validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
     // Remote owner validation may block. Recheck the local principal last.
     if (validation) |owner| try owner.validate();
-    if (delivery) |sink| if (sink.authorization) |auth| try auth.revalidate();
+    if (delivery) |sink| {
+        if (sink.authorization) |auth| try auth.revalidate();
+        // A typed consumer may install its own validation. It cannot
+        // replace the source grant inherited by the query operator.
+        if (req.derived_release != null) try @import("query_response.zig").checkCoordinator(req);
+    }
 }
 
 pub fn encodeValidatedQueryResponses(
@@ -5534,7 +5539,7 @@ pub fn encodeValidatedQueryResponses(
 ) !QueryResponse {
     try checkResponseActivity(req);
     if (delivery) |sink| if (sink.native_graph_result) |target| {
-        try validateHandoff(validation, delivery);
+        try validateHandoff(&req, validation, delivery);
         try target.deliver(result.graph_results);
         // Native relations consume the authorized engine result directly.
         // Do not encode and parse a second public graph representation.
@@ -5627,7 +5632,7 @@ pub fn encodeValidatedQueryResponses(
         if (graph_results == null and typed_delivery) if (delivery) |sink| if (sink.typed_result) |target| {
             if (sink.hydrator != null) return error.InvalidArgument;
             try checkResponseActivity(req);
-            try validateHandoff(validation, delivery);
+            try validateHandoff(&req, validation, delivery);
             target.deliver(.{ .result = query_results[0], .encoded_sources = encoded_sources }) catch |err| return deliveryFailure(err);
             delivered = 0;
             break :blk try alloc.alloc(u8, 0);
@@ -5644,7 +5649,7 @@ pub fn encodeValidatedQueryResponses(
     // checks the principal after this function and the read source return.
     if (delivered == null) {
         try checkResponseActivity(req);
-        try validateHandoff(validation, null);
+        try validateHandoff(&req, validation, null);
     }
     return .{
         .delivered_bytes = delivered,

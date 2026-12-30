@@ -2732,12 +2732,11 @@ const OwnedRead = struct {
             .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,
             .page_rows = 256,
             // Bound retained plaintext while amortizing authority checks on large binary reads.
-            .page_bytes = if (managed_plaintext and self.native_adapter.managed_read.joinSource() == null) 1024 * 1024 else default_limits.page_bytes,
-            .spill_bytes = if (@import("../execution/managed_relation.zig").requiresInMemoryRead(&self.native_adapter)) 0 else default_limits.spill_bytes,
+            .page_bytes = if (managed_plaintext and !self.native_adapter.managed_read.work.joins) 1024 * 1024 else default_limits.page_bytes,
             .parameter_cells = request.parameter_cells,
             .parameter_owner = request.parameter_owner,
         });
-        if (self.native_adapter.managed_read.group_keys.len != 0) try boundGroupMemory(&limits, alloc);
+        try applyReadWork(&self.native_adapter, &limits, alloc);
         const opened = opening: {
             // Only lend the execution lease during synchronous cursor creation.
             // Subsequent page publication independently rechecks owner tenure.
@@ -4847,8 +4846,7 @@ const Job = struct {
             .parameter_owner = self.request.parameter_owner,
         };
         tenant_limits.tighten(&limits);
-        if (managed_relation.requiresInMemoryRead(&native_adapter)) limits.spill_bytes = 0;
-        if (native_adapter.managed_read.group_keys.len != 0) try boundGroupMemory(&limits, result_allocator);
+        try applyReadWork(&native_adapter, &limits, result_allocator);
         var result = (if (write_state) |*state| guarded_write: {
             state.route.params = parameters;
             if (block != null) {
@@ -9096,6 +9094,14 @@ test "SQL pgwire native publication DDL uses catalog identity and revision CAS" 
     try std.testing.expectError(error.ChangefeedResynchronizationRequired, slots.readOwned(alloc, "docs_slot", .{}));
     try std.testing.expect(fixture.slot_reads > 4);
     try std.testing.expectEqual(@as(usize, 3), fixture.writes);
+}
+
+// Apply the same plan requirements after tenant limits on both execution
+// paths. Nested producers can retain grouping keys even when the outer
+// projection only streams a count.
+fn applyReadWork(source: *const execution.Adapter, limits: *native.Limits, alloc: std.mem.Allocator) !void {
+    if (@import("../execution/managed_relation.zig").requiresInMemoryRead(source)) limits.spill_bytes = 0;
+    if (source.managed_read.work.retained_keys) try boundGroupMemory(limits, alloc);
 }
 
 // A hidden grouping key may be much wider than every result cell. A

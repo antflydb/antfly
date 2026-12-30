@@ -839,6 +839,69 @@ def _artifact_projection_evidence(owner_url: str, key: str, name: str) -> dict |
     return evidence
 
 
+def _publication_progress(api, owner_url, key, name):
+    """Report counts and closed status tags without source text or request logs."""
+    report = {
+        "worker_errors": [
+            _worker_error_counts(path)
+            for path in getattr(api._server, "data_log_paths", ())
+            if path.exists()
+        ]
+    }
+    try:
+        evidence = _artifact_projection_evidence(owner_url, key, name)
+    except (requests.RequestException, AssertionError, ValueError) as exc:
+        return {**report, "owner": type(exc).__name__}
+    if not isinstance(evidence, dict):
+        return {**report, "owner": "unavailable"}
+    bound = evidence.get("bound")
+    if not isinstance(bound, dict):
+        return {**report, "owner": "absent" if "absent" in evidence else "unavailable"}
+    try:
+        manifest = json.loads(bound["manifest"])
+        return {
+            **report,
+            "owner": "bound",
+            "inputs": len(manifest.get("inputs", [])),
+            "queries": len(manifest.get("queries", [])),
+            "complete": sum(
+                query.get("complete") is True for query in manifest.get("queries", [])
+            ),
+        }
+    except (AttributeError, ValueError, KeyError, TypeError):
+        return {**report, "owner": "invalid_manifest"}
+
+
+def test_publication_progress_exposes_only_closed_status_and_counts(monkeypatch):
+    private = "private-input"
+    api = type("API", (), {"_server": object()})()
+    bound = {
+        "manifest": json.dumps(
+            {
+                "inputs": [private],
+                "queries": [{"complete": True, "source": private}, {"complete": False}],
+            }
+        )
+    }
+    evidence = {"bound": bound, "secret": private}
+    monkeypatch.setitem(globals(), "_artifact_projection_evidence", lambda *_: evidence)
+
+    def observe():
+        return _publication_progress(api, private, private, private)
+
+    assert observe() == {
+        "worker_errors": [],
+        "owner": "bound",
+        "inputs": 1,
+        "queries": 2,
+        "complete": 1,
+    }
+    bound["manifest"] = private
+    assert observe() == {"worker_errors": [], "owner": "invalid_manifest"}
+    evidence.clear()
+    assert observe() == {"worker_errors": [], "owner": "unavailable"}
+
+
 def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
     evidence = _artifact_projection_evidence(owner_url, key, name)
     if not isinstance(evidence, dict) or "bound" not in evidence:
@@ -911,6 +974,7 @@ def test_context_asset_point_projection_requires_source_access(
         },
     )
     path = "/tables/proof_outputs/documents/out%3A1?fields=body,_artifacts"
+    output_id = api.get("/tables/proof_outputs")["table_id"]
     # Exercise the new publication triggered by a source update.
     api.batch_write(
         "proof_sources",
@@ -922,7 +986,9 @@ def test_context_asset_point_projection_requires_source_access(
         asset = api.get(path).get("_artifacts", {}).get("brief")
         return asset if asset and "Updated protected source" in str(asset) else None
 
-    assert _wait_until(verified, timeout=60), api.get(path)
+    assert _wait_until(verified, timeout=60), _publication_progress(
+        api, _artifact_owner_url(api, output_id, "out:1"), "out:1", "brief"
+    )
     partial_path = path + ".brief.value"
     partial = api.get(partial_path)
     assert "Updated protected source" in str(partial["_artifacts"]["brief"]["value"])
@@ -985,7 +1051,6 @@ def test_context_asset_point_projection_requires_source_access(
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     source_id = api.get("/tables/proof_sources")["table_id"]
-    output_id = api.get("/tables/proof_outputs")["table_id"]
     audience_url = _artifact_owner_url(api, output_id, "out:1")
 
     def original_audience_recorded():
@@ -1011,7 +1076,11 @@ def test_context_asset_point_projection_requires_source_access(
         if evidence.status_code == 503:
             return None
         assert evidence.status_code == 200, evidence.text
-        return f"srv:{source_id}" in evidence.json()
+        # Publication evidence includes the coverage tag. Capture separately
+        # exposes the inherited source identities without that tag.
+        audience = evidence.json()
+        assert isinstance(audience, list)
+        return f"covered:v1:srv:{source_id}" in audience
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
     capture_params = _artifact_capture_params("out:1", "brief")
@@ -1445,7 +1514,9 @@ def test_artifact_row_filter_checks_bound_source_image(
             statement = _statement(api, "row_outputs", key, "brief")
             return statement if statement and marker in statement else None
 
-        assert _wait_until(accepted, timeout=30), marker
+        assert _wait_until(accepted, timeout=30), _publication_progress(
+            api, owner_url, key, "brief"
+        )
         manifest = _artifact_row_manifest(owner_url, key, "brief")
         if manifest and any(
             row["key"] == "source:1" and row.get("row_digest")
