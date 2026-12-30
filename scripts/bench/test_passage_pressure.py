@@ -25,6 +25,17 @@ from vdb_scale import POLICY_FLAGS
 
 class TestPressure(unittest.TestCase):
     def test_navigation_and_planned_full_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "require FLATTEN_STAGES"):
+            bench.settings_for(["FLATTEN_SCAN_INPUTS"], False, False)
+        flags, _ = bench.settings_for(
+            ["FLATTEN_STAGES", "FLATTEN_SCAN_INPUTS"], False, False
+        )
+        self.assertEqual(
+            sorted(
+                "ANTFLY_EXPERIMENT_" + name for name in POLICY_FLAGS["flatten_inputs"]
+            ),
+            flags,
+        )
         with self.assertRaisesRegex(ValueError, "require SST navigation"):
             bench.settings_for(["SST_COMPACT_PREFIXES"], False, False)
         flags, _ = bench.settings_for(
@@ -82,6 +93,11 @@ class TestPressure(unittest.TestCase):
                 "full": 3,
                 "planned": 1,
                 "full_bytes": 231,
+                "advice": dict(
+                    page=dict(calls=4, bytes=12288),
+                    directory=dict(calls=6, bytes=8192),
+                    scan=dict(calls=6, bytes=12288),
+                ),
                 "delta": 1,
                 "delta_bytes": 77,
                 "compact_deltas": 1,
@@ -169,6 +185,83 @@ class TestPressure(unittest.TestCase):
             emit("truth", cutoff=cutoff, matches=80 * cutoff, total=96 * cutoff)
         self.control = bench.summary(self.records, self.setup)
         self.control.update(setup=self.setup, flags=[])
+
+    def test_seeded_checkpoint_scope(self):
+        setup = dict(self.setup, seed_rows=61440, route="hbc")
+        lines = [
+            r.replace('"auto"', '"hbc"').replace(
+                '"completed": 4', '"completed": 6, "serving_us": 3000000'
+            )
+            for r in self.records
+        ]
+        full = "passage_publication kind=full bytes=123" + "".join(
+            f" {k}_plan_calls=1 {k}_plan_bytes=1024"
+            for k in ("page", "scan", "directory")
+        )
+        seed = 'passage_seed {"rows":61440}'
+        start = 'passage_rewrite_start {"rows":65536}'
+        end = 'passage_rewrite {"elapsed_us":900000,"device":{"reads":60,"bytes":180000,"writes":0,"written":0}}'
+
+        def result(*events):
+            return bench.summary([lines[0], full, *events, *lines[1:], full], setup)
+
+        # Neither a seed checkpoint nor a later close can establish coverage.
+        no_plan = full.replace("scan_plan_calls=1", "scan_plan_calls=0")
+        data = result(seed, no_plan, start, end)
+        self.assertEqual(data["publications"]["planned"], 0)
+        self.assertEqual(data["publications"]["full"], 1)
+        self.assertEqual(data["rewrite"]["publications"]["full"], 0)
+        data = result(seed, start, full, end)
+        self.assertEqual(data["rewrite"]["publications"]["planned"], 1)
+        self.assertEqual(data["publications"]["full_bytes"], 123)
+        self.assertEqual(
+            data["ingestion"],
+            dict(
+                inserted=4096,
+                rows_per_searchable_second=2048,
+                checkpoint_bytes_per_insert=123 / 4096,
+            ),
+        )
+        self.assertEqual(data["rewrite"]["device"]["reads"], 60)
+        for case in [
+            (seed, start, end),
+            (seed, start, full),
+            (seed, seed, start, full, end),
+            (seed, full, end, start),
+            (seed.replace("61440", "65536"), start, full, end),
+            (seed, start, full, end.replace("900000", "1000001")),
+            (seed, start, full, end.replace('"reads":60', '"reads":-1')),
+        ]:
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                result(*case)
+        with self.assertRaises(ValueError):
+            bench.summary([seed, *self.records], self.setup)
+        with self.assertRaisesRegex(ValueError, "checkpoint control"):
+            bench.validate_control(dict(self.control, setup=setup), setup)
+
+    def test_seeded_checkpoint_requires_isolated_schedule(self):
+        for invalid in [dict(seed_rows=n) for n in (-128, 4096, 5119, 6001, 65536)] + [
+            dict(schedule="live"),
+            dict(route="auto"),
+            dict(callers=8),
+            dict(study="routing"),
+        ]:
+            options = dict(
+                rows=65536,
+                queries=96,
+                rate=300,
+                limit_mib=896,
+                seed_rows=61440,
+                route="hbc",
+                callers=1,
+                study=None,
+                schedule="controlled",
+            )
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "batch-aligned"),
+            ):
+                bench.run(mock.Mock(**(options | invalid)))
 
     def test_pressure_applies_to_control_only(self):
         candidate = copy.deepcopy(self.control)
@@ -322,6 +415,7 @@ class TestPressure(unittest.TestCase):
     def test_no_launch_without_verified_control(self):
         args = mock.Mock(
             study=None,
+            seed_rows=0,
             rows=65536,
             queries=96,
             callers=1,

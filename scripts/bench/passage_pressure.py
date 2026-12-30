@@ -56,6 +56,7 @@ TABLES = (
     "SST_NAVIGATION",
     "SST_COMPACT_PREFIXES",
     "FLATTEN_STAGES",
+    "FLATTEN_SCAN_INPUTS",
 )
 
 # Match vdb_scale's policy. This driver runs standalone on the VM.
@@ -108,9 +109,11 @@ def integer(n, minimum=0):
 
 def summary(lines, setup):
     events = {}
-    for line in lines:
-        match = re.search(r"passage_([a-z]+) (\{.*\})$", line)
+    positions = {}
+    for index, line in enumerate(lines):
+        match = re.search(r"passage_([a-z_]+) (\{.*\})$", line)
         if match:
+            positions[match[1]] = index
             events.setdefault(match[1], []).append(json.loads(match[2]))
 
     def one(key):
@@ -135,8 +138,54 @@ def summary(lines, setup):
     if integer(load["ack_us"], 1) > integer(load["searchable_us"], 1):
         raise ValueError("impossible convergence time")
     slots = load["completed"] + load["skipped"]
-    if not (slots - 1) * 500_000 <= load["searchable_us"] <= slots * 500_000:
+    serving = integer(
+        load.get("serving_us", load["searchable_us"]), load["searchable_us"]
+    )
+    if not (slots - 1) * 500_000 <= serving <= slots * 500_000:
         raise ValueError("unaccounted serving arrivals")
+    seed = setup.get("seed_rows", 0)
+    measured = lines
+    rewrite = {}
+    if seed:
+        if one("seed") != {"rows": seed} or one("rewrite_start") != {
+            "rows": setup["rows"]
+        }:
+            raise ValueError("wrong checkpoint boundary")
+        tail = one("rewrite")
+        start, request, end, stop = (
+            positions[k] for k in ("seed", "rewrite_start", "rewrite", "load")
+        )
+        if not start < request < end < stop:
+            raise ValueError("checkpoint markers out of order")
+        if integer(tail["elapsed_us"]) > serving - load["searchable_us"]:
+            raise ValueError("checkpoint outside serving interval")
+        for key in ("reads", "bytes", "writes", "written"):
+            integer(tail["device"][key])
+        # An automatic publication during catch-up belongs to the measured
+        # load, but cannot be credited to the explicit consolidation request.
+        measured = lines[start + 1 : stop]
+        rewrite["rewrite"] = {
+            **tail,
+            "publications": publication_activity(lines[request + 1 : end]),
+        }
+    elif (
+        serving != load["searchable_us"]
+        or {"seed", "rewrite_start", "rewrite"} & events.keys()
+    ):
+        raise ValueError("unexpected checkpoint interval")
+    publications = publication_activity(measured)
+    if seed and not publications["full"]:
+        raise ValueError("no full publication after seed")
+    if seed:
+        inserted = setup["rows"] - seed
+        rewrite["ingestion"] = {
+            "inserted": inserted,
+            "rows_per_searchable_second": inserted * 1_000_000 / load["searchable_us"],
+            "checkpoint_bytes_per_insert": sum(
+                value for key, value in publications.items() if key.endswith("_bytes")
+            )
+            / inserted,
+        }
     phases = events.get("pass", [])
     if tuple(p["phase"] for p in phases) != PHASES:
         raise ValueError("missing or out-of-order search phase")
@@ -208,6 +257,8 @@ def summary(lines, setup):
             raise ValueError("invalid recall counts")
     return {
         "config": config,
+        "publications": publications,
+        **rewrite,
         "load": load,
         "phases": {p["phase"]: p["latency"] for p in phases},
         "waves": {p["phase"]: p["waves"] for p in phases},
@@ -337,6 +388,10 @@ def pressure(data):
 def validate_control(control, setup):
     if control["setup"] != setup or control["flags"]:
         raise ValueError("a matched, unmodified control is required")
+    if setup.get("seed_rows") and (
+        not control.get("publications", {}).get("full") or not control.get("rewrite")
+    ):
+        raise ValueError("missing checkpoint control")
     if control.get("study", {}).get("name") != (
         "baseline" if setup.get("study_control") else None
     ):
@@ -400,6 +455,8 @@ def settings_for(enable, guard, io_aware):
         raise ValueError("test physical placement independently of reader features")
     if "SST_COMPACT_PREFIXES" in enable and "SST_NAVIGATION" not in enable:
         raise ValueError("compact prefixes require SST navigation")
+    if "FLATTEN_SCAN_INPUTS" in enable and "FLATTEN_STAGES" not in enable:
+        raise ValueError("additional scan inputs require FLATTEN_STAGES")
     flags = {
         "ANTFLY_EXPERIMENT_" + name: "1"
         for option in enable
@@ -420,6 +477,7 @@ def publication_activity(lines):
     """Only credit advice issued by a single successfully published full rewrite."""
     counts = {kind: 0 for kind in ("full", "delta", "compact_deltas")}
     costs = {kind + "_bytes": 0 for kind in counts}
+    advice = {stage: dict(calls=0, bytes=0) for stage in ("page", "directory", "scan")}
     planned = 0
     for line in lines:
         _, marker, tail = line.partition("passage_publication ")
@@ -434,12 +492,14 @@ def publication_activity(lines):
         costs[kind + "_bytes"] += size
         if kind != "full":
             continue
-        planned += all(
-            integer(int(fields[stage + "_plan_" + metric])) > 0
-            for stage in ("page", "directory", "scan")
-            for metric in ("calls", "bytes")
-        )
-    return {**counts, **costs, "planned": planned}
+        complete = True
+        for stage, counters in advice.items():
+            for metric in counters:
+                amount = integer(int(fields[stage + "_plan_" + metric]))
+                counters[metric] += amount
+                complete &= amount > 0
+        planned += complete
+    return {**counts, **costs, "planned": planned, "advice": advice}
 
 
 def navigation_activity(lines, flags):
@@ -529,6 +589,17 @@ def run(args):
         raise ValueError("invalid row or query count")
     if args.rate <= 0 or args.limit_mib <= 0:
         raise ValueError("invalid resource cap")
+    if args.seed_rows and (
+        args.schedule != "controlled"
+        or args.route != "hbc"
+        or args.study
+        or args.callers != 1
+        or args.seed_rows % 128
+        or not 5120 <= args.seed_rows <= args.rows - 1024
+    ):
+        raise ValueError(
+            "use a batch-aligned seed with single-caller controlled HBC and at least 1024 new rows"
+        )
     if (args.guard_exact or args.io_aware) and args.route == "hbc":
         raise ValueError("exact-scan guard requires automatic routing")
     if args.output.exists() or args.output.suffix != ".json":
@@ -552,6 +623,8 @@ def run(args):
         "callers": args.callers,
     }
     flags, overrides = settings_for(args.enable, args.guard_exact, args.io_aware)
+    if args.seed_rows:
+        setup["seed_rows"] = args.seed_rows
     if args.study:
         if (
             args.callers != 1
@@ -613,6 +686,8 @@ def run(args):
     }
     if args.study:
         settings["ANTFLY_BENCH_PASSAGE_STUDY"] = args.study
+    if args.seed_rows:
+        settings["ANTFLY_BENCH_PASSAGE_SEED_ROWS"] = args.seed_rows
     for key, value in settings.items():
         cmd.extend(["--env", f"{key}={value}"])
     cmd.extend([image, "python3", "-c", BOOT])
@@ -625,7 +700,6 @@ def run(args):
         raise RuntimeError(f"fixture exited {status.returncode}, inspect {log.name}")
     lines = log.read_text().splitlines()
     data = summary(lines, setup)
-    data["publications"] = publication_activity(lines)
     data["navigation"] = navigation_activity(lines, flags)
     if args.study:
         data["study"] = study_evidence(lines, args.study)
@@ -671,6 +745,12 @@ if __name__ == "__main__":
     # Ten groups of 22,528 exceed the 16 Mi-component exact scan limit
     # at 768 dimensions. Tiny groups can silently exercise another scorer.
     parser.add_argument("--rows", type=int, default=225280)
+    parser.add_argument(
+        "--seed-rows",
+        type=int,
+        default=0,
+        help="Build this many rows before timing the remaining inserts and a full checkpoint. --rows includes the seed.",
+    )
     parser.add_argument("--queries", type=int, default=40)
     parser.add_argument(
         "--callers",
