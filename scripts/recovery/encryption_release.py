@@ -65,6 +65,23 @@ def require_matrix(report, scope, pins, cases, key=None):
         raise ValueError(f"incomplete or mismatched package evidence for {scope}")
 
 
+def _matches_receipt(row, expected):
+    # JSON floats and booleans can compare equal to integer counts or statuses.
+    return (
+        isinstance(row, dict)
+        and row == expected
+        and all(type(row[key]) is type(value) for key, value in expected.items())
+    )
+
+
+def _require_volumes(report, cases, *, remounted=False):
+    expected = {**local.volume_environment(), "verified_cases": len(cases)}
+    if remounted:
+        expected["verified_remounts"] = len(cases)
+    if not _matches_receipt(report.get("volume_recovery"), expected):
+        raise ValueError(f"incomplete or mismatched volumes for {report['scope']}")
+
+
 def _require_revocations(report, cases):
     # A passing node name alone cannot establish that the grant was revoked
     # after the owner finished its read. Use the same case-specific status
@@ -104,14 +121,7 @@ def _controller_takeover(binary, pins):
         contract.TAKEOVER_NODES,
         "replica_takeovers",
     )
-    volume = report.get("volume_recovery")
-    if (
-        not isinstance(volume, dict)
-        or volume.get("profile") != local.volume_profile()
-        or type(volume.get("verified_cases")) is not int
-        or volume["verified_cases"] != len(contract.TAKEOVER_NODES)
-    ):
-        raise ValueError("incomplete encrypted controller takeover volumes")
+    _require_volumes(report, contract.TAKEOVER_NODES)
     contract.validate_takeovers(report["replica_takeovers"])
     return report
 
@@ -141,8 +151,11 @@ def _remote_reads(binary, pins):
         ):
             raise ValueError(f"incomplete remote grant coverage for {backend}")
         for surface, row in surfaces.items():
-            if not isinstance(row, dict) or row != local.remote_document_receipt(
-                surface, row.get("key_withdrawal_status")
+            if not isinstance(row, dict) or not _matches_receipt(
+                row,
+                local.remote_document_receipt(
+                    surface, row.get("key_withdrawal_status")
+                ),
             ):
                 raise ValueError(
                     f"invalid remote grant outcome for {backend}/{surface}"
@@ -163,14 +176,7 @@ def _standby_promotion(binary, pins):
     cases = local.expected_cases(local.FOCUSED[focus])
     require_matrix(report, f"local-loopback/{focus}", pins, cases)
     checked = _require_revocations(report, cases)
-    volume = report.get("volume_recovery")
-    if (
-        not isinstance(volume, dict)
-        or volume.get("profile") != local.volume_profile()
-        or volume.get("verified_cases") != len(cases)
-        or volume.get("verified_remounts") != len(cases)
-    ):
-        raise ValueError("incomplete standby remount evidence")
+    _require_volumes(report, cases, remounted=True)
 
     # SQL is admitted before seeding. The active HA listener fences SQL
     # POST. Require the authenticated projections after replay and promotion.
@@ -209,8 +215,7 @@ def qualify(binary, component_log):
         contract.NODES,
         "encryption_migrations",
     )
-    if migration["volume_recovery"]["verified_cases"] != len(contract.NODES):
-        raise ValueError("incomplete encrypted volume evidence")
+    _require_volumes(migration, contract.NODES)
     for node, record in migration["encryption_migrations"].items():
         contract.validate(node, record)
 

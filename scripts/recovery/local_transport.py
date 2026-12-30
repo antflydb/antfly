@@ -1630,6 +1630,15 @@ def volume_profile():
     raise ValueError("volume qualification requires macOS or Linux")
 
 
+def volume_environment():
+    """Identify the actual volume fixture for this run."""
+    return {
+        "profile": volume_profile(),
+        "kernel": platform.release(),
+        "architecture": platform.machine(),
+    }
+
+
 def issuer_measurements(case, name):
     properties = [
         (item.get("name"), item.get("value"))
@@ -3213,9 +3222,7 @@ def qualify_focused(
         }
     if focus in VOLUME_FOCUSES:
         report["volume_recovery"] = {
-            "profile": volume_profile(),
-            "kernel": platform.release(),
-            "architecture": platform.machine(),
+            **volume_environment(),
             "verified_cases": len(cases),
         }
         if focus in (

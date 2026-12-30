@@ -5830,6 +5830,12 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "replayed-evidence",
         "partial-enrollment",
         "skipped-volume",
+        "wrong-profile",
+        "missing-platform",
+        "float-count",
+        "takeover-kernel",
+        "float-remounts",
+        "float-owner-status",
         "selected",
         "omitted-compaction",
         "wrong-voter",
@@ -5883,7 +5889,7 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         scope=f"local-loopback/{local.migration.FOCUS}",
         passed=cases.copy(),
         sha256={"antfly": digest},
-        volume_recovery={"verified_cases": len(cases)},
+        volume_recovery={**local.volume_environment(), "verified_cases": len(cases)},
         encryption_migrations={case: migration_evidence(case) for case in cases},
     )
     enrollment = dict(
@@ -5908,6 +5914,12 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         enrollment["complete"] = False
     elif fault == "skipped-volume":
         migration["volume_recovery"]["verified_cases"] -= 1
+    elif fault == "wrong-profile":
+        migration["volume_recovery"]["profile"] = "other"
+    elif fault == "missing-platform":
+        del migration["volume_recovery"]["architecture"]
+    elif fault == "float-count":
+        migration["volume_recovery"]["verified_cases"] = float(len(cases))
     elif fault == "selected":
         migration["selection"] = {"requested": cases}
     elif fault == "omitted-compaction":
@@ -5950,12 +5962,14 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         if suite == "takeover":
             records = package["replica_takeovers"]
             first, last = passed[0], passed[-1]
-            package["volume_recovery"] = dict(
-                profile="other"
-                if fault == "takeover-profile"
-                else local.volume_profile(),
-                verified_cases=len(passed) - int(fault == "takeover-volume"),
-            )
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed) - int(fault == "takeover-volume"),
+            }
+            if fault == "takeover-profile":
+                package["volume_recovery"]["profile"] = "other"
+            elif fault == "takeover-kernel":
+                package["volume_recovery"]["kernel"] += "-other"
             if fault == "takeover-absent":
                 del records[first]
             elif fault == "takeover-extra":
@@ -5973,11 +5987,13 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
             return package
         revocations = package["query_revocation"]
         if suite == "standby":
-            package["volume_recovery"] = dict(
-                profile=local.volume_profile(),
-                verified_cases=len(passed),
-                verified_remounts=len(passed) - int(fault == "missing-remount"),
-            )
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed),
+                "verified_remounts": len(passed) - int(fault == "missing-remount"),
+            }
+            if fault == "float-remounts":
+                package["volume_recovery"]["verified_remounts"] = float(len(passed))
             statement = (
                 "test_standby.py::test_standby_promotion_preserves_statement_grants"
             )
@@ -6005,6 +6021,9 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
                 grants["quepaxa"]["graph_reply"]["key_retry_status"] = 200
             elif fault == "malformed-withdrawal":
                 grants["raft"]["graph_reply"]["key_withdrawal_status"] = 403.0
+            elif fault == "float-owner-status":
+                row = grants["raft"]["graph_reply"]
+                row["owner_status"] = float(row["owner_status"])
             elif fault == "missing-held-document":
                 del revocations[raft]["remote-sql-same-key-document"]
             elif fault == "missing-held-relational":
