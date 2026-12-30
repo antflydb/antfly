@@ -81,10 +81,12 @@ class HostActivity:
     """Reject overlapping compilers and active Antfly workloads, excluding the fixture."""
 
     def __init__(self, server):
-        self.fixture = {server.data_proc.pid, server.metadata_proc.pid}
+        self.server = server
+        self.ticks = os.sysconf("SC_CLK_TCK") if platform.system() == "Linux" else None
         self.previous = None
         self.compilers = {}
         self.competitors = {}
+        self.failures = Counter()
         self.samples = 0
         self.longest_gap = 0.0
 
@@ -109,26 +111,74 @@ class HostActivity:
                 probe.result()
                 self.sample(current_batch())
 
+    def _competitor_clock(self, pid, clock):
+        if self.ticks is None:
+            return pid, cpu_seconds(clock)
+        # Linux ps truncates CPU time to whole seconds. Read only other
+        # Antfly clocks, keyed by start ticks so PID reuse cannot hide work.
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+        if not raw.startswith(f"{pid} (antfly) ".encode()):
+            raise ValueError("process changed during probe")
+        stat = raw.split()
+        # Fields 14, 15 and 22 are utime, stime and starttime.
+        return (pid, int(stat[21])), int(stat[13]) + int(stat[14])
+
     def sample(self, batch):
         # Never collect command arguments or persist process identifiers.
-        rows = subprocess.check_output(
-            ["ps", "-A", "-o", "pid=,time=,comm="], text=True, timeout=10
-        )
+        fixture = {
+            proc.pid: proc
+            for proc in (self.server.data_proc, self.server.metadata_proc)
+            if proc is not None
+        }
+        try:
+            rows = subprocess.check_output(
+                ["ps", "-A", "-o", "pid=,time=,comm="], text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            self.failures["process_list"] += 1
+            return
         now = time.monotonic_ns()
         compilers = 0
         others = {}
+        seen = set()
+        issue = None if rows.strip() else "empty_listing"
         for line in rows.splitlines():
             fields = line.split(None, 2)
-            if len(fields) != 3:
+            if len(fields) != 3 or not fields[0].isdecimal():
+                if line.strip():
+                    issue = "malformed_listing"
                 continue
             pid, clock, path = fields
+            pid = int(pid)
             name = Path(path.strip()).name
             if name == "zig":
                 compilers += 1
-            elif name == "antfly" and int(pid) not in self.fixture:
-                others[pid] = cpu_seconds(clock)
+            elif pid in fixture:
+                # Popen identifies the fixture even with a renamed binary.
+                seen.add(pid)
+            elif name == "antfly":
+                try:
+                    key, value = self._competitor_clock(pid, clock)
+                    if not 0 <= value < float("inf"):
+                        raise ValueError("invalid process clock")
+                    others[key] = value
+                except (AssertionError, IndexError, OSError, ValueError):
+                    issue = "competitor_clock"
         if compilers:
             self.compilers[batch] = compilers
+
+        # Both children should appear while the fixture is running. Check
+        # liveness only on a miss, since startup and teardown can race ps.
+        if (
+            not issue
+            and len(fixture) == 2
+            and seen != fixture.keys()
+            and all(proc.poll() is None for proc in fixture.values())
+        ):
+            issue = "missing_fixture"
+        if issue:
+            self.failures[issue] += 1
+            return
 
         self.samples += 1
         if self.previous is not None:
@@ -142,14 +192,23 @@ class HostActivity:
             cpu = sum(
                 max(value - before.get(pid, 0), 0) for pid, value in others.items()
             )
+            if self.ticks is not None:
+                cpu /= self.ticks
             if cpu >= max(0.05, seconds / 4):
                 self.competitors[batch] = dict(cpu_seconds=cpu, wall_seconds=seconds)
         self.previous = now, others
 
 
-def test_comparison_detects_competing_workloads(monkeypatch):
+def host_fixture():
     from types import SimpleNamespace
 
+    return SimpleNamespace(
+        data_proc=SimpleNamespace(pid=4, poll=lambda: None),
+        metadata_proc=SimpleNamespace(pid=5, poll=lambda: None),
+    )
+
+
+def test_comparison_detects_competing_workloads(monkeypatch):
     def processes(args, *, text, timeout):
         assert args == ["ps", "-A", "-o", "pid=,time=,comm="] and text and timeout
         return (
@@ -160,36 +219,107 @@ def test_comparison_detects_competing_workloads(monkeypatch):
             f"7 00:0{batch // 2} /other/antfly\n"
         )
 
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
     monkeypatch.setattr(subprocess, "check_output", processes)
     monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 2_000_000_000)
-    activity = HostActivity(
-        SimpleNamespace(
-            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
-        )
-    )
+    activity = HostActivity(host_fixture())
     for batch in range(3):
         activity.sample(batch)
     assert activity.compilers == {0: 2, 1: 2, 2: 2}
     assert activity.competitors == {2: dict(cpu_seconds=1, wall_seconds=2)}
 
 
+def test_host_monitor_linux_counts_ticks_across_pid_reuse(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(os, "sysconf", lambda name: 100)
+    activity = HostActivity(host_fixture())
+
+    def processes(*args, **kwargs):
+        return f"4 01:40 antfly\n5 00:10 antfly\n6 0:0{int(batch == 1)} antfly"
+
+    def stat(path):
+        assert path == Path("/proc/6/stat")
+        values = ["S"] + ["0"] * 19
+        # Crossing one displayed second costs only a single tick. A new
+        # process at the same PID then consumes 0.7s before its first tick
+        # on the whole-second ps clock.
+        user, system, start = [(99, 0, 5), (99, 1, 5), (20, 50, 6)][batch]
+        values[11], values[12], values[19] = map(str, (user, system, start))
+        return ("6 (antfly) " + " ".join(values)).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", processes)
+    monkeypatch.setattr(Path, "read_bytes", stat)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 1_000_000_000)
+    for batch in range(3):
+        activity.sample(batch)
+    assert not activity.failures and activity.samples == 3
+    assert activity.competitors == {2: dict(cpu_seconds=0.7, wall_seconds=1)}
+
+
+def test_host_monitor_records_disappearing_linux_process(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    activity = HostActivity(host_fixture())
+    rows = "4 01:40 antfly\n5 00:10 antfly\n6 00:00 antfly\n7 00:00 zig"
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: rows)
+
+    def exited(path):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(Path, "read_bytes", exited)
+    activity.sample(1)
+    assert activity.failures == {"competitor_clock": 1}
+    assert activity.samples == 0 and activity.compilers == {1: 1}
+
+
+def test_host_monitor_preserves_evidence_across_failed_probes(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    activity = HostActivity(host_fixture())
+    both = "4 00:00 antfly\n5 00:00 antfly"
+    listings = [both, both + "\n8 00:01 antfly", "", "4 00:00 antfly", None, both]
+
+    def processes(*args, **kwargs):
+        if listings[batch] is None:
+            raise subprocess.TimeoutExpired("ps", 10)
+        return listings[batch]
+
+    monkeypatch.setattr(subprocess, "check_output", processes)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 1_000_000_000)
+    for batch in range(len(listings)):
+        activity.sample(batch)
+    assert activity.samples == 3 and activity.longest_gap == 4
+    assert activity.competitors == {1: dict(cpu_seconds=1, wall_seconds=1)}
+    assert activity.failures == {
+        "empty_listing": 1,
+        "missing_fixture": 1,
+        "process_list": 1,
+    }
+
+
+def test_host_monitor_skips_fixture_check_during_start_and_stop(monkeypatch):
+    server = host_fixture()
+    metadata = server.metadata_proc
+    server.metadata_proc = None
+    activity = HostActivity(server)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "4 00:00 antfly")
+    activity.sample(0)
+    metadata.poll = lambda: 0
+    server.metadata_proc = metadata
+    activity.sample(1)
+    assert not activity.failures and activity.samples == 2
+
+
 def test_host_monitor_catches_new_process_without_writer_or_sampler_progress(
     monkeypatch,
 ):
-    from types import SimpleNamespace
-
     observed = Event()
-    activity = HostActivity(
-        SimpleNamespace(
-            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
-        )
-    )
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    activity = HostActivity(host_fixture())
 
     def processes(*args, **kwargs):
         if activity.previous is None:
-            return "4 01:40 antfly"
+            return "4 01:40 antfly\n5 00:10 antfly"
         observed.set()
-        return "4 02:40 antfly\n6 0:02.00 /new/bin/antfly"
+        return "4 02:40 antfly\n5 00:10 antfly\n6 0:02.00 /new/bin/antfly"
 
     monkeypatch.setattr(subprocess, "check_output", processes)
     monkeypatch.setattr(
@@ -202,13 +332,7 @@ def test_host_monitor_catches_new_process_without_writer_or_sampler_progress(
 
 
 def test_host_monitor_propagates_failed_probe(monkeypatch):
-    from types import SimpleNamespace
-
-    activity = HostActivity(
-        SimpleNamespace(
-            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
-        )
-    )
+    activity = HostActivity(host_fixture())
     failed = Event()
 
     def sample(batch):
@@ -4801,6 +4925,7 @@ def comparison_coverage_fixture():
             convergence_only=False,
             admission=dict(counts={}),
             host_samples=3,
+            host_probe_failures={},
             host_longest_gap_seconds=1.5,
             competing_zig_by_batch={},
             competing_antfly_by_batch={},
@@ -5227,6 +5352,8 @@ def test_comparison_keeps_paced_demand_separate_from_issued_samples():
     [
         dict(host_samples=0),
         dict(host_samples=1),
+        dict(host_probe_failures=None),
+        dict(host_probe_failures={"missing_fixture": 1}),
         dict(host_longest_gap_seconds=None),
         dict(host_longest_gap_seconds=2.01),
         dict(competing_zig_by_batch={3: 1}),
@@ -5245,16 +5372,23 @@ def test_timing_rejects_unverified_or_unobserved_workloads(change):
     assert paired["upstream"]["comparable_to_fresh"] == []
 
 
-def test_host_classification_preserves_the_workload_verdict(tmp_path):
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (dict(competing_zig_by_batch={4: 1}), "zig_overlap"),
+        (dict(host_probe_failures={"process_list": 1}), "host_probe_failed"),
+    ],
+)
+def test_host_classification_preserves_the_workload_verdict(tmp_path, change, reason):
     runner, runs, _ = comparison_coverage_fixture()
     report = runs[1]["metrics"]
     output = tmp_path / "workload.json"
-    report["competing_zig_by_batch"] = {4: 1}
-    with pytest.raises(AssertionError, match="zig_overlap"):
+    report.update(change)
+    with pytest.raises(AssertionError, match=reason):
         with record_workload(report, output):
             pass
     data = json.loads(output.read_text())
-    assert data["workload_verified"] and data["host_exclusions"] == ["zig_overlap"]
+    assert data["workload_verified"] and data["host_exclusions"] == [reason]
     assert not runner["covered_metrics"](dict(runs[1], metrics=data))
     # Competition must never hide an incorrect result.
     with pytest.raises(AssertionError, match="mixed revision"):
@@ -6991,6 +7125,7 @@ def test_hourly_comparison(stateful_api):
         scan_p99_ms=clients["attempts"]["forced"]["p99_ms"],
         load1=loads,
         host_samples=host_activity.samples,
+        host_probe_failures=host_activity.failures,
         host_longest_gap_seconds=host_activity.longest_gap,
         competing_zig_by_batch=host_activity.compilers,
         competing_antfly_by_batch=host_activity.competitors,

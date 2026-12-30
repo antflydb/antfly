@@ -94,6 +94,7 @@ def release_report(arm, rounds=100, *, paced=False):
         outcomes={"ok": 400},
         convergence_only=False,
         host_samples=11,
+        host_probe_failures={},
         host_longest_gap_seconds=1,
         competing_zig_by_batch={},
         competing_antfly_by_batch={},
@@ -466,7 +467,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(self.launches)
 
     def test_native_main_requires_native_proof_on_every_control_repeat(self):
-        for issue in ("legacy", "progress", "clock", "timeout", "overlap"):
+        for issue in ("legacy", "progress", "clock", "timeout", "overlap", "probe"):
             self.launches.clear()
 
             def report(profile):
@@ -482,6 +483,8 @@ class ComparisonTests(unittest.TestCase):
                         ]
                     elif issue == "timeout":
                         result["admission"]["counts"]["apply_timeout"] = 1
+                    elif issue == "probe":
+                        result["host_probe_failures"] = {"missing_fixture": 1}
                     else:
                         result["competing_zig_by_batch"] = {"42": 1}
                 return result

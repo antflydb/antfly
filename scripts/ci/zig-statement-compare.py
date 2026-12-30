@@ -463,6 +463,8 @@ def host_exclusions(metrics, *, compiler_overlap=False):
     # scheduling jitter, but exclude gaps spanning two polling intervals.
     if type(samples) is not int or samples < 2:
         reasons.append("missing_host_samples")
+    if metrics.get("host_probe_failures") != {}:
+        reasons.append("host_probe_failed")
     if type(gap) not in (int, float) or not 0 < gap <= 2:
         reasons.append("host_probe_gap")
     for name in ("zig", "antfly"):
