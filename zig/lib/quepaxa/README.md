@@ -1948,6 +1948,20 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 30 UTC concurrent document increments
+
+The [shared recovery tests](../../e2e/antfly/test_replication_conformance.py)
+passed eight cases on stripped Debug build
+`1ba783a6c7e54f0429392f1f3cc28b28461f0ddd34f4ff2ced7f85640763d6f4`.
+On Raft and QuePaxa, 16 ordinary increments raced through one gateway and
+16 more through all three. Each increment added a distinct power of two
+to a second field. After a cold restart the count was 32, the sum was
+4,294,967,295 and the document version matched the last pre-restart read.
+Standalone and hot standby repeated the two bursts at the primary and
+verified the same results after reopening or promotion. The identified
+write cases raced two copies of one increment, then reused its key for
+both a replay and a conflicting payload. Only one increment took effect.
+
 ### December 30 UTC ranked queries and document joins
 
 The [join scenarios](../../e2e/antfly/test_joins.py) passed five of five
@@ -3516,7 +3530,11 @@ at deployment scale remains a release gate.
 
 The routed writer can batch ordinary document mutations on default-schema
 tables with uncustomized full-text indexes, including user-created indexes.
-The queue caches this eligibility check for the observed catalog revision.
+The mounted statement path queues eligible requests before observing a
+prefix. A batch must share the table, route, catalog revision and statement
+timeline. Waiting for admission and observing a new prefix after a competing
+decision both consume the original deadline. A competing decision permits a
+new attempt only when the previous proposal is known to have lost.
 
 Concurrent counter updates to one key can share a decision when each request
 contains one non-upserting transform with a top-level `$inc` and optionally
