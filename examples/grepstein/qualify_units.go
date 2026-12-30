@@ -597,7 +597,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if comparisons[0].availableV1 {
 							primaryIssue = issue
 						}
-						if comparisons[0].availableV1 && reason == "" && human {
+						if comparisons[0].checkDecisions && reason == "" && human {
 							return 0, fmt.Errorf("%s: inconsistent review metadata on page %d", id, units+1)
 						}
 						proof.allowMissing = comparisons[0].availableV1 && issue == "" &&
@@ -607,6 +607,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							if reason == "" {
 								reason = change
 							}
+						}
+						// A clean page needs no new decision in either policy, but
+						// a stale/revoked decision or a displaced fragment still blocks.
+						// Admin only inspects the page requested by the reviewer.
+						if comparisons[0].checkDecisions && reason == "" && !human && proof.Correction == nil {
+							proof.allowMissing = true
 						}
 					}
 				}

@@ -154,24 +154,24 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 				record.Document["original_url"] = source
 				base := filepath.Join(state, "record")
 				profile, _ := processingProfile("pdf")
-				err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base)
+				err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base, nil)
 				_, stat := os.Stat(base + ".json")
 				if (err == nil) != (problem == "") || (stat == nil) != (problem == "") {
 					t.Fatal(err, stat)
 				}
 				if problem == "" {
 					visual, _ := selectPipeline("captions_v1")
-					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", captionProfile(), visual, record, base); err == nil {
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", captionProfile(), visual, record, base, nil); err == nil {
 						t.Fatal("reused cached rows without validating the caption producer")
 					}
 					if err := os.WriteFile(base+".jsonl", []byte("truncated"), 0600); err != nil {
 						t.Fatal(err)
 					}
-					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base); err != nil {
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base, nil); err != nil {
 						t.Fatal(err)
 					}
 					changed.Store(true)
-					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base+"-changing"); err == nil || !strings.Contains(err.Error(), "published reviews changed") {
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base+"-changing", nil); err == nil || !strings.Contains(err.Error(), "published reviews changed") {
 						t.Fatal(err)
 					}
 					raw, err := os.ReadFile(base + ".jsonl")
@@ -513,7 +513,7 @@ func TestV3QualificationCollectsEveryIndependentRecordBeforeRefusingCutover(t *t
 			t.Fatalf("%s scan ended early or permitted publication: %+v %v", coverage, q, err)
 		}
 	}
-	if scans.Load() != 4 {
+	if scans.Load() != 8 {
 		t.Fatalf("expected both journal ranges before and after the scan, got %d", scans.Load())
 	}
 	queue := filepath.Join(state, "available.jsonl")
@@ -522,12 +522,21 @@ func TestV3QualificationCollectsEveryIndependentRecordBeforeRefusingCutover(t *t
 		t.Fatalf("queue: %v", err)
 	}
 	raw, err := os.ReadFile(queue)
-	if err != nil || strings.Count(string(raw), "unverified_record\"") != 3 || !strings.Contains(string(raw), "\"end\":true") || scans.Load() != 8 {
+	if err != nil || strings.Count(string(raw), "unverified_record\"") != 3 || !strings.Contains(string(raw), "\"end\":true") || scans.Load() != 12 {
 		t.Fatalf("missing queue entries or journal recheck: %s %v", raw, err)
 	}
 }
 
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tables/decisions/documents" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
 	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
 	state := t.TempDir()
 	// Invalid windows must remain visible even when both workers fail.
@@ -536,7 +545,7 @@ func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 		{ID: "right", Document: map[string]any{"url": "private"}},
 	}, corpusConfig{Profile: "pdf"})
 	queue := filepath.Join(state, "review.jsonl")
-	args := []string{"--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--review-queue", queue}
+	args := []string{"--url", server.URL, "--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--review-queue", queue}
 	if err := qualifyCmd(append(args, "--output", filepath.Join(state, "receipt.json"))); err == nil || !strings.Contains(err.Error(), "--output") {
 		t.Fatalf("receipt permitted %v", err)
 	}

@@ -443,9 +443,25 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		legacy, allowPreview = text, true
 		defer func() { legacy, allowPreview = "", false }()
 		available("stale", 0, 0)
+		check("stale")
 		revoked := ledger[headKey]
 		delete(ledger, headKey)
 		request(route, nil, 409)
+		t.Run("strict checks clean pages without per-page journal reads", func(t *testing.T) {
+			state := t.TempDir()
+			writeAppendState(t, state, []corpusRecord{row}, corpusConfig{Profile: "pdf"})
+			candidate, _ := selectPipeline("v3_preserved")
+			journalReads, decisionReads = 0, 0
+			q, err := inspectPublication(t.Context(), client, table, state, 1, candidate, false, false, false, corpusUnits)
+			if err != nil || !q.Complete || q.VerifiedPages != 0 || journalReads != 4 || decisionReads != 0 {
+				t.Fatalf("unexpected strict result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
+			}
+			journalReads, insertDuringScan = 0, true
+			defer func() { insertDuringScan = false }()
+			if _, err := inspectPublication(t.Context(), client, table, state, 1, candidate, false, false, false, corpusUnits); err == nil || !strings.Contains(err.Error(), "changed during qualification") {
+				t.Fatalf("strict scan missed concurrent review %v", err)
+			}
+		})
 		ledger[headKey] = revoked
 		p = request(route, nil, 200)
 		if p.Binding == nil || p.Verified || p.Binding.Reason != "review_state" {
@@ -454,6 +470,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		cmd = reviewCommand{Action: "verify", Version: version, Row: "42", Previous: revoked.Event, Verification: p.Binding}
 		request(route, &cmd, 200)
 		available("", 0, 1)
+		check("")
 	})
 	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
 		failed = true
@@ -697,7 +714,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			export := func() error { return exportRecord(t.Context(), client, table, profile, pipeline, row, path) }
+			export := func() error { return exportRecord(t.Context(), client, table, profile, pipeline, row, path, nil) }
 			if err := export(); err != nil {
 				t.Fatal(err)
 			}

@@ -136,6 +136,13 @@ func exportCmd(args []string) error {
 	if err = os.Remove(filepath.Join(root, "complete.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	var heads *reviewHeads
+	if p.units == correctedUnits {
+		heads, err = scanReviewHeads(ctx, client, tableURL, true)
+		if err != nil {
+			return err
+		}
+	}
 	input, err := os.Open(filepath.Join(*state, "published.ndjson"))
 	if err != nil {
 		return err
@@ -172,7 +179,7 @@ func exportCmd(args []string) error {
 			break
 		}
 		group.Go(func() error {
-			return exportRecord(work, client, tableURL, profile, p, record, filepath.Join(root, key))
+			return exportRecord(work, client, tableURL, profile, p, record, filepath.Join(root, key), heads)
 		})
 	}
 	if e := group.Wait(); e != nil {
@@ -201,6 +208,9 @@ func exportCmd(args []string) error {
 		return err
 	}
 	if err = file.Close(); err != nil {
+		return err
+	}
+	if err = heads.recheck(ctx, client, tableURL); err != nil {
 		return err
 	}
 	if err = os.Rename(file.Name(), filepath.Join(root, "inventory.jsonl")); err != nil {
@@ -238,7 +248,7 @@ func publishedCorrections(doc map[string]any, version string, first, last int) (
 	return result, nil
 }
 
-func exportRecord(ctx context.Context, client *http.Client, tableURL string, profile corpusProfile, p corpusPipeline, record corpusRecord, path string) error {
+func exportRecord(ctx context.Context, client *http.Client, tableURL string, profile corpusProfile, p corpusPipeline, record corpusRecord, path string, heads *reviewHeads) error {
 	version, _ := record.Document["version"].(string)
 	original, _ := record.Document["original_url"].(string)
 	u, err := url.Parse(original)
@@ -299,7 +309,7 @@ func exportRecord(ctx context.Context, client *http.Client, tableURL string, pro
 	digest := sha256.New()
 	writer := bufio.NewWriter(io.MultiWriter(file, digest))
 	out := recordExport{cached: cached, enc: json.NewEncoder(writer), corrections: map[int]string{}}
-	q, err := qualifyRecordExport(ctx, client, tableURL, record, profile, p.units, &out)
+	q, err := scanRecordWithHeads(ctx, client, tableURL, record, profile, p.units, &out, false, "", nil, heads)
 	if err != nil {
 		return err
 	}

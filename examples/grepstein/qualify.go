@@ -506,7 +506,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 		}
 	}
 	var heads *reviewHeads
-	if available && pipeline.units == correctedUnits {
+	if pipeline.units == correctedUnits {
 		var err error
 		heads, err = scanReviewHeads(ctx, client, tableURL, true)
 		if err != nil {
@@ -716,7 +716,8 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		export.first = int(first)
 		sourceURL += ",metadata.page_start,metadata.page_end"
 	}
-	availableV1 := available && unitsArtifact == correctedUnits && (baseline == "" || baseline == corpusUnits)
+	checkDecisions := unitsArtifact == correctedUnits
+	availableV1 := available && checkDecisions && (baseline == "" || baseline == corpusUnits)
 	validWindow := func(doc map[string]any) bool {
 		if unitsArtifact != correctedUnits && (!visual || export == nil) {
 			return true
@@ -724,7 +725,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		m := object(doc["metadata"])
 		a, _ := corpusMetadataNumber(m["page_start"])
 		b, _ := corpusMetadataNumber(m["page_end"])
-		if availableV1 {
+		if checkDecisions {
 			// The sparse journal path can skip the point read that checks
 			// reviewSource.window. Keep the same source guards on both reads.
 			total, ok := corpusMetadataNumber(m["original_pages"])
@@ -738,14 +739,11 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		return a == first && b == last
 	}
 	checkReviews := export != nil && profile.Evidence == pdfPageEvidence && !visual
-	if checkReviews {
+	if checkReviews || checkDecisions {
 		sourceURL += ",metadata.page_start,metadata.page_end,ocr_reviews.v" + reviewHash([]byte(version))
 	}
-	if unitsArtifact == correctedUnits && !checkReviews {
-		sourceURL += ",metadata.page_start,metadata.page_end"
-	}
-	if availableV1 {
-		sourceURL += ",mime_type,metadata.original_pages,ocr_reviews.v" + reviewHash([]byte(version))
+	if checkDecisions {
+		sourceURL += ",mime_type,metadata.original_pages"
 	}
 	current, err := qualificationGet(ctx, client, sourceURL)
 	if err != nil {
@@ -905,6 +903,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		if err != nil {
 			return q, err
 		}
+		comparisons.checkDecisions = checkDecisions
 		reference := comparisons.primary
 		if comparisons.secondary == nil {
 			visit = func(n int, text string, _ literalOrigin) error { return reference.compare(n, text) }
@@ -920,8 +919,8 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
-	receipts := verificationChecks{heads: heads, availableV1: availableV1}
-	if availableV1 {
+	receipts := verificationChecks{heads: heads, checkDecisions: checkDecisions}
+	if checkDecisions {
 		receipts.fragments, err = reviewProjections(doc, version, int(first), int(last))
 		if err != nil {
 			return q, err
@@ -1020,7 +1019,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if !validWindow(finalDoc) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
-	if availableV1 {
+	if checkDecisions {
 		final, err := reviewProjections(finalDoc, version, int(first), int(last))
 		if err != nil || !reflect.DeepEqual(receipts.fragments, final) {
 			return q, fmt.Errorf("%s: published review changed during qualification", record.ID)

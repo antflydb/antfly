@@ -1907,7 +1907,7 @@ text is unchanged. A terminal failure inherited from v1 may retain native
 text when its full evidence checks pass. Missing or unrecognized task
 evidence, unsupported comparisons, lost text and changed review decisions
 remain blockers. Keep the existing private journal readable during
-qualification. The runner scans current fragment and whole-page decision
+qualification. Both coverage policies scan current fragment and whole-page decision
 keys before and after the walk and checks individual decisions against the
 published source and transcript. Run the strict review queue separately
 to see outstanding work. No review is written by a migration.
