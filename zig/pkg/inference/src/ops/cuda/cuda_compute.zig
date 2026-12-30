@@ -54293,7 +54293,7 @@ test "complete CUDA ModelProgram span packed bias owns exact output banks throug
     try std.testing.expect(witness.operations >= 3 and witness.aliases >= 1);
     const selected = routes.pool.preparedKernelRoute(program.id_map[projected]).?;
     const owner: *const PreparedCudaProjection = @ptrCast(@alignCast(selected.context));
-    try std.testing.expectEqual(PreparedCudaProjection.Packed.Kind.q4k_span, owner.profile.quantized.?.kind);
+    try std.testing.expectEqual(PreparedCudaProjection.Packed.Kind.q4k_variant, owner.profile.quantized.?.kind);
     try std.testing.expectEqual(@as(usize, 0), selected.requirements.workspace.byte_size);
     budget = try CompleteCudaProgramBudget.initForIO(routes.pool, rows * width * 4, rows * columns * 4, compute);
     const Tensor = @import("../../backends/tensor.zig").Tensor;
