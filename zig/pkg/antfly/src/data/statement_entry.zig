@@ -1262,6 +1262,7 @@ pub const MergeCopy = struct {
     };
     const Effect = union(enum) {
         checkpoint: Control,
+        ledger: struct { checkpoint: Control, page: []const u8 },
         writes: []const Document,
         deletes: []const []const u8,
     };
@@ -1317,17 +1318,21 @@ pub const MergeCopy = struct {
         req.* = base;
         if (rows.len != 0) try bindDocuments(arena, req, rows);
         try req.requireTimelineMerge();
-        const effect: Effect = if (req.merge_checkpoint) |cp| .{ .checkpoint = .{
-            .kind = cp.kind,
-            .base_start = cp.receiver_base_start,
-            .base_end = cp.receiver_base_end,
-            .merged_start = cp.merged_start,
-            .merged_end = cp.merged_end,
-            .donor = cp.page_source.?.namespace,
-            .donor_index = cp.page_source.?.applied_index,
-            .donor_copy = cp.page_source.?.pin_digest,
-            .version_floor = cp.timeline_version_floor,
-        } } else if (rows.len == 0) .{ .deletes = req.deletes } else .{ .writes = rows };
+        const effect: Effect = if (req.merge_checkpoint) |cp| blk: {
+            const control = Control{
+                .kind = cp.kind,
+                .base_start = cp.receiver_base_start,
+                .base_end = cp.receiver_base_end,
+                .merged_start = cp.merged_start,
+                .merged_end = cp.merged_end,
+                .donor = cp.page_source.?.namespace,
+                .donor_index = cp.page_source.?.applied_index,
+                .donor_copy = cp.page_source.?.pin_digest,
+                .version_floor = cp.timeline_version_floor,
+            };
+            if (cp.timeline_dag_page) |page| break :blk .{ .ledger = .{ .checkpoint = control, .page = page } };
+            break :blk .{ .checkpoint = control };
+        } else if (rows.len == 0) .{ .deletes = req.deletes } else .{ .writes = rows };
         const cmd = MergeCopy{
             .prefix = .{ .predecessor = prior.position, .bounds = bounds, .last = encodeTime(prior.last), .closed = encodeTime(prior.closed) },
             .context = req.merge_replication.?,
@@ -1365,7 +1370,8 @@ pub const MergeCopy = struct {
         };
         var size: usize = 0;
         switch (self.effect) {
-            .checkpoint => |cp| {
+            .checkpoint, .ledger => {
+                const cp = if (self.effect == .ledger) self.effect.ledger.checkpoint else self.effect.checkpoint;
                 if (!std.meta.eql(self.prefix.bounds, local.storage_statement_read_fence.RankedRead.rangeDigest(cp.base_start, cp.base_end)))
                     return error.InvalidTimelineOwner;
                 size = cp.base_start.len +| cp.base_end.len +| cp.merged_start.len +| cp.merged_end.len;
@@ -1381,6 +1387,7 @@ pub const MergeCopy = struct {
                     .merged_end = cp.merged_end,
                     .bootstrap_applied_index = if (cp.kind == .bootstrap_complete) cp.donor_index else 0,
                     .timeline_version_floor = cp.version_floor,
+                    .timeline_dag_page = if (self.effect == .ledger) self.effect.ledger.page else null,
                     .page_source = .{ .namespace = cp.donor, .applied_index = cp.donor_index, .pin_digest = cp.donor_copy },
                     .page_receiver_namespace = self.context.identity_namespace,
                 };
@@ -3687,7 +3694,21 @@ fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibil
         try std.testing.expectEqualDeep(request.merge_checkpoint, captured.request.merge_checkpoint);
         try std.testing.expect(checked.rows == null and !checked.closes_frontier and checked.independentStorageApply());
         try std.testing.expect(checked.needsGraphReplayIndexes());
+        request.merge_checkpoint.?.timeline_dag_page = "ledger\x00\xff";
+        if (kind != .begin_copy) {
+            try std.testing.expectError(error.InvalidMergeCheckpoint, MergeCopy.encode(temp, target, prior, bounds, request));
+            continue;
+        }
+        const ledger = try MergeCopy.encode(temp, target, prior, bounds, request);
+        var owned = try decode(temp, target, ledger);
+        defer owned.deinit(temp);
+        const stamp = try Stamp.decode(&owned.stamp, target.fence);
+        const step = try MergeCopy.parse(temp, target.fence, stamp.merge_copy, owned.merge_copy_body.?);
+        try std.testing.expectEqualDeep(request.merge_checkpoint, step.request.merge_checkpoint);
+        try std.testing.expect(!std.meta.eql(stamp.merge_copy, payload.merge_copy));
+        try std.testing.expectError(error.InvalidTimelineRecord, MergeCopy.parse(temp, target.fence, payload.merge_copy, owned.merge_copy_body.?));
     }
+    request.merge_checkpoint.?.timeline_dag_page = null;
     try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, @splat(7), request));
 }
 

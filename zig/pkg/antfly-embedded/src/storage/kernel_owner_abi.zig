@@ -114,7 +114,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // exact probed progress or ordered command.
 // Version 169 binds local document receipts to the provider commit.
 // Publication uses the pinned replication contract and the storage outbox.
-pub const abi_version: u32 = 171;
+// Version 172 carries the donor and receiver identities to surviving
+// statement producers during ordered merge installation.
+pub const abi_version: u32 = 172;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1858,9 +1860,20 @@ pub const StatementSuccessorRequest = extern struct {
     retained: u32 = 0,
     parents: [2]Parent = @splat(.{}),
     copy: Copy = .{},
+    producer: Producer = .{},
+
     // Present only for the source. An empty end means an unbounded parent.
     split_key: BorrowedBytes = .{},
     original_end: BorrowedBytes = .{},
+
+    pub const Producer = extern struct {
+        transition: u64 = 0,
+        table: u64 = 0,
+        donor_shard: u64 = 0,
+        donor_range: u64 = 0,
+        receiver_shard: u64 = 0,
+        receiver_range: u64 = 0,
+    };
 
     pub const Parent = extern struct {
         domain: [16]u8 = @splat(0),

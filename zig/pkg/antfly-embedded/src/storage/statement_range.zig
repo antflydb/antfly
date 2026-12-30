@@ -1382,6 +1382,9 @@ pub fn stageSeal(txn: anytype, entry: Entry, prior_term: u64, action: SealAction
 const split_state = @import("db/range_state.zig");
 pub const Receiver = union(enum) {
     retained: usize,
+    // An unchanged range keeps its one parent. Its ordered producer
+    // bindings can still refer to the donor of this exact merge.
+    merge_producer: @import("db/merge_contract.zig").TimelineMergeScope,
     split_destination: split_state.SplitImportProgress,
     split_source: struct { cut: split_state.SplitImportProgress, key: []const u8, end: []const u8 },
 };
@@ -1394,7 +1397,13 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     bytes[0] = 3;
     bytes[1] = @intCast(parents.len);
     switch (receiver) {
-        .retained => |slot| {
+        .retained, .merge_producer => {
+            const slot = if (receiver == .retained) receiver.retained else 0;
+            if (receiver == .merge_producer) {
+                const scope = receiver.merge_producer;
+                if (parents.len != 1) return error.InvalidTimelineOwner;
+                try scope.requireParticipant(scope.donor);
+            }
             if (slot >= parents.len) return error.InvalidTimelineOwner;
             if (parents.len == 1) {
                 const seal = parents[slot].seal orelse return error.InvalidTimelineOwner;
@@ -1421,6 +1430,16 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     }
     var proof = std.crypto.hash.Blake3.init(.{});
     proof.update("antfly/parent-seals/v1");
+    if (receiver == .merge_producer) {
+        const scope = receiver.merge_producer;
+        const canonical = @import("db/online_source_contract.zig").namespaceBytes;
+        proof.update("antfly/statement-merge/producer/v1");
+        var transition: [8]u8 = undefined;
+        std.mem.writeInt(u64, &transition, scope.transition, .big);
+        proof.update(&transition);
+        proof.update(&canonical(scope.donor));
+        proof.update(&canonical(scope.receiver));
+    }
     for (parents) |parent| {
         const seal = parent.seal orelse return error.InvalidTimelineOwner;
         proof.update(&seal.plan);

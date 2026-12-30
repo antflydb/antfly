@@ -725,6 +725,18 @@ pub const Split = struct {
             return error.InvalidTimelineOwner;
         }
 
+        pub fn mergeScope(self: *const Prepared) @FieldType(visibility.Receiver, "merge_producer") {
+            std.debug.assert(self.kind == .merge);
+            const pair = self.prior.ranges[self.parent_start..][0..2];
+            const donor = pair[1 - self.receiver_slot];
+            const receiver = pair[self.receiver_slot];
+            return .{
+                .transition = self.transition,
+                .donor = .{ .table_id = self.prior.table, .shard_id = donor.shard, .range_id = donor.range },
+                .receiver = .{ .table_id = self.prior.table, .shard_id = receiver.shard, .range_id = receiver.range },
+            };
+        }
+
         fn isMergeParent(self: *const Prepared, group: u64) bool {
             return self.kind == .merge and (group == self.source or group == self.destination);
         }
@@ -1288,7 +1300,7 @@ pub const Split = struct {
                     .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = prepared.destination, .bootstrap_complete = true },
                     .sequence = sequence,
                 },
-            } } else .{ .retained = 0 },
+            } } else if (prepared.kind == .merge) .{ .merge_producer = prepared.mergeScope() } else .{ .retained = 0 },
             .bounds = next.bounds,
         };
     }
@@ -2578,7 +2590,12 @@ test "metadata raft apply store statement frontier installs and recovers a two-p
         const neighbor = plan.next.ranges[2];
         const local_pos = local.storage_db_apply_receipts.OrderedApplyReceipt{ .term = if (neighbor.quepaxa) |cfg| cfg.epoch else 4, .index = 11 };
         const change = try Split.successor(plan, neighbor, f.proofs[3], f.keys[3], seq, 0, local_pos);
-        try std.testing.expect(change.receiver.retained == 0 and change.parents().len == 1);
+        try std.testing.expect(change.receiver == .merge_producer and change.parents().len == 1);
+        try std.testing.expectEqualDeep(plan.mergeScope(), change.receiver.merge_producer);
+        const proof = try visibility.successorRecord(change.entry, change.bounds, change.parents(), change.receiver);
+        var stale = change.receiver;
+        stale.merge_producer.donor.range_id += 1;
+        try std.testing.expect(!std.meta.eql(proof, try visibility.successorRecord(change.entry, change.bounds, change.parents(), stale)));
         try std.testing.expectEqualDeep(f.proofs[3].progress, change.parent);
         try std.testing.expectError(error.InvalidTableTransitionFence, Split.successorPair(plan, neighbor, proofs, keys, seq, local_pos));
     }

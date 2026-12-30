@@ -373,7 +373,7 @@ pub const TimelineDocument = struct {
 /// A timeline merge freezes every parent before publishing the new cover.
 /// Bind the same ordered DAG catalog on the two copy participants to the
 /// signed donor image. The enrollment includes both namespaces, transition,
-/// surviving authority, catalog semantics and ordered domain IDs.
+/// prior authority, catalog semantics and ordered domain IDs.
 pub const TimelineMergeScope = struct {
     transition: u64,
     donor: doc_identity.Namespace,
@@ -387,20 +387,53 @@ pub const TimelineMergeScope = struct {
     }
 };
 
+pub const TimelineMergeQuery = struct {
+    scope: TimelineMergeScope,
+    incarnation: [32]u8,
+    ledger: union(enum) {
+        describe,
+        export_page: []const u8,
+        // Validate in a discarded writer at the receiver's observed
+        // predecessor. Only an ordered entry can advance the cursor.
+        validate_page: struct { predecessor: u64, pin: [32]u8, frame: []const u8 },
+    } = .describe,
+};
+
 pub const TimelineCohort = struct {
     // History is consumed at its original owner. It gates the final proof,
     // but is not a component of the receiver's row and graph digest.
     history_pending: bool = false,
     graph: ?[32]u8 = null,
     dag: ?[32]u8 = null,
+    moving_authority: bool = false,
+    ledger: ?[32]u8 = null,
+    // These are transient continuations. The cut commits to the entire
+    // manifest independently of page boundaries and delivery attempts.
+    ledger_request: ?[]const u8 = null,
+    ledger_page: ?[]u8 = null,
 
-    pub fn bind(self: @This(), rows: [32]u8) [32]u8 {
+    pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        if (self.ledger_request) |bytes| alloc.free(bytes);
+        if (self.ledger_page) |bytes| alloc.free(bytes);
+    }
+
+    pub fn requireCopy(self: @This(), rows: [32]u8, expected: [32]u8) !void {
+        if (!std.meta.eql(try self.bind(rows), expected)) return error.InvalidMergeCheckpoint;
+    }
+
+    pub fn bind(self: @This(), rows: [32]u8) ![32]u8 {
+        if (self.moving_authority != (self.ledger != null) or
+            (self.moving_authority and (self.dag == null or self.graph == null))) return error.InvalidMergeCheckpoint;
         if (self.graph == null and self.dag == null) return rows;
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/statement-merge/graph/v1");
         hash.update(&.{ @intFromBool(self.graph != null), @intFromBool(self.dag != null) });
         if (self.graph) |catalog| hash.update(&catalog);
         if (self.dag) |enrollment| hash.update(&enrollment);
+        if (self.ledger) |snapshot| {
+            hash.update("antfly/statement-merge/dag-ledger/v1");
+            hash.update(&snapshot);
+        }
         hash.update(&rows);
         var digest: [32]u8 = undefined;
         hash.final(&digest);
@@ -429,7 +462,12 @@ pub const TimelineCopy = struct {
 
     /// The caller owns the checkpoint slices. A restart must supply the same
     /// source cut even if the leader's current term has changed.
+    pub const max_dag_page_bytes = 6 * 1024 * 1024;
+
     pub fn fromCheckpoint(checkpoint: db_types.MergeReplicationCheckpoint, context: db_types.MergeReplicationContext, active: db_types.ByteRange) !TimelineCopy {
+        if (checkpoint.timeline_dag_page) |page| {
+            if (checkpoint.kind != .begin_copy or page.len == 0 or page.len > max_dag_page_bytes) return error.InvalidMergeCheckpoint;
+        }
         const source = checkpoint.page_source orelse return error.InvalidMergeCheckpoint;
         try source.validate();
         if (source.retention != null or source.integrity != null or source.artifact_catalog != null or
@@ -597,7 +635,7 @@ pub const TimelineCopy = struct {
             bytes(receiver),
             .ordered,
         ) orelse return null;
-        if (!enrollment.survives(participants.donor, receiver)) return error.GraphConstraintOwnerChanged;
+        if (!enrollment.matchesMerge(participants.donor, receiver)) return error.GraphConstraintOwnerChanged;
         if (enrollment.authority().eql(receiver)) return null;
         return .{
             .scope = participants,

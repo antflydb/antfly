@@ -7916,8 +7916,21 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
             std.meta.eql(input.original_end, kernel_owner_abi.BorrowedBytes{});
         if (input.retained != 0) {
             if (!empty_bounds or !std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
+            const producer = input.producer;
+            if (producer.transition != 0) {
+                if (input.count != 1 or producer.table != binding.namespace.table_id or
+                    producer.donor_shard == binding.namespace.shard_id or producer.receiver_shard == binding.namespace.shard_id)
+                    return .invalid_argument;
+                break :blk .{ .merge_producer = .{
+                    .transition = producer.transition,
+                    .donor = .{ .table_id = producer.table, .shard_id = producer.donor_shard, .range_id = producer.donor_range },
+                    .receiver = .{ .table_id = producer.table, .shard_id = producer.receiver_shard, .range_id = producer.receiver_range },
+                } };
+            }
+            if (!std.meta.eql(producer, kernel_owner_abi.StatementSuccessorRequest.Producer{})) return .invalid_argument;
             break :blk .{ .retained = input.retained - 1 };
         }
+        if (!std.meta.eql(input.producer, kernel_owner_abi.StatementSuccessorRequest.Producer{})) return .invalid_argument;
         const copy = input.copy;
         if (input.count != 1 or copy.transition == 0 or copy.attempt == 0 or
             copy.source == 0 or copy.destination == 0 or copy.source == copy.destination) return .invalid_argument;
@@ -13222,12 +13235,20 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
         .timeline_merge_cohort => |query| {
             if (query.group == 0 or query.group != handle.storage_owner_group_id)
                 return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
-            const cohort = handle.db.timelineMergeCohort(alloc, query.group, query.range, query.scope) catch |err| switch (err) {
+            const cohort = handle.db.timelineMergeCohort(alloc, query.group, query.range, query.query) catch |err| switch (err) {
                 error.UnsupportedTimelineEffect, error.CoordinatedConstraintTopologyUnsupported, error.RowPolicyTopologyUnsupported => null,
+                error.InvalidMergeCheckpoint,
+                error.InvalidMergePage,
+                error.InvalidDagAuthority,
+                error.GraphConstraintAlreadyExists,
+                error.GraphConstraintAttemptConflict,
+                error.GraphConstraintRevisionChanged,
+                => null,
                 error.MergeCopyFenced => return storageOwnerStatusFromError(error.InvalidTimelinePosition),
                 else => return storageOwnerStatusFromError(err),
             };
-            antfly.capi_dependencies.storage_db_relational_integrity_json.write(cohort, &stream) catch |err| return storageOwnerStatusFromError(err);
+            defer if (cohort) |value| value.deinit(alloc);
+            antfly.capi_dependencies.storage_db_relational_integrity_json.writeCompact(cohort, &stream) catch |err| return storageOwnerStatusFromError(err);
         },
         .timeline_merge_progress => |group| {
             if (group == 0 or group != handle.storage_owner_group_id)

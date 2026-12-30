@@ -1030,7 +1030,7 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
 
 const DagHandoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
 
-fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, publication: DagHandoff.Publication, expected_authority: [24]u8) !void {
+pub fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, publication: DagHandoff.Publication, expected_authority: [24]u8) !void {
     if (!std.meta.eql(catalog.namespace, namespace) or
         !std.meta.eql(catalog.binding.semantic_digest, publication.catalog_semantics))
         return error.GraphConstraintRevisionChanged;
@@ -1110,18 +1110,25 @@ pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, comm
         }
         try txn.put(&dagReceiverQualificationKey(cut.transition), &enrollment.finalResult());
     }
+    try rebindDagAuthority(scratch, txn, catalog, command.namespace, cut.donor, cut.receiver);
+    try command.stageRelease(txn);
+}
+
+/// Both online publication and ordered range installation have checked
+/// their own fences before changing the exact producer generations.
+pub fn rebindDagAuthority(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, donor: [24]u8, receiver: [24]u8) !void {
+    if (!std.meta.eql(catalog.namespace, namespace)) return error.GraphConstraintOwnerChanged;
     const BindingRecord = @import("artifact_publication.zig").LocalDagBinding;
     var indexes = try @import("artifact_catalog_view.zig").Iterator.init(catalog.catalogs.indexes);
     while (try indexes.next()) |index| {
         if (index.kind != 3) continue;
-        const bound = (try BindingRecord.readForProducer(scratch, txn, command.namespace, index.name, index.generation)) orelse continue;
+        const bound = (try BindingRecord.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
         defer bound.deinit();
-        if (std.meta.eql(bound.value.authority_namespace orelse command.namespace, cut.donor)) {
-            try bound.value.rebindAuthority(scratch, txn, command.namespace, index.name, index.generation, cut.donor, cut.receiver);
+        if (std.meta.eql(bound.value.authority_namespace orelse namespace, donor)) {
+            try bound.value.rebindAuthority(scratch, txn, namespace, index.name, index.generation, donor, receiver);
         }
     }
-    try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, command.namespace, catalog.catalogs.indexes);
-    try command.stageRelease(txn);
+    try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, namespace, catalog.catalogs.indexes);
 }
 
 pub fn stageDagHandoffImport(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
@@ -1135,24 +1142,32 @@ pub fn stageDagHandoffImport(alloc: std.mem.Allocator, txn: anytype, command: @i
     const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
     defer ordered.deinit();
     try requireDagHandoffCatalog(scratch, txn, ordered.value.command, command.namespace, import.publication, import.publication.manifests[0].cut.donor);
+    if (import.step == .begin) {
+        try @import("../transactions.zig").TxnManager.stageDagSourceFence(txn, command.fence);
+    } else {
+        const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+    }
+    try stageDagLedger(scratch, txn, import, false);
+}
+
+pub fn stageDagLedger(scratch: std.mem.Allocator, txn: anytype, import: DagHandoff.Import, comptime timeline: bool) !void {
     switch (import.step) {
         .begin => {
-            try @import("../transactions.zig").TxnManager.stageDagSourceFence(txn, command.fence);
-            for (import.publication.manifests) |manifest| _ = try DagHandoff.Receiver.begin(scratch, txn, manifest);
+            for (import.publication.manifests) |manifest| {
+                if (timeline)
+                    try DagHandoff.Receiver.beginTimeline(scratch, txn, manifest)
+                else
+                    _ = try DagHandoff.Receiver.begin(scratch, txn, manifest);
+            }
         },
         .page => |page| {
-            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
-            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
             _ = try DagHandoff.Receiver.stage(scratch, txn, import.publication.manifests[page.domain_index], page.expected, page.rows);
         },
         .skip => |skip| {
-            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
-            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
             try DagHandoff.Receiver.skipExportRows(txn, import.publication.manifests[skip.domain_index], skip.expected, skip.cursor);
         },
         .fragment => |fragment| {
-            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
-            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
             try DagHandoff.Receiver.stageChunk(scratch, txn, import.publication.manifests[fragment.domain_index], fragment.expected, fragment.chunk);
         },
     }

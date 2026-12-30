@@ -973,6 +973,17 @@ pub const Owner = struct {
             }, .count = @intCast(parents.len) };
             switch (receiver) {
                 .retained => |slot| input.retained = @intCast(slot + 1),
+                .merge_producer => |scope| {
+                    input.retained = 1;
+                    input.producer = .{
+                        .transition = scope.transition,
+                        .table = scope.donor.table_id,
+                        .donor_shard = scope.donor.shard_id,
+                        .donor_range = scope.donor.range_id,
+                        .receiver_shard = scope.receiver.shard_id,
+                        .receiver_range = scope.receiver.range_id,
+                    };
+                },
                 .split_source, .split_destination => {
                     const cut = switch (receiver) {
                         .split_source => |source| blk: {
@@ -987,7 +998,7 @@ pub const Owner = struct {
                             if (destination.marker.destination_group_id != self.group) return error.InvalidTimelineOwner;
                             break :blk destination;
                         },
-                        .retained => unreachable,
+                        .retained, .merge_producer => unreachable,
                     };
                     const marker = cut.marker;
                     if (parents.len != 1 or !marker.bootstrap_complete or marker.transition_id == 0 or marker.attempt_epoch == 0 or

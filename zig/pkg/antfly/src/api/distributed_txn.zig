@@ -216,9 +216,19 @@ pub const MergePageRead = struct {
     index: u64,
     copy: [32]u8,
     after_base64: []const u8 = "",
+    ledger_request: ?[]const u8 = null,
+
+    fn validate(self: @This()) !void {
+        if (self.index == 0 or std.mem.allEqual(u8, &self.copy, 0)) return error.InvalidInstallRequest;
+        if (self.ledger_request) |req| {
+            // A 512 KiB ledger key can occupy 3 MiB of JSON escapes
+            // before adding its cursor digest and progress record.
+            if (self.after_base64.len != 0 or req.len == 0 or req.len > 4 * 1024 * 1024) return error.InvalidInstallRequest;
+        }
+    }
 
     pub fn cursor(self: @This(), a: std.mem.Allocator) !?[]const u8 {
-        if (self.index == 0 or std.mem.allEqual(u8, &self.copy, 0)) return error.InvalidInstallRequest;
+        try self.validate();
         if (self.after_base64.len == 0) return null;
         const decoder = std.base64.standard.Decoder;
         const len = decoder.calcSizeForSlice(self.after_base64) catch return error.InvalidInstallRequest;
@@ -282,6 +292,7 @@ const StatementInstallRequest = struct {
             table_name.len == 0 or table_name.len > 1024 or std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
             std.mem.indexOfAny(u8, table_name, "/\\?#%") != null) return error.InvalidInstallRequest;
         for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidInstallRequest;
+        if (self.action == .merge_page) try self.action.merge_page.validate();
     }
 };
 
@@ -9675,6 +9686,19 @@ fn implementationTests() type {
             const a = std.testing.allocator;
             const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
             const command = StatementInstallRequest{ .action = .installed, .group = 42, .table = "docs", .table_id = 7, .digest = @splat(9) };
+            var page = command;
+            page.action = .{ .merge_page = .{ .index = 55, .copy = @splat(3), .ledger_request = "manifest" } };
+            try page.validate(42, "docs");
+            try std.testing.expect(try page.action.merge_page.cursor(a) == null);
+            page.action.merge_page.after_base64 = "YQ==";
+            try std.testing.expectError(error.InvalidInstallRequest, page.validate(42, "docs"));
+            try std.testing.expectError(error.InvalidInstallRequest, page.action.merge_page.cursor(a));
+            page.action.merge_page.after_base64 = "";
+            page.action.merge_page.ledger_request = "";
+            try std.testing.expectError(error.InvalidInstallRequest, page.validate(42, "docs"));
+            page.action.merge_page.ledger_request = null;
+            page.action.merge_page.index = 0;
+            try std.testing.expectError(error.InvalidInstallRequest, page.validate(42, "docs"));
             const body = try std.json.Stringify.valueAlloc(a, command, .{});
             defer a.free(body);
             try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, .init(deadline)));

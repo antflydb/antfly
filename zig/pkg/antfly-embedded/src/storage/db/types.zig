@@ -277,8 +277,11 @@ pub const MergeReplicationCheckpoint = struct {
     page_source_catalogs: ?@import("artifact_inventory.zig").Catalogs = null,
     /// Statement copies carry the frozen allocator even if no row survives.
     timeline_version_floor: u64 = 0,
+    /// Private, ordered bootstrap step. Never supplied by the batch API.
+    timeline_dag_page: ?[]const u8 = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (std.mem.eql(u8, field, "timeline_dag_page")) return self.timeline_dag_page == null;
         return std.mem.eql(u8, field, "timeline_version_floor") and self.timeline_version_floor == 0;
     }
 };

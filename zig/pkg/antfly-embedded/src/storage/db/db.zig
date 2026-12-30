@@ -10361,8 +10361,12 @@ pub const DB = struct {
         ) orelse return .{ .graph = graphs.digest };
         // All producers are drained and sealed by this same statement cut.
         // Moving the authority itself additionally requires its ledger.
-        if (graphs.digest == null or !enrollment.survives(scope.donor, scope.receiver)) return error.UnsupportedTimelineEffect;
-        return .{ .graph = graphs.digest, .dag = enrollment.digest };
+        if (graphs.digest == null or !enrollment.matchesMerge(scope.donor, scope.receiver)) return error.UnsupportedTimelineEffect;
+        return .{
+            .graph = graphs.digest,
+            .dag = enrollment.digest,
+            .moving_authority = enrollment.authority().eql(scope.donor),
+        };
     }
 
     fn requireTimelineMergeRange(self: *DB, txn: *docstore_mod.DocStore.Txn, active: types.ByteRange, scope: TimelineMergeScope) !TimelineCohort {
@@ -10426,14 +10430,20 @@ pub const DB = struct {
         if (checkpoint.kind == .rollback) {
             // Cancellation may race a lost begin acknowledgment. Never drop
             // a different attempt, or a receiver already sealed for a decision.
-            if (prior != null) try txn.delete(TimelineCopy.key);
+            if (prior) |held| {
+                if (try TimelineDag.rollback(self.alloc, &txn, held, binding.namespace)) try txn.delete(TimelineCopy.key);
+            }
         } else {
             if (checkpoint.kind == .bootstrap_complete and prior == null) return error.MergeCopyFenced;
-            _ = try self.requireTimelineMergeRange(&txn, active, next.scope(binding.namespace));
+            const cohort = try self.requireTimelineMergeRange(&txn, active, next.scope(binding.namespace));
             _ = try visibility.drainedParent(&txn, .{
                 .lineage = lineage,
                 .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
             });
+            if (checkpoint.timeline_dag_page) |page| {
+                if (!cohort.moving_authority or prior == null) return error.InvalidMergeCheckpoint;
+                _ = try TimelineDag.stage(self.alloc, &txn, next, binding.namespace, page, null);
+            }
             if (checkpoint.kind == .bootstrap_complete)
                 _ = try verifyTimelineMergeRows(self.alloc, self, &txn, next, active, null);
             try next.store(self.alloc, &txn);
@@ -11097,6 +11107,7 @@ pub const DB = struct {
                     if (copied.sequence != expected.sequence) return error.StaleSplitBootstrap;
                 },
                 .retained => {},
+                .merge_producer => |scope| try TimelineDag.install(self.alloc, &txn, binding.namespace, scope, null),
                 .split_source => unreachable,
             }
         }
@@ -15117,7 +15128,7 @@ pub const DB = struct {
             (opts.timeline_clock == null or req.merge_replication == null))
             return error.InvalidBatchRequest;
         if (opts.timeline_clock == null) if (req.merge_checkpoint) |checkpoint| {
-            if (checkpoint.timeline_version_floor != 0) return error.InvalidBatchRequest;
+            if (checkpoint.timeline_version_floor != 0 or checkpoint.timeline_dag_page != null) return error.InvalidBatchRequest;
         };
         if (opts.timeline_clock) |clock| if (req.merge_checkpoint != null or req.merge_replication != null) {
             if (clock.physical == 0 or clock.history_commit_ns != null) return error.InvalidTimelinePosition;
@@ -32886,11 +32897,13 @@ pub const DB = struct {
     /// Run the same native admission checks as checkpoint application before
     /// proposing a seal or allocating an ordered copy cursor. A local refusal
     /// must never become an unappliable committed entry.
-    pub fn timelineMergeCohort(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, scope: TimelineMergeScope) !TimelineCohort {
-        if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeCohort", .{ self, alloc, group, range, scope });
+    pub fn timelineMergeCohort(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, query: @import("merge_contract.zig").TimelineMergeQuery) !TimelineCohort {
+        if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeCohort", .{ self, alloc, group, range, query });
+        const scope = query.scope;
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
-        var txn = try self.core.store.beginReadTxn();
+        const checking = query.ledger == .validate_page;
+        var txn = if (checking) try self.core.store.beginWriteTxn() else try self.core.store.beginReadTxn();
         defer txn.abort();
         var prior = try self.timelineMergeRead(alloc, &txn, group);
         defer if (prior) |*copy| copy.deinit(alloc);
@@ -32898,9 +32911,27 @@ pub const DB = struct {
             if (!std.meta.eql(copy.scope(self.core.identity_namespace), scope)) return error.MergeCopyFenced;
         }
         var cohort = try self.requireTimelineMergeRange(&txn, range, scope);
+        if (checking) {
+            const check = query.ledger.validate_page;
+            const copy = prior orelse return error.MergeCopyFenced;
+            const position = try apply_receipts.readOrderedApplyReceiptTxn(&txn) orelse return error.MergeCopyFenced;
+            if (position.index != check.predecessor or !std.meta.eql(copy.donor_copy, check.pin) or
+                copy.state.bootstrap_complete or !scope.receiver.eql(self.core.identity_namespace)) return error.MergeCopyFenced;
+            if (!cohort.moving_authority) return error.UnsupportedTimelineEffect;
+            // Drop the writer on success too. Replay uses the same stage
+            // function inside the checkpoint and receipt transaction.
+            cohort.ledger = try TimelineDag.stage(self.alloc, &txn, copy, scope.receiver, check.frame, query.incarnation);
+            return cohort;
+        }
+        if (query.ledger == .export_page and
+            (!scope.donor.eql(self.core.identity_namespace) or !cohort.moving_authority))
+            return error.UnsupportedTimelineEffect;
         if (scope.donor.eql(self.core.identity_namespace)) {
             const namespace = @import("online_source_contract.zig").namespaceBytes(scope.donor);
             cohort.history_pending = try MergeHistoryCut.drainPending(alloc, &txn, namespace);
+            if (cohort.moving_authority) try TimelineDag.describeDonor(alloc, self.alloc, &txn, query, &cohort);
+        } else if (cohort.moving_authority) {
+            if (prior) |copy| try TimelineDag.describeReceiver(alloc, &txn, query, copy, &cohort);
         }
         return cohort;
     }
@@ -89696,6 +89727,7 @@ fn rebaseRangeCoverageMetadata(
 const TimelineCopy = @import("merge_contract.zig").TimelineCopy;
 const TimelineMergeScope = @import("merge_contract.zig").TimelineMergeScope;
 const TimelineCohort = @import("merge_contract.zig").TimelineCohort;
+const TimelineDag = @import("timeline_dag_handoff.zig");
 const TimelineDocument = @import("merge_contract.zig").TimelineDocument;
 const TimelineGraph = @import("online_graph_artifacts.zig").Timeline;
 const TimelineVector = @import("merge_contract.zig").TimelineVector;
@@ -90024,8 +90056,11 @@ fn verifyTimelineMergeRows(alloc: Allocator, db: *DB, txn: *docstore_mod.DocStor
         if (after) |key| alloc.free(key);
         after = keys.pop().?;
     }
-    const cohort = try db.timelineArtifactCohort(txn, copy.scope(db.core.identity_namespace));
-    if (!std.meta.eql(cohort.bind(hash.final(copy.version_floor)), copy.donor_copy)) return error.InvalidTimelineBaseline;
+    var cohort = try db.timelineArtifactCohort(txn, copy.scope(db.core.identity_namespace));
+    if (cohort.moving_authority) {
+        cohort.ledger = try TimelineDag.verified(vectors.arena.allocator(), txn, copy, db.core.identity_namespace);
+    }
+    cohort.requireCopy(hash.final(copy.version_floor), copy.donor_copy) catch return error.InvalidTimelineBaseline;
     // Copied primary rows were intentionally outside the serving range.
     // Bind their source revision to the last page of the verified cut.
     if (replay) |journal| if (journal.pages.getLastOrNull()) |last| {
@@ -90335,6 +90370,7 @@ const SourceRebase = struct {
                 defer db.alloc.free(expanded);
                 try probe.put(range_state_mod.range_key, expanded);
                 _ = try verifyTimelineMergeRows(db.alloc, db, &probe, staged, active, replay.forConsumers());
+                try TimelineDag.install(db.alloc, &probe, binding.namespace, staged.scope(binding.namespace), staged);
                 _ = try timelineVersionFloor(&probe);
                 const progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner);
                 staged.deinit(db.alloc);
@@ -90596,6 +90632,8 @@ fn commitRangeCoverage(
             // transaction, never the pre-activation in-memory owner.
             try stageRangeCoverage(alloc, &txn, byte_range, writes.items, markers);
             const incoming_floor = try verifyTimelineMergeRows(alloc, merge.replay.db, &txn, copy, active, merge.replay.forConsumers());
+            const namespace = merge.replay.db.core.identity_namespace;
+            try TimelineDag.install(alloc, &txn, namespace, copy.scope(namespace), copy);
             // Absence has a version history too. A newer receiver write,
             // deleted donor or higher legacy live version must all survive.
             const local_floor = try timelineVersionFloor(&txn);

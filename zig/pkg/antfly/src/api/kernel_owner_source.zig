@@ -4544,7 +4544,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer encoded.deinit();
             var json: std.json.Stringify = .{ .writer = &encoded.writer };
             const wire = @import("antfly_local_sources").storage_db_relational_integrity_json;
-            if (request == .timeline_merge_validate) {
+            if (request == .timeline_merge_validate or request == .timeline_merge_cohort) {
                 try wire.writeCompact(request, &json);
                 if (encoded.written().len > 16 * 1024 * 1024) return error.InvalidMergePage;
             } else try wire.write(request, &json);
@@ -12868,14 +12868,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             return page;
         }
 
-        pub fn mergeCohort(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, scope: @import("antfly_local_sources").storage_db_merge_contract.TimelineMergeScope) !@import("antfly_local_sources").storage_db_merge_contract.TimelineCohort {
+        pub fn mergeCohort(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, query: @import("antfly_local_sources").storage_db_merge_contract.TimelineMergeQuery) !@import("antfly_local_sources").storage_db_merge_contract.TimelineCohort {
             try self.readControls().check();
             var held = TransitionLease{ .lease = try self.acquireOwner() };
             defer held.deinit();
             const cohort = try held.relationalRead(?@import("antfly_local_sources").storage_db_merge_contract.TimelineCohort, a, .{ .timeline_merge_cohort = .{
                 .group = self.group,
                 .range = range,
-                .scope = scope,
+                .query = query,
             } });
             try self.readControls().check();
             return cohort orelse error.UnsupportedTimelineEffect;

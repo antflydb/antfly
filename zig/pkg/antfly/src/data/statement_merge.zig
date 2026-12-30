@@ -182,6 +182,18 @@ pub fn serve(a: std.mem.Allocator, verifier: anytype, freeze: Split.Freeze, grou
         !std.meta.eql(before.seal orelse return error.InvalidTimelineOwner, expected)) return error.InvalidTimelineOwner;
     const range = interval(cut, true);
     if (after) |key| if (!range.contains(key)) return error.InvalidInstallRequest;
+    if (read.ledger_request) |pull| {
+        const cohort = try verifier.mergeCohort(a, range, .{
+            .scope = plan.mergeScope(),
+            .incarnation = plan.prior.incarnation,
+            .ledger = .{ .export_page = pull },
+        });
+        const frame = cohort.ledger_page orelse return error.InvalidMergeCheckpoint;
+        errdefer a.free(frame);
+        try request.ensureActive();
+        if (!std.meta.eql(before, try verifier.drainedParent(lineage, donor.bounds))) return error.InvalidTimelinePosition;
+        return frame;
+    }
     const page = try verifier.mergePage(a, range, after);
     try request.ensureActive();
     if (!std.meta.eql(before, try verifier.drainedParent(lineage, donor.bounds))) return error.InvalidTimelinePosition;
@@ -332,17 +344,13 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
     const pair = plan.prior.ranges[plan.parent_start..][0..2];
     const donor_ordinal = plan.parent_start + 1 - plan.receiver_slot;
     const donor = pair[1 - plan.receiver_slot];
-    const scope = contract.TimelineMergeScope{
-        .transition = plan.transition,
-        .donor = namespace(plan.prior.table, donor),
-        .receiver = namespace(plan.prior.table, pair[plan.receiver_slot]),
-    };
+    const query = contract.TimelineMergeQuery{ .scope = plan.mergeScope(), .incarnation = plan.prior.incarnation };
     if (route.group == plan.source) {
         if (input.retire) return .{};
         if (point.seal) |seal| {
             if (seal.drain) |pending| {
                 if (pending.transition != plan.transition or pending.receiver != plan.destination) return error.InvalidTimelineOwner;
-                const cohort = try verifier.mergeCohort(a, interval(cut, true), scope);
+                const cohort = try verifier.mergeCohort(a, interval(cut, true), query);
                 if (cohort.history_pending) return error.ReadUnavailable;
             }
             if (!std.meta.eql(point, try verifier.drainedParent(point.owner.lineage, route.bounds)))
@@ -350,8 +358,8 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
             return .{ .copy = seal.copy };
         }
         const source = interval(cut, true);
-        const cohort = try verifier.mergeCohort(a, source, scope);
-        const copy = cohort.bind(try verifier.mergeDigest(a, source, null, publication_mode));
+        const cohort = try verifier.mergeCohort(a, source, query);
+        const copy = try cohort.bind(try verifier.mergeDigest(a, source, null, publication_mode));
         if (!std.meta.eql(point, try verifier.drainedParent(point.owner.lineage, route.bounds)))
             return error.InvalidTimelinePosition;
         return .{ .copy = copy, .start_drain = cohort.history_pending };
@@ -362,7 +370,7 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
         if (input.retire) return .{};
         // The projection checks the command encoding, but only the mounted
         // primary can prove that it may actually install the checkpoint.
-        _ = try verifier.mergeCohort(a, interval(cut, false), scope);
+        _ = try verifier.mergeCohort(a, interval(cut, false), query);
         const endpoint = grant.donor orelse return error.InvalidTimelineOwner;
         const certificate = try server.readMergeCertificate(a, input, donor, endpoint, request);
         try certificate.verify(plan, donor_ordinal, 0, endpoint.key);
@@ -417,9 +425,30 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
     }
     // Detect an incomplete or corrupt image before submitting the final
     // checkpoint. Every replica also verifies it during ordered apply.
-    const cohort = try verifier.mergeCohort(a, interval(cut, false), scope);
-    const actual = cohort.bind(try verifier.mergeDigest(a, source, transfer.floor, publication_mode));
-    if (!std.meta.eql(actual, transfer.copy)) return error.InvalidMergeCheckpoint;
+    const cohort = try verifier.mergeCohort(a, interval(cut, false), query);
+    if (cohort.ledger_request) |pull| {
+        const endpoint = grant.donor orelse return error.InvalidTimelineOwner;
+        const read = rpc.MergePageRead{ .copy = transfer.copy, .index = transfer.sequence, .ledger_request = pull };
+        const frame = try server.readMergePage(a, input, donor, endpoint, read, request);
+        try request.ensureActive();
+        var check = query;
+        check.ledger = .{ .validate_page = .{
+            .predecessor = point.position.index,
+            .pin = transfer.copy,
+            .frame = frame,
+        } };
+        const checked = try verifier.mergeCohort(a, interval(cut, false), check);
+        // Check the manifest against the signed donor seal before ordering
+        // any ledger rows. Continuations only need the durable cursor.
+        if (checked.ledger != null) {
+            try checked.requireCopy(try verifier.mergeDigest(a, source, transfer.floor, publication_mode), transfer.copy);
+        }
+        try request.ensureActive();
+        var next = transfer.checkpoint(.begin_copy);
+        next.merge_checkpoint.?.timeline_dag_page = frame;
+        return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, next) };
+    }
+    try cohort.requireCopy(try verifier.mergeDigest(a, source, transfer.floor, publication_mode), transfer.copy);
     return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.bootstrap_complete)) };
 }
 

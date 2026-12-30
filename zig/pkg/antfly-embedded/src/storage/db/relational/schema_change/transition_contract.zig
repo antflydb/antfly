@@ -61,7 +61,7 @@ pub const Request = union(enum) {
     timeline_merge_cohort: struct {
         group: u64,
         range: @import("../../../byte_range.zig").ByteRange,
-        scope: @import("../../merge_contract.zig").TimelineMergeScope,
+        query: @import("../../merge_contract.zig").TimelineMergeQuery,
     },
     timeline_merge_progress: u64,
     split_vectors: @import("../../split_embeddings.zig").Capture,
