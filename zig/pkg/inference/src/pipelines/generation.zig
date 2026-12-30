@@ -16534,7 +16534,7 @@ test "generation prefill entry honors admitted cursor shapes and eager logits wi
     defer state.deinit();
     var plan = try runtime.scheduler.native_generate.PrefillChunkPlan.init(a, ids.len, 2, 4096, .shared, .fixed_ceiling);
     defer plan.deinit(a);
-    const result = try pipeline.executePrefill(&ids, ids.len, 0, &state, .{ .max_tokens = 2, .prefill_chunk_size = 99, .prefill_chunk_plan = plan }, false, false);
+    const result = try pipeline.executePrefill(&ids, ids.len, 0, &state, .{ .max_tokens = 2, .prefill_chunk_size = 99, .prefill_chunk_plan = plan }, false, false, null);
     defer if (result.last_logits) |values| a.free(values);
     defer if (result.last_hidden) |hidden| pipeline.cb.free(hidden);
     try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, Probe.rows[0..Probe.count]);
@@ -16549,7 +16549,7 @@ test "generation prefill entry honors admitted cursor shapes and eager logits wi
     var invalid = plan;
     invalid.fingerprint ^= 1;
     const before = Probe.count;
-    try std.testing.expectError(error.InvalidPrefillChunkPlan, pipeline.executePrefill(&ids, ids.len, 0, &rejected_state, .{ .max_tokens = 2, .prefill_chunk_plan = invalid }, false, false));
+    try std.testing.expectError(error.InvalidPrefillChunkPlan, pipeline.executePrefill(&ids, ids.len, 0, &rejected_state, .{ .max_tokens = 2, .prefill_chunk_plan = invalid }, false, false, null));
     try std.testing.expectEqual(before, Probe.count);
     try std.testing.expectEqual(@as(usize, 0), rejected_state.total_tokens);
     try std.testing.expect(rejected_state.sequence_id == null);
@@ -16559,7 +16559,7 @@ test "generation prefill entry honors admitted cursor shapes and eager logits wi
         }
     };
     pipeline.execution_control = .{ .check_fn = Cancel.check };
-    try std.testing.expectError(error.Cancelled, pipeline.executePrefill(&ids, ids.len, 0, &rejected_state, .{ .max_tokens = 2, .prefill_chunk_plan = plan }, false, false));
+    try std.testing.expectError(error.Cancelled, pipeline.executePrefill(&ids, ids.len, 0, &rejected_state, .{ .max_tokens = 2, .prefill_chunk_plan = plan }, false, false, null));
     try std.testing.expectEqual(before, Probe.count);
     try std.testing.expectEqual(@as(usize, 0), rejected_state.total_tokens);
     try std.testing.expect(rejected_state.sequence_id == null);
@@ -17278,7 +17278,7 @@ test "execution batch phase metrics include coordinator backed direct prefill an
     var state = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer state.deinit();
     const before = metrics.snapshot();
-    const prefill = try pipeline.executePrefill(&.{ 1, 1 }, 2, 0, &state, .{ .max_tokens = 1 }, false, false);
+    const prefill = try pipeline.executePrefill(&.{ 1, 1 }, 2, 0, &state, .{ .max_tokens = 1 }, false, false, null);
     defer if (prefill.last_logits) |v| a.free(v);
     const after_prefill = metrics.snapshot();
     try std.testing.expectEqual(before.counts[@backingInt(metrics.Phase.prefill)] + 1, after_prefill.counts[@backingInt(metrics.Phase.prefill)]);
