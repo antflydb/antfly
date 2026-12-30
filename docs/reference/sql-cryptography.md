@@ -52,7 +52,7 @@ describes the function signatures. Antfly implements the following subset.
 | Recipient OpenPGP | `pgp_pub_encrypt` and `pgp_pub_encrypt_bytea` accept a trusted version 4 binary certificate with one RSA encryption subkey (3,072, 4,096, 6,144 or 8,192 bits, exponent 65,537). Authenticate the certificate in the application. The recipient decrypts outside Antfly. This compatibility path uses classical cryptography. |
 | Message handling | `armor` wraps bytes in ASCII, optionally with paired arrays of header names and values. `dearmor` checks the CRC and returns `bytea`. `pgp_armor_headers` and `pgp_key_id` inspect metadata without authenticating the message. |
 | Binary encodings | `encode(bytea, format)` and `decode(text, format)` convert between bytes and the `hex`, `base64` and `escape` formats. |
-| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. `convert(bytea, source, destination)` returns `bytea`. Supported names are `UTF8`, `LATIN1`, `LATIN2`, `LATIN5`, `LATIN9`, `WIN1250`, `WIN1252` and `SQL_ASCII`. |
+| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. `convert(bytea, source, destination)` returns `bytea`. Supported names are `UTF8`, `LATIN1`, `LATIN2`, `LATIN5`, `LATIN9`, `WIN1250`, `WIN1251`, `WIN1252`, `WIN866`, `ISO_8859_5`, `KOI8R`, `KOI8U` and `SQL_ASCII`. |
 | Hashes and MACs | `digest` and `hmac` accept text or binary data and return `bytea`. For `hmac`, bind the data and key with the same type. See [algorithm names](../../zig/pkg/antfly-embedded/src/sql/pgcrypto_hash.zig). |
 | Random bytes | `gen_random_bytes(n)` returns 1 through 1,024 bytes per call. |
 | Password compatibility | `crypt` and `gen_salt` support bcrypt costs 4 through 12 and SHA-256-crypt and SHA-512-crypt settings from 1,000 through 1,000,000 rounds. `crypt` also accepts existing MD5-crypt settings. |
@@ -116,6 +116,13 @@ Use `UTF8` on either side for Unicode conversion. The direct `LATIN2` and
 For example, byte `80` passes through unchanged even though its meaning
 differs between the two encodings. A nonempty input with no direct
 converter, such as `LATIN1` to `WIN1252`, returns SQLSTATE `42883`.
+
+PostgreSQL supports direct conversions between `WIN1251`, `WIN866`,
+`ISO_8859_5` and `KOI8R`. These mappings can lose information. For example,
+`ґ` (hex `b4` in `WIN1251`) converts to `ad` in `WIN866`, which converts
+back to `ed` (`н`). To preserve a digest or MAC, keep the original bytes.
+To preserve text, convert through `UTF8` so an unrepresentable character
+raises `22P05`. Use `UTF8` for conversions between `KOI8U` and these pages.
 
 `convert` preserves bytes when the encodings match or either side is
 `SQL_ASCII`. Pairing `SQL_ASCII` with `UTF8` still requires valid UTF-8,

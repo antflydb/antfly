@@ -28,6 +28,24 @@ import pytest
 from recovery_files import assert_no_cleartext
 
 
+def cyrillic_direct_inputs():
+    # PostgreSQL 18 direct converters share 66 letters and all nonzero
+    # ASCII bytes. The extra accepted source octets depend on both pages.
+    pages = {
+        "ISO_8859_5": ("iso8859-5", b""),
+        "WIN1251": ("cp1251", bytes.fromhex("a5 b4 aa ba b2 b3 af bf")),
+        "KOI8R": ("koi8-r", bytes.fromhex("bd ad b4 a4 b6 a6 b7 a7")),
+        "WIN866": ("cp866", bytes.fromhex("bd f2 f3 f4 f5 f8 f9")),
+    }
+    letters = "Ёё" + "".join(chr(i) for i in range(0x0410, 0x0450))
+    for source, (codec, extra) in pages.items():
+        common = bytes(range(1, 128)) + letters.encode(codec)
+        for destination in pages:
+            if source != destination:
+                payload = common if destination == "ISO_8859_5" else common + extra
+                yield payload, source, destination
+
+
 def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
     encode = "SELECT encode(%s::bytea, %s::text)"
     decode = "SELECT decode(%s::text, %s::text)"
@@ -47,13 +65,16 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
     # sign in WIN1252. Hash the converted bytes, including in binary mode.
     convert = (
         "SELECT convert_to(%s::text, %s), convert_from(%s::bytea, %s), "
-        "digest(convert_to(%s::text, %s), 'sha256')"
+        "digest(convert_to(%s::text, %s), 'sha256'), "
+        "hmac(convert_to(%s::text, %s), decode('00ff', 'hex'), 'sha256')"
     )
     transcode = (
         "SELECT convert(%s::bytea, %s, 'UTF8'), "
         "pg_catalog.convert(%s::bytea, 'UTF8', %s)"
     )
     win1250 = bytes(i for i in range(1, 256) if i not in (0x81, 0x83, 0x88, 0x90, 0x98))
+    win1251 = bytes(i for i in range(1, 256) if i != 0x98)
+    nonzero = bytes(range(1, 256))
     for label, text, payload in (
         ("ISO 8859-1", "\u0080é", b"\x80\xe9"),
         ("ISO 8859-2", "\u0080ĄŠŹ", b"\x80\xa1\xa9\xac"),
@@ -64,17 +85,23 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         ("LATIN9", bytes(range(1, 256)).decode("iso8859-15"), bytes(range(1, 256))),
         ("Windows 1250", "€ĄŠŹ", b"\x80\xa5\x8a\x8f"),
         ("WIN1250", win1250.decode("cp1250"), win1250),
+        ("ISO_8859_5", nonzero.decode("iso8859-5"), nonzero),
+        ("WIN1251", win1251.decode("cp1251"), win1251),
+        ("WIN866", nonzero.decode("cp866"), nonzero),
+        ("KOI8R", nonzero.decode("koi8-r"), nonzero),
+        ("KOI8U", nonzero.decode("koi8-u"), nonzero),
         ("Windows 1252", "€é", b"\x80\xe9"),
         ("u.t.f 8", "雪", "雪".encode()),
         ("SQL ASCII", "é", "é".encode()),
         ("unknown", None, None),
     ):
-        args = (text, label, payload, label, text, label)
+        args = (text, label, payload, label, text, label, text, label)
         expected = reference.execute(convert, args).fetchone()
         assert expected[:2] == (payload, text)
         for binary in (True, False):
             cursor = antfly.execute(convert, args, prepare=True, binary=binary)
-            assert [column.type_code for column in cursor.description] == [17, 25, 17]
+            oids = [column.type_code for column in cursor.description]
+            assert oids == [17, 25, 17, 17]
             assert cursor.fetchone() == expected
 
         utf8 = text.encode() if text is not None else None
@@ -86,7 +113,7 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
             assert [column.type_code for column in cursor.description] == [17, 17]
             assert cursor.fetchone() == expected
 
-    # The direct Central European maps differ from a UTF8 round trip, even
+    # The direct maps can differ from a UTF8 round trip, even
     # for some unassigned Windows bytes. Check every accepted source octet.
     direct = "SELECT convert(%s::bytea, %s::text, %s::text)"
     latin_gaps = bytes.fromhex("8a 8c 8d 8e 8f 9a 9c 9d 9e 9f")
@@ -94,6 +121,9 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
     for args in (
         (bytes(i for i in range(1, 256) if i not in latin_gaps), "LATIN2", "WIN1250"),
         (bytes(i for i in range(1, 256) if i not in win_gaps), "WIN1250", "LATIN2"),
+        *cyrillic_direct_inputs(),
+        (b"\x98", "WIN1251", "WIN"),
+        (b"", "KOI8U", "KOI8R"),
         (b"\x81", "WIN1250", "WIN1250"),
         (b"\xff", "SQL_ASCII", "LATIN1"),
         (b"\x81", "WIN1250", "SQL_ASCII"),
@@ -117,6 +147,11 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         ("LATIN5", "ISO 8859-9", "Iğdır, İstanbul, Şişli"),
         ("LATIN2", "ISO 8859-2", "Zażółć gęślą jaźń"),
         ("WIN1250", "Windows 1250", "Łódź, Český Krumlov, 10 €"),
+        ("WIN1251", "Windows 1251", "Ґрунт і Європа, 10 €"),
+        ("KOI8U", "KOI8-U", "Україна, Київ, ґанок"),
+        ("KOI8R", "KOI8", "Ёж, ╓╕╖"),
+        ("WIN866", "ALT", "Ёж, № 10"),
+        ("ISO_8859_5", "ISO 8859-5", "Београд, Љубљана"),
     ):
         for sender, receiver in ((reference, antfly), (antfly, reference)):
             packet = sender.execute(
@@ -259,6 +294,16 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         (direct, (b"\x81", "WIN1250", "UTF8"), "22P05"),
         (direct, (b"\x8a", "LATIN2", "WIN1250"), "22P05"),
         (direct, (b"\xa6", "WIN1250", "LATIN2"), "22P05"),
+        (direct, (b"\xaa", "WIN1251", "ISO_8859_5"), "22P05"),
+        (direct, (b"\xa4", "ISO_8859_5", "WIN1251"), "22P05"),
+        (direct, (b"\x98\x00", "WIN1251", "KOI8R"), "22021"),
+        (direct, (b"a", "KOI8U", "KOI8R"), "42883"),
+        (direct, (b"a", "WIN1251", "KOI8U"), "42883"),
+        (direct, (b"a", "WIN1251", "WIN1250"), "42883"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x98", "WIN1251"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("ґ", "KOI8R"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("і", "WIN866"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("A", "CP1251"), "22023"),
         (direct, (b"\xe9", "LATIN1", "WIN1252"), "42883"),
         ("SELECT convert('abc'::text, 'UTF8', 'LATIN1')", (), "42883"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\xff", "UTF.8"), "22021"),
