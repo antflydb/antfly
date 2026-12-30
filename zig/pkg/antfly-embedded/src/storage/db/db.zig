@@ -71581,6 +71581,18 @@ pub const DB = struct {
         return !entry.memberBacked() and entry.embedding_names.len == 0;
     }
 
+    // A member ID has its own storage key. Only rank it against a vector
+    // reader and primary transaction captured at exactly the same sequence.
+    // Parent predicates and hybrid lists need a separate membership proof.
+    fn supportsMemberVectorPin(entry: *const VectorEntry, req: types.SearchRequest) bool {
+        return entry.memberBacked() and entry.embedding_names.len <= 1 and req.dense_queries.len == 1 and
+            req.return_mode == .member and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source and
+            req.full_text == null and req.full_text_queries.len == 0 and req.aggregations_json.len == 0 and
+            req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
+            req.filter_text == null and req.exclusion_text == null and req.resolved_doc_filter == null and
+            !hasNativeDocIdConstraints(req) and req.list_filters.len == 0 and req.doc_filter_bindings.len == 0;
+    }
+
     fn captureStatementVectors(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: *VectorFrontier) ![]VectorPin {
         const manager = self.core.index_manager;
         const reader = frontier.reader;
@@ -71593,7 +71605,8 @@ pub const DB = struct {
             const name = list.index_name;
             const entry = (try denseIndexCallback(self, name)) orelse return error.IndexNotFound;
             if (std.mem.indexOfScalar(*VectorEntry, entries[0..n], entry) != null) continue;
-            if (!supportsParentVectorPin(entry) or entry.vector_loader_context == null or (reader != null and reader.?.asset != null) or
+            if ((!supportsParentVectorPin(entry) and (reader != null or !supportsMemberVectorPin(entry, req))) or
+                entry.vector_loader_context == null or (reader != null and reader.?.asset != null) or
                 (!entry.index.supportsNamespaceRead() and !manager.vectorBlockProjectionRequiredForDenseIndex(name))) return error.UnsupportedQueryRequest;
             const owner_range = self.core.byteRange();
             try self.proveVectorSearchAccessPath(name, .dense_vector, owner_range.start.len != 0 or owner_range.end.len != 0 or frontier.needs_visibility or
@@ -71603,6 +71616,16 @@ pub const DB = struct {
             n += 1;
         }
         const pins = try scratch.alloc(VectorPin, n);
+        if (n == 1 and entries[0].memberBacked()) {
+            // A cached parent-only publication cannot supply member visibility.
+            const entry = entries[0];
+            const current = if (entry.index.supportsNamespaceRead())
+                try manager.captureNamespaceDense(entry, frontier.target)
+            else
+                try manager.captureDenseReadSnapshotWithPrimary(entry, frontier.target, true);
+            pins[0] = current orelse return error.IndexRebuilding;
+            return pins;
+        }
         var opened: usize = 0;
         errdefer for (pins[0..opened]) |*pin| pin.deinit();
         if (n > 1 and (reader == null or reader.?.peers.len == 0)) {
@@ -72904,8 +72927,24 @@ pub const DB = struct {
             const pin = from(ctx).snapshot;
             return pin.namespace_entry orelse pin.entry;
         }
+        fn resolveKey(ctx: ?*anyopaque, alloc: Allocator, entry: *VectorEntry, id: []const u8) anyerror![]u8 {
+            if (entry.embedding_names.len != 0) {
+                // A multi-source posting stores the derived embedding ID.
+                // Keep its artifact reference on the hit and project the
+                // corresponding chunk, as in the ordinary dense reader.
+                if (entry.embedding_names.len != 1 or !internal_keys.matchesDerivedEmbeddingArtifactName(id, entry.embedding_names[0]))
+                    return error.DenseSnapshotNeedsPrimary;
+                const base = internal_keys.derivedEmbeddingBaseKey(id) orelse return error.DenseSnapshotNeedsPrimary;
+                if (!internal_keys.isChunkArtifactRecordKey(base) or
+                    !internal_keys.matchesChunkArtifactName(base, entry.chunk_name orelse return error.DenseSnapshotNeedsPrimary))
+                    return error.DenseSnapshotNeedsPrimary;
+            }
+            return resolveDenseHitKeyCallback(ctx, alloc, entry, id);
+        }
         fn key(ctx: ?*anyopaque, _: []const u8, id: u64) anyerror!?[]u8 {
-            return from(ctx).snapshot.lookupDocKey(id);
+            const bundle = from(ctx).snapshot;
+            if (bundle.entry.memberBacked()) return bundle.lookupScopedDocKey(id);
+            return bundle.lookupDocKey(id);
         }
         fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
             try from(ctx).control.check();
@@ -72942,10 +72981,14 @@ pub const DB = struct {
         }
         fn projectedMany(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8) anyerror![]?[]u8 {
             const self = from(ctx);
-            // Only ordinary primary rows can establish presence via the same
-            // batched read that projects them. Artifacts require their own
-            // membership proof and must retry through ordinary admission.
-            for (keys) |id| if (internal_keys.isInternalUserKey(id)) return error.DenseSnapshotNeedsPrimary;
+            // Pinned projection follows the chunk generation in this same
+            // primary transaction. Never interpret other internal keys (or
+            // chunks belonging to a different source) as result documents.
+            for (keys) |id| {
+                if (!internal_keys.isInternalUserKey(id)) continue;
+                const chunk = self.snapshot.entry.chunk_name orelse return error.DenseSnapshotNeedsPrimary;
+                if (!internal_keys.matchesChunkArtifactName(id, chunk)) return error.DenseSnapshotNeedsPrimary;
+            }
             return self.db.loadProjectedSearchDocumentManyAt(alloc, req, keys, .{
                 .txn = try self.snapshot.documentReadTxn(),
                 .schema = self.schema_view,
@@ -72958,7 +73001,20 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.searchDenseEntryProfiledWithRequest(entry, req);
         }
         fn postprocess(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool) anyerror!types.SearchResult {
-            std.debug.assert(!chunk_backed);
+            if (chunk_backed) {
+                const pin = from(ctx);
+                const entry = pin.snapshot.entry;
+                const txn = pin.snapshot.documentReadTxn() catch |err| {
+                    var owned = raw;
+                    owned.deinit();
+                    return err;
+                };
+                var page = SearchResultContext.init(pin.db, req);
+                page.borrowed = .{ .txn = txn, .schema = pin.schema_view };
+                defer page.deinit();
+                const embedding = if (entry.embedding_names.len == 1) entry.embedding_names[0] else entry.embedding_name orelse entry.config.name;
+                return processVectorPage(&page, alloc, req, raw, true, embedding);
+            }
             return db_query_result_shape.postprocessVectorSearchResult(alloc, req, raw, false, .{
                 .ctx = ctx,
                 .is_visible = visible,
@@ -72971,7 +73027,7 @@ pub const DB = struct {
             return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
         }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .owned_range = self.snapshot.owned_range, .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
+            return .{ .owned_range = self.snapshot.owned_range, .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .resolve_hit_key = resolveKey, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .lookup_doc_ordinals = hitOrdinals, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .load_projected_documents = projectedMany, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
 
@@ -74276,26 +74332,25 @@ pub const DB = struct {
     ) anyerror!types.SearchResult {
         const page: *SearchResultContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         const self = page.db;
-        var processor = page.processor(req, raw.hits.len, chunk_backed, if (chunk_backed) isVisibleSearchHitCallback else isVisibleNonChunkSearchHitCallback);
-        var presence = VectorSearchPresenceContext{
-            .db = self,
-            .ordinary = !chunk_backed,
-            .page = if (page.pin_batches or (page.direct and (chunk_backed or page.source_ancestor))) page else null,
-        };
-        var preparing = true;
-        errdefer if (preparing) {
-            var owned = raw;
-            owned.deinit();
-        };
-        // The vector’s stored row is its presence authority; public chunk
-        // identity stays unchanged so text/vector fusion merges the same member.
-        inline for (.{ self.core.index_manager.denseIndex(req.index_name), self.core.index_manager.sparseIndex(req.index_name) }) |selected| {
-            if (selected) |entry| {
-                if (chunk_backed and entry.embedding_names.len == 0)
-                    presence.embedding_presence_name = entry.embedding_name orelse entry.config.name;
+        var embedding: ?[]const u8 = null;
+        if (chunk_backed) {
+            inline for (.{ self.core.index_manager.denseIndex(req.index_name), self.core.index_manager.sparseIndex(req.index_name) }) |selected| {
+                if (selected) |entry| {
+                    if (entry.embedding_names.len == 0) embedding = entry.embedding_name orelse entry.config.name;
+                }
             }
         }
-        preparing = false;
+        return processVectorPage(page, alloc, req, raw, chunk_backed, embedding);
+    }
+
+    fn processVectorPage(page: *SearchResultContext, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, embedding: ?[]const u8) !types.SearchResult {
+        var processor = page.processor(req, raw.hits.len, chunk_backed, if (chunk_backed) isVisibleSearchHitCallback else isVisibleNonChunkSearchHitCallback);
+        var presence = VectorSearchPresenceContext{
+            .db = page.db,
+            .ordinary = !chunk_backed,
+            .page = if (page.borrowed != null or page.pin_batches or (page.direct and (chunk_backed or page.source_ancestor))) page else null,
+            .embedding_presence_name = embedding,
+        };
         processor.filter_visible_many = filterVectorSearchCandidatesManyCallback;
         processor.filter_visible_many_ctx = &presence;
         return db_query_result_shape.postprocessVectorSearchResult(alloc, page.afterPresence(req), raw, chunk_backed, processor);
