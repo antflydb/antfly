@@ -7385,6 +7385,8 @@ fn projectorConv2dWeightCt(
     in_channels: usize,
     out_channels: usize,
 ) !CT {
+    // Cached weights load on the store's backend (`store.cb`).
+    _ = cb;
     const Load = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -7405,12 +7407,14 @@ fn projectorConv2dWeightCt(
             return self.cb.ensureDeviceResidentOwned(host);
         }
     };
-    return store.cached(name, Load{ .cb = cb, .allocator = allocator, .store = store, .name = name, .kernel_h = kernel_h, .kernel_w = kernel_w, .in_channels = in_channels, .out_channels = out_channels });
+    return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .store = store, .name = name, .kernel_h = kernel_h, .kernel_w = kernel_w, .in_channels = in_channels, .out_channels = out_channels });
 }
 
 /// A zero vector of `len` held for the request under a synthetic name (the
 /// conv stack's bias-free convolutions still take a bias operand).
 fn projectorZeroVectorCt(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, name: []const u8, len: usize) !CT {
+    // Cached weights load on the store's backend (`store.cb`).
+    _ = cb;
     const Load = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -7423,7 +7427,7 @@ fn projectorZeroVectorCt(cb: *const ComputeBackend, allocator: std.mem.Allocator
             return deviceResidentFromFloat32(self.cb, zeros, &shape);
         }
     };
-    return store.cached(name, Load{ .cb = cb, .allocator = allocator, .len = len });
+    return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .len = len });
 }
 
 fn loadConv2dWeightCt(
@@ -7679,6 +7683,8 @@ fn depthwiseConvWeightCt(
     kernel_size: usize,
     hidden: usize,
 ) !CT {
+    // Cached weights load on the store's backend (`store.cb`).
+    _ = cb;
     const Load = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -7761,7 +7767,7 @@ fn depthwiseConvWeightCt(
             return self.finish(transposed, &shape, key, cache);
         }
     };
-    return store.cached(name, Load{ .cb = cb, .allocator = allocator, .store = store, .name = name, .kernel_size = kernel_size, .hidden = hidden });
+    return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .store = store, .name = name, .kernel_size = kernel_size, .hidden = hidden });
 }
 
 fn audioLocalAttentionParams(cfg: AudioConfig, rows: usize) !ops.Gemma4AudioLocalAttentionParams {
@@ -9640,6 +9646,8 @@ fn projectorVectorWeightCt(
     name: []const u8,
     len: usize,
 ) !CT {
+    // Cached weights load on the store's backend (`store.cb`).
+    _ = cb;
     const Load = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -9657,7 +9665,7 @@ fn projectorVectorWeightCt(
             return self.store.weightCt(self.name);
         }
     };
-    return store.cached(name, Load{ .cb = cb, .allocator = allocator, .store = store, .name = name, .len = len });
+    return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .store = store, .name = name, .len = len });
 }
 
 pub fn loadWeightCt(
@@ -9968,6 +9976,8 @@ fn projectorLinearWeightCt(
     in_dim: usize,
     out_dim: usize,
 ) !CT {
+    // Cached weights load on the store's backend (`store.cb`).
+    _ = cb;
     const Load = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -9986,7 +9996,7 @@ fn projectorLinearWeightCt(
             return self.store.linearCt(self.name, self.in_dim, self.out_dim);
         }
     };
-    return store.cached(name, Load{ .cb = cb, .allocator = allocator, .store = store, .name = name, .in_dim = in_dim, .out_dim = out_dim });
+    return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .store = store, .name = name, .in_dim = in_dim, .out_dim = out_dim });
 }
 
 pub fn loadLinearWeightCt(
