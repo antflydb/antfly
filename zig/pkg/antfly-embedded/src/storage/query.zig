@@ -97,6 +97,8 @@ pub fn executeStorageKernelGraphExpand(
     if (req.topology_epoch != 0) return error.InvalidArgument;
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
+    var lease = try db.beginGraphExpansionLease(req.index_name);
+    defer lease.release();
     const expansions = try alloc.alloc(local_graph.GraphExpansion, req.frontier.len);
     var initialized: usize = 0;
     errdefer {
@@ -108,7 +110,7 @@ pub fn executeStorageKernelGraphExpand(
         errdefer alloc.free(frontier_key);
         const search_req = try local_graph.frontierItemToSearchRequest(alloc, req, item);
         defer local_graph.freeExpandSearchRequest(alloc, search_req);
-        var result = try db.search(alloc, search_req);
+        var result = (try lease.search(alloc, search_req)).result;
         defer result.deinit();
         var graph_result = if (result.graph_results.len > 0) take: {
             if (req.exclude_nodes.len == 0 and req.exclude_edges.len == 0) {

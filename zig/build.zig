@@ -1210,7 +1210,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     production_antfly_imports.storage_boundary.configureSources(retained_graph_tests.root_module, false, false);
     b.step("antfly-retained-graph-test", "Verify immutable graph cuts retain backing stores across index retirement").dependOn(&b.addRunArtifact(retained_graph_tests).step);
 
-    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph statement cut"}, .root_module = b.createModule(.{
+    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{ "retained graph statement cut", "raw graph opaque lease" }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_db_test_root.zig"),
         .target = target,
         .optimize = optimize,

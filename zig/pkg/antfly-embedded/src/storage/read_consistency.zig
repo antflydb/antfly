@@ -182,11 +182,45 @@ pub const ReadSafetyBarrier = struct {
         native: ?NativeCut = null,
         quepaxa: ?QuePaxaCut = null,
 
+        // Local only. Under the apply lock, the raw projection at this
+        // prefix and the native owner both identified the same last
+        // statement. A control slot or a duplicate can consume a slot
+        // without modifying the statement timeline.
+        local_statement: ?LocalStatement = null,
+
+        pub const LocalStatement = struct {
+            through: u64,
+            term: u64,
+            index: u64,
+        };
+
+        pub fn matchesStatement(self: @This(), position: anytype) bool {
+            const cut = self.quepaxa orelse return false;
+            const epoch = cut.positionEpoch(self.applied_index) orelse return false;
+            if (self.local_statement) |head| {
+                return head.through == self.applied_index and head.index != 0 and head.index < self.applied_index and
+                    head.term != 0 and head.term <= epoch and position.index == head.index and position.term == head.term;
+            }
+            return cut.parent_seal == null and position.index == self.applied_index and position.term == epoch;
+        }
+
         pub const QuePaxaCut = struct {
             incarnation: [32]u8,
             configuration: u64,
             prefix: [32]u8,
             mount_generation: u64 = 0,
+            // A newly activated voter can serve the exact predecessor
+            // seal before it has ordered its first slot. The serving
+            // configuration still fences reads and work. Only the durable
+            // position belongs to the previous configuration.
+            parent_seal: ?u64 = null,
+
+            pub fn positionEpoch(self: @This(), index: u64) ?u64 {
+                if (index == 0 or self.configuration == 0) return null;
+                const seal = self.parent_seal orelse return self.configuration;
+                if (index != seal or self.configuration == 1) return null;
+                return self.configuration - 1;
+            }
         };
 
         pub const NativeCut = struct {
@@ -195,7 +229,8 @@ pub const ReadSafetyBarrier = struct {
             primary_sequence: u64,
         };
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-            return (comptime std.mem.eql(u8, field, "local_catalog")) or (comptime std.mem.eql(u8, field, "local_mount")) or ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
+            return (comptime std.mem.eql(u8, field, "local_statement")) or
+                (comptime std.mem.eql(u8, field, "local_catalog")) or (comptime std.mem.eql(u8, field, "local_mount")) or ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
                 ((comptime std.mem.eql(u8, field, "quepaxa")) and self.quepaxa == null);
         }
         pub fn jsonStringify(self: @This(), stream: anytype) @TypeOf(stream.*).Error!void {

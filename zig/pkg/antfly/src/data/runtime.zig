@@ -2772,7 +2772,11 @@ pub const RaftTableApplyStateMachine = struct {
         defer record.deinit();
         const checkpoint_member = switch (driver) {
             .raft => null,
-            .quepaxa => |binding| try (binding orelse return error.InvalidTimelineOwner).placementFor(group_id, entry.term, record.value.fence),
+            .quepaxa => |binding| blk: {
+                const mounted = binding orelse return error.InvalidTimelineOwner;
+                try mounted.requireReplayPosition(entry.term, entry.index);
+                break :blk try mounted.placementFor(group_id, mounted.configuration, record.value.fence);
+            },
         };
         if (projected_entry.predecessor) |prior| {
             try owner.verifyStatementPredecessor(self.alloc, &record.value, prior);
@@ -2790,7 +2794,7 @@ pub const RaftTableApplyStateMachine = struct {
             const member = checkpoint_member orelse try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
             const config = switch (driver) {
                 .raft => null,
-                .quepaxa => |binding| (binding orelse return error.InvalidTimelineOwner).statement_config orelse return error.InvalidTimelineOwner,
+                .quepaxa => |binding| try binding.?.installationConfig(entry.term, install.intent),
             };
             try owner.installStatementAtOrderedEntry(self.alloc, &install, member, config);
             return .exact;
@@ -3547,8 +3551,51 @@ pub const RaftTableApplyStateMachine = struct {
         metadata_group: u64,
         incarnation: [32]u8,
         configuration: u64,
-        statement_config: ?@import("../metadata/storage/statement_activation.zig").QuePaxaConfig = null,
+        statement_config: ?Activation.QuePaxaConfig = null,
         member: antfly.raft.ReadSafetyBarrier.Placement,
+        inherited: ?Inherited = null,
+
+        const Activation = @import("../metadata/storage/statement_activation.zig");
+
+        // A successor replays the original slot epochs. This proof is
+        // private to ordered apply. placementFor still requires the live
+        // configuration for every control, admission and worker request.
+        pub const Inherited = struct {
+            log: *const anyopaque,
+            epochAt: *const fn (*const anyopaque, u64) anyerror!u64,
+            seal: u64,
+            predecessor: Activation.QuePaxaConfig,
+        };
+
+        pub fn requireReplayPosition(binding: *const @This(), epoch: u64, index: u64) !void {
+            if (epoch == 0 or index == 0) return error.InvalidTimelinePosition;
+            if (binding.inherited) |history| {
+                if (index <= history.seal) {
+                    if (epoch >= binding.configuration or try history.epochAt(history.log, index) != epoch)
+                        return error.InvalidTimelineOwner;
+                    return;
+                }
+            }
+            if (epoch != binding.configuration) return error.InvalidTimelineOwner;
+        }
+
+        // Called only after validating the original slot and matching the
+        // decoded install with the durable projection. A multi-hop transfer
+        // retains the exact older installation in the certified prefix.
+        pub fn installationConfig(binding: *const @This(), epoch: u64, intent: Activation.Intent) !Activation.QuePaxaConfig {
+            const active = binding.statement_config orelse return error.InvalidTimelineOwner;
+            if (epoch == active.epoch) return active;
+            const history = binding.inherited orelse return error.InvalidTimelineOwner;
+            if (epoch == history.predecessor.epoch) return history.predecessor;
+            if (epoch == 0 or epoch > history.predecessor.epoch) return error.InvalidTimelineOwner;
+            for (intent.ranges) |range| {
+                if (range.group != binding.group) continue;
+                const original = range.quepaxa orelse return error.InvalidTimelineOwner;
+                if (original.epoch != epoch or original.application != active.application) return error.InvalidTimelineOwner;
+                return original;
+            }
+            return error.InvalidTimelineOwner;
+        }
 
         pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {
             if (group == 0 or configuration == 0 or binding.group != group or binding.configuration != configuration or
@@ -14903,11 +14950,14 @@ pub const DataServer = struct {
                 const reads = barrier orelse return error.ReadUnavailable;
                 if (self.before.term != 0 or self.before.incarnation != 0 or
                     prior.configuration == 0 or self.before.applied_index == 0 or
-                    self.probe.progress.position.index != self.before.applied_index or self.probe.progress.position.term != prior.configuration or
-                    next.probe.progress.position.index != next.before.applied_index or next.probe.progress.position.term != current.configuration or
+                    !self.before.matchesStatement(self.probe.progress.position) or
+                    !next.before.matchesStatement(next.probe.progress.position) or
+                    next.probe.progress.position.index < self.probe.progress.position.index or
+                    next.probe.progress.position.term < self.probe.progress.position.term or
                     prior.mount_generation == 0 or prior.mount_generation != current.mount_generation or
                     prior.configuration != current.configuration or !std.meta.eql(prior.incarnation, current.incarnation) or
-                    (self.before.applied_index == next.before.applied_index and !std.meta.eql(prior.prefix, current.prefix)))
+                    (self.before.applied_index == next.before.applied_index and
+                        (prior.parent_seal != current.parent_seal or !std.meta.eql(prior.prefix, current.prefix))))
                     return error.ReadUnavailable;
                 if (self.before.applied_index != next.before.applied_index) {
                     try reads.validateRetainedProof(group, self.before, deadline, cancellation);

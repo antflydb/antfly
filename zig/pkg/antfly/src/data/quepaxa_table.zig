@@ -732,8 +732,8 @@ pub const TableHost = struct {
                 split.acknowledgement != null or split.delta_sequence != 0) return null;
             const projected = store.observeMergeMembership(a, group) catch return null;
             const head = projected.statement_head orelse return null;
-            if (projected.applied_index != proof.applied_index or head.position.index != proof.applied_index or
-                head.position.term != cut.configuration or head.seal != null or projected.statement_drain != null or
+            if (projected.applied_index != proof.applied_index or !proof.matchesStatement(head.position) or
+                head.seal != null or projected.statement_drain != null or
                 projected.receiver != null or projected.source_scope != null or
                 !std.meta.eql(projected.statement_target orelse return null, target)) return null;
             return .{ .group = group, .root = root, .index = proof.applied_index, .cut = cut };
@@ -1631,6 +1631,26 @@ fn replicaStorageAvailabilityError(err: anyerror) anyerror {
     };
 }
 
+// A certified prefix can end in slots with no application payload.
+// Never infer that a gap is harmless from the index difference. The raw
+// statement cursor was advanced atomically with each non-empty command.
+// Read it and its watermark in one transaction, under the same peer lock
+// as the completed prefix and the resident owner's progress.
+fn bindStatementCursor(proof: *ReadSafetyBarrier.FrozenProof, progress: anytype, projection: @import("merge_membership_admission.zig").Observation) !void {
+    const head = projection.statement_head orelse return error.InvalidTimelinePosition;
+    if (projection.applied_index != proof.applied_index or projection.statement_drain != null or
+        !std.meta.eql(head.position, progress.position) or !std.meta.eql(head.seal, progress.seal)) return error.InvalidTimelinePosition;
+    var candidate = proof.*;
+    candidate.local_statement = .{ .through = proof.applied_index, .index = head.position.index, .term = head.position.term };
+    if (!candidate.matchesStatement(progress.position)) return error.InvalidTimelinePosition;
+    proof.* = candidate;
+}
+
+fn parentSealAt(config: anytype, index: u64) ?u64 {
+    const parent = config.parent orelse return null;
+    return if (parent.index == index) index else null;
+}
+
 pub fn Mount(comptime Peer: type, comptime Sink: type) type {
     return struct {
         const Self = @This();
@@ -1757,6 +1777,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .completed = .{ .applied_index = index, .quepaxa = .{
                     .incarnation = token.incarnation,
                     .configuration = token.configuration,
+                    .parent_seal = parentSealAt(config, index),
                     .prefix = capture.hash,
                 } },
             };
@@ -3249,14 +3270,26 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const observed = try req.owner.observeResidentStatement(config.group, req.table, req.descriptor, req.fence.statement_timeline.?.lineage, req.participant, req.evidence, req.deadline_ns);
                     const position = observed.progress.progress.position;
                     const ns = req.fence.route.identity_namespace;
-                    if (index == 0 or position.index != index or position.term != config.epoch or
-                        !observed.progress.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelinePosition;
-                    if (c.captured) |out| out.* = prefix;
-                    c.cut = .{ .proof = .{ .applied_index = index, .quepaxa = .{
+                    const cut = ReadSafetyBarrier.FrozenProof.QuePaxaCut{
                         .incarnation = incarnation,
                         .configuration = config.epoch,
+                        .parent_seal = parentSealAt(config, index),
                         .prefix = prefix.cut.hash,
-                    } }, .observed = observed };
+                    };
+                    if (!observed.progress.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelinePosition;
+                    var proof: ReadSafetyBarrier.FrozenProof = .{ .applied_index = index, .quepaxa = cut };
+                    if (position.index < index) {
+                        const store = m.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                        // The projection and primary were installed together
+                        // for compacted slots. For a retained slot also check
+                        // its original configuration directly in the WAL.
+                        if (m.peer.log.committedPosition(position.index)) |entry| {
+                            if (entry.epoch != position.term) return error.InvalidTimelinePosition;
+                        } else |err| if (err != error.SnapshotRequired) return err;
+                        try bindStatementCursor(&proof, observed.progress.progress, try store.observeMergeMembership(m.peer.alloc, config.group));
+                    } else if (!proof.matchesStatement(position)) return error.InvalidTimelinePosition;
+                    if (c.captured) |out| out.* = prefix;
+                    c.cut = .{ .proof = proof, .observed = observed };
                     const delivery_target = req.delivery_target orelse return;
                     if (c.captured != null or req.evidence != .projection or
                         req.participant == null or m.binding.split_binding != null or observed.progress.progress.seal != null) return;
@@ -3462,7 +3495,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (applied == 0 or applied > log.committed) return error.ReadUnavailable;
             if (expected) |prior| {
                 const cut = prior.quepaxa orelse return error.SqlRelationOwnerChanged;
-                if (cut.configuration != cfg.epoch or !std.meta.eql(cut.incarnation, incarnation) or
+                if (cut.configuration != cfg.epoch or cut.parent_seal != parentSealAt(cfg, prior.applied_index) or
+                    !std.meta.eql(cut.incarnation, incarnation) or
                     prior.applied_index > applied or prior.applied_index == 0) return error.SqlRelationOwnerChanged;
                 const hash = log.prefixHash(prior.applied_index) catch return error.SqlRelationOwnerChanged;
                 if (!std.meta.eql(hash, cut.prefix)) return error.SqlRelationOwnerChanged;
@@ -3471,6 +3505,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .applied_index = applied, .quepaxa = .{
                 .incarnation = incarnation,
                 .configuration = cfg.epoch,
+                .parent_seal = parentSealAt(cfg, applied),
                 .prefix = try log.prefixHash(applied),
             } };
         }
@@ -3485,6 +3520,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .applied_index = prefix.index, .quepaxa = .{
                 .incarnation = replica_incarnation,
                 .configuration = config.epoch,
+                .parent_seal = parentSealAt(config, prefix.index),
                 .prefix = prefix.hash,
             } };
         }
@@ -3495,7 +3531,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const config = self.peer.log.config;
             const cut = proof.quepaxa orelse return error.ReadUnavailable;
             if (group != config.group or proof.native != null or proof.incarnation != 0 or proof.term != 0 or
-                cut.configuration != config.epoch or
+                cut.configuration != config.epoch or cut.parent_seal != parentSealAt(config, proof.applied_index) or
                 !std.meta.eql(config.incarnation, @as(?[32]u8, cut.incarnation))) return error.ReadUnavailable;
             try cancellation.check();
             const io = self.peer.io;
@@ -3527,7 +3563,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const config = self.peer.log.config;
             const cut = proof.quepaxa orelse return error.SqlRelationOwnerChanged;
             if (group != config.group or proof.native != null or proof.incarnation != 0 or proof.term != 0 or
-                cut.configuration != config.epoch or
+                cut.configuration != config.epoch or cut.parent_seal != parentSealAt(config, proof.applied_index) or
                 !std.meta.eql(config.incarnation, @as(?[32]u8, cut.incarnation))) return error.SqlRelationOwnerChanged;
 
             try cancellation.check();
@@ -7014,6 +7050,50 @@ test "QuePaxa backup decoder admission retries only unavailable observations bef
     wait.cancellation = .{ .ptr = &canceled, .check_fn = Fixture.cancel };
     try std.testing.expectError(error.Canceled, wait.requireRecoveryDecoders(&canceled, 71, .backup));
     try std.testing.expectEqual(@as(usize, 0), canceled.probes);
+}
+
+test "QuePaxa slot admission distinguishes an empty suffix from a lagging statement" {
+    const admission = @import("merge_membership_admission.zig");
+    const head: admission.StatementHead = .{ .position = .{ .term = 2, .index = 17 }, .seal = null };
+    const raw: admission.Observation = .{ .applied_index = 19, .statement_head = head };
+    const base: ReadSafetyBarrier.FrozenProof = .{ .applied_index = 19, .quepaxa = .{
+        .configuration = 3,
+        .incarnation = @splat(1),
+        .prefix = @splat(3),
+        .parent_seal = 19,
+        .mount_generation = 7,
+    } };
+    try std.testing.expect(!base.matchesStatement(head.position));
+    var proof = base;
+    try bindStatementCursor(&proof, head, raw);
+    try std.testing.expect(proof.matchesStatement(head.position));
+    try std.testing.expect(!proof.matchesStatement(.{ .term = 2, .index = 18 }));
+    try std.testing.expect(!proof.matchesStatement(.{ .term = 3, .index = 17 }));
+    // A subsequent duplicate in the new epoch has its own raw cut.
+    proof.applied_index += 1;
+    proof.quepaxa.?.parent_seal = null;
+    try std.testing.expect(!proof.matchesStatement(head.position));
+    try std.testing.expectError(error.InvalidTimelinePosition, bindStatementCursor(&proof, head, raw));
+    var newer = raw;
+    newer.applied_index += 1;
+    try bindStatementCursor(&proof, head, newer);
+    try std.testing.expect(proof.matchesStatement(head.position));
+    for (0..7) |i| {
+        var invalid = raw;
+        switch (i) {
+            0 => invalid.applied_index -= 1,
+            1 => invalid.applied_index += 1,
+            2 => invalid.statement_head.?.position.index += 1,
+            3 => invalid.statement_head.?.position.term += 1,
+            4 => invalid.statement_head = null,
+            5 => invalid.statement_drain = @splat(2),
+            6 => invalid.statement_head.?.seal = .{ .plan = @splat(3), .bounds = @splat(4) },
+            else => unreachable,
+        }
+        var fresh = base;
+        try std.testing.expectError(error.InvalidTimelinePosition, bindStatementCursor(&fresh, head, invalid));
+        try std.testing.expectEqualDeep(base, fresh);
+    }
 }
 
 test "QuePaxa slot admission distinguishes canceled discovery from a completed mutation" {

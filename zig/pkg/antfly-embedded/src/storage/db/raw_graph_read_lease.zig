@@ -53,11 +53,14 @@ test "raw graph opaque lease retains the actual gate and releases failed ownersh
     try std.testing.expectError(error.OutOfMemory, begin(&fixture));
     try std.testing.expect(state.row_policy_gate.quiesced());
     fixture.alloc = std.testing.allocator;
-    var lease: contract.Lease = .{ .handle = try begin(&fixture) };
-    try state.row_policy_gate.beginPreparing(.disabled);
-    try std.testing.expect(!state.row_policy_gate.quiesced());
-    try std.testing.expectError(error.RowPolicyUnsupported, begin(&fixture));
-    try lease.check();
-    lease.release();
+    {
+        var lease: contract.Lease = .{ .handle = try begin(&fixture) };
+        defer lease.release();
+        try lease.check();
+        try state.row_policy_gate.beginPreparing(.disabled);
+        try std.testing.expect(!state.row_policy_gate.quiesced());
+        try std.testing.expectError(error.RowPolicyUnsupported, begin(&fixture));
+        try std.testing.expectError(error.RowPolicyCatalogChanged, lease.check());
+    }
     try std.testing.expect(state.row_policy_gate.quiesced());
 }

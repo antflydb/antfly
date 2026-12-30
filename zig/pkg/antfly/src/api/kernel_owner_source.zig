@@ -6001,7 +6001,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The persisted topology cut carries the ordered entry's term.
         // QuePaxa stores the configuration epoch there and keeps the Raft
         // fields of its independently validated prefix proof at zero.
-        const ordered_term = if (proof.quepaxa) |cut| cut.configuration else proof.term;
+        const ordered_term = if (proof.quepaxa) |cut|
+            cut.positionEpoch(proof.applied_index) orelse return error.ReadUnavailable
+        else
+            proof.term;
         if (comptime kind == .outcome) {
             if (request.entry.term == 0 or request.entry.index == 0) return error.InvalidOrderedApplyReceipt;
             if (request.minimum_applied_index < request.entry.index) return error.InvalidHistoryAdmission;

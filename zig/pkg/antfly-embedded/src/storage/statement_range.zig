@@ -236,7 +236,7 @@ pub const Owner = struct {
     lineage: Id,
     incarnation: Id,
 
-    fn validate(owner: Owner) !void {
+    pub fn validate(owner: Owner) !void {
         const zero: Id = @splat(0);
         if (std.meta.eql(owner.lineage, zero) or std.meta.eql(owner.incarnation, zero))
             return error.InvalidTimelineOwner;
@@ -1077,6 +1077,44 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     }
     try requireDrained(txn);
     return progress;
+}
+
+/// A replicated snapshot preserves its lineage, receipts and pending
+/// transactions. Only the physical owner changes. Call exclusively on a
+/// verified private stage. On failure the caller discards the whole stage.
+pub fn bindReplicaSnapshot(
+    alloc: std.mem.Allocator,
+    store: *@import("docstore.zig").DocStore,
+    source_root: ?u128,
+    destination: Binding,
+) !void {
+    var bytes: [@max(State.size, State.successor_size, State.seal_size)]u8 = undefined;
+    var size: usize = undefined;
+    var previous: Owner = undefined;
+    var next: Owner = undefined;
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const head = try recoveryHead(&read) orelse return;
+        const source: Binding = .{ .root = source_root orelse return error.InvalidTimelineOwner, .namespace = destination.namespace };
+        previous = head.entry.owner;
+        if (!std.meta.eql(previous.incarnation, source.domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        next = .{ .lineage = previous.lineage, .incarnation = destination.domain() orelse return error.InvalidTimelineOwner };
+        if (std.meta.eql(previous, next)) return;
+
+        // recoveryHead verified the record format, checksum and matching
+        // ordered receipt. Keep the entire historical parent or seal proof.
+        const original = try read.get(&state_key);
+        size = original.len;
+        @memcpy(bytes[0..size], original);
+        bytes[20..36].* = next.incarnation;
+        const body = bytes[0 .. size - 8];
+        std.mem.writeInt(u64, bytes[body.len..][0..8], std.hash.XxHash64.hash(0, body), .big);
+        _ = try State.decode(bytes[0..size], next);
+    }
+    try @import("transactions.zig").bindReplicaRetirements(alloc, store, previous, next);
+    try store.putBatch(&.{.{ .key = &state_key, .value = bytes[0..size] }}, &.{});
 }
 
 /// Detach a drained source history from an unpublished historical copy.

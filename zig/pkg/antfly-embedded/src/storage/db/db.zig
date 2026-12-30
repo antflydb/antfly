@@ -4254,6 +4254,60 @@ pub const DB = struct {
         return error.SqlStatementSnapshotRequired;
     }
 
+    const GraphReadPosition = struct {
+        primary: u64,
+        graph: u64,
+
+        // The caller holds the graph replay mutex. A graph may skip
+        // unrelated primary writes, never a pending edge mutation.
+        fn checkpoint(self: @This(), read: *docstore_mod.DocStore.Txn, name: []const u8, config_hash: @FieldType(apply_state.ProjectionCheckpoint, "config_hash")) !apply_state.ProjectionCheckpoint {
+            const value = try apply_state.loadProjectionCheckpointTxn(read, name);
+            if (value.status != .clean or value.config_hash != config_hash or
+                value.applied_sequence < self.graph or value.applied_sequence > self.primary)
+                return error.ReadUnavailable;
+            return value;
+        }
+    };
+
+    fn graphReadPosition(self: *DB, read: *docstore_mod.DocStore.Txn) !GraphReadPosition {
+        const primary = try self.core.store.lastReplaySequenceFromTxn(read, 0);
+        const key = @import("../internal_keys.zig").replayLatestSequenceKey(@intCast(@backingInt(@import("derived/change_journal.zig").TargetHint.graph)));
+        const raw = read.get(&key) catch |err| switch (err) {
+            error.NotFound => return .{ .primary = primary, .graph = 0 },
+            else => return err,
+        };
+        if (raw.len != 8) return error.CorruptReplayMetadata;
+        return .{ .primary = primary, .graph = std.mem.readInt(u64, raw[0..8], .little) };
+    }
+
+    /// One physical expansion can visit many frontier vertices. Keep the
+    /// primary apply fence across them and certify projection coverage at
+    /// the same position used by the retained graph reader. No peer I/O
+    /// or publication wait is allowed while this lease is held.
+    pub fn beginGraphExpansionLease(self: *DB, name: []const u8) !QueryReadLease {
+        if (comptime storage_engine.enabled) @compileError("graph expansion belongs to the storage owner");
+        var lease = try self.beginQueryReadLease();
+        errdefer lease.release();
+        try self.requireGraphEndpointCleanupReady();
+        if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        try self.requireNativeRestoreServing(&read);
+        try transactions_mod.checkExternalReadAdmission(&read);
+        if (try readableWindow(&read, self.statementBinding().domain()) != null and !hierarchy_graph.isIndex(name)) {
+            try self.failIfIndexQuarantined(name);
+            const entry = self.core.index_manager.graphIndex(name) orelse return error.IndexNotFound;
+            if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
+            defer entry.apply_mutex.unlock();
+            const position = try self.graphReadPosition(&read);
+            _ = try position.checkpoint(&read, name, types.indexConfigHash(entry.config));
+        }
+        // The generation has been inspected. Even the first frontier
+        // search must keep it through execution.
+        lease.generation_exposed = true;
+        return lease;
+    }
+
     pub fn captureRelationalStatementSnapshotWithGraphs(self: *DB, names: []const []const u8) !RelationalStatementSnapshot {
         if (comptime storage_engine.enabled) return RelationalStatementSnapshot.fromIssued(try storage_engine.call("captureRelationalStatementSnapshotWithGraphs", .{ self, names }));
         return self.captureRelationalStatementSnapshotLocal(names, false);
@@ -4299,17 +4353,7 @@ pub const DB = struct {
             for (graphs[0..captured_graphs]) |*graph| graph.read.deinit();
             self.alloc.free(graphs);
         }
-        const source_sequence = if (names.len == 0) 0 else try self.core.store.lastReplaySequenceFromTxn(&read, 0);
-        const source_graph_sequence = blk: {
-            if (names.len == 0) break :blk @as(u64, 0);
-            const key = @import("../internal_keys.zig").replayLatestSequenceKey(@intCast(@backingInt(@import("derived/change_journal.zig").TargetHint.graph)));
-            const raw = read.get(&key) catch |err| switch (err) {
-                error.NotFound => break :blk @as(u64, 0),
-                else => return err,
-            };
-            if (raw.len != 8) return error.CorruptReplayMetadata;
-            break :blk std.mem.readInt(u64, raw[0..8], .little);
-        };
+        const position = if (names.len == 0) null else try self.graphReadPosition(&read);
         const capture_time = currentTimeNs();
         for (names, 0..) |name, index| {
             for (names[0..index]) |prior| if (std.mem.eql(u8, name, prior)) return error.InvalidQueryRequest;
@@ -4318,13 +4362,12 @@ pub const DB = struct {
             // Never wait for a replay worker while holding a cohort fence.
             if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
             defer entry.apply_mutex.unlock();
-            const checkpoint = try apply_state.loadProjectionCheckpointTxn(&read, name);
-            if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config) or checkpoint.applied_sequence < source_graph_sequence or checkpoint.applied_sequence > source_sequence) return error.ReadUnavailable;
+            const checkpoint = try position.?.checkpoint(&read, name, types.indexConfigHash(entry.config));
             var pinned = try entry.index.retainEdgeReadWithProof(.both);
             errdefer pinned.deinit();
             graphs[index] = .{ .read = pinned, .proof = .{
-                .source_sequence = source_sequence,
-                .source_graph_sequence = source_graph_sequence,
+                .source_sequence = position.?.primary,
+                .source_graph_sequence = position.?.graph,
                 .applied_sequence = checkpoint.applied_sequence,
                 .config_hash = checkpoint.config_hash,
                 .graph_generation = pinned.context.read_generation.?,
@@ -33783,7 +33826,7 @@ pub const DB = struct {
         receipt: ?OrderedApplyReceipt,
         root_generation: u64,
     ) !void {
-        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null, false);
+        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null, false, null);
     }
 
     pub fn repairVerifiedPrimarySnapshotWithKeys(
@@ -33794,8 +33837,9 @@ pub const DB = struct {
         root_generation: u64,
         keys: ?@import("native_raft_snapshot_contract.zig").ManagedCutKeys,
         replicated_leann: bool,
+        origin: ?native_backup.Origin,
     ) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys, replicated_leann });
+        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys, replicated_leann, origin });
         try staged.validatePath(staged.path());
         var options: OpenOptions = .{
             .staged_generation = staged,
@@ -33822,7 +33866,8 @@ pub const DB = struct {
         // owner's transient in-memory structures.
         var verify = try DB.open(alloc, staged.path(), options);
         defer verify.close();
-        try verify.verifyTransferablePrimarySnapshot(namespace, receipt);
+        try verify.verifyTransferablePrimarySnapshotImage(namespace, receipt, origin);
+        try apply_receipts.visibility.bindReplicaSnapshot(alloc, verify.core.store, if (origin) |source| source.physical_root_incarnation else null, verify.statementBinding());
         try verify.core.index_manager.requireRestoreIndexLoads();
         if (verify.core.index_manager.hasRepairUnavailableIndexes()) return error.RestoreIndexAvailabilityIncomplete;
         for (verify.core.index_manager.dense_indexes.items) |*entry| {

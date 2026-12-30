@@ -138,7 +138,7 @@ pub fn prepareStream(alloc: std.mem.Allocator, io: std.Io, input: anytype, recei
     }
     try cancellation.check();
     const applied: ?local.storage_db_types.OrderedApplyReceipt = if (expected.native_index == 0) null else .{ .term = expected.native_term, .index = expected.native_index };
-    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann);
+    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann, expected.origin);
     // The first read only verifies the primary. Repair creates the new
     // journal, so the second open can require its authenticated envelope.
     opts.change_journal_backend = null;
