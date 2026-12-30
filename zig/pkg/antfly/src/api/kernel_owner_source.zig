@@ -15150,9 +15150,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
-            return captureSnapshotWithGraphs(ptr, alloc, &.{});
+            return captureSnapshotWithIndexes(ptr, alloc, .{});
         }
-        fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
+        fn captureSnapshotWithIndexes(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: db_types.StatementIndexes) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const authority = try self.snapshotAuthority();
             // The cohort validates its frozen proofs after forking every
@@ -15160,12 +15160,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             // Remote owners also validate before publishing a snapshot token.
             // Keep the route, cancellation and native checks around the fork
             // without requesting two extra quorum reads per participant.
-            const pending = if (indexes.len == 0 and authority == .certified and self.route.route.execution == .replicated)
+            const pending = if (indexes.empty() and authority == .certified and self.route.route.execution == .replicated)
                 self.owner.readers
             else
                 null;
             if (pending != null) try validateLocal(self) else try validate(self);
-            const native = try self.native.captureSnapshotWithGraphs(alloc, indexes);
+            const native = try self.native.captureSnapshotWithIndexes(alloc, indexes);
             errdefer native.deinit();
             if (pending != null) try validateLocal(self) else try validate(self);
             var owner = self.owner.cloneRead();
@@ -15828,7 +15828,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             trace = null;
         }
-        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_graphs = RetainedStatementFence.captureSnapshotWithGraphs, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
+        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_indexes = RetainedStatementFence.captureSnapshotWithIndexes, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
     }
 
     fn prepareRetainedScanRead(self: *ProvisionedKernelOwnerSource, group: u64, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !void {

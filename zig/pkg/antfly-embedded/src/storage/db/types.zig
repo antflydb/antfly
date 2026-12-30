@@ -2149,6 +2149,19 @@ pub const ColumnarScanStats = struct {
     primary_rows_read: u64 = 0,
 };
 
+/// Projections that have to be frozen under the primary statement fence.
+/// Text selection uses the table's primary document index and its analyzers.
+pub const StatementIndexes = struct {
+    graphs: []const []const u8 = &.{},
+    text: bool = false,
+    deadline_ns: ?u64 = null,
+    cancellation: ?CancellationToken = null,
+
+    pub fn empty(self: @This()) bool {
+        return self.graphs.len == 0 and !self.text;
+    }
+};
+
 /// Borrowed typed request for native callers. Encoded only at an archive or
 /// network boundary; fields and JSON operands must outlive the synchronous scan.
 pub const RelationalRowQuery = struct {
@@ -2188,9 +2201,18 @@ pub const RelationalRowQuery = struct {
     /// every owner before rows. No LIMIT/top-K bound is part of membership.
     pub const TextFilter = struct {
         query: []const u8,
+        format: enum { query_string, statement_pattern } = .query_string,
+
         index: ?[]const u8 = null,
         config_hash: ?u64 = null,
         memory_bytes: usize = 32 * 1024 * 1024,
+
+        pub fn digest(self: @This()) [32]u8 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            if (self.format == .statement_pattern) hash.update("antfly:statement-pattern:v1\x00");
+            hash.update(self.query);
+            return hash.finalResult();
+        }
     };
     text_filter: ?TextFilter = null,
     tenant_vector: ?TenantVector = null,

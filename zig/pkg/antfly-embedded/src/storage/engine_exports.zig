@@ -809,8 +809,8 @@ fn waitForResolvedTransactionSyncTargetWithCancellation(self: *DB, sync_level: t
     return .{ .value = self.waitForResolvedTransactionSyncTargetWithCancellation(sync_level, sequence, phase, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn captureRelationalStatementSnapshotWithGraphs(self: *DB, names: []const []const u8) engine.Outcome(session_contract.Statement) {
-    return .{ .value = read_sessions.captureWithGraphs(self, names) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn captureRelationalStatementSnapshotWithIndexes(self: *DB, indexes: types.StatementIndexes) engine.Outcome(session_contract.Statement) {
+    return .{ .value = read_sessions.captureWithIndexes(self, indexes) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 fn relationalGraphSnapshotPage(self: *DB, cut: session_contract.Handle, alloc: Allocator, request: @import("graph_read_snapshot.zig").Request) engine.Outcome(@import("graph_read_snapshot.zig").Page) {
     return .{ .value = read_sessions.graphSnapshotPage(self, cut, alloc, request) catch |err| return .{ .failure = .init(@errorName(err)) } };

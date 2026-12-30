@@ -453,7 +453,7 @@ pub const VTable = struct {
     tryStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryRankedStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryEmbeddedBackupReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
-    captureRelationalStatementSnapshotWithGraphs: *const fn (self: *DB, names: []const []const u8) Outcome(session_contract.Statement),
+    captureRelationalStatementSnapshotWithIndexes: *const fn (self: *DB, indexes: types.StatementIndexes) Outcome(session_contract.Statement),
     relationalGraphSnapshotPage: *const fn (self: *DB, snapshot: session_contract.Handle, alloc: Allocator, request: @import("graph_read_snapshot.zig").Request) Outcome(@import("graph_read_snapshot.zig").Page),
     openDocumentReadSessionAtSnapshot: *const fn (self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
     statementFenceSequence: *const fn (self: *DB, fence: session_contract.Handle) Outcome(u64),

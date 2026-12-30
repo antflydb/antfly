@@ -4220,12 +4220,12 @@ pub const DB = struct {
         if (fence.owner != @as(*const anyopaque, self)) return error.InvalidArgument;
         if (comptime storage_engine.enabled) return fence.captureStatement();
         if (!fence.primary.active or !fence.replay.active) return error.InvalidArgument;
-        return self.captureRelationalStatementSnapshotLocal(&.{}, true);
+        return self.captureRelationalStatementSnapshotLocal(.{}, true);
     }
 
     pub fn captureRelationalStatementSnapshot(self: *DB) !RelationalStatementSnapshot {
         if (comptime storage_engine.enabled) return RelationalStatementSnapshot.fromIssued(try storage_engine.call("captureRelationalStatementSnapshot", .{self}));
-        return self.captureRelationalStatementSnapshotWithGraphs(&.{});
+        return self.captureRelationalStatementSnapshotWithIndexes(.{});
     }
 
     pub const GraphStatementSnapshot = @import("read_session_backend").GraphStatementSnapshot;
@@ -4309,12 +4309,13 @@ pub const DB = struct {
         return lease;
     }
 
-    pub fn captureRelationalStatementSnapshotWithGraphs(self: *DB, names: []const []const u8) !RelationalStatementSnapshot {
-        if (comptime storage_engine.enabled) return RelationalStatementSnapshot.fromIssued(try storage_engine.call("captureRelationalStatementSnapshotWithGraphs", .{ self, names }));
-        return self.captureRelationalStatementSnapshotLocal(names, false);
+    pub fn captureRelationalStatementSnapshotWithIndexes(self: *DB, indexes: types.StatementIndexes) !RelationalStatementSnapshot {
+        if (comptime storage_engine.enabled) return RelationalStatementSnapshot.fromIssued(try storage_engine.call("captureRelationalStatementSnapshotWithIndexes", .{ self, indexes }));
+        return self.captureRelationalStatementSnapshotLocal(indexes, false);
     }
 
-    fn captureRelationalStatementSnapshotLocal(self: *DB, names: []const []const u8, capture_indexes: bool) !RelationalStatementSnapshot {
+    fn captureRelationalStatementSnapshotLocal(self: *DB, indexes: types.StatementIndexes, capture_indexes: bool) !RelationalStatementSnapshot {
+        const names = indexes.graphs;
         if (names.len > 64) return error.InvalidQueryRequest;
         // Capturing a visibility cut does not expose row bytes. A protected
         // statement captures only the owner policy epoch; each later scan
@@ -4348,6 +4349,17 @@ pub const DB = struct {
             self.local_execution.row_policy_gate.generation.load(.acquire) != policy_generation or
             self.local_execution.row_policy_gate.catalog_epoch.load(.acquire) != policy_epoch)
             return error.RowPolicyCatalogChanged;
+        const text: ?@import("text_rows.zig").Projection = if (indexes.text) pin: {
+            if (view) |schema| if (schema.storageMode() != .document) return error.UnsupportedQueryRequest;
+            const sequence = self.core.nextDerivedSequence();
+            try self.failIfIndexQuarantined(null);
+            self.core.index_manager.catalog_mutex.lockShared();
+            defer self.core.index_manager.catalog_mutex.unlockShared();
+            const entry = self.core.textIndexEntry(null) orelse return error.IndexNotFound;
+            if (try self.core.loadAppliedSequence(self.alloc, entry.config.name) < sequence) return error.SqlStatementReadUnavailable;
+            break :pin try @import("text_rows.zig").Projection.capture(entry, indexes);
+        } else null;
+        errdefer if (text) |pin| pin.deinit();
         const graphs = try self.alloc.alloc(GraphStatementSnapshot, names.len);
         var captured_graphs: usize = 0;
         errdefer {
@@ -4383,6 +4395,7 @@ pub const DB = struct {
             // Pin the index plan under the same shared apply lock as the
             // schema and primary read cut. Later SQL pages cannot cross an
             // index replacement while serving this statement.
+            .text = text,
             .index_catalog_captured = capture_indexes,
             .indexes = if (capture_indexes) self.core.relational_indexes.acquire() else null,
             .graphs = graphs,
@@ -61578,8 +61591,9 @@ pub const DB = struct {
         if (request) |input| {
             if (input.text_filter) |text| {
                 if (opts.required_sql_indexes.len != 0 or vector != null) return error.UnsupportedSqlExecution;
-                if (statement != null) return error.SqlStatementSnapshotRequired;
-                return self.openDocumentTextReadSession(alloc, from_key, to_key, opts, text);
+                if (statement == null) return self.openDocumentTextReadSession(alloc, from_key, to_key, opts, text);
+                if (text.format != .statement_pattern or statement.?.text == null or opts.include_range_proofs or opts.sql_document_preimage)
+                    return error.SqlStatementSnapshotRequired;
             }
         }
         if (vector != null and (statement != null or opts.row_policy_principal_proof.len == 0 or
@@ -61646,8 +61660,24 @@ pub const DB = struct {
         const now = if (statement) |cut| cut.read_at_ns else currentTimeNs();
         self.core.unlockApplyShared();
         locked = false;
+        var text_owner: ?*@import("text_rows.zig").Owner = null;
+        errdefer if (text_owner) |owner| owner.deinit();
+        if (request) |input| if (input.text_filter) |filter| {
+            const pin = statement.?.text.?;
+            const owner = try @import("text_rows.zig").Owner.init(alloc, filter);
+            text_owner = owner;
+            self.core.index_manager.catalog_mutex.lockShared();
+            defer self.core.index_manager.catalog_mutex.unlockShared();
+            const entry = self.core.textIndexEntry(null) orelse return error.PreparedGenerationChanged;
+            owner.prepareStatement(entry, pin, filter, opts) catch |err| return owner.allocationError(err);
+        };
         owns_txn = false;
-        const session = try DocumentReadSession.openSnapshot(alloc, self.core.store, txn, schema, .{ .start = start, .end = end }, from_key, to_key, opts, now);
+        const range = types.ByteRange{ .start = start, .end = end };
+        const session = if (text_owner) |owner|
+            try DocumentReadSession.openTextSnapshot(alloc, self.core.store, txn, schema, range, from_key, to_key, opts, now, owner)
+        else
+            try DocumentReadSession.openSnapshot(alloc, self.core.store, txn, schema, range, from_key, to_key, opts, now);
+        text_owner = null;
         errdefer session.deinit();
         if (verified_principal) |*proof| {
             const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
@@ -214532,7 +214562,7 @@ test "db graph transaction effects preserve internal producer transport across c
     }
     var reopened = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
     defer reopened.close();
-    var cut = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
+    var cut = try reopened.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = &.{"g"} });
     defer cut.deinit();
     var page = try reopened.relationalGraphSnapshotPage(&cut, a, .{ .index = "g", .key = "root", .edge_types = &.{"R"} });
     defer page.deinit(a);
@@ -214912,6 +214942,79 @@ test "db tenant native candidates bind both primary visibility and the signed te
         defer empty.deinit();
         try std.testing.expectEqual(0, empty.rows.len);
     }
+}
+
+test "db document join text membership is pinned across replacement and repeated scans" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("statement-join-text");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{\"version\":1,\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"text\"},\"n\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}");
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const filter: types.RelationalRowQuery.TextFilter = .{
+        .format = .statement_pattern,
+        .query =
+        \\{"match":{"path":"body","text":"ALPHA"}}
+        ,
+    };
+    const opts = types.ScanOptions{ .limit = 1, .relational_query = .{ .fields = &.{"n"}, .schema_version = 1, .text_filter = filter } };
+    {
+        // An empty owner must still return a verified predicate digest.
+        try db.catchUpPendingDerivedReplay();
+        var empty_cut = try db.captureRelationalStatementSnapshotWithIndexes(.{ .text = true });
+        defer empty_cut.deinit();
+        const session = try db.openDocumentReadSessionAtSnapshot(a, "", "", opts, &empty_cut);
+        defer session.deinit();
+        try std.testing.expectEqual(filter.digest(), session.textFilterDigest().?);
+        var page = try session.next(a, 1);
+        defer page.deinit();
+        try std.testing.expectEqual(0, page.rows.len);
+    }
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"alpha\",\"n\":7}" }} });
+    // Workers are paused. The first write has advanced the primary
+    // sequence, so the empty index can no longer prove an empty result.
+    try std.testing.expectError(error.SqlStatementReadUnavailable, db.captureRelationalStatementSnapshotWithIndexes(.{ .text = true }));
+    try db.catchUpPendingDerivedReplay();
+    var unpinned = try db.captureRelationalStatementSnapshot();
+    defer unpinned.deinit();
+    try std.testing.expectError(error.SqlStatementSnapshotRequired, db.openDocumentReadSessionAtSnapshot(a, "", "", opts, &unpinned));
+
+    var cut = try db.captureRelationalStatementSnapshotWithIndexes(.{ .text = true });
+    defer cut.deinit();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value =
+        \\{"body":"beta","n":9}
+        },
+        .{ .key = "b", .value =
+        \\{"body":"new alpha entry","n":10}
+        },
+    } });
+    try db.catchUpPendingDerivedReplay();
+    var fresh = try db.captureRelationalStatementSnapshotWithIndexes(.{ .text = true });
+    defer fresh.deinit();
+    // Opening the old cut after the new one must use its own posting
+    // deletions. Each alias of the same right table needs a fresh cursor.
+    for ([_]*DB.RelationalStatementSnapshot{ &cut, &fresh, &cut }, [_][]const u8{ "a", "b", "a" }) |snapshot, expected| {
+        const session = try db.openDocumentReadSessionAtSnapshot(a, "", "", opts, snapshot);
+        defer session.deinit();
+        try std.testing.expectEqual(filter.digest(), session.textFilterDigest().?);
+        var page = try session.next(a, 1);
+        defer page.deinit();
+        try std.testing.expectEqual(1, page.rows.len);
+        try std.testing.expectEqualStrings(expected, page.rows[0].id);
+    }
+
+    // The same name and configuration do not identify the old analyzer.
+    try std.testing.expect(try db.deleteIndex("text"));
+    var pages: usize = 0;
+    while (try db.advanceGeneratedArtifactCleanupPage("text") != .idle) : (pages += 1) {
+        try std.testing.expect(pages < 10_000);
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.catchUpPendingDerivedReplay();
+    try std.testing.expectError(error.PreparedGenerationChanged, db.openDocumentReadSessionAtSnapshot(a, "", "", opts, &fresh));
 }
 
 test "privacy SQL text sessions enforce fences and release transferred owners on allocation failure" {

@@ -497,7 +497,7 @@ pub const Client = struct {
         }
     };
 
-    const fence_vtable: reads.StatementReadFence.VTable = .{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_snapshot_with_graphs = captureSnapshotWithGraphs, .capture_graph = captureGraph, .release = close };
+    const fence_vtable: reads.StatementReadFence.VTable = .{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_snapshot_with_indexes = captureSnapshotWithIndexes, .capture_graph = captureGraph, .release = close };
 
     fn localFence(ptr: *anyopaque) reads.StatementReadFence {
         return .{ .graph_finalizes_validation = true, .ptr = ptr, .vtable = &fence_vtable };
@@ -817,11 +817,11 @@ pub const Client = struct {
     }
 
     fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
-        return captureSnapshotWithGraphs(ptr, alloc, &.{});
+        return captureSnapshotWithIndexes(ptr, alloc, .{});
     }
-    fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
+    fn captureSnapshotWithIndexes(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: types.StatementIndexes) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        const fork = try self.acquireChild(alloc, .{ .operation = .snapshot, .schema_version = self.schema_version, .graph_indexes = indexes }, self.deadline_ns, self.fence_cancellation);
+        const fork = try self.acquireChild(alloc, .{ .operation = .snapshot, .schema_version = self.schema_version, .graph_indexes = indexes.graphs, .text_index = indexes.text }, self.deadline_ns, self.fence_cancellation);
         return localSnapshot(fork.client);
     }
 
@@ -864,8 +864,7 @@ pub const Client = struct {
         try self.checkDelivery(deadline, cancellation);
         if (request.query) |query| {
             if (query.text_filter) |text| {
-                var expected: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
+                const expected = text.digest();
                 if (parsed.value.text_filter_digest == null or !std.mem.eql(u8, &expected, &parsed.value.text_filter_digest.?)) return error.UnsupportedSqlExecution;
             } else if (query.tenant_vector) |vector| {
                 if (!std.meta.eql(parsed.value.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
@@ -1744,7 +1743,7 @@ fn consumerTests() type {
                     client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
                     client.fence_cancellation = .fromAtomic(&fixture.signal);
                     try std.testing.expectError(error.Canceled, Client.captureSnapshot(client, a));
-                    try std.testing.expectError(error.Canceled, Client.captureSnapshotWithGraphs(client, a, &.{"links"}));
+                    try std.testing.expectError(error.Canceled, Client.captureSnapshotWithIndexes(client, a, .{ .graphs = &.{"links"} }));
                     try std.testing.expectEqual(1, fixture.opens);
                     try std.testing.expectEqual(1, fixture.cursor_closes);
                     try std.testing.expectEqual(0, fixture.snapshot_closes);

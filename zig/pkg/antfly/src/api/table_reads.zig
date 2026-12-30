@@ -454,6 +454,9 @@ const StatementViews = std.ArrayList(table_read_source.RelationalReadView);
 fn openStatementView(views: *StatementViews, native: anytype, input: table_read_source.RelationalStatementScan, alloc: std.mem.Allocator, proof_alloc: std.mem.Allocator) ![]const @import("antfly_local_sources").api_range_read_guards.Proof {
     const view = try native.open(alloc, input.from, input.to, input.opts);
     views.appendAssumeCapacity(view);
+    if (input.opts.relational_query) |query| if (query.text_filter) |text| {
+        if (!std.meta.eql(view.text_filter_digest, @as(?[32]u8, text.digest()))) return error.UnsupportedSqlExecution;
+    };
     if (!input.opts.include_range_proofs) return &.{};
     try checkScanOptionsActive(input.opts);
     return view.rangeProofs(proof_alloc);
@@ -2834,6 +2837,7 @@ pub const BoundTableReadSource = struct {
         table: []u8,
         schema_version: u32,
         graph_indexes: []const []const u8 = &.{},
+        text_index: bool = false,
 
         fn freeGraphIndexes(self: *@This()) void {
             for (self.graph_indexes) |name| self.alloc.free(name);
@@ -2946,7 +2950,7 @@ pub const BoundTableReadSource = struct {
             // The last native open or proof can finish after cancellation.
             // Retain cleanup ownership until every participant is ready.
             try checkScanOptionsActive(input.opts);
-            return .{ .view = try CursorCleanup.combineWithBudget(alloc, views.items, true, join_budget), .owner_proofs = proofs };
+            return .{ .view = try CursorCleanup.combineWithBudget(alloc, views.items, row_query.text_filter == null, join_budget), .owner_proofs = proofs };
         }
 
         fn close(ptr: *anyopaque) void {
@@ -3921,7 +3925,7 @@ pub const ProvisionedTableReadSource = struct {
             const req = self.request.*;
             // Both readers belong to this single owner fence. Traversal
             // starts only after the cohort releases every acquisition fence.
-            const graph = if (self.graph_indexes.len == 0) null else try self.held.?.captureSnapshotWithGraphs(a, self.graph_indexes);
+            const graph = if (self.graph_indexes.len == 0) null else try self.held.?.captureSnapshotWithIndexes(a, .{ .graphs = self.graph_indexes });
             if (self.prepared_remote) |*remote| {
                 remote.pin(self.held.?) catch |err| {
                     // Release the apply fence before either cleanup RPC.
@@ -5360,7 +5364,7 @@ pub const ProvisionedTableReadSource = struct {
                     try checkQueryDeadline(group.request.*);
                     const route = group.catalog_fence;
                     if (route.route.group_id != cut.prepared.group_ids[i] or route.topology_epoch != cut.prepared.topology_epoch) return error.TopologyChanged;
-                    dst.* = try (group.held orelse return error.SqlStatementSnapshotRequired).captureSnapshot(c.alloc);
+                    dst.* = try (group.held orelse return error.SqlStatementSnapshotRequired).captureSnapshotWithIndexes(c.alloc, .{ .graphs = cut.graph_indexes, .text = cut.text_index, .deadline_ns = c.opts.execution_deadline_ns, .cancellation = c.opts.cancellation });
                     initialized += 1;
                 }
                 try checkScanOptionsActive(c.opts);
@@ -5417,7 +5421,7 @@ pub const ProvisionedTableReadSource = struct {
             partial = try alloc.alloc(SnapshotCohort.OwnerSnapshot, cut.prepared.group_ids.len);
             for (partial) |*snapshot| {
                 try checkScanOptionsActive(opts);
-                snapshot.* = participants[fence_index].fence.captureSnapshotWithGraphs(alloc, cut.graph_indexes) catch |err| {
+                snapshot.* = participants[fence_index].fence.captureSnapshotWithIndexes(alloc, .{ .graphs = cut.graph_indexes, .text = cut.text_index, .deadline_ns = opts.execution_deadline_ns, .cancellation = opts.cancellation }) catch |err| {
                     if (err == error.ReadUnavailable) return false;
                     return err;
                 };
@@ -5513,7 +5517,7 @@ pub const ProvisionedTableReadSource = struct {
                 alloc.free(name);
                 return err;
             };
-            cut.* = .{ .alloc = alloc, .source = self, .prepared = prepared, .table = name, .schema_version = target.schema_version, .snapshots = &.{}, .graph_indexes = graph_indexes };
+            cut.* = .{ .alloc = alloc, .source = self, .prepared = prepared, .table = name, .schema_version = target.schema_version, .snapshots = &.{}, .graph_indexes = graph_indexes, .text_index = target.text_index };
             initialized += 1;
             // Ownership passed to cuts; following errors unwind it there.
             prepared = .{ .alloc = alloc, .routes = &.{}, .group_ids = &.{}, .metadata_group_id = 0, .metadata_incarnation = null, .table_id = 0, .catalog_revision = 0, .topology_epoch = 0, .activity = null };
@@ -26663,7 +26667,7 @@ fn consumerTests() type {
                 step: u8 = 0,
                 bad_order: bool = false,
 
-                fn graph(raw: *anyopaque, _: std.mem.Allocator, _: []const []const u8) !Snapshot {
+                fn graph(raw: *anyopaque, _: std.mem.Allocator, _: db_mod.types.StatementIndexes) !Snapshot {
                     return .{ .ptr = raw, .vtable = &.{ .open = undefined, .release = releaseGraph } };
                 }
 
@@ -26714,7 +26718,7 @@ fn consumerTests() type {
                     .graph_indexes = &.{"links"},
                     .admission_deadline_ns = null,
                     .prepared_remote = .{ .client = client, .proof = undefined, .pinned = true },
-                    .held = .{ .ptr = &fixture, .vtable = &.{ .validate = undefined, .open = undefined, .capture_snapshot_with_graphs = Fixture.graph, .release = Fixture.releaseFence } },
+                    .held = .{ .ptr = &fixture, .vtable = &.{ .validate = undefined, .open = undefined, .capture_snapshot_with_indexes = Fixture.graph, .release = Fixture.releaseFence } },
                 };
                 const attempt = Group.pin(&group, a, .{ .ptr = &group, .validate_fn = undefined, .release_fn = Group.release });
                 Group.release(&group);

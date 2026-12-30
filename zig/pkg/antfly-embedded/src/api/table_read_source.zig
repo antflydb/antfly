@@ -316,6 +316,7 @@ pub const RelationalSnapshotTarget = struct {
     /// Union of graph indexes used by all aliases of this physical table.
     /// Captured under its row fence before the statement cut is published.
     graph_indexes: []const []const u8 = &.{},
+    text_index: bool = false,
 };
 
 pub const PrivateLookup = @import("private_lookup_controls.zig");

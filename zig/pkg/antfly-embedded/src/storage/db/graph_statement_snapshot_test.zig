@@ -35,7 +35,7 @@ fn seed(database: *db_mod.DB, phase: []const u8, target: []const u8, sync: types
 fn capture(database: *db_mod.DB, names: []const []const u8) !db_mod.DB.RelationalStatementSnapshot {
     var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
     defer fence.release();
-    return database.captureRelationalStatementSnapshotWithGraphs(names);
+    return database.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = names });
 }
 
 test "retained graph statement cut preserves primary row and graph generation across mutation and index drop" {

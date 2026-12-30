@@ -1210,14 +1210,15 @@ pub fn create(b: *std.Build) ?Artifacts {
     production_antfly_imports.storage_boundary.configureSources(retained_graph_tests.root_module, false, false);
     b.step("antfly-retained-graph-test", "Verify immutable graph cuts retain backing stores across index retirement").dependOn(&b.addRunArtifact(retained_graph_tests).step);
 
-    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{ "retained graph statement cut", "raw graph opaque lease" }, .root_module = b.createModule(.{
+    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{ "retained graph statement cut", "raw graph opaque lease", "db document join text membership", "privacy SQL text sessions" }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_db_test_root.zig"),
+        .strip = strip,
         .target = target,
         .optimize = optimize,
     }) });
     production_antfly_imports.configureStorage(b, retained_graph_db_tests.root_module, true);
     production_antfly_imports.storage_boundary.configureSources(retained_graph_db_tests.root_module, false, false);
-    b.step("antfly-retained-graph-db-test", "Verify primary and graph snapshots share one completed replay cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
+    b.step("antfly-retained-graph-db-test", "Verify primary, graph and text snapshots retain one statement cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
 
     const native_fk_generation_tests = b.addTest(.{
         .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest", "native dense vector storage authority", "unacknowledged policy generations replay" },
