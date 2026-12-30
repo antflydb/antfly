@@ -1661,11 +1661,18 @@ fn runSplitGqaPolicyProbeChecks() !void {
                         &split_count,
                         &scratch_bytes,
                     );
-                    const qualified_min_kv: usize = if (q_len == 2) 512 else 32;
+                    // 16-query-head groups split only from 1024 keys (above
+                    // the 512 q_len=2 floor) since 5f317c7138; shorter
+                    // windows go to the shared decode attention.
+                    const qualified_min_kv: usize = 1024;
                     if (kv_tokens < qualified_min_kv) {
                         if (rc != 0 or resolved != @backingInt(SplitGqaVariant.auto) or
                             split_count != 0 or scratch_bytes != 0)
                         {
+                            std.debug.print(
+                                "split GQA A4B policy unsupported mismatch variant={s} q={d} kv={d} hd={d} kv_heads={d} rc={d} resolved={d} splits={d} scratch={d}\n",
+                                .{ @tagName(requested), q_len, kv_tokens, shape.head_dim, shape.num_kv_heads, rc, resolved, split_count, scratch_bytes },
+                            );
                             return error.GeneratedMetalKernelMismatch;
                         }
                     } else {
