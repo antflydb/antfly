@@ -1881,9 +1881,7 @@ def test_identified_dag_receipt_survives_source_shard_split(
             )
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
-)
+@both_replication_backends
 def test_identified_dag_receipt_survives_online_merge(
     three_by_three_backup_cluster,
 ):
@@ -1897,7 +1895,9 @@ def test_identified_dag_receipt_survives_online_merge(
     }
     donor = None
     donor_admission = None
-    transition_id = None
+    # Use the nominated identity even if publication retires the transition
+    # before our first metadata poll. The merge helper checks both parents.
+    transition_id = time.time_ns()
     receiver_id = None
     headers = None
     receipt = None
@@ -1977,40 +1977,21 @@ def test_identified_dag_receipt_survives_online_merge(
     def observe_admitted_merge(
         cluster, _table_id, actual_donor, receiver, _table, _rows
     ):
-        nonlocal transition_id, receiver_id
+        nonlocal receiver_id
         assert actual_donor == donor
         receiver_id = receiver
-
-        def find_transition():
-            for snapshot in cluster.metadata_snapshots():
-                if snapshot is None:
-                    continue
-                for merge in snapshot["merge_transitions"]:
-                    if (
-                        int(merge["donor_group_id"]) == donor
-                        and int(merge["receiver_group_id"]) == receiver
-                    ):
-                        return merge
-            return None
-
-        merge = wait_until(find_transition, timeout_s=30)
-        assert merge is not None, cluster.debug_logs()
-        transition_id = int(merge["transition_id"])
-        return merge.get("online")
 
     table = _exercise_online_document_merge(
         cluster,
         documents=documents,
         before_merge=commit_before_merge,
         after_accept=observe_admitted_merge,
+        expect_statement=True,
+        statement_transition_id=transition_id,
     )
     table_id = cluster.table_ids[table]
     assert receipt is not None and headers is not None
-    assert (
-        donor_admission is not None
-        and transition_id is not None
-        and receiver_id is not None
-    )
+    assert donor_admission is not None and receiver_id is not None
     cluster.restart_cold_majority(metadata=True)
     cluster.restart_cold_majority(metadata=False)
     with requests.Session() as session:
@@ -2030,17 +2011,18 @@ def test_identified_dag_receipt_survives_online_merge(
             assert admission.status_code == 200, (admission.text, cluster.debug_logs())
             return admission.json()
 
-        # Observe a live placement on this cold store before checking that
-        # neither the public route nor the retained merge can reopen the donor.
-        live = replica_admission({**donor_admission, "group_id": receiver_id})
-        assert live is not None and int(live["genesis"]["group_id"]) == receiver_id, (
-            live
-        )
-        assert replica_admission(donor_admission) is None
-        assert (
-            replica_admission({**donor_admission, "retained_merge": transition_id})
-            is None
-        )
+        if cluster.backend == "quepaxa":
+            # Observe a live placement on this cold store before checking that
+            # neither the public route nor the retained merge can reopen the donor.
+            live = replica_admission({**donor_admission, "group_id": receiver_id})
+            assert (
+                live is not None and int(live["genesis"]["group_id"]) == receiver_id
+            ), live
+            assert replica_admission(donor_admission) is None
+            assert (
+                replica_admission({**donor_admission, "retained_merge": transition_id})
+                is None
+            )
 
         for base in cluster.data_api_urls[1:]:
             assert_workload_state(session, base, table, table_id, rows=documents)
