@@ -739,7 +739,6 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
 
 /// Scalar, batch and continuation calls consume one already acquired cut.
 pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mod.GraphIndex.EdgeReadContext, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
-    if (read_context.direction != req.direction) return error.InvalidQueryRequest;
     var scanned: usize = 0;
     defer if (req.physical_scan_observation) |observed| {
         observed.* = scanned;
@@ -2525,6 +2524,22 @@ test "public graph metric borrowed wire reverse-only contributions fence data cu
     try std.testing.expect(fresh.resume_cursor != null);
     try std.testing.expectEqual(partial.resume_cursor.?.read_generation, fresh.resume_cursor.?.read_generation);
     try std.testing.expect(partial.resume_cursor.?.reverse_generation != fresh.resume_cursor.?.reverse_generation);
+}
+
+test "public graph metric borrowed wire rejected direction reports zero physical scans" {
+    const a = std.testing.allocator;
+    var index = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem });
+    defer index.close();
+    var pinned = try index.beginEdgeReadContext(.out);
+    defer pinned.deinit();
+    var observed: ?usize = null;
+    try std.testing.expectError(error.InvalidQueryRequest, readGraphEdgesInContext(a, &pinned, .{
+        .index_name = @constCast("g"),
+        .key = @constCast("root"),
+        .direction = .in,
+        .physical_scan_observation = &observed,
+    }, 1));
+    try std.testing.expectEqual(@as(?usize, 0), observed);
 }
 
 test "public graph metric borrowed wire contributor selection retains pinned snapshot" {

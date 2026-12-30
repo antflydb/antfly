@@ -20776,7 +20776,8 @@ test "distributed graph metric post processing applies max results after filter 
             try std.testing.expectEqualStrings(if (uniform) "rank" else "degree", graph.nodes[1].metricAt(0).name);
             try std.testing.expectEqual(@as(?f64, null), graph.nodes[1].metricAt(0).score);
             try std.testing.expectEqual(uniform, graph.metric_columns != null);
-            try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), result.scanned_rows);
+            // Both wire layouts report three physical scans for two nodes.
+            try std.testing.expectEqual(@as(u32, 3), result.scanned_rows);
         }
     };
     for ([_]bool{ true, false }) |uniform| {
