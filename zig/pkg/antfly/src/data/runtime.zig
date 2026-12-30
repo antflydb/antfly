@@ -23186,10 +23186,14 @@ pub const DataServer = struct {
                         .mounted => |value| value,
                         .unavailable, .raft => return error.NotLeader,
                     };
-                    break :submit_owned if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
-                        server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work)
-                    else
-                        mount.batchOwned(a, fence, table, req, context.cancellation, work);
+                    if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req))
+                        break :submit_owned server.submitQuePaxaCompletion(mount, a, fence, table, req, context, work);
+                    // Preserve the work fence at the prefix accepting the
+                    // source vote. The maintenance path only accepts private
+                    // DAG seals for an installed statement timeline.
+                    if (fence.statement_timeline != null)
+                        break :submit_owned @import("statement_recovery.zig").mountedDelivery(server.submitMountedStatementBatch(mount, a, fence, table, req, context.cancellation, null, .{ .owned_prepare = work }));
+                    break :submit_owned mount.batchOwned(a, fence, table, req, context.cancellation, work);
                 },
             };
             submission catch |err| {
@@ -33368,7 +33372,7 @@ pub const DataServer = struct {
             .expected_version = if (row) |value| value.version else 0,
             .expected_content_digest = if (row) |value| value.expected_content_digest else null,
         }};
-        inputs[tables.len] = .{ .table_name = source.table, .predicates = &predicates };
+        inputs[tables.len] = .{ .table_name = source.table, .predicates = &predicates, .source_producer = .ordinary };
         var sender: FencedPrepare = .{ .server = self, .group = source.group, .table_id = fence.table_id, .work = work };
         return self.write_source.commitWithOwnedPrepare(a, inputs, sync_level, &.{
             .group = source.group,
@@ -35162,6 +35166,7 @@ pub const DataServer = struct {
         ordinary,
         forwarded_catalog,
         completion: @import("quepaxa_table.zig").WorkToken,
+        owned_prepare: @import("quepaxa_table.zig").WorkToken,
         sql_predecessor,
         recovery: struct {
             driver: *TimelineRecoveryDriver,
@@ -35203,7 +35208,16 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const group = fence.route.group_id;
         const completion = @import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req);
-        if (authority == .completion and (!completion or key != null or authority.completion.group != group)) return error.ShardWorkChanged;
+        const work = switch (authority) {
+            .completion => |token| if (completion) token else return error.ShardWorkChanged,
+            .owned_prepare => |token| blk: {
+                const txn = req.transaction orelse return error.ShardWorkChanged;
+                if (completion or txn != .prepare or txn.prepare.dag_publication_upload != null) return error.ShardWorkChanged;
+                break :blk token;
+            },
+            else => null,
+        };
+        if (work) |token| if (key != null or token.group != group) return error.ShardWorkChanged;
         const identity = if (key) |operation| try operation.bind(alloc, group, table, req) else null;
         const client = if (identity) |bound| bound.durable() else null;
         const now = owner.catalog.budget(null).nowNs();
@@ -35302,7 +35316,7 @@ pub const DataServer = struct {
                 // captureMountedStatement compares this assignment under the
                 // same prefix lock used to admit the proposal. An ownership
                 // change between observation and submission fences the worker.
-                .work = if (authority == .completion) .{ .token = authority.completion, .receipt = null } else null,
+                .work = if (work) |token| .{ .token = token, .receipt = null } else null,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
             }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{

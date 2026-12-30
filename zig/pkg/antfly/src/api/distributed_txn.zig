@@ -5252,7 +5252,14 @@ fn executeMultiTableCommitOnce(
     // transaction still has exactly one decision and one ordered seal.
     const roster = try statementParticipants(participants.items);
     if (roster == .cross_table) {
-        if (special_routes or options.retain_terminal or worker.owned_prepare != null) return error.IncompatibleTimeline;
+        if (special_routes or options.retain_terminal) return error.IncompatibleTimeline;
+        // Entity promotion includes a version predicate on the source and
+        // writes to the entity table. Both are ordinary statement members.
+        // The source prepare still passes through the owner's fenced writer,
+        // and the cross-table decision includes its vote like any other.
+        if (worker.owned_prepare) |scope| {
+            if (scope.requirement != .compare) return error.IncompatibleTimeline;
+        }
         if (options.completion_context.batch_decision) |output| output.* = null;
     }
     const native_timeline = roster != .ordinary;
