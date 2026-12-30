@@ -502,7 +502,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							return 0, err
 						}
 						report := comparisons[0].report
-						proof.Suggestions.compareOriginal(id, units+1, comparisons[0].primary)
+						proof.Suggestions.compareOriginal(id, units+1, comparisons[0].primary, text)
 						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
 						// Preserve the strict two-reference change and binding in
 						// the journal. Only serving-v1 availability can use a
@@ -527,7 +527,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
 							report.preview.Suggestions = p.reviewCandidates()
-							report.preview.Suggestions.compareOriginal(id, units+1, comparisons[0].primary)
+							report.preview.Suggestions.compareOriginal(id, units+1, comparisons[0].primary, text)
 							if report.includes(units+1) || !report.canVerifySibling {
 								units++
 								continue

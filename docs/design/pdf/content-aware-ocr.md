@@ -798,6 +798,13 @@ search alias.
 
 ## Truncated scans with sparse labels
 
+For a LightOnOCR grounded read, periodically check a bounded suffix of
+generated tokens for a short cycle. Stop only on a degenerate image list,
+a solid run of mask characters, or an uninterrupted run of identical clock
+readings in a small, narrow text block. Keep decoding repeated table cells
+and ordinary numeric rows. A stop reports output truncation and preserves
+the recovery path. It never turns a partial generation into a transcript.
+
 A scanned page can have just two short hidden text lines and a visible
 footer while containing substantial handwriting. After grounding reaches
 the output limit, allow one plain full-page recovery within the existing
@@ -829,6 +836,13 @@ the exact stamp on its own line. Reject a bare, repeated or conflicting
 stamp. Keep the original crop text as private evidence. Store the two
 observations separately with a `regions` receipt. Overlap creates duplicate
 text, so concatenation cannot establish a complete transcript.
+
+If one band yields a review observation and the other abstains, a third
+slot can target one isolated printed label. Scan the same render with
+bounded component storage and cancellation checks. Abstain on ambiguous
+panels. Respect the original deadline and remaining call budget. A failed
+label read cannot erase the previous observation. Record successful crops
+as separate private evidence, with their own geometry and rotation.
 
 A terminal inference failure while verifying a stamped PDF text layer
 can produce one independent plain read from a pinned alternate. Require

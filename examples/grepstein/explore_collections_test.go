@@ -98,7 +98,7 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		if got == nil || got.Draftable || got.Incomplete {
 			t.Fatal("missing suggestion or trusted embedded properties")
 		}
-		got.compareOriginal("doj-01:EFTA00000027.pdf:p0000001", 1, &literalBaseline{pages: []string{tc.text}})
+		got.compareOriginal("doj-01:EFTA00000027.pdf:p0000001", 1, &literalBaseline{pages: []string{tc.text}}, "OPEN EFTA00000027")
 		if got == nil || !got.WholePage || got.Draftable != tc.want {
 			t.Fatalf("incorrect full-page draft for %q: %+v", tc.text, got)
 		}

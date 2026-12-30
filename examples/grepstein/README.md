@@ -1610,8 +1610,11 @@ project these comparison rules into a transcript or a human decision.
 Private review distinguishes exact readings, matching grids and grids
 with different headings. Inspect each suggestion against the original.
 Only a whole-page reading with the expected identifier can supply a draft.
-The draft can omit sequential image placeholders when the entire grid and
-heading match. Crops remain separate observations even when their labels
+For a matching grid, the alternate must include all sequential image
+placeholders or leave those exact cells empty. A mixture, a missing cell
+or a changed mark invalidates the match. The heading and page identifier
+must agree for a draft. Compare the appended PDF layer separately before
+publishing. Crops remain separate observations even when their labels
 agree. If a detected region times out, the private preview can still show
 bound observations from earlier slots. It marks the interruption. The
 failed retry cursor stays intact and no crop can supply a page draft.
