@@ -1939,10 +1939,27 @@ the first positions on and the differences compound; the jump at
 positions 57 to 64 is that, not one tie there. The doc2 text outside vLLM's
 drift is plausibly the same mechanism (inferred).
 
+**DiffusionGemma served at depth against vLLM (measured).** 690 paragraphs
+(31,770 prompt tokens), 512 completion tokens, six requests an arm on the
+GB10 (`~/moeperf/dgserve/run.log`). Each arm's first request (about 77 s on
+ours, 23.5 s on vLLM) is one of the six; the figures are the harness's
+depth summary.
+
+| Arm | Path | Prefill, ms | Decode, ms/token | Total, ms | Device peak, MiB |
+|---|---|---:|---:|---:|---:|
+| ours, base 638101da9c | plan | 19,734 | 1.845 | 20,668 | 62,309 |
+| ours, paired tile deb3dca6f4 | plan | 19,310 | 1.735 | 20,205 | 62,309 |
+| vLLM | reference | 22,731 | 1.283 | 23,386 | 66,339 |
+
+The paired tile takes 6% off decode. Ours leads on prefill and total and
+uses 4 GB less device memory, but decode is 35% slower than vLLM's.
+All three arms answer the same ("The history of Paris spans over/more than
+two thousand years"). vLLM's text keeps the leading "thought" channel word.
+
 Still not done:
 
-- DiffusionGemma's served depth comparison against vLLM at 31,770 tokens
-  with the paired tile (queued on glowworm, `~/moeperf/dgserve.sh`).
+- DiffusionGemma's decode at depth: 1.735 against vLLM's 1.283 ms a token.
+  Next comes a per-pass profile against vLLM at this depth.
 - Route selection's remaining 6.5 us a layer (launch latency and the
   one-lane weight loop).
 - Host-streamed routed experts in `moeRoutedExperts` for banks that do not
