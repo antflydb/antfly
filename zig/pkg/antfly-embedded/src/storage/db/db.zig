@@ -221446,7 +221446,8 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
     const source_path = try std.fs.path.join(a, &.{ dir.path(), "source" });
     const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
     var db = try DB.open(alloc, source_path, options);
-    defer db.close();
+    var open = true;
+    defer if (open) db.close();
     const ns = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
     const cfg: types.IndexConfig = .{ .kind = .graph, .name = "taxonomy", .coverage_generation = 41, .config_json =
         \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
@@ -221572,7 +221573,9 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         try std.testing.expect(progress.applied_sequence < replay_tip);
     } else try db.addIndex(cfg);
     db.close();
+    open = false;
     db = try DB.open(alloc, source_path, options);
+    open = true;
     if (adopted) |pointer| {
         const reopened = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
         defer alloc.free(reopened);
@@ -221598,6 +221601,63 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable_backup.requireUncoordinatedIntegrityState(a, &read, null));
         try std.testing.expect(!try inventory.awaitingDagProjection(&read));
         try std.testing.expect((try inventory.activationCandidate(a, &read, candidate)) == null);
+    }
+    if (adopted) |pointer| {
+        // A successor can publish its checkpoint before the repair owner
+        // certifies and retires the intent. Losing just its READY identity
+        // must leave the exact promoted predecessor available for rollback.
+        const Crash = struct {
+            fn snapshot(_: *anyopaque, _: *DB, _: []const u8, _: u64) !void {}
+            fn checkpoint(_: *anyopaque, _: *DB, _: []const u8) !void {
+                return error.TestCrashAfterCleanCheckpoint;
+            }
+        };
+        var hook: u8 = 0;
+        db.shadow_index_repair_hook = .{ .ptr = &hook, .after_snapshot_build = Crash.snapshot, .after_clean_checkpoint = Crash.checkpoint };
+        try std.testing.expectError(error.TestCrashAfterCleanCheckpoint, db.repairArtifactIssuesWithRequest(alloc, .{
+            .target = .index,
+            .artifact_kind = .graph,
+            .index_name = cfg.name,
+            .limit = 1,
+            .force = true,
+        }));
+        db.shadow_index_repair_hook = null;
+        const id = (try db.indexRepairIdForIndex(alloc, cfg.name)) orelse return error.TestUnexpectedResult;
+        {
+            var interrupted = try db.loadIndexRepairEntryById(alloc, id);
+            defer interrupted.deinit(alloc);
+            try std.testing.expectEqual(.validating, interrupted.intent.phase);
+            try std.testing.expectEqualStrings(pointer, interrupted.intent.previous_active_relative_path.?);
+            const manager = db.core.index_manager;
+            const path = try manager.activeIndexPath(cfg.name);
+            defer alloc.free(path);
+            const context = manager.generationContext();
+            var next = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, id, cfg.name, interrupted.intent.config_hash);
+            defer next.deinit(alloc);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(context, alloc, path, if (id == 1) 2 else 1, cfg.name, next.config_hash, next.ready_applied_sequence, next.physical_format);
+        }
+        db.close();
+        open = false;
+        var recovery = options;
+        recovery.open_mode = .writer_no_replay;
+        db = try DB.open(alloc, source_path, recovery);
+        open = true;
+        const result = try db.advanceIndexRepairIntent(alloc, id, .{});
+        try std.testing.expect(!result.terminal);
+        try std.testing.expect(result.attempted and result.deferred);
+        const previous = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(previous);
+        try std.testing.expectEqualStrings(pointer, previous);
+        try std.testing.expect(db.core.index_manager.failedIndexLoadSnapshot(cfg.name) == null);
+        try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+        db.close();
+        open = false;
+        db = try DB.open(alloc, source_path, options);
+        open = true;
+        try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+        const completed = try db.advanceIndexRepairIntent(alloc, id, repair_completion_test_options);
+        try std.testing.expect(completed.repaired);
+        try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
     }
     const status_query = try std.json.Stringify.valueAlloc(a, .{
         .mode = @as(enum { dag_activation_index_status }, .dag_activation_index_status),
