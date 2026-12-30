@@ -43,13 +43,8 @@ _PERF_PREFIX = (
     r"(?P<logger>common_perf_print|llama_perf_context_print):\s*"
 )
 _POLICY_ENV_NAMES = (
-    "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
     "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-    "ANTFLY_METAL_Q4_0_MMV_VARIANT",
-    "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
     "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
-    "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
-    "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
     "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
     "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
     "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
@@ -1632,18 +1627,6 @@ def _expect_split_gqa(metadata: dict[str, Any]) -> bool:
     return (explicit is None or explicit) and disabled is not True
 
 
-def _expect_q4_mmv_portfolio(metadata: dict[str, Any]) -> bool:
-    disabled = _metadata_env_bool(metadata, "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO")
-    raw_variant = metadata["metal_policy_env"]["ANTFLY_METAL_Q4_0_MMV_VARIANT"]
-    variant = raw_variant.strip().lower() if raw_variant else "auto"
-    valid_variants = {"auto", "legacy", "nr4-nsg2", "nr8-nsg2", "nr4-nsg4", "nr8-nsg4"}
-    if variant not in valid_variants:
-        raise BenchmarkContractError(
-            f"invalid Q4_0 MMV variant in benchmark metadata: {raw_variant!r}"
-        )
-    return disabled is not True and variant != "legacy"
-
-
 def collect_rows(
     root: Path,
     runs: int,
@@ -1712,10 +1695,8 @@ def collect_rows(
         "EXPECT_LLAMA_OFFLOADED_LAYERS",
         positive=True,
     )
-    expect_q4_mmv_portfolio = _expect_q4_mmv_portfolio(metadata)
-    swa_scan_clamp_enabled = (
-        _metadata_env_bool(metadata, "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP") is not True
-    )
+    # The SWA scan clamp is always on; the expectation must say so.
+    swa_scan_clamp_enabled = True
     if swa_scan_clamp_enabled != expect_swa_scan_clamp:
         raise BenchmarkContractError(
             "SWA scan clamp policy does not match the benchmark expectation: "
@@ -2062,7 +2043,7 @@ def collect_rows(
                 f"Q4_0 MMV variants={sum(q4_mmv_variant_calls)}, "
                 f"expected row-one routes={q4_rows.group(1)}: {antfly_log_path}"
             )
-        if expect_q4_mmv_portfolio and q4_mmv_variant_fallbacks != 0:
+        if q4_mmv_variant_fallbacks != 0:
             raise BenchmarkContractError(
                 f"Q4_0 MMV portfolio fallbacks={q4_mmv_variant_fallbacks}, expected 0: {antfly_log_path}"
             )
@@ -2503,7 +2484,7 @@ def build_result(
                 "EXPECT_FAST_PREPARED_FRAME",
             ),
             "q4_0_mmv_variant": _expected_q4_mmv_variant(metadata),
-            "q4_0_mmv_portfolio": _expect_q4_mmv_portfolio(metadata),
+            "q4_0_mmv_portfolio": True,
             "swa_scan_clamp": _required_metadata_env_bool(
                 metadata, "EXPECT_SWA_SCAN_CLAMP"
             ),

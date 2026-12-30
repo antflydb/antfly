@@ -74,14 +74,12 @@ static int check(antfly_metal_decode_runtime *r, size_t n, size_t prefix, size_t
     for (size_t trial = 0; trial < trials; trial++)
         for (size_t order = 0; order < modes; order++) {
             const size_t mode = benchmark ? (order + trial % 2) % 2 : order;
-            if (mode == 0 || mode == 3)
-                setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP", "1", 1);
-            else
-                unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP");
             id<MTLComputePipelineState> saved = r->lightonocr3_prefill_attention_mpp_pipeline;
             id<MTLComputePipelineState> saved32 = r->lightonocr3_prefill_attention_mpp32_pipeline;
             id<MTLComputePipelineState> saved_direct = r->lightonocr3_prefill_attention_direct_pipeline;
-            if (mode == 2) {
+            // Modes 0 and 3 are the reference and mode 2 the fallback: all
+            // run without the prefill attention pipelines.
+            if (mode == 0 || mode == 2 || mode == 3) {
                 r->lightonocr3_prefill_attention_mpp_pipeline = nil;
                 r->lightonocr3_prefill_attention_mpp32_pipeline = nil;
                 r->lightonocr3_prefill_attention_direct_pipeline = nil;
@@ -232,7 +230,6 @@ static int check(antfly_metal_decode_runtime *r, size_t n, size_t prefix, size_t
     r->attention_span_v_buffers[slot] = nil;
     free(table);
     free(gold);
-    unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP");
     antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(r, 1);
     return worst > 2e-4 || cpu_error > 2e-4 ? 12 : 0;
 }
@@ -250,7 +247,6 @@ int main(int argc, const char **argv) {
             !r->lightonocr3_prefill_attention_mpp32_pipeline ||
             !r->lightonocr3_prefill_attention_direct_pipeline)
             return 2;
-        setenv("ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP", "1", 1);
         const bool benchmark = argc == 2 && strcmp(argv[1], "--benchmark") == 0;
         const size_t lengths[] = {8, 17, 65, 127, 128, 129, 432, 662, 1024, 2048, 2049, 4029, 4096};
         for (size_t h = 8; h <= 16; h += 8)

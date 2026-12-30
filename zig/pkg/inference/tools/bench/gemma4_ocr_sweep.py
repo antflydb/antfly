@@ -58,27 +58,22 @@ def flags_for(case):
         "ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN": "1",
         "ANTFLY_GEMMA4_METAL_OCR_MULTIROW": "1",
         "ANTFLY_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME": "1",
-        "ANTFLY_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED": "0",
         "ANTFLY_GEMMA4_MTP_SEED_CACHED_TARGET": "0",
         "ANTFLY_GEMMA4_MTP_ADAPTIVE_K": "0",
     }
     batch = 1
     extra = []
     cohort = re.fullmatch(
-        r"cohort([24])w(4|8|16)(qkv|tail|ple|canonical|reduce|reduceall|attn|block|strict|trace|qkvtrace|stable|invariant|invariantprofile|tails|pool|head|headprofile|fused|reuse|optimized|optimizedprofile)?",
+        r"cohort([24])w(4|8|16)(qkv|tail|ple|canonical|attn|block|strict|trace|qkvtrace|stable|invariant|invariantprofile|tails|pool|head|headprofile|fused|reuse|optimized|optimizedprofile)?",
         case,
     )
     if cohort or case in {
-        "normoff",
-        "ffnoff",
         "differential",
         "stepdiff",
         "qkvoff",
         "pleoff",
         "tailoff",
         "canonical",
-        "reduce",
-        "reduceall",
     }:
         batch = int(cohort[2]) if cohort else 8
         flags.update(
@@ -87,8 +82,6 @@ def flags_for(case):
             ANTFLY_GEMMA4_METAL_OCR_BATCH_ROWS=cohort[1] if cohort else "4",
             ANTFLY_GEMMA4_METAL_OCR_WINDOW=str(batch),
         )
-        if case == "normoff":
-            flags["ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE"] = "1"
         variant = cohort[3] if cohort else None
         flags["ANTFLY_GEMMA4_METAL_OCR_MATRIX_ARITHMETIC"] = (
             "0" if variant == "stable" else "1"
@@ -140,40 +133,29 @@ def flags_for(case):
             flags["ANTFLY_GEMMA4_METAL_OCR_HEAD_FRAME"] = "1"
         if variant in {"qkv", "canonical", "strict", "qkvtrace"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_QKV"] = "1"
-        if variant in {"ple", "canonical", "reduceall", "strict"}:
+        if variant in {"ple", "canonical", "strict"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_PLE"] = "1"
-        if variant in {"tail", "canonical", "reduceall", "strict"}:
+        if variant in {"tail", "canonical", "strict"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_TAIL"] = "1"
-        if variant in {"canonical", "reduce", "reduceall"}:
-            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
-        if variant in {"reduce", "reduceall"}:
-            flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
-            flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
         if variant == "attn":
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_ATTN_OUTPUT"] = "1"
         if variant in {"block", "strict"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_BLOCK"] = "1"
         if variant in {"trace", "qkvtrace"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_TRACE_CHOICES"] = "1"
-        if case in {"reduce", "reduceall"}:
-            flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
-            flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
-            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
         if case in {"qkvoff", "canonical"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_QKV"] = "1"
-        if case in {"pleoff", "canonical", "reduceall"}:
+        if case in {"pleoff", "canonical"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_PLE"] = "1"
-        if case in {"tailoff", "canonical", "reduceall"}:
+        if case in {"tailoff", "canonical"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_TAIL"] = "1"
-        if case in {"ffnoff", "canonical"}:
-            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
         if case == "differential":
             flags["ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL"] = "1"
         if case == "stepdiff":
             flags["ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL_STEP"] = "1"
     elif case == "singletontrace":
         flags["ANTFLY_GEMMA4_METAL_OCR_TRACE_CHOICES"] = "1"
-    elif re.fullmatch(r"mtp[1-4](frame|verify|all|seedreduce)?", case):
+    elif re.fullmatch(r"mtp[1-4](frame|verify|all)?", case):
         flags.update(
             ANTFLY_GEMMA4_MTP_MULTIMODAL="1",
             ANTFLY_GEMMA4_MTP_ACCEPT_BONUS="1",
@@ -181,13 +163,6 @@ def flags_for(case):
             ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING="1",
             ANTFLY_GEMMA4_MTP_RECOVERY_CHOICE_ONLY="1",
         )
-        if case.endswith("seedreduce"):
-            # Recheck the rejected seed schedule only with target Q4 matrix
-            # reductions/FFN rolled back. Complete-output gates still apply.
-            flags["ANTFLY_GEMMA4_MTP_SEED_CACHED_TARGET"] = "1"
-            flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
-            flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
-            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
         if case.endswith(("verify", "all")):
             flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME"] = "1"
             flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME"] = "1"
