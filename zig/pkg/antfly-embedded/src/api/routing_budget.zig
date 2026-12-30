@@ -155,6 +155,16 @@ pub const RouteBudget = struct {
         return @intCast(@min(std.math.maxInt(u32), (remaining +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms));
     }
 
+    /// A synchronous ownership boundary may renew or reject a lease. Keep
+    /// its failure reason, unlike the cheap probe used by transport threads.
+    pub fn checkpoint(self: RouteBudget) !void {
+        const token = self.routing().cancellation;
+        if (token.check_fn != null) {
+            try token.check();
+        } else if (token.isCancelled()) return error.Cancelled;
+        if (self.clock.deadline_ns) |deadline| if (self.clock.nowNs() >= deadline) return error.Timeout;
+    }
+
     pub fn check(self: RouteBudget) !void {
         if (self.routing().cancellation.isCancelled()) return error.Cancelled;
         if (self.clock.deadline_ns) |deadline| if (self.clock.nowNs() >= deadline) return error.Timeout;

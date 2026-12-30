@@ -3369,7 +3369,7 @@ pub const BoundTableReadSource = struct {
     fn graphExpandGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
-        _: u64,
+        group_id: u64,
         table_name: []const u8,
         req: distributed_graph.GraphExpandRequest,
         consistency: raft_mod.ReadConsistency,
@@ -3377,66 +3377,26 @@ pub const BoundTableReadSource = struct {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
 
-        const expansions = try alloc.alloc(distributed_graph.GraphExpansion, req.frontier.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (expansions[0..initialized]) |*expansion| expansion.deinit(alloc);
-            alloc.free(expansions);
-        }
-        var remaining_scans: usize = req.max_scanned_rows;
-        for (req.frontier, 0..) |item, i| {
-            if (remaining_scans == 0) return error.GraphExploredEdgesBudgetExceeded;
-            var item_scanned: usize = 0;
-            var scoped = req;
-            scoped.max_scanned_rows = @intCast(remaining_scans);
-            scoped.physical_scan_observation = &item_scanned;
-            const search_req = try distributed_graph.frontierItemToSearchRequest(alloc, scoped, item);
-            defer distributed_graph.freeExpandSearchRequest(alloc, search_req);
-
-            const frontier_key = try alloc.dupe(u8, item.key);
-            errdefer alloc.free(frontier_key);
-            var graph_result = graph_result_blk: {
-                var result = try self.reads.searchWithConsistency(alloc, self.db, search_req, consistency);
-                defer result.deinit();
-                var graph_result = if (result.graph_results.len > 0)
-                    try distributed_graph.filterGraphSearchResult(alloc, table_name, result.graph_results[0], req.exclude_nodes, req.exclude_edges)
-                else
-                    try distributed_graph.emptyGraphSearchResult(alloc, req.name);
-                for (graph_result.hits) |*hit| hit.deinit(alloc);
-                if (graph_result.hits.len > 0) alloc.free(graph_result.hits);
-                graph_result.hits = @constCast((&[_]db_mod.types.SearchHit{})[0..]);
-                break :graph_result_blk graph_result;
-            };
-            errdefer graph_result.deinit(alloc);
-            if (item_scanned > remaining_scans) return error.InvalidGraphExpandResponse;
-            expansions[i] = .{
-                .frontier_id = item.id,
-                .frontier_key = frontier_key,
-                .graph_result = graph_result,
-            };
-            initialized += 1;
-            remaining_scans -= item_scanned;
-        }
-
-        return .{ .expansions = expansions, .scanned_rows = @intCast(req.max_scanned_rows - remaining_scans) };
+        if (group_id != self.reads.group_id or req.topology_epoch != 0) return error.TopologyChanged;
+        return try graphExpandOnOpenDb(alloc, self.reads, self.db, table_name, req, consistency);
     }
 
     fn graphHydrateGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
-        _: u64,
+        group_id: u64,
         table_name: []const u8,
         req: distributed_graph.GraphHydrateRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphHydrateResponse {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
-        if (req.topology_epoch != 0) return error.TopologyChanged;
+        if (group_id != self.reads.group_id or req.topology_epoch != 0) return error.TopologyChanged;
         return try graphHydrateOnOpenDb(
             alloc,
             self.reads,
             self.db,
-            req,
+            try graphRequestBudgeted(req),
             consistency,
         );
     }
@@ -3444,15 +3404,17 @@ pub const BoundTableReadSource = struct {
     fn graphEdgesGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
-        _: u64,
+        group_id: u64,
         table_name: []const u8,
         req: distributed_graph.GraphEdgesRequest,
-        _: raft_mod.ReadConsistency,
+        consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphEdgesResponse {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
-        if (req.topology_epoch != 0) return error.TopologyChanged;
-        return try graphEdgesOnPreparedDb(alloc, self.db, req);
+        if (group_id != self.reads.group_id or req.topology_epoch != 0) return error.TopologyChanged;
+        const controlled = try graphRequestBudgeted(req);
+        try self.reads.reads.prepareLookupWithConsistency(self.reads.group_id, controlled.key, graphLookupOptions(controlled), consistency);
+        return try graphEdgesOnPreparedDb(alloc, self.db, controlled);
     }
 };
 
@@ -6484,8 +6446,21 @@ pub const ProvisionedTableReadSource = struct {
     ) !void {
         if (fallback_to_stale_on_not_leader)
             return self.prepareGroupsForReadAdmission(alloc, &.{group_id}, request, consistency);
-        if (self.graph_read_barrier) |barrier|
-            return barrier.wait(alloc, group_id, table_name, timeout_ms, cancellation);
+        if (self.graph_read_barrier) |barrier| {
+            // Topology validation and any preceding wait spent the same
+            // budget. Do not give the replica a fresh relative timeout.
+            const deadline = earliestDeadline(
+                provisionedConsistencyDeadline(self.catalog, request),
+                if (self.expected_route_fence) |fence| self.catalog.routeFenceDeadline(fence) else null,
+            );
+            var limit = timeout_ms;
+            if (deadline) |end| {
+                const remaining = try read_admission_mod.remainingTimeoutMs(end, self.catalog.budget(end).nowNs());
+                limit = @min(remaining, limit orelse remaining);
+            }
+            try cancellation.check();
+            return barrier.wait(alloc, group_id, table_name, limit, cancellation);
+        }
         return prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, false);
     }
 
@@ -8537,8 +8512,7 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphExpandResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        return try self.groupLocalSource().graphExpandGroupLocal(alloc, group_id, table_name, req, consistency);
+        return executeProvisionedGraphLocal(self, alloc, group_id, table_name, req, consistency);
     }
 
     fn graphExpandGroupLocalPhysical(
@@ -8563,8 +8537,7 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphHydrateResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        return try self.groupLocalSource().graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency);
+        return executeProvisionedGraphLocal(self, alloc, group_id, table_name, req, consistency);
     }
 
     fn graphHydrateGroupLocalPhysical(
@@ -8589,8 +8562,7 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphEdgesResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        return try self.groupLocalSource().graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency);
+        return executeProvisionedGraphLocal(self, alloc, group_id, table_name, req, consistency);
     }
 
     fn graphEdgesGroupLocalPhysical(
@@ -11073,29 +11045,25 @@ pub const HostedProvisionedTableReadSource = struct {
         req: distributed_graph.GraphExpandRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphExpandResponse {
-        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return null;
-        defer route.deinit(alloc);
-        if (req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null) try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
+        return executeHostedGraphGroup(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency);
+    }
 
-        return switch (route) {
-            .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).graphExpandGroupLocal(alloc, group_id, table_name, req, consistency),
-            .remote => |remote| blk: {
-                if (req.resolved_doc_filter != null) {
-                    const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
-                    try table_catalog.validateResolvedDocFilterContextForGroups(
-                        alloc,
-                        self.catalog,
-                        table_name,
-                        &.{group_id},
-                        ctx.namespace.table_id,
-                        ctx.namespace.shard_id,
-                        ctx.namespace.range_id,
-                    );
-                }
-                break :blk try graphExpandRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req);
-            },
-        };
+    // Route the local fallback through the same admission as a provisioned
+    // owner. In particular, select the published root *after* the barrier.
+    fn graphPhysical(
+        self: *HostedProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: anytype,
+        consistency: raft_mod.ReadConsistency,
+    ) anyerror!?graphResponseType(@TypeOf(req)) {
+        var local = ProvisionedTableReadSource.init(self.replica_root_dir, self.catalog, self.read_safety_barrier);
+        local.io_impl = self.io_impl;
+        local.backend_runtime = self.backend_runtime;
+        local.group_visible_root_generation = self.group_visible_root_generation;
+        local.graph_read_barrier = self.graph_read_barrier;
+        return executeProvisionedGraphLocal(&local, alloc, group_id, table_name, req, consistency);
     }
 
     fn graphExpandGroupLocalPhysical(
@@ -11106,49 +11074,7 @@ pub const HostedProvisionedTableReadSource = struct {
         req: distributed_graph.GraphExpandRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphExpandResponse {
-        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-        const expansions = try alloc.alloc(distributed_graph.GraphExpansion, req.frontier.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (expansions[0..initialized]) |*expansion| expansion.deinit(alloc);
-            alloc.free(expansions);
-        }
-        var remaining_scans: usize = req.max_scanned_rows;
-        for (req.frontier, 0..) |item, i| {
-            if (remaining_scans == 0) return error.GraphExploredEdgesBudgetExceeded;
-            var item_scanned: usize = 0;
-            var scoped = req;
-            scoped.max_scanned_rows = @intCast(remaining_scans);
-            scoped.physical_scan_observation = &item_scanned;
-            const search_req = try distributed_graph.frontierItemToSearchRequest(alloc, scoped, item);
-            defer distributed_graph.freeExpandSearchRequest(alloc, search_req);
-
-            const frontier_key = try alloc.dupe(u8, item.key);
-            errdefer alloc.free(frontier_key);
-            var graph_result = graph_blk: {
-                var result = try queryHostedLocal(null, null, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), .{ .backend_runtime = self.backend_runtime }, table_name, search_req, consistency, false);
-                defer result.deinit();
-                var graph_result = if (result.graph_results.len > 0)
-                    try distributed_graph.filterGraphSearchResult(alloc, table_name, result.graph_results[0], req.exclude_nodes, req.exclude_edges)
-                else
-                    try distributed_graph.emptyGraphSearchResult(alloc, req.name);
-                for (graph_result.hits) |*hit| hit.deinit(alloc);
-                if (graph_result.hits.len > 0) alloc.free(graph_result.hits);
-                graph_result.hits = @constCast((&[_]db_mod.types.SearchHit{})[0..]);
-                break :graph_blk graph_result;
-            };
-            errdefer graph_result.deinit(alloc);
-            if (item_scanned > remaining_scans) return error.InvalidGraphExpandResponse;
-            expansions[i] = .{
-                .frontier_id = item.id,
-                .frontier_key = frontier_key,
-                .graph_result = graph_result,
-            };
-            initialized += 1;
-            remaining_scans -= item_scanned;
-        }
-        return .{ .expansions = expansions, .scanned_rows = @intCast(req.max_scanned_rows - remaining_scans) };
+        return graphPhysical(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency);
     }
 
     fn graphHydrateGroupLocal(
@@ -11159,17 +11085,7 @@ pub const HostedProvisionedTableReadSource = struct {
         req: distributed_graph.GraphHydrateRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphHydrateResponse {
-        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return null;
-        defer route.deinit(alloc);
-
-        return switch (route) {
-            .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency),
-            .remote => |remote| blk: {
-                try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-                break :blk try graphHydrateRemote(self.executor, alloc, remote.base_uri, group_id, table_name, req);
-            },
-        };
+        return executeHostedGraphGroup(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency);
     }
 
     fn graphHydrateGroupLocalPhysical(
@@ -11180,21 +11096,7 @@ pub const HostedProvisionedTableReadSource = struct {
         req: distributed_graph.GraphHydrateRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphHydrateResponse {
-        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-        const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
-        defer alloc.free(path);
-        const identity_namespace = try loadTableIdentityNamespaceForGroup(alloc, self.catalog, table_name, group_id);
-        var db = try db_mod.DB.open(alloc, path, .{
-            .backend_runtime = self.backend_runtime,
-            .identity_namespace = identity_namespace,
-            .prefer_existing_identity_namespace = identity_namespace != null,
-        });
-        defer db.close();
-        try validateOpenedProvisionedDbIdentityNamespace(&db, identity_namespace);
-
-        const reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
-        return try graphHydrateOnOpenDb(alloc, reads, &db, req, consistency);
+        return graphPhysical(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency);
     }
 
     fn graphEdgesGroupLocal(
@@ -11205,14 +11107,7 @@ pub const HostedProvisionedTableReadSource = struct {
         req: distributed_graph.GraphEdgesRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphEdgesResponse {
-        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return null;
-        defer route.deinit(alloc);
-
-        return switch (route) {
-            .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency),
-            .remote => |remote| try graphEdgesRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req),
-        };
+        return executeHostedGraphGroup(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency);
     }
 
     fn graphEdgesGroupLocalPhysical(
@@ -11223,8 +11118,7 @@ pub const HostedProvisionedTableReadSource = struct {
         req: distributed_graph.GraphEdgesRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?distributed_graph.GraphEdgesResponse {
-        const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try graphGetEdgesLocal(alloc, self.replica_root_dir, self.catalog, self.read_safety_barrier, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, req, consistency);
+        return graphPhysical(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency);
     }
 };
 
@@ -15748,6 +15642,43 @@ pub const executeStorageKernelGraphHydrate = physical_local_query.executeStorage
 
 pub const executeStorageKernelGraphEdges = physical_local_query.executeStorageKernelGraphEdges;
 
+/// The frontier changes start keys, not the indexes required by this group.
+/// An empty traversal still enters the same visibility and cancellation gate.
+pub fn graphExpandAdmission(alloc: std.mem.Allocator, req: distributed_graph.GraphExpandRequest) !db_mod.types.SearchRequest {
+    if (req.frontier.len == 0) return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+    return distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]);
+}
+
+fn graphExpandOnOpenDb(
+    alloc: std.mem.Allocator,
+    reads: raft_mod.FeatureDBReads,
+    db: *db_mod.DB,
+    table_name: []const u8,
+    input: distributed_graph.GraphExpandRequest,
+    consistency: raft_mod.ReadConsistency,
+) !distributed_graph.GraphExpandResponse {
+    const req = try graphRequestBudgeted(input);
+    const search_req = try graphExpandAdmission(alloc, req);
+    defer distributed_graph.freeExpandSearchRequest(alloc, search_req);
+    try reads.reads.prepareSearchWithConsistency(reads.group_id, search_req, consistency);
+    return graphExpandOnPreparedDb(alloc, db, table_name, req);
+}
+
+fn graphExpandOnPreparedDb(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    table_name: []const u8,
+    req: distributed_graph.GraphExpandRequest,
+) !distributed_graph.GraphExpandResponse {
+    var local = req;
+    local.topology_epoch = 0;
+    return executeStorageKernelGraphExpand(alloc, db, table_name, local);
+}
+
+pub fn graphLookupOptions(req: distributed_graph.GraphEdgesRequest) db_mod.types.LookupOptions {
+    return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+}
+
 fn graphHydrateOnOpenDb(
     alloc: std.mem.Allocator,
     reads: raft_mod.FeatureDBReads,
@@ -17337,76 +17268,98 @@ fn hostedGraphFanoutWidthCap(ptr: *anyopaque) usize {
     return ioAsyncLimitCap(io_impl);
 }
 
-fn executeProvisionedGraphExpand(
-    ptr: *anyopaque,
-    alloc: std.mem.Allocator,
-    group_id: u64,
-    table_name: []const u8,
-    req: distributed_graph.GraphExpandRequest,
-    consistency: raft_mod.ReadConsistency,
-) !distributed_graph.GraphExpandResponse {
-    const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
-    if (ctx.source.distributed_router) |router| {
-        var route = (try table_router.resolveGroupRoute(
-            alloc,
-            ctx.source.catalog,
-            router.withBudget(.fromRequest(req)),
-            group_id,
-            routePolicyForConsistency(consistency),
-        )) orelse return error.UnknownGroup;
-        defer route.deinit(alloc);
-        switch (route) {
-            .local => {},
-            .remote => |remote| return try graphExpandRemote(
-                ctx.source.distributedInternalExecutor(),
-                alloc,
-                remote.base_uri,
-                group_id,
-                table_name,
-                req,
-            ),
-        }
-    }
-    if (comptime control_only_storage_sources) {
-        const source = ctx.source.local_read_source orelse return error.StorageKernelOwnerUnavailable;
-        return (try source.graphExpandGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound;
-    } else {
-        if (ctx.source.local_read_source) |source| {
-            return (try source.graphExpandGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound;
-        }
-        var attempt: usize = 0;
-        while (attempt < ProvisionedTableReadSource.topology_read_attempt_limit) : (attempt += 1) {
-            return executeProvisionedGraphExpandAttempt(ptr, alloc, group_id, table_name, req, consistency) catch |err| switch (err) {
-                error.ResidentDbRetryRequired => {
-                    try ctx.source.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
-                    if (attempt + 1 < ProvisionedTableReadSource.topology_read_attempt_limit) continue;
-                    return error.StorageReadTemporarilyUnavailable;
-                },
-                else => return err,
-            };
-        }
-        unreachable;
-    }
+fn graphResponseType(comptime Request: type) type {
+    return switch (Request) {
+        distributed_graph.GraphExpandRequest => distributed_graph.GraphExpandResponse,
+        distributed_graph.GraphHydrateRequest => distributed_graph.GraphHydrateResponse,
+        distributed_graph.GraphEdgesRequest => distributed_graph.GraphEdgesResponse,
+        else => @compileError("unsupported graph request"),
+    };
 }
 
-fn executeProvisionedGraphExpandAttempt(
-    ptr: *anyopaque,
+pub fn graphRequestBudgeted(input: anytype) !@TypeOf(input) {
+    var req = input;
+    req.execution_deadline_ns = earliestDeadline(input.execution_deadline_ns, distributed_graph.executionDeadlineFromTimeoutMs(input.timeout_ms));
+    try table_router.RouteBudget.fromRequest(req).checkpoint();
+    return req;
+}
+
+// All graph operators cross the same route and derived visibility barrier
+// before acquiring structural admission. Reopening a resident DB requires
+// dropping the old admission and validating the original route again.
+fn executeProvisionedGraphLocal(
+    self: *ProvisionedTableReadSource,
     alloc: std.mem.Allocator,
     group_id: u64,
     table_name: []const u8,
-    req: distributed_graph.GraphExpandRequest,
+    input: anytype,
     consistency: raft_mod.ReadConsistency,
-) !distributed_graph.GraphExpandResponse {
-    const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
-    const self = ctx.source;
-    // Admission borrows the manufactured graph query through the read.
-    const gate_request: ?ProvisionedConsistencyRequest = if (req.frontier.len > 0)
-        .{ .search = try distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]) }
+) anyerror!?graphResponseType(@TypeOf(input)) {
+    const request = try graphRequestBudgeted(input);
+    try self.ensureHotStandbyReadAllowed(consistency);
+    var local: ?TableReadSource = if (control_only_storage_sources or self.local_read_source != null)
+        try self.groupLocalSourceForGroup(alloc, group_id, table_name, table_router.catalogBudget(self.catalog, .fromRequest(request)), null)
     else
         null;
-    defer if (gate_request) |gate| distributed_graph.freeExpandSearchRequest(alloc, gate.search);
-    var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, gate_request, consistency, .general, req.topology_epoch);
-    defer if (read_activity) |*activity| activity.deinit();
+    var admitted = self.*;
+    if (local) |source| admitted.expected_route_fence = source.route_fence orelse return error.TopologyChanged;
+    var admission: table_read_source.GraphAdmission = undefined;
+    var req = try admission.bind(group_id, &admitted.expected_route_fence, request);
+    const budget = table_router.RouteBudget.fromRequest(req);
+    if (admitted.expected_route_fence) |fence| {
+        if (local) |*source| source.route_fence = fence;
+        req.topology_epoch = fence.topology_epoch;
+    } else if (req.topology_epoch == 0) {
+        // Resident reopens must validate the original cut even when the
+        // upstream coordinator did not supply an epoch.
+        req.topology_epoch = try table_catalog.groupTopologyEpochUntil(alloc, self.catalog, table_name, group_id, table_router.catalogBudget(self.catalog, budget).deadline_ns);
+    }
+
+    const gate: ProvisionedConsistencyRequest = switch (@TypeOf(req)) {
+        distributed_graph.GraphExpandRequest => .{ .search = try graphExpandAdmission(alloc, req) },
+        distributed_graph.GraphHydrateRequest => .{ .search = graphHydrateSearchRequest(req) },
+        distributed_graph.GraphEdgesRequest => .{ .lookup = .{ .key = req.key, .opts = graphLookupOptions(req) } },
+        else => unreachable,
+    };
+    defer if (@TypeOf(req) == distributed_graph.GraphExpandRequest)
+        distributed_graph.freeExpandSearchRequest(alloc, gate.search);
+
+    for (0..ProvisionedTableReadSource.topology_read_attempt_limit) |attempt| {
+        var result = executeProvisionedGraphAttempt(&admitted, alloc, group_id, table_name, req, consistency, budget, local, &gate) catch |err| switch (err) {
+            error.ResidentDbRetryRequired => {
+                try budget.checkpoint();
+                if (attempt + 1 == ProvisionedTableReadSource.topology_read_attempt_limit) return error.StorageReadTemporarilyUnavailable;
+                try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
+                continue;
+            },
+            else => return err,
+        };
+        errdefer if (result) |*owned| owned.deinit(alloc);
+        try budget.checkpoint();
+        return result;
+    }
+    unreachable;
+}
+
+fn executeProvisionedGraphAttempt(
+    self: *ProvisionedTableReadSource,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    table_name: []const u8,
+    req: anytype,
+    consistency: raft_mod.ReadConsistency,
+    budget: table_router.RouteBudget,
+    local: ?TableReadSource,
+    gate: *const ProvisionedConsistencyRequest,
+) anyerror!?graphResponseType(@TypeOf(req)) {
+    var activity = try self.prepareKnownGroupReadStrict(alloc, group_id, table_name, gate.*, consistency, .general, req.topology_epoch, try budget.remainingTimeoutMs(), req.cancellation orelse .none);
+    defer if (activity) |*held| held.deinit();
+    try budget.checkpoint();
+    if (local) |source| {
+        const admitted = self.localReadConsistency(consistency);
+        return dispatchGraphGroup(source, alloc, group_id, table_name, req, admitted);
+    }
+    if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
     var db_owner = try provisionedLocalQueryDbOwner(
         self.resident_db,
         self.cache,
@@ -17417,50 +17370,127 @@ fn executeProvisionedGraphExpandAttempt(
         self.visibleRootGeneration(group_id),
         self.backend_runtime,
         table_name,
-        read_activity != null,
+        activity != null,
     );
     defer db_owner.deinit();
-    const expansions = try alloc.alloc(distributed_graph.GraphExpansion, req.frontier.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (expansions[0..initialized]) |*expansion| expansion.deinit(alloc);
-        alloc.free(expansions);
-    }
+    try budget.checkpoint();
+    const db = db_owner.db();
+    return switch (@TypeOf(req)) {
+        distributed_graph.GraphExpandRequest => try graphExpandOnPreparedDb(alloc, db, table_name, req),
+        distributed_graph.GraphHydrateRequest => try graphHydrateOnPreparedDb(alloc, db, req),
+        distributed_graph.GraphEdgesRequest => try graphEdgesOnPreparedDb(alloc, db, req),
+        else => unreachable,
+    };
+}
 
-    var remaining_scans: usize = req.max_scanned_rows;
-    for (req.frontier, 0..) |item, i| {
-        if (remaining_scans == 0) return error.GraphExploredEdgesBudgetExceeded;
-        var item_scanned: usize = 0;
-        var scoped = req;
-        scoped.max_scanned_rows = @intCast(remaining_scans);
-        scoped.physical_scan_observation = &item_scanned;
-        const search_req = try distributed_graph.frontierItemToSearchRequest(alloc, scoped, item);
-        defer distributed_graph.freeExpandSearchRequest(alloc, search_req);
-        const frontier_key = try alloc.dupe(u8, item.key);
-        errdefer alloc.free(frontier_key);
-        var graph_result = graph_result_blk: {
-            var result = try db_owner.db().search(alloc, search_req);
-            defer result.deinit();
-            var filtered = if (result.graph_results.len > 0)
-                try distributed_graph.filterGraphSearchResult(alloc, table_name, result.graph_results[0], req.exclude_nodes, req.exclude_edges)
-            else
-                try distributed_graph.emptyGraphSearchResult(alloc, req.name);
-            for (filtered.hits) |*hit| hit.deinit(alloc);
-            if (filtered.hits.len > 0) alloc.free(filtered.hits);
-            filtered.hits = @constCast((&[_]db_mod.types.SearchHit{})[0..]);
-            break :graph_result_blk filtered;
-        };
-        errdefer graph_result.deinit(alloc);
-        if (item_scanned > remaining_scans) return error.InvalidGraphExpandResponse;
-        expansions[i] = .{
-            .frontier_id = item.id,
-            .frontier_key = frontier_key,
-            .graph_result = graph_result,
-        };
-        remaining_scans -= item_scanned;
-        initialized += 1;
+fn dispatchGraphGroup(
+    source: TableReadSource,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    table_name: []const u8,
+    req: anytype,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!?graphResponseType(@TypeOf(req)) {
+    return switch (@TypeOf(req)) {
+        distributed_graph.GraphExpandRequest => source.graphExpandGroupLocal(alloc, group_id, table_name, req, consistency),
+        distributed_graph.GraphHydrateRequest => source.graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency),
+        distributed_graph.GraphEdgesRequest => source.graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency),
+        else => unreachable,
+    };
+}
+
+fn dispatchGraphRemote(
+    catalog: table_catalog.CatalogSource,
+    executor: http_common.RequestExecutor,
+    alloc: std.mem.Allocator,
+    base_uri: []const u8,
+    group_id: u64,
+    table_name: []const u8,
+    req: anytype,
+) anyerror!graphResponseType(@TypeOf(req)) {
+    if (comptime @hasField(@TypeOf(req), "resolved_doc_filter")) {
+        if (req.resolved_doc_filter != null) {
+            const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
+            try table_catalog.validateResolvedDocFilterContextForGroupsWithBudget(
+                catalog,
+                table_name,
+                &.{group_id},
+                ctx.namespace.table_id,
+                ctx.namespace.shard_id,
+                ctx.namespace.range_id,
+                table_router.catalogBudget(catalog, .fromRequest(req)),
+            );
+        }
     }
-    return .{ .expansions = expansions, .scanned_rows = @intCast(req.max_scanned_rows - remaining_scans) };
+    var response = switch (@TypeOf(req)) {
+        distributed_graph.GraphExpandRequest => try graphExpandRemote(executor, alloc, base_uri, group_id, table_name, req),
+        distributed_graph.GraphHydrateRequest => try graphHydrateRemote(executor, alloc, base_uri, group_id, table_name, req),
+        distributed_graph.GraphEdgesRequest => try graphEdgesRemote(executor, alloc, base_uri, group_id, table_name, req),
+        else => unreachable,
+    };
+    errdefer response.deinit(alloc);
+    try table_router.RouteBudget.fromRequest(req).checkpoint();
+    return response;
+}
+
+fn executeHostedGraphGroup(
+    self: *HostedProvisionedTableReadSource,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    table_name: []const u8,
+    input: anytype,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!?graphResponseType(@TypeOf(input)) {
+    const req = try graphRequestBudgeted(input);
+    const budget = table_router.RouteBudget.fromRequest(req);
+    const router = self.router.withBudget(budget);
+    var route = (try table_router.resolveGroupRoute(alloc, self.catalog, router, group_id, routePolicyForConsistency(consistency))) orelse return null;
+    defer route.deinit(alloc);
+    if (!@hasField(@TypeOf(req), "resolved_doc_filter") or req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null)
+        try preferProjectionOwner(router, alloc, group_id, consistency, &route);
+    const catalog_budget = table_router.catalogBudget(self.catalog, budget);
+    switch (route) {
+        .local => {
+            const source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, catalog_budget, null);
+            return dispatchGraphGroup(source, alloc, group_id, table_name, req, consistency);
+        },
+        .remote => |remote| {
+            try table_catalog.validateTopologyEpochUntil(alloc, self.catalog, table_name, req.topology_epoch, catalog_budget.deadline_ns);
+            return try dispatchGraphRemote(self.catalog, self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req);
+        },
+    }
+}
+
+fn executeProvisionedGraphWorker(
+    self: *ProvisionedTableReadSource,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    table_name: []const u8,
+    input: anytype,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!graphResponseType(@TypeOf(input)) {
+    const req = try graphRequestBudgeted(input);
+    if (self.distributed_router) |router| {
+        var route = (try table_router.resolveGroupRoute(alloc, self.catalog, router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return error.UnknownGroup;
+        defer route.deinit(alloc);
+        switch (route) {
+            .local => {},
+            .remote => |remote| return dispatchGraphRemote(self.catalog, self.distributedInternalExecutor(), alloc, remote.base_uri, group_id, table_name, req),
+        }
+    }
+    return (try executeProvisionedGraphLocal(self, alloc, group_id, table_name, req, consistency)) orelse error.TableNotFound;
+}
+
+fn executeProvisionedGraphExpand(
+    ptr: *anyopaque,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    table_name: []const u8,
+    input: distributed_graph.GraphExpandRequest,
+    consistency: raft_mod.ReadConsistency,
+) !distributed_graph.GraphExpandResponse {
+    const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
+    return executeProvisionedGraphWorker(ctx.source, alloc, group_id, table_name, input, consistency);
 }
 
 fn executeProvisionedGraphHydrate(
@@ -17468,90 +17498,11 @@ fn executeProvisionedGraphHydrate(
     alloc: std.mem.Allocator,
     group_id: u64,
     table_name: []const u8,
-    req: distributed_graph.GraphHydrateRequest,
+    input: distributed_graph.GraphHydrateRequest,
     consistency: raft_mod.ReadConsistency,
 ) !distributed_graph.GraphHydrateResponse {
     const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
-    if (ctx.source.distributed_router) |router| {
-        var route = (try table_router.resolveGroupRoute(
-            alloc,
-            ctx.source.catalog,
-            router.withBudget(.fromRequest(req)),
-            group_id,
-            routePolicyForConsistency(consistency),
-        )) orelse return error.UnknownGroup;
-        defer route.deinit(alloc);
-        switch (route) {
-            .local => {},
-            .remote => |remote| return try graphHydrateRemote(
-                ctx.source.distributedInternalExecutor(),
-                alloc,
-                remote.base_uri,
-                group_id,
-                table_name,
-                req,
-            ),
-        }
-    }
-    if (comptime control_only_storage_sources) {
-        const source = ctx.source.local_read_source orelse return error.StorageKernelOwnerUnavailable;
-        return (try source.graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound;
-    } else {
-        if (ctx.source.local_read_source) |source| {
-            return (try source.graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound;
-        }
-        var attempt: usize = 0;
-        while (attempt < ProvisionedTableReadSource.topology_read_attempt_limit) : (attempt += 1) {
-            return executeProvisionedGraphHydrateAttempt(ptr, alloc, group_id, table_name, req, consistency) catch |err| switch (err) {
-                error.ResidentDbRetryRequired => {
-                    try ctx.source.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
-                    if (attempt + 1 < ProvisionedTableReadSource.topology_read_attempt_limit) continue;
-                    return error.StorageReadTemporarilyUnavailable;
-                },
-                else => return err,
-            };
-        }
-        unreachable;
-    }
-}
-
-fn executeProvisionedGraphHydrateAttempt(
-    ptr: *anyopaque,
-    alloc: std.mem.Allocator,
-    group_id: u64,
-    table_name: []const u8,
-    req: distributed_graph.GraphHydrateRequest,
-    consistency: raft_mod.ReadConsistency,
-) !distributed_graph.GraphHydrateResponse {
-    const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
-    const self = ctx.source;
-    const search_req = graphHydrateSearchRequest(req);
-    var read_activity = try self.prepareKnownGroupReadStrict(
-        alloc,
-        group_id,
-        table_name,
-        .{ .search = search_req },
-        consistency,
-        .general,
-        req.topology_epoch,
-        req.timeout_ms,
-        req.cancellation orelse .none,
-    );
-    defer if (read_activity) |*activity| activity.deinit();
-    var db_owner = try provisionedLocalQueryDbOwner(
-        self.resident_db,
-        self.cache,
-        self.replica_root_dir,
-        self.catalog,
-        alloc,
-        group_id,
-        self.visibleRootGeneration(group_id),
-        self.backend_runtime,
-        table_name,
-        read_activity != null,
-    );
-    defer db_owner.deinit();
-    return try graphHydrateOnPreparedDb(alloc, db_owner.db(), req);
+    return executeProvisionedGraphWorker(ctx.source, alloc, group_id, table_name, input, consistency);
 }
 
 fn executeHostedGraphExpand(
@@ -17561,8 +17512,8 @@ fn executeHostedGraphExpand(
     table_name: []const u8,
     req: distributed_graph.GraphExpandRequest,
     consistency: raft_mod.ReadConsistency,
-) !distributed_graph.GraphExpandResponse {
-    return (try HostedProvisionedTableReadSource.graphExpandGroupLocal(ptr, alloc, group_id, table_name, req, consistency)) orelse return error.UnknownGroup;
+) anyerror!distributed_graph.GraphExpandResponse {
+    return (try executeHostedGraphGroup(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency)) orelse return error.UnknownGroup;
 }
 
 fn executeHostedGraphHydrate(
@@ -17572,30 +17523,8 @@ fn executeHostedGraphHydrate(
     table_name: []const u8,
     req: distributed_graph.GraphHydrateRequest,
     consistency: raft_mod.ReadConsistency,
-) !distributed_graph.GraphHydrateResponse {
-    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-    var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return error.UnknownGroup;
-    defer route.deinit(alloc);
-    if (req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null) try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
-
-    return switch (route) {
-        .local => (try self.groupLocalSource().graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound,
-        .remote => |remote| blk: {
-            if (req.resolved_doc_filter != null) {
-                const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
-                try table_catalog.validateResolvedDocFilterContextForGroups(
-                    alloc,
-                    self.catalog,
-                    table_name,
-                    &.{group_id},
-                    ctx.namespace.table_id,
-                    ctx.namespace.shard_id,
-                    ctx.namespace.range_id,
-                );
-            }
-            break :blk try graphHydrateRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req);
-        },
-    };
+) anyerror!distributed_graph.GraphHydrateResponse {
+    return (try executeHostedGraphGroup(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency)) orelse return error.UnknownGroup;
 }
 
 fn executeProvisionedGraphGetEdges(
@@ -17603,89 +17532,11 @@ fn executeProvisionedGraphGetEdges(
     alloc: std.mem.Allocator,
     group_id: u64,
     table_name: []const u8,
-    req: distributed_graph.GraphEdgesRequest,
+    input: distributed_graph.GraphEdgesRequest,
     consistency: raft_mod.ReadConsistency,
 ) anyerror!distributed_graph.GraphEdgesResponse {
     const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
-    if (ctx.source.distributed_router) |router| {
-        var route = (try table_router.resolveGroupRoute(
-            alloc,
-            ctx.source.catalog,
-            router.withBudget(.fromRequest(req)),
-            group_id,
-            routePolicyForConsistency(consistency),
-        )) orelse return error.UnknownGroup;
-        defer route.deinit(alloc);
-        switch (route) {
-            .local => {},
-            .remote => |remote| return try graphEdgesRemote(
-                ctx.source.distributedInternalExecutor(),
-                alloc,
-                remote.base_uri,
-                group_id,
-                table_name,
-                req,
-            ),
-        }
-    }
-    if (comptime control_only_storage_sources) {
-        const source = ctx.source.local_read_source orelse return error.StorageKernelOwnerUnavailable;
-        return (try source.graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound;
-    } else {
-        if (ctx.source.local_read_source) |source| {
-            return (try source.graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound;
-        }
-        var attempt: usize = 0;
-        while (attempt < ProvisionedTableReadSource.topology_read_attempt_limit) : (attempt += 1) {
-            return executeProvisionedGraphGetEdgesAttempt(ptr, alloc, group_id, table_name, req, consistency) catch |err| switch (err) {
-                error.ResidentDbRetryRequired => {
-                    try ctx.source.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
-                    if (attempt + 1 < ProvisionedTableReadSource.topology_read_attempt_limit) continue;
-                    return error.StorageReadTemporarilyUnavailable;
-                },
-                else => return err,
-            };
-        }
-        unreachable;
-    }
-}
-
-fn executeProvisionedGraphGetEdgesAttempt(
-    ptr: *anyopaque,
-    alloc: std.mem.Allocator,
-    group_id: u64,
-    table_name: []const u8,
-    req: distributed_graph.GraphEdgesRequest,
-    consistency: raft_mod.ReadConsistency,
-) anyerror!distributed_graph.GraphEdgesResponse {
-    const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
-    const self = ctx.source;
-    var read_activity = try self.prepareKnownGroupReadStrict(
-        alloc,
-        group_id,
-        table_name,
-        .{ .lookup = .{ .key = req.key, .opts = .{} } },
-        consistency,
-        .general,
-        req.topology_epoch,
-        req.timeout_ms,
-        req.cancellation orelse .none,
-    );
-    defer if (read_activity) |*activity| activity.deinit();
-    var db_owner = try provisionedLocalQueryDbOwner(
-        self.resident_db,
-        self.cache,
-        self.replica_root_dir,
-        self.catalog,
-        alloc,
-        group_id,
-        self.visibleRootGeneration(group_id),
-        self.backend_runtime,
-        table_name,
-        read_activity != null,
-    );
-    defer db_owner.deinit();
-    return try graphEdgesOnPreparedDb(alloc, db_owner.db(), req);
+    return executeProvisionedGraphWorker(ctx.source, alloc, group_id, table_name, input, consistency);
 }
 
 fn executeHostedGraphGetEdges(
@@ -17696,15 +17547,7 @@ fn executeHostedGraphGetEdges(
     req: distributed_graph.GraphEdgesRequest,
     consistency: raft_mod.ReadConsistency,
 ) anyerror!distributed_graph.GraphEdgesResponse {
-    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-    var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return error.UnknownGroup;
-    defer route.deinit(alloc);
-    try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
-
-    return switch (route) {
-        .local => (try self.groupLocalSource().graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound,
-        .remote => |remote| try graphEdgesRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req),
-    };
+    return (try executeHostedGraphGroup(@ptrCast(@alignCast(ptr)), alloc, group_id, table_name, req, consistency)) orelse return error.UnknownGroup;
 }
 
 // Routing and read admission have already validated topology. Use the
@@ -17713,31 +17556,6 @@ fn graphEdgesOnPreparedDb(alloc: std.mem.Allocator, db: *db_mod.DB, req: distrib
     var local = req;
     local.topology_epoch = 0;
     return executeStorageKernelGraphEdges(alloc, db, local);
-}
-
-fn graphGetEdgesLocal(
-    alloc: std.mem.Allocator,
-    replica_root_dir: []const u8,
-    catalog: table_catalog.CatalogSource,
-    read_safety_barrier: raft_mod.ReadSafetyBarrier,
-    group_id: u64,
-    lsm_root_generation: u64,
-    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
-    table_name: []const u8,
-    req: distributed_graph.GraphEdgesRequest,
-    consistency: raft_mod.ReadConsistency,
-) anyerror!distributed_graph.GraphEdgesResponse {
-    try table_catalog.validateTopologyEpoch(alloc, catalog, table_name, req.topology_epoch);
-
-    const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, replica_root_dir, group_id);
-    defer alloc.free(path);
-    var db = try openProvisionedQueryDbForTableWithRuntime(alloc, path, catalog, table_name, group_id, lsm_root_generation, backend_runtime);
-    defer db.close();
-
-    const reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
-    try reads.reads.prepareLookupWithConsistency(group_id, req.key, .{}, consistency);
-
-    return try graphEdgesOnPreparedDb(alloc, &db, req);
 }
 
 fn lookupLocal(
@@ -22723,6 +22541,15 @@ fn joinJobStateRemote(
     return .{ .json = try alloc.dupe(u8, result.body) };
 }
 
+// Routing and encoding consume the request budget. Start transport with
+// only what remains, and keep an undispatched edge scan charged at zero.
+fn graphRemoteTimeout(req: anytype) !?u32 {
+    const budget = table_router.RouteBudget.fromRequest(req);
+    try budget.checkpoint();
+    const remaining = try budget.remainingTimeoutMs() orelse return req.timeout_ms;
+    return @min(req.timeout_ms orelse remaining, remaining);
+}
+
 fn graphExpandRemote(
     executor: http_common.RequestExecutor,
     alloc: std.mem.Allocator,
@@ -22743,7 +22570,7 @@ fn graphExpandRemote(
         group_id,
         table_name,
         body,
-        req.timeout_ms,
+        try graphRemoteTimeout(req),
         if (cancellation != null) &cancellation.? else null,
     );
     defer result.deinit(alloc);
@@ -22752,6 +22579,7 @@ fn graphExpandRemote(
 
 const GraphWireProbe = struct {
     calls: usize = 0,
+    max_timeout_ms: u32 = 371,
     status: u16 = 400,
     response: []const u8 = "invalid graph request",
     suffix: []const u8 = "",
@@ -22769,7 +22597,8 @@ const GraphWireProbe = struct {
         self.calls += 1;
         try std.testing.expect(std.mem.endsWith(u8, request.uri, self.suffix));
         try std.testing.expectEqualStrings(self.body, request.body);
-        try std.testing.expectEqual(@as(?u32, 371), request.timeout_ms);
+        const timeout_ms = request.timeout_ms orelse return error.MissingGraphTimeout;
+        try std.testing.expect(timeout_ms > 0 and timeout_ms <= self.max_timeout_ms);
         const cancellation = request.cancellation orelse return error.TestExpectedCancellation;
         try std.testing.expect(!cancellation.isCancelled());
         self.signal.store(true, .release);
@@ -22803,6 +22632,11 @@ test "graph expand remote rejects downgrade in one RPC" {
         try std.testing.expectError(error.InvalidGraphExpandWireRequest, graphExpandRemote(worker.executor("/graph-expand", body), alloc, "http://example.test", 7, "docs", req));
         try std.testing.expectEqual(count, worker.calls);
     }
+    req.execution_deadline_ns = 0;
+    try std.testing.expectError(error.Timeout, graphExpandRemote(worker.executor("/graph-expand", ""), alloc, "http://example.test", 7, "docs", req));
+    try std.testing.expectEqual(@as(usize, 2), worker.calls);
+    worker.max_timeout_ms = 200;
+    req.execution_deadline_ns = distributed_graph.executionDeadlineFromTimeoutMs(worker.max_timeout_ms);
     const accepted = try distributed_graph.encodeGraphExpandRequest(alloc, req);
     defer alloc.free(accepted);
     worker.status = 200;
@@ -22833,7 +22667,7 @@ fn graphHydrateRemote(
         group_id,
         table_name,
         body,
-        req.timeout_ms,
+        try graphRemoteTimeout(req),
         if (cancellation != null) &cancellation.? else null,
     );
     defer result.deinit(alloc);
@@ -22858,15 +22692,16 @@ fn graphEdgesRemote(
     else
         null;
     const control = if (cancellation != null) &cancellation.? else null;
+    const timeout_ms = try graphRemoteTimeout(req);
     if (req.physical_scan_observation) |observed| observed.* = null;
     var result = if (req.keys.len != 0)
-        client.fetchGroupGraphEdgesBatchWithControl(base_uri, group_id, table_name, body, req.timeout_ms, control) catch |err| switch (err) {
+        client.fetchGroupGraphEdgesBatchWithControl(base_uri, group_id, table_name, body, timeout_ms, control) catch |err| switch (err) {
             // A dispatched batch cannot be retried as an uncharged scalar scan.
             error.GraphEdgesBatchUnsupported => return error.InvalidGraphEdgesWireRequest,
             else => return err,
         }
     else
-        try client.fetchGroupGraphEdgesWithControl(base_uri, group_id, table_name, body, req.timeout_ms, control);
+        try client.fetchGroupGraphEdgesWithControl(base_uri, group_id, table_name, body, timeout_ms, control);
     defer result.deinit(scratch);
     return decodeObservedGraphEdgesResponse(alloc, scratch, result.body, req.physical_scan_observation);
 }
@@ -24860,6 +24695,44 @@ fn consumerTests() type {
             try std.testing.expectError(error.IndexRebuilding, reads.searchResultGroupLocal(std.testing.allocator, 7001, "docs", .{}, .read_index));
             try std.testing.expectError(error.IndexRebuilding, reads.queryGroupLocal(std.testing.allocator, 7001, "docs", .{}, .read_index));
             try std.testing.expectEqual(@as(usize, 2), barrier.waits);
+
+            // Empty traversal, batched hydration and point reads all need
+            // the same derived cut. No physical callback may run early.
+            _ = source.withLocalReadSource(.{ .ptr = &barrier, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } });
+            const alloc = std.testing.allocator;
+            const expand = distributed_graph.GraphExpandRequest{
+                .name = @constCast("walk"),
+                .index_name = @constCast("links"),
+                .frontier = &.{},
+                .exclude_nodes = &.{},
+                .exclude_edges = &.{},
+                .params = .{},
+                .topology_epoch = 1,
+            };
+            try std.testing.expectError(error.IndexRebuilding, reads.graphExpandGroupLocal(alloc, 7001, "docs", expand, .read_index));
+            try std.testing.expectError(error.IndexRebuilding, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = 1 }, .read_index));
+            try std.testing.expectError(error.IndexRebuilding, reads.graphEdgesGroupLocal(alloc, 7001, "docs", .{
+                .index_name = @constCast("links"),
+                .key = @constCast("a"),
+                .direction = .out,
+                .topology_epoch = 1,
+            }, .read_index));
+            try std.testing.expectEqual(@as(usize, 5), barrier.waits);
+
+            try std.testing.expectError(error.TopologyChanged, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{}, .topology_epoch = 2 }, .read_index));
+            try std.testing.expectError(error.TopologyChanged, reads.graphExpandGroupLocal(alloc, 7002, "docs", expand, .read_index));
+            const Revoked = struct {
+                fn check(_: *const anyopaque) !void {
+                    return error.AdmissionRevoked;
+                }
+            };
+            var active = std.atomic.Value(bool).init(false);
+            reads.route_fence.?.admission_cancellation = .{ .ptr = &barrier, .check_fn = Revoked.check };
+            try std.testing.expectError(error.AdmissionRevoked, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{
+                .keys = &.{},
+                .cancellation = db_mod.types.CancellationToken.fromAtomic(&active),
+            }, .read_index));
+            try std.testing.expectEqual(@as(usize, 5), barrier.waits);
         }
 
         test "provisioned searches and scans never weaken failed read index to stale" {
@@ -35946,18 +35819,8 @@ fn consumerTests() type {
             defer req.deinit(alloc);
 
             var catalog_state = CatalogState{};
-            try std.testing.expectError(error.IdentityReadGenerationChanged, graphGetEdgesLocal(
-                alloc,
-                root,
-                catalog_state.iface(),
-                raft_mod.read_gate.alreadyReadSafeBarrier(),
-                7001,
-                0,
-                null,
-                "docs",
-                req,
-                .stale,
-            ));
+            var local = ProvisionedTableReadSource.init(root, catalog_state.iface(), raft_mod.read_gate.alreadyReadSafeBarrier());
+            try std.testing.expectError(error.IdentityReadGenerationChanged, executeProvisionedGraphLocal(&local, alloc, 7001, "docs", req, .stale));
         }
 
         test "provisioned storage inspection uses table read admission" {
@@ -38037,7 +37900,7 @@ fn implementationTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(@as(u64, 7001), group_id);
                     try std.testing.expectEqualStrings("docs", table_name);
-                    try std.testing.expectEqual(@as(?u32, 123), timeout_ms);
+                    try std.testing.expect(timeout_ms != null and timeout_ms.? > 0 and timeout_ms.? <= 123);
                     try cancellation.check();
                     // The combined production barrier owns ReadIndex plus derived
                     // visibility and must finish before table read admission.
@@ -42974,18 +42837,8 @@ fn implementationTests() type {
             defer req.deinit(alloc);
 
             var catalog_state = CatalogState{};
-            try std.testing.expectError(error.DocIdentityNamespaceMismatch, graphGetEdgesLocal(
-                alloc,
-                root,
-                catalog_state.iface(),
-                raft_mod.read_gate.alreadyReadSafeBarrier(),
-                7001,
-                0,
-                null,
-                "docs",
-                req,
-                .stale,
-            ));
+            var local = ProvisionedTableReadSource.init(root, catalog_state.iface(), raft_mod.read_gate.alreadyReadSafeBarrier());
+            try std.testing.expectError(error.DocIdentityNamespaceMismatch, executeProvisionedGraphLocal(&local, alloc, 7001, "docs", req, .stale));
         }
 
         test "provisioned lookup db opens with identity namespace" {

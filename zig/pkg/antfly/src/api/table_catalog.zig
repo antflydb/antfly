@@ -3151,11 +3151,25 @@ pub fn validateResolvedDocFilterContextForGroups(
     namespace_range_id: u64,
 ) !void {
     _ = alloc;
+    return validateResolvedDocFilterContextForGroupsWithBudget(catalog, table_name, group_ids, namespace_table_id, namespace_shard_id, namespace_range_id, catalog.budget(null));
+}
+
+pub fn validateResolvedDocFilterContextForGroupsWithBudget(
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_ids: []const u64,
+    namespace_table_id: u64,
+    namespace_shard_id: u64,
+    namespace_range_id: u64,
+    budget: RoutingBudget,
+) !void {
     if (group_ids.len == 0) return;
-    var snapshot = try catalog.adminSnapshot();
+    try budget.checkpoint();
+    var snapshot = try catalog.adminSnapshotWithBudget(budget);
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-    for (group_ids) |group_id| {
+    for (group_ids, 0..) |group_id, index| {
+        try budget.checkpointIndex(index);
         const range = findRangeForTableGroup(snapshot.ranges, table.table_id, group_id) orelse return error.DocIdentityNamespaceMismatch;
         const status = findMergedGroupStatus(snapshot.merged_group_statuses, group_id) orelse return error.DocIdentityNamespaceMismatch;
         if (status.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;

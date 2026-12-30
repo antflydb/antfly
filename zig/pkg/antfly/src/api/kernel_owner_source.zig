@@ -14477,18 +14477,23 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
-    fn prepareGraphExpandRead(
+    fn prepareGraphRequest(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
-        group_id: u64,
-        req: distributed_graph.GraphExpandRequest,
-        consistency: read_gate.ReadConsistency,
-    ) !void {
-        for (req.frontier) |item| {
-            const search_req = try distributed_graph.frontierItemToSearchRequest(alloc, req, item);
-            defer distributed_graph.freeExpandSearchRequest(alloc, search_req);
-            try self.prepareQueryRead(group_id, search_req, consistency);
+        table_name: []const u8,
+        req: anytype,
+        route: ?metadata_api.CatalogRouteFence,
+    ) !@TypeOf(req) {
+        var controlled = try table_reads.graphRequestBudgeted(req);
+        if (route) |fence| {
+            // validateRoutedRead already validated the captured route.
+            if (req.topology_epoch != 0 and req.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+        } else {
+            const budget = ReadControls.from(controlled).catalogBudget(self.catalog);
+            try table_catalog.validateTopologyEpochUntil(alloc, self.catalog, table_name, req.topology_epoch, budget.deadline_ns);
         }
+        controlled.topology_epoch = 0;
+        return controlled;
     }
 
     fn executeQuery(
@@ -18330,11 +18335,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         route: ?metadata_api.CatalogRouteFence,
     ) !?distributed_graph.GraphExpandResponse {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-        var controlled = req;
-        controlled.topology_epoch = 0;
-        controlled.execution_deadline_ns = req.execution_deadline_ns orelse distributed_graph.executionDeadlineFromTimeoutMs(req.timeout_ms);
-        if (!nativeReadRoute(route)) try self.prepareGraphExpandRead(alloc, group_id, controlled, consistency);
+        const controlled = try self.prepareGraphRequest(alloc, table_name, req, route);
+        if (!nativeReadRoute(route)) {
+            const gate = try table_reads.graphExpandAdmission(alloc, controlled);
+            defer distributed_graph.freeExpandSearchRequest(alloc, gate);
+            try self.prepareQueryRead(group_id, gate, consistency);
+        }
         const request_json = try distributed_graph.encodeGraphExpandRequest(alloc, controlled);
         defer alloc.free(request_json);
         var lease = try self.acquireWithControls(group_id, table_name, controlsForReadRoute(.from(controlled), route));
@@ -18372,10 +18378,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         route: ?metadata_api.CatalogRouteFence,
     ) !?distributed_graph.GraphHydrateResponse {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-        var controlled = req;
-        controlled.topology_epoch = 0;
-        controlled.execution_deadline_ns = req.execution_deadline_ns orelse distributed_graph.executionDeadlineFromTimeoutMs(req.timeout_ms);
+        const controlled = try self.prepareGraphRequest(alloc, table_name, req, route);
         if (!nativeReadRoute(route)) try self.prepareQueryRead(group_id, table_reads.graphHydrateSearchRequest(controlled), consistency);
         const request_json = try distributed_graph.encodeGraphHydrateRequest(alloc, controlled);
         defer alloc.free(request_json);
@@ -18414,11 +18417,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         route: ?metadata_api.CatalogRouteFence,
     ) !?distributed_graph.GraphEdgesResponse {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-        var controlled = req;
-        controlled.topology_epoch = 0;
-        controlled.execution_deadline_ns = req.execution_deadline_ns orelse distributed_graph.executionDeadlineFromTimeoutMs(req.timeout_ms);
-        if (!nativeReadRoute(route)) try self.prepareLookupRead(group_id, req.key, .{}, consistency);
+        const controlled = try self.prepareGraphRequest(alloc, table_name, req, route);
+        if (!nativeReadRoute(route)) try self.prepareLookupRead(group_id, req.key, table_reads.graphLookupOptions(controlled), consistency);
         const request_json = try distributed_graph.encodeGraphEdgesRequest(alloc, controlled);
         defer alloc.free(request_json);
         var lease = try self.acquireWithControls(group_id, table_name, controlsForReadRoute(.from(controlled), route));
