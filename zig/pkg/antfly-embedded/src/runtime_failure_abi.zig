@@ -1199,6 +1199,12 @@ pub const Status = enum(u32) {
     identified_batch_unsupported = 1243,
     native_snapshot_superseded = 1244,
     primary_fenced = 1245,
+    timeline_row_policy_denied = 1246,
+    timeline_row_policy_authentication_required = 1247,
+    timeline_row_policy_catalog_changed = 1248,
+    timeline_row_policy_forbidden = 1249,
+    timeline_row_policy_mutation_unsupported = 1250,
+    timeline_row_policy_unsupported = 1251,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

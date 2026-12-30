@@ -5345,6 +5345,16 @@ pub const ProvisionedKernelOwnerSource = struct {
                 },
                 else => {},
             };
+            if (decoded.participant_effect == .frozen_prepare and !decoded.registry) {
+                // Raw principal errors can precede persistence. Only the
+                // storage owner's ordered denial completes this slot.
+                const Rejection = @import("antfly_local_sources").storage_db_apply_receipts.visibility.Rejection;
+                if (Rejection.recordedPolicyFailure(err)) |denied| {
+                    decoded.control_rejection = denied;
+                    lease.entry.apply_handoff_until_ns.store(0, .release);
+                    return;
+                }
+            }
             if (decoded.registry or (decoded.rows != null and decoded.rows.?.req.dag_source_fence != null)) {
                 // Only the storage owner can attest that this exact slot
                 // and its rejected outcome have been persisted together.

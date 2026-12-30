@@ -1538,6 +1538,12 @@ pub const Detail = enum(c_int) {
     sync_policy_unsatisfied = 1397,
     primary_fenced = 1398,
     statement_store_root_enrollment_required = 1399,
+    timeline_row_policy_denied = 1400,
+    timeline_row_policy_authentication_required = 1401,
+    timeline_row_policy_catalog_changed = 1402,
+    timeline_row_policy_forbidden = 1403,
+    timeline_row_policy_mutation_unsupported = 1404,
+    timeline_row_policy_unsupported = 1405,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2094,6 +2100,12 @@ pub fn statusFromError(err: anyerror) Status {
         error.TimelineDagBusy => status(.conflict, .timeline_dag_busy),
         error.TimelineDagAttemptConflict => status(.conflict, .timeline_dag_attempt_conflict),
         error.TimelineDagInvalidMutation => status(.conflict, .timeline_dag_invalid_mutation),
+        error.TimelineRowPolicyDenied => status(.conflict, .timeline_row_policy_denied),
+        error.TimelineRowPolicyAuthenticationRequired => status(.conflict, .timeline_row_policy_authentication_required),
+        error.TimelineRowPolicyCatalogChanged => status(.conflict, .timeline_row_policy_catalog_changed),
+        error.TimelineRowPolicyForbidden => status(.conflict, .timeline_row_policy_forbidden),
+        error.TimelineRowPolicyMutationUnsupported => status(.conflict, .timeline_row_policy_mutation_unsupported),
+        error.TimelineRowPolicyUnsupported => status(.conflict, .timeline_row_policy_unsupported),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
         error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
@@ -3648,6 +3660,12 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .timeline_dag_busy => "TimelineDagBusy",
         .timeline_dag_attempt_conflict => "TimelineDagAttemptConflict",
         .timeline_dag_invalid_mutation => "TimelineDagInvalidMutation",
+        .timeline_row_policy_denied => "TimelineRowPolicyDenied",
+        .timeline_row_policy_authentication_required => "TimelineRowPolicyAuthenticationRequired",
+        .timeline_row_policy_catalog_changed => "TimelineRowPolicyCatalogChanged",
+        .timeline_row_policy_forbidden => "TimelineRowPolicyForbidden",
+        .timeline_row_policy_mutation_unsupported => "TimelineRowPolicyMutationUnsupported",
+        .timeline_row_policy_unsupported => "TimelineRowPolicyUnsupported",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
         .upstream_response_truncated => "UpstreamResponseTruncated",
@@ -4492,6 +4510,24 @@ test "transaction capacity rejection retains a permanent public status" {
     const value = statusFromError(error.TransactionTooLarge);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), value.code);
     try std.testing.expectEqual(error.TransactionTooLarge, errorFromStatus(value));
+}
+
+test "durable policy rejections remain distinct from unrecorded errors" {
+    const errors = [_]anyerror{
+        error.TimelineRowPolicyDenied,
+        error.TimelineRowPolicyAuthenticationRequired,
+        error.TimelineRowPolicyCatalogChanged,
+        error.TimelineRowPolicyForbidden,
+        error.TimelineRowPolicyMutationUnsupported,
+        error.TimelineRowPolicyUnsupported,
+    };
+    for (errors, 1400..) |err, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+    }
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {

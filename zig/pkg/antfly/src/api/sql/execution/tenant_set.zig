@@ -205,7 +205,7 @@ pub const State = struct {
         try tx.pinOwners(a, self.cuts, control, null);
         for (self.sources.values()) |source| try tx.pin(a, source);
         const Request = local.api_distributed_txn_contract.TableCommitRequest;
-        var target: Request = .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
+        var target: Request = .{ .source_producer = .ordinary, .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
         // Resolve relational UNIQUE owner claims through normal integrity
         // preparation. The private grant is a predicate-only participant,
         // never a primary mutation or a table available to the SQL binder.
@@ -233,7 +233,7 @@ pub const State = struct {
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
         const receipt = try writer.commitTransactionWithCancellation(a, &.{
             target,
-            .{ .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
+            tx.participant(control),
         }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
         const commit = switch (receipt) {
             .conflict => return error.VersionConflict,

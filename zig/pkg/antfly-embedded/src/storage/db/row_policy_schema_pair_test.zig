@@ -464,6 +464,75 @@ fn expectProtectedScan(a: A, db: *DB, expected: []const []const u8) !void {
     }
 }
 
+test "row-policy coupled schema replay authenticates the ordered prefix before checking current grants" {
+    const t = std.testing;
+    const a = t.allocator;
+    const types = @import("types.zig");
+    const visibility = @import("apply_receipts.zig").visibility;
+    const lineage: [16]u8 = @splat(7);
+    var dir = try @import("../../common/test_directory.zig").TestDirectory.init("timeline-policy-replay");
+    defer dir.cleanup();
+    const seed: types.BatchRequest = .{
+        .source_producer = .ordinary,
+        .timestamp_ns = 10,
+        .schema_version = 1,
+        .writes = &.{.{ .key = "a", .value = "{\"id\":\"a\"}" }},
+    };
+    const clock: visibility.RowClock = .{ .lineage = lineage, .physical = 10 };
+    const position: types.OrderedApplyReceipt = .{ .term = 3, .index = 10 };
+    const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+    const write_proof = try authority.sign(a, secret, issuer, .{ .principal = "alice", .roles = &.{"PUBLIC"}, .auth_revision = 1 }, .{ .table_id = 7, .table = "rows", .database = "main", .policy_generation = 1, .catalog_epoch = 2, .access = .write }, now);
+    defer a.free(write_proof);
+    var update = seed;
+    update.timestamp_ns = 13;
+    update.row_policy_database = "main";
+    update.row_policy_principal_proof = write_proof;
+    update.row_policy_admitted_at_seconds = now;
+    const update_clock: visibility.RowClock = .{ .lineage = lineage, .physical = 13 };
+    const update_position: types.OrderedApplyReceipt = .{ .term = 3, .index = 13 };
+    {
+        var db = try open(a, dir.path(), null);
+        defer db.close();
+        try db.setSchemaJson(a, before_json);
+        const owner: visibility.Owner = .{ .lineage = lineage, .incarnation = db.statementBinding().domain().? };
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest("", "");
+        _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 3, .index = 9, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(9), bounds);
+        try db.applyOrderedTimelineMutation(seed, position, clock, true);
+        for (1..3) |generation| {
+            for ([_]policies.Publication.Phase{ .pending_install, .serving_install }, 0..) |phase, i| {
+                const bytes = try oldRowPolicyBundle(a, generation, phase, false);
+                defer a.free(bytes);
+                var install = try request(a, 1, phase);
+                install.expected_generation = generation;
+                install.expected_catalog_epoch = generation + 1;
+                const index = 11 + (generation - 1) * 3 + i;
+                try db.applyOrderedTimelineMutation(.{ .row_policy_publication = install, .row_policy_install_bundle = bytes }, .{ .term = 3, .index = index }, .{ .lineage = lineage, .physical = index }, true);
+                try t.expectEqual(index, (try db.loadRowPolicyReceipt(generation, phase)).applied_index);
+            }
+            if (generation == 1) try db.applyOrderedTimelineMutation(update, update_position, update_clock, true);
+        }
+    }
+    var db = try open(a, dir.path(), null);
+    defer db.close();
+    const prior = (try db.probeTimeline(lineage)).?.progress;
+    try t.expectEqual(15, prior.position.index);
+    const sequence = db.core.nextDerivedSequence();
+    // Inline recovery and a dedicated ordered worker share this DB port.
+    for ([_]bool{ false, true }) |worker| {
+        try t.expect(try db.applyOrderedTimelineMutationWithAdmission(seed, position, clock, true, .{ .worker = worker }) == null);
+        try t.expect(try db.applyOrderedTimelineMutationWithAdmission(update, update_position, update_clock, true, .{ .worker = worker }) == null);
+    }
+    try t.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineMutation(seed, position, .{ .lineage = @splat(8), .physical = 10 }, true));
+    try t.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedTimelineMutation(seed, .{ .term = 4, .index = 15 }, clock, true));
+    const next: types.OrderedApplyReceipt = .{ .term = 4, .index = 16 };
+    try t.expectError(error.RowPolicyAuthenticationRequired, db.applyOrderedTimelineMutation(seed, next, clock, true));
+    try t.expectError(error.Forbidden, db.applyOrderedTimelineMutation(update, next, update_clock, true));
+    try t.expectError(error.RowPolicyAuthenticationRequired, db.batch(seed));
+    try t.expectEqualDeep(prior, (try db.probeTimeline(lineage)).?.progress);
+    try t.expectEqual(sequence, db.core.nextDerivedSequence());
+    try expectRow(a, &db, 2);
+}
+
 test "row-policy coupled schema preserves physical old rows through protected cold reads scans and checked mutations" {
     const a = std.testing.allocator;
     var directory = try @import("../../common/test_directory.zig").TestDirectory.init("coupled-policy-old-row");

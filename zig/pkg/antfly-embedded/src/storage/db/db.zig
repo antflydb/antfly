@@ -10291,16 +10291,28 @@ pub const DB = struct {
             const effect = apply_receipts.visibility.ArtifactEffect;
             if (effect.isControl(request)) {
                 try effect.requireIsolated(self.alloc, request, clock);
+                if (request.row_policy_publication) |publication| {
+                    if (client != null) return error.InvalidReplicatedBatch;
+                    _ = try self.applyRowPolicyPublicationInternal(request.row_policy_install_bundle, publication, identity, null, clock.lineage);
+                    return null;
+                }
             } else opts.source_producer = .ordinary;
             if (clock.history_commit_ns) |stamp| {
                 if (stamp <= 0 or request.source_producer != .ordinary) return error.InvalidBatchRequest;
                 opts.ordered_history_commit_time_ns = stamp;
             }
         } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
-        if (request.prepared_enrichments_json != null) {
-            // A retry of an applied packet must never validate its old
-            // sources against their own postimages. Verify lineage and
-            // position first. The real commit repeats this check atomically.
+        // Raft and QuePaxa can replay a committed row after a later policy
+        // install. The old entry may predate RLS or carry a superseded proof.
+        // Check the durable receipt and its bound timeline before evaluating
+        // today's policy, as for a frozen packet against its own postimages.
+        // Isolated controls and merge copies have their own effect contracts.
+        const policy_sensitive_row = opts.source_producer == .ordinary and request.merge_replication == null and
+            request.merge_checkpoint == null and (request.writes.len != 0 or request.deletes.len != 0 or request.transforms.len != 0) and
+            (request.row_policy_principal_proof.len != 0 or self.local_execution.row_policy_gate.currentPhase() != .disabled);
+        if (request.prepared_enrichments_json != null or policy_sensitive_row) {
+            // This read-only probe cannot authorize a new position. The real
+            // commit still checks the principal and repeats the receipt check.
             if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
             defer self.core.unlockApplyShared();
             var early: apply_receipts.visibility.MetadataReceipt = .{};
@@ -11296,7 +11308,7 @@ pub const DB = struct {
 
     pub fn applyReplicatedRowPolicyPublication(self: *DB, bundle_bytes: []const u8, request: @import("../../system_catalog/policies.zig").InstallRequest, identity: OrderedApplyReceipt) !?row_policy_bundle_mod.Receipt {
         if (comptime storage_engine.enabled) return storage_engine.call("applyReplicatedRowPolicyPublication", .{ self, bundle_bytes, request, identity });
-        return self.applyRowPolicyPublicationInternal(bundle_bytes, request, identity, null);
+        return self.applyRowPolicyPublicationInternal(bundle_bytes, request, identity, null, null);
     }
 
     fn commitRowPolicyTransaction(self: *DB, txn: *docstore_mod.DocStore.Txn, outbox: ?docstore_mod.KVPair, schedule_recovery: *bool) !void {
@@ -11353,8 +11365,7 @@ pub const DB = struct {
     }
 
     const row_policy_native_control_key = "\x00\x00__metadata__:row_policy_native_applied_entry";
-    fn readRowPolicyControlReceipt(alloc: Allocator, store: *docstore_mod.DocStore, native: bool) !?OrderedApplyReceipt {
-        if (!native) return readOrderedApplyReceipt(alloc, store);
+    fn readNativeRowPolicyControlReceipt(alloc: Allocator, store: *docstore_mod.DocStore) !?OrderedApplyReceipt {
         const raw = store.get(alloc, row_policy_native_control_key) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
@@ -11366,7 +11377,20 @@ pub const DB = struct {
         return value;
     }
 
-    fn applyRowPolicyPublicationInternal(self: *DB, bundle_bytes: []const u8, request: @import("../../system_catalog/policies.zig").InstallRequest, identity: OrderedApplyReceipt, replication_lsn: ?u64) !?row_policy_bundle_mod.Receipt {
+    /// Validate the durable lineage even on retries. A policy install consumes
+    /// a position without publishing a row timestamp. Its markers and policy
+    /// decision must share the same transaction, including repeated phases.
+    fn prepareRowPolicyPositionLocked(self: *DB, metadata: *apply_receipts.visibility.MetadataReceipt, identity: OrderedApplyReceipt, native: bool, lineage: ?[16]u8) !?[]const docstore_mod.KVPair {
+        if (!native) return metadata.prepareAt(self.core.store, identity, .{ .control = lineage }, self.statementBinding());
+        if (lineage != null) return error.InvalidTimelineOwner;
+        const marker = try readNativeRowPolicyControlReceipt(self.alloc, self.core.store);
+        if (try orderedApplyDisposition(marker, identity) == .already_applied) return null;
+        metadata.writes[0] = orderedApplyReceiptWrite(identity, &metadata.receipt);
+        metadata.writes[0].key = row_policy_native_control_key;
+        return metadata.writes[0..1];
+    }
+
+    fn applyRowPolicyPublicationInternal(self: *DB, bundle_bytes: []const u8, request: @import("../../system_catalog/policies.zig").InstallRequest, identity: OrderedApplyReceipt, replication_lsn: ?u64, lineage: ?[16]u8) !?row_policy_bundle_mod.Receipt {
         var diagnostic_stage: []const u8 = "preflight";
         errdefer std.log.warn("row policy native failure stage={s} table_id={}", .{ diagnostic_stage, request.table_id });
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -11455,11 +11479,11 @@ pub const DB = struct {
             .descriptor_digest = request.expected_descriptor_digest,
         };
         diagnostic_stage = "ordered_receipt";
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         const already_applied = checked: {
             lockApply(self);
             defer self.core.unlockApply();
-            const marker = try readRowPolicyControlReceipt(self.alloc, self.core.store, native_control);
-            break :checked try orderedApplyDisposition(marker, identity) == .already_applied;
+            break :checked try self.prepareRowPolicyPositionLocked(&metadata, identity, native_control, lineage) == null;
         };
         if (already_applied) {
             lockApply(self);
@@ -11476,16 +11500,13 @@ pub const DB = struct {
         try self.lockApplyForPortableRuntime();
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
-        if (switch (try orderedApplyDisposition(try readRowPolicyControlReceipt(self.alloc, self.core.store, native_control), identity)) {
-            .already_applied => true,
-            .apply => false,
-        }) {
+        const markers = (try self.prepareRowPolicyPositionLocked(&metadata, identity, native_control, lineage)) orelse {
             const already = try self.readRowPolicyApplyResultLocked(expected_receipt, header);
             self.core.unlockApply();
             apply_held = false;
             if (replication_lsn) |lsn| try self.recordReplicationApplied(lsn);
             return already;
-        }
+        };
         diagnostic_stage = "catalog_fences";
         {
             var read = try self.core.store.beginReadTxn();
@@ -11517,14 +11538,11 @@ pub const DB = struct {
             comparable.applied_term = expected_receipt.applied_term;
             comparable.applied_index = expected_receipt.applied_index;
             if (!std.meta.eql(comparable, expected_receipt)) return error.RowPolicyCatalogChanged;
-            var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-            var marker = orderedApplyReceiptWrite(identity, &marker_buf);
-            if (native_control) marker.key = row_policy_native_control_key;
             const encoded = expected_receipt.encode();
             {
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
-                try txn.put(marker.key, marker.value);
+                for (markers) |write| try txn.put(write.key, write.value);
                 try txn.put(if (prior_phase_bytes != null) phase_key else row_policy_bundle_mod.pending_key, &encoded);
                 var lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
                 if (replication_lsn) |lsn| {
@@ -11614,9 +11632,6 @@ pub const DB = struct {
                 previous.row_policy_catalog_epoch != pair.before_catalog_epoch or
                 (phase != .pending_install and phase != .serving_install)) return error.RowPolicyCatalogChanged;
         }
-        var receipt_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        var receipt = orderedApplyReceiptWrite(identity, &receipt_bytes);
-        if (native_control) receipt.key = row_policy_native_control_key;
         if (stage_with_serving) {
             if (self.local_execution.row_policy_gate.currentPhase() != .active or previous.row_policy_phase != .active or
                 publication.policy_generation <= previous.row_policy_generation or
@@ -11635,7 +11650,7 @@ pub const DB = struct {
                 errdefer stage_txn.abort();
                 try stage_txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
                 try stage_txn.put(receipt_key, &encoded_receipt);
-                try stage_txn.put(receipt.key, receipt.value);
+                for (markers) |write| try stage_txn.put(write.key, write.value);
                 var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
                 if (replication_lsn) |lsn| {
                     const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
@@ -11683,7 +11698,7 @@ pub const DB = struct {
                 try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
                 try rememberDisplacedPolicy(&txn, prior_pending);
                 try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
-                try txn.put(receipt.key, receipt.value);
+                for (markers) |write| try txn.put(write.key, write.value);
                 var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
                 if (replication_lsn) |lsn| {
                     const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
@@ -11712,7 +11727,7 @@ pub const DB = struct {
             try rememberDisplacedPolicy(&txn, prior_pending);
             try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
             try txn.put(table_catalog_mod.key, catalog_bytes.slice());
-            try txn.put(receipt.key, receipt.value);
+            for (markers) |write| try txn.put(write.key, write.value);
             var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
             if (replication_lsn) |lsn| {
                 const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
@@ -14360,6 +14375,7 @@ pub const DB = struct {
             mutation.request,
             mutation.entry,
             sequence,
+            null,
         );
     }
 

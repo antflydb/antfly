@@ -4730,6 +4730,47 @@ def _run_tenant_probe(name, *args, input, timeout, env=None):
             failure.add_note(
                 f"SDK assertion in tenant_backup_test.go line {location[1]}"
             )
+            # Only emit known SQLSTATEs or stable SDK classifications. The
+            # actual diagnostic and any statement parameters stay private.
+            for code in (
+                "0A000",
+                "22023",
+                "23505",
+                "25001",
+                "25P02",
+                "28000",
+                "40001",
+                "42501",
+                "42601",
+                "42P01",
+                "54000",
+                "55000",
+                "57014",
+                "57P03",
+                "58000",
+                "XX000",
+            ):
+                if f"SQL execution failed ({code}):" in result.stdout:
+                    failure.add_note(f"SDK SQLSTATE {code}")
+                    break
+            for reason in (
+                "RowPolicyAuthenticationRequired",
+                "QuorumUnavailable",
+                "InvalidTimelineVote",
+                "MembershipChangeFenced",
+                "Unauthorized",
+                "RowPolicyDenied",
+                "UnsupportedTimelineEffect",
+                "InvalidBatchRequest",
+                "TransactionAborted",
+                "Forbidden",
+                "inconsistent tenant delivery result",
+                "context deadline exceeded",
+                "connection refused",
+            ):
+                if reason in result.stdout:
+                    failure.add_note(f"SDK failure class {reason}")
+                    break
         raise failure
     if not any(
         line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
@@ -4808,14 +4849,18 @@ def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
 
     def failed(command, **options):
         return subprocess.CompletedProcess(
-            command, 1, stdout="    tenant_backup_test.go:564: private data"
+            command,
+            1,
+            stdout="    tenant_backup_test.go:564: SQL execution failed (42501): private data, RowPolicyDenied",
         )
 
     monkeypatch.setattr(subprocess, "run", failed)
     with pytest.raises(subprocess.CalledProcessError) as failed_probe:
         _run_tenant_probe(name, input="secret", timeout=1)
     assert failed_probe.value.__notes__ == [
-        "SDK assertion in tenant_backup_test.go line 564"
+        "SDK assertion in tenant_backup_test.go line 564",
+        "SDK SQLSTATE 42501",
+        "SDK failure class RowPolicyDenied",
     ]
     assert failed_probe.value.output is None
     assert capsys.readouterr().out == ""
@@ -6546,6 +6591,8 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
 _RESTORE_PHASES = (
     "tenant document request unavailable operation=restore",
     "transaction begin failed",
+    "statement activation scheduling deferred",
+    "statement discovery owner",
     "transaction prepare candidate failed",
     "transaction prepare rejected phase=parse",
     "transaction prepare rejected phase=owner",
@@ -6562,6 +6609,12 @@ _RESTORE_PHASES = (
 _RESTORE_ERRORS = frozenset(
     "AbortDecisionNotDurable CommitDecisionUnknown ConnectionRefused "
     "DeadlineExceeded GroupLeaderUnavailable IntentConflict InvalidArgument "
+    "InvalidBatchRequest InvalidCatalogRouteFence InvalidTimelineOwner "
+    "IncompatibleTimeline InvalidTimelineDecision InvalidTimelinePosition "
+    "MembershipChangeFenced MissingTimelineBaseline MissingTimelineStamp "
+    "PreDispatchDecisionAdmissionUnavailable ShardWorkChanged "
+    "StatementStoreRootEnrollmentRequired TableTopologyProtocolUpgradeRequired "
+    "TopologyChanged UnsupportedTableCommand UnsupportedTimelineEffect "
     "ReadUnavailable RetainedEffectsFull StorageReadTemporarilyUnavailable "
     "Timeout TransactionBeginFailed TransactionPrepareAbortedUnavailable "
     "UnexpectedHttpStatus VersionConflict".split()
@@ -6641,6 +6694,35 @@ def test_restore_diagnostics():
         ("transaction begin failed", "Other"): 1,
         ("tenant document request unavailable operation=restore", "ReadUnavailable"): 1,
     }
+
+
+def _commit_failure(cluster, response):
+    # A failure may include a transaction ID, participant keys or a raw
+    # error. Emit only fixed classifications plus redacted server counters.
+    reason = {
+        "transaction coordinator is temporarily unavailable": "coordinator",
+        "transaction committed; participant recovery is pending": "propagation",
+        "transaction authority unavailable; reconcile this transaction id": "authority",
+        "transaction outcome is unknown; retry this transaction id": "unknown",
+        "transaction outcome is unknown; reconcile this transaction id before retrying": "ambiguous",
+        "transaction ownership changed; retry this transaction id": "ownership",
+        "transaction preflight changed; retry this transaction id": "preflight",
+        "catalog validation unavailable": "catalog",
+    }.get(response.text, "other")
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("code") == "transaction_precommit_aborted":
+        reason = (
+            "admission"
+            if body.get("message") == "Metadata decision admission unavailable."
+            else "precommit"
+        )
+    counts = _restore_diagnostics(
+        _restore_log_lines([*cluster.metadata_log_paths, *cluster.data_log_paths])
+    )
+    return response.status_code, reason, dict(counts)
 
 
 def _seed_tenant_restore_page(admin, endpoint, docs):
@@ -6801,7 +6883,9 @@ def test_protected_tenant_source_lost_commit_reply(tenant_cluster, monkeypatch):
             assert len(writes) <= 3
             response = post(url, **kwargs)
             if url.endswith("/commit"):
-                assert response.status_code in (200, 202), response.status_code
+                assert response.status_code in (200, 202), _commit_failure(
+                    cluster, response
+                )
                 raise requests.Timeout("lost acknowledgement")
             return response
 

@@ -7705,6 +7705,31 @@ pub const LeannPlanStatus = struct {
 /// Upper bound for one record: writes plus an inline generation.
 pub const leann_record_max_bytes: usize = 8 << 20;
 
+pub fn validateRowPolicyPublicationRequest(req: BatchRequest) !void {
+    const publication = req.row_policy_publication orelse {
+        if (req.row_policy_install_bundle.len != 0) return error.InvalidBatchRequest;
+        return;
+    };
+    if (publication.table_id == 0 or publication.expected_generation == 0 or
+        publication.expected_catalog_epoch == 0 or publication.owner_group_id == 0 or
+        req.row_policy_install_bundle.len == 0 or
+        req.row_policy_install_bundle.len > @import("../../system_catalog/policies.zig").max_install_snapshot_bytes)
+        return error.InvalidBatchRequest;
+    // Isolated control commands must round-trip before entering Raft. Compare
+    // every other field with its semantic default, including future fields;
+    // accepting an encoder-only field could otherwise poison committed apply.
+    const defaults: BatchRequest = .{};
+    inline for (comptime std.meta.fieldNames(BatchRequest)) |name| {
+        if (comptime std.mem.eql(u8, name, "row_policy_publication") or std.mem.eql(u8, name, "row_policy_install_bundle")) continue;
+        const value = @field(req, name);
+        const info = @typeInfo(@TypeOf(value));
+        if (comptime info == .pointer and info.pointer.size == .slice) {
+            if (comptime @field(defaults, name).len != 0) @compileError("review nonempty row-policy control default: " ++ name);
+            if (value.len != 0) return error.InvalidBatchRequest;
+        } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(name, value, @field(defaults, name))) return error.InvalidBatchRequest;
+    }
+}
+
 /// A context-dependency command is standalone, like a LEANN record.
 pub fn validateContextDependencyCommand(req: BatchRequest) !void {
     const command = req.context_dependency orelse return;

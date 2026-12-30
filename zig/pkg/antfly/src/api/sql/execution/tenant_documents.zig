@@ -524,10 +524,15 @@ pub const Control = struct {
     pub fn commitControl(self: Control, a: A, server: *Server, context: Context, name: S) !void {
         if (!try self.compareAndCommit(a, server, context, name)) return error.VersionConflict;
     }
+    // This private control table and the authorized document owner
+    // participate in one ordinary transaction. Neither is a CDC producer.
+    pub fn participant(self: Control, name: S) local.api_distributed_txn_contract.TableCommitRequest {
+        return .{ .source_producer = .ordinary, .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items };
+    }
     fn compareAndCommit(self: Control, a: A, server: *Server, context: Context, name: S) !bool {
         try context.ensureActive();
         const writer = server.table_writes orelse return error.ReadUnavailable;
-        const result = try writer.commitTransactionWithCancellation(a, &.{.{ .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
+        const result = try writer.commitTransactionWithCancellation(a, &.{self.participant(name)}, .write, context.cancellation) orelse return error.ReadUnavailable;
         return switch (result) {
             .conflict => false,
             .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) error.ReadUnavailable else true,
@@ -553,7 +558,7 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     const result = try writer.commitTransactionWithCancellation(x.a, &.{
         target,
-        .{ .table_name = stream.name, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items },
+        tx.participant(stream.name),
     }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
     const commit = switch (result) {
         .conflict => |conflict| {
@@ -632,7 +637,7 @@ pub fn prepareParticipant(x: Access, cuts: *sql.Adapter.TenantPolicies, req: Rou
     } else if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
     try tx.writes.append(x.a, .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, head, .{ .emit_null_optional_fields = false }) });
     const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null or req.op == .transaction) .sql_write else .ordinary) orelse return error.Forbidden;
-    return .{ .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) };
+    return .{ .source_producer = .ordinary, .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) };
 }
 
 const Poll = struct {
@@ -664,6 +669,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
     const result = try writer.commitTransactionWithCancellation(x.a, &.{.{
+        .source_producer = .ordinary,
         .table_name = stream.name,
         .writes = &.{.{ .key = key, .value = try std.json.Stringify.valueAlloc(x.a, .{ .cursor = ack.through }, .{}) }},
         .predicates = &.{

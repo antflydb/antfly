@@ -9876,6 +9876,8 @@ test "transaction source purpose fences sessions freezes prepared intents and su
     try std.testing.expectEqual(TxnStatus.committed, try mgr.getTransactionStatus(txn_id));
     const ordinary: TxnId = @splat(13);
     try mgr.initTransactionWithParticipantsCreatedAtRoleAndRetention(ordinary, 10_000, 1_000, &.{"docs:0"}, true, true);
+    try mgr.initTransactionWithParticipantsCreatedAtRoleAndRetention(ordinary, 10_000, 2_000, &.{"docs:0"}, true, true);
+    try std.testing.expectError(error.DecisionConflict, mgr.initTransactionWithParticipantsCreatedAtRoleAndRetention(ordinary, 10_000, 2_000, &.{"docs:0"}, true, false));
     try std.testing.expectError(error.SourceTransactionIdentityConflict, mgr.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(ordinary, 10_000, 1_000, &.{"docs:0"}, true, true, extra));
     const legacy = try mgr.getAlloc(a, &makeRecordKey(ordinary));
     defer a.free(legacy);

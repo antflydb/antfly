@@ -566,6 +566,9 @@ const DataRaftBatchRoute = struct {
     restore_control_owner: ?*antfly.db.DB = null,
     /// Captured before local background work reads or plans an effect.
     required_local_work: ?RaftLocalWork = null,
+    /// Only installRowPolicyControl fetched the immutable metadata phase.
+    /// A forwarded batch or ordinary maintenance lease cannot install it.
+    policy_install: bool = false,
     /// Expected retirement receipt from an initial-parent metadata decision.
     /// Local to this leader and never reconstructed from a forwarded command.
     initial_parent_loss: ?[32]u8 = null,
@@ -32877,7 +32880,7 @@ pub const DataServer = struct {
         // After this proposal starts, a disconnect is an unknown outcome. Do
         // not cancel the visibility wait or issue a different generation;
         // retries read the durable receipt before proposing again.
-        if (quepaxa) |mount| {
+        if (quepaxa != null or leader != null) {
             const source = self.write_source.catalog;
             var budget = source.budget(context.deadline_ns);
             budget.io = context.deadline_io;
@@ -32886,12 +32889,15 @@ pub const DataServer = struct {
             fence.admission_deadline_ns = context.deadline_ns;
             fence.admission_deadline_io = context.deadline_io;
             fence.admission_cancellation = context.cancellation;
-            try mount.installPolicy(alloc, fence, table_name, .{
-                .row_policy_publication = request,
-                .row_policy_install_bundle = snapshot,
-            }, context.cancellation);
-        } else if (leader) |work| {
-            try self.proposeRaftBatchGroup(alloc, group_id, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, try self.raftMaintenanceRoute(work, context));
+            const install: antfly.db.types.BatchRequest = .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot };
+            if (quepaxa) |mount| {
+                try mount.installPolicy(alloc, fence, table_name, install, context.cancellation);
+            } else {
+                var route = try self.raftMaintenanceRoute(leader.?, context);
+                route.write_route_fence = fence;
+                route.policy_install = true;
+                try self.proposeRaftBatchGroup(alloc, group_id, table_name, install, route);
+            }
         } else {
             // Standalone's metadata phase journal and owner LSM are separate
             // durable stores. The same exact metadata-read-index bytes must
@@ -39333,6 +39339,13 @@ pub const DataServer = struct {
             (!inbox and !source and (route.allow_remote_forward or route.received_forwarded_request))) return error.ShardWorkChanged;
         if (fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or req.sync_level != .write or
             (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+        if (route.policy_install or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+            if (!route.policy_install) return error.ShardWorkChanged;
+            try @import("antfly_local_sources").api_internal_batch.validateRowPolicyPublicationRequest(req);
+            const publication = req.row_policy_publication orelse return error.InvalidBatchRequest;
+            if (publication.table_id != fence.table_id or publication.owner_group_id != group_id) return error.TopologyChanged;
+            return;
+        }
         if (req.dag_source_fence) |command| {
             if (command.handoff_import != null or command.authority_handoff != null) return error.InvalidOnlineMergeCommand;
             try DagAuthority.SourceFenceCommand.validateRequest(req);
@@ -39362,7 +39375,8 @@ pub const DataServer = struct {
         if (route.initial_parent_loss != null and (route.required_local_work == null or route.allow_remote_forward or route.received_forwarded_request))
             return error.InvalidBatchRequest;
         try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.requireReplicatedParentLossDecision(incoming_req, group_id, route.initial_parent_loss);
-        if (incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null)
+        if (incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null or
+            route.policy_install or incoming_req.row_policy_publication != null or incoming_req.row_policy_install_bundle.len != 0)
             try requireMaintenanceWork(group_id, incoming_req, route);
         if (incoming_req.dag_source_fence != null) {
             if (route.write_route_fence) |fence| {
@@ -40338,7 +40352,7 @@ pub const DataServer = struct {
                     (route.write_identity != null or (linked_storage and proposal_fence.?.statement_timeline != null and
                         (paired_begin or requirements.packet(req, true) != .none or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                             req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
-                            req.context_dependency != null or req.group_source != null or req.dag_source_fence != null)));
+                            req.context_dependency != null or req.group_source != null or req.dag_source_fence != null or route.policy_install)));
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {

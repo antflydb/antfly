@@ -449,6 +449,12 @@ const mappings = [_]Mapping{
     .{ .status = .timeline_dag_busy, .err = error.TimelineDagBusy },
     .{ .status = .timeline_dag_attempt_conflict, .err = error.TimelineDagAttemptConflict },
     .{ .status = .timeline_dag_invalid_mutation, .err = error.TimelineDagInvalidMutation },
+    .{ .status = .timeline_row_policy_denied, .err = error.TimelineRowPolicyDenied },
+    .{ .status = .timeline_row_policy_authentication_required, .err = error.TimelineRowPolicyAuthenticationRequired },
+    .{ .status = .timeline_row_policy_catalog_changed, .err = error.TimelineRowPolicyCatalogChanged },
+    .{ .status = .timeline_row_policy_forbidden, .err = error.TimelineRowPolicyForbidden },
+    .{ .status = .timeline_row_policy_mutation_unsupported, .err = error.TimelineRowPolicyMutationUnsupported },
+    .{ .status = .timeline_row_policy_unsupported, .err = error.TimelineRowPolicyUnsupported },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },
@@ -1792,6 +1798,24 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 test "ordered merge identity failures survive owner callbacks without a generic retry" {
     const errors = [_]anyerror{ error.InvalidDocIdentity, error.InvalidDocIdentityNamespace, error.InvalidVisibilityChunk, error.InvalidVisibilityDeletedChunk, error.InvalidVisibilityManifest, error.CorruptReplayMetadata };
     for (errors, 1226..) |err, number| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
+        try std.testing.expectError(err, statusToError(wire));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
+        try validateFailureEnvelope(wire, &failure, abi.abi_version);
+    }
+}
+
+test "ordered policy rejections retain distinct identities across the storage owner boundary" {
+    const errors = [_]anyerror{
+        error.TimelineRowPolicyDenied,
+        error.TimelineRowPolicyAuthenticationRequired,
+        error.TimelineRowPolicyCatalogChanged,
+        error.TimelineRowPolicyForbidden,
+        error.TimelineRowPolicyMutationUnsupported,
+        error.TimelineRowPolicyUnsupported,
+    };
+    for (errors, 1246..) |err, number| {
         const wire = statusFromError(err);
         try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
         try std.testing.expectError(err, statusToError(wire));

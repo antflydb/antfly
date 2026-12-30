@@ -259,6 +259,17 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
     conditional.transaction = vote.transaction;
     conditional.predicates = &.{.{ .key = "doc", .expected_version = 1 }};
     try std.testing.expect((try Server.sharedBatchRequirements(a, conditional)).needsStatementPacket(conditional));
+    var signed = plain;
+    signed.transaction = vote.transaction;
+    signed.transaction.?.prepare.ordinary_producer = true;
+    signed.schema_version = 1;
+    signed.row_policy_principal_proof = "principal";
+    signed.row_policy_database = "default";
+    signed.row_policy_admitted_at_seconds = 1;
+    try std.testing.expectEqual(.required, (try Server.sharedBatchRequirements(a, signed)).packet(signed, true));
+    try std.testing.expectEqual(.required, (try Server.raftBatchRequirements(a, signed)).packet(signed, true));
+    signed.transaction = null;
+    try std.testing.expect(!(try Server.sharedBatchRequirements(a, signed)).needsStatementPacket(signed));
     var repair: Request = .{
         .transaction = vote.transaction,
         .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .set, .path = "_artifacts.pages", .value_json = "{}" }} }},

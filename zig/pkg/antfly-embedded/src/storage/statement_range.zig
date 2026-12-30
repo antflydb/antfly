@@ -55,6 +55,52 @@ pub const Rejection = enum(u8) {
     topology_catalog_changed = 17,
     handoff_sealed = 18,
     cutover_required = 19,
+    row_policy_denied = 20,
+    row_policy_authentication_required = 21,
+    row_policy_catalog_changed = 22,
+    row_policy_forbidden = 23,
+    row_policy_mutation_unsupported = 24,
+    row_policy_unsupported = 25,
+
+    const authority = @import("../usermgr/row_policy_authority.zig");
+    pub const PolicyRejection = authority.MutationRejection;
+
+    pub fn policyDecision(err: anyerror) ?Rejection {
+        return switch (authority.mutationRejection(err) orelse return null) {
+            error.RowPolicyDenied => .row_policy_denied,
+            error.RowPolicyAuthenticationRequired => .row_policy_authentication_required,
+            error.RowPolicyCatalogChanged => .row_policy_catalog_changed,
+            error.Forbidden => .row_policy_forbidden,
+            error.RowPolicyMutationUnsupported => .row_policy_mutation_unsupported,
+            error.RowPolicyUnsupported => .row_policy_unsupported,
+        };
+    }
+
+    /// These errors attest to an ordered no-effect receipt. A raw denial
+    /// before receipt publication must never advance the applied prefix.
+    pub fn policyFailure(self: Rejection) anyerror {
+        return switch (self) {
+            .row_policy_denied => error.TimelineRowPolicyDenied,
+            .row_policy_authentication_required => error.TimelineRowPolicyAuthenticationRequired,
+            .row_policy_catalog_changed => error.TimelineRowPolicyCatalogChanged,
+            .row_policy_forbidden => error.TimelineRowPolicyForbidden,
+            .row_policy_mutation_unsupported => error.TimelineRowPolicyMutationUnsupported,
+            .row_policy_unsupported => error.TimelineRowPolicyUnsupported,
+            else => error.InvalidTimelineRecord,
+        };
+    }
+
+    pub fn recordedPolicyFailure(err: anyerror) ?PolicyRejection {
+        return switch (err) {
+            error.TimelineRowPolicyDenied => error.RowPolicyDenied,
+            error.TimelineRowPolicyAuthenticationRequired => error.RowPolicyAuthenticationRequired,
+            error.TimelineRowPolicyCatalogChanged => error.RowPolicyCatalogChanged,
+            error.TimelineRowPolicyForbidden => error.Forbidden,
+            error.TimelineRowPolicyMutationUnsupported => error.RowPolicyMutationUnsupported,
+            error.TimelineRowPolicyUnsupported => error.RowPolicyUnsupported,
+            else => null,
+        };
+    }
 
     pub fn topologyDecision(err: anyerror) ?Rejection {
         return switch (err) {
@@ -158,6 +204,12 @@ pub const Rejection = enum(u8) {
             17 => .topology_catalog_changed,
             18 => .handoff_sealed,
             19 => .cutover_required,
+            20 => .row_policy_denied,
+            21 => .row_policy_authentication_required,
+            22 => .row_policy_catalog_changed,
+            23 => .row_policy_forbidden,
+            24 => .row_policy_mutation_unsupported,
+            25 => .row_policy_unsupported,
             else => error.InvalidTimelineRecord,
         };
     }
@@ -273,17 +325,44 @@ pub const PreparedVoteV1 = struct {
     prepared_enrichments_json: ?[]const u8 = null,
     transforms: @FieldType(types.BatchRequest, "transforms"),
     predicates: @FieldType(types.BatchRequest, "predicates"),
+    policy: ?PolicyAdmission = null,
+
+    /// The canonical participant binds the complete original admission.
+    /// Replaying a PREPARE must reverify this principal at the admitted
+    /// time and current ordered policy generation. Never mint a replacement.
+    pub const PolicyAdmission = struct {
+        schema_version: u32,
+        principal_proof: []const u8,
+        database: []const u8,
+        admitted_at_seconds: i64,
+
+        fn valid(self: PolicyAdmission) bool {
+            const authority = @import("../usermgr/row_policy_authority.zig");
+            return self.admitted_at_seconds > 0 and
+                self.principal_proof.len != 0 and self.principal_proof.len <= authority.maximum_token_bytes and
+                self.database.len != 0 and self.database.len <= authority.maximum_name_bytes;
+        }
+
+        fn eql(left: ?PolicyAdmission, right: ?PolicyAdmission) bool {
+            const a = left orelse return right == null;
+            const b = right orelse return false;
+            return a.schema_version == b.schema_version and a.admitted_at_seconds == b.admitted_at_seconds and
+                std.mem.eql(u8, a.database, b.database) and std.mem.eql(u8, a.principal_proof, b.principal_proof);
+        }
+    };
 
     /// Predicates are durable PREPARE inputs even on a shard with no
     /// postimages. They never authorize a standalone row or an empty vote.
     pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
         const vote = prepared orelse return writes != 0 or deletes != 0;
         if (vote.document_version_scheme != .revision_v1) return false;
+        if (vote.policy) |policy| if (!policy.valid() or vote.transforms.len != 0) return false;
         if (vote.prepared_enrichments_json) |packet|
             return packet.len != 0 and (writes != 0 or vote.transforms.len != 0 or deletes != 0);
         // A predicate may accompany literal deletes. No row, transform
         // or direct enrichment may evade frozen postimage validation.
-        return vote.predicates.len != 0 and writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
+        return (vote.predicates.len != 0 or (vote.policy != null and deletes != 0)) and
+            writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
     }
 
     pub fn capture(input: types.BatchRequest, origin: MetadataReceipt.Input) !PreparedVoteV1 {
@@ -291,10 +370,22 @@ pub const PreparedVoteV1 = struct {
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
         try MetadataReceipt.requireLiteralInput(&literal, origin);
+        if (literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
+        var policy: ?PolicyAdmission = null;
         if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
-            literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
-            literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
+            literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0)
+        {
+            if (origin != .participant or literal.transforms.len != 0) return error.UnsupportedTimelineEffect;
+            policy = .{
+                .schema_version = literal.schema_version orelse return error.UnsupportedTimelineEffect,
+                .principal_proof = literal.row_policy_principal_proof,
+                .database = literal.row_policy_database,
+                .admitted_at_seconds = literal.row_policy_admitted_at_seconds,
+            };
+            if (!policy.?.valid()) return error.UnsupportedTimelineEffect;
+        }
         const vote: PreparedVoteV1 = .{
+            .policy = policy,
             .document_version_scheme = input.document_version_scheme,
             .commit_requires = input.commit_requires,
             .prepared_enrichments_json = input.prepared_enrichments_json,
@@ -311,6 +402,7 @@ pub const PreparedVoteV1 = struct {
         const left = self.prepared_enrichments_json orelse "";
         const right = other.prepared_enrichments_json orelse "";
         return self.document_version_scheme == other.document_version_scheme and self.commit_requires == other.commit_requires and
+            PolicyAdmission.eql(self.policy, other.policy) and
             left.ptr == right.ptr and left.len == right.len and
             self.transforms.ptr == other.transforms.ptr and self.transforms.len == other.transforms.len and
             self.predicates.ptr == other.predicates.ptr and self.predicates.len == other.predicates.len;
@@ -323,6 +415,12 @@ pub const PreparedVoteV1 = struct {
         req.prepared_enrichments_json = self.prepared_enrichments_json;
         req.transforms = self.transforms;
         req.predicates = self.predicates;
+        if (self.policy) |policy| {
+            req.schema_version = policy.schema_version;
+            req.row_policy_principal_proof = policy.principal_proof;
+            req.row_policy_database = policy.database;
+            req.row_policy_admitted_at_seconds = policy.admitted_at_seconds;
+        }
     }
 };
 
@@ -333,10 +431,11 @@ pub const PreparedVoteV1 = struct {
 pub const ArtifactEffect = struct {
     const Request = @import("db/types.zig").BatchRequest;
 
-    /// Context dependencies and LEANN records belong to the stamped range.
-    /// They have no artifact namespace and cannot carry a document effect.
+    /// Dependencies, policy installs and LEANN records belong to the stamped
+    /// range even without an artifact namespace. None can carry a document.
     pub fn isControl(req: Request) bool {
-        return req.context_dependency != null or req.leann_record != null or namespace(req) != null;
+        return req.context_dependency != null or req.leann_record != null or namespace(req) != null or
+            req.row_policy_publication != null or req.row_policy_install_bundle.len != 0;
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
@@ -376,6 +475,10 @@ pub const ArtifactEffect = struct {
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null)
             return error.UnsupportedTimelineEffect;
+        if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+            if (clock.physical == 0) return error.MissingTimelineClock;
+            return @import("db/types.zig").validateRowPolicyPublicationRequest(req);
+        }
         if (req.group_source != null) {
             if (clock.physical == 0) return error.MissingTimelineClock;
             return requireOrderedGroupSource(req);

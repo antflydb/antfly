@@ -2593,30 +2593,7 @@ fn validateGraphBatchCommand(req: db_types.BatchRequest) !void {
     };
 }
 
-pub fn validateRowPolicyPublicationRequest(req: db_types.BatchRequest) !void {
-    const publication = req.row_policy_publication orelse {
-        if (req.row_policy_install_bundle.len != 0) return error.InvalidBatchRequest;
-        return;
-    };
-    if (publication.table_id == 0 or publication.expected_generation == 0 or
-        publication.expected_catalog_epoch == 0 or publication.owner_group_id == 0 or
-        req.row_policy_install_bundle.len == 0 or
-        req.row_policy_install_bundle.len > @import("../system_catalog/policies.zig").max_install_snapshot_bytes)
-        return error.InvalidBatchRequest;
-    // Isolated control commands must round-trip before entering Raft. Compare
-    // every other field with its semantic default, including future fields;
-    // accepting an encoder-only field could otherwise poison committed apply.
-    const defaults: db_types.BatchRequest = .{};
-    inline for (comptime std.meta.fieldNames(db_types.BatchRequest)) |name| {
-        if (comptime std.mem.eql(u8, name, "row_policy_publication") or std.mem.eql(u8, name, "row_policy_install_bundle")) continue;
-        const value = @field(req, name);
-        const info = @typeInfo(@TypeOf(value));
-        if (comptime info == .pointer and info.pointer.size == .slice) {
-            if (comptime @field(defaults, name).len != 0) @compileError("review nonempty row-policy control default: " ++ name);
-            if (value.len != 0) return error.InvalidBatchRequest;
-        } else if (!@import("../storage/control_field_defaults.zig").isolatedFieldMatchesDefault(name, value, @field(defaults, name))) return error.InvalidBatchRequest;
-    }
-}
+pub const validateRowPolicyPublicationRequest = db_types.validateRowPolicyPublicationRequest;
 
 pub fn requiresDocumentVersionsEnvelope(req: db_types.BatchRequest) bool {
     if (req.document_version_scheme == .revision_v1) return true;
