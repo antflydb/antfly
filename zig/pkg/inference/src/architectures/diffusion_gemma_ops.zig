@@ -947,21 +947,31 @@ fn injectMedia(f: *const ComputeBackend, allocator: std.mem.Allocator, embedding
 }
 
 /// The soft-signal projection over a wrapped backend inside one plan
-/// forward, freed of its plan handle.
+/// forward, freed of its plan handle, retried as `Planned.refine` retries.
 fn plannedSoftSignal(plan: *plan_mod.PlanCompute, text: *const model.TextModel, scores: CT, rows: usize) !CT {
-    plan.begin(plan_mod.key("diffusiongemma-soft-signal-test", &.{rows}));
-    errdefer plan.abandon();
-    const f = plan.backend();
-    const adopted = try plan.adoptAs(scores, 0x7465_7374);
-    defer f.free(adopted);
-    const value = try projectSoftSignal(&f, text, adopted, rows);
-    const raw = plan.detach(value) catch |err| {
-        f.free(value);
-        return err;
-    };
-    errdefer plan.inner.free(raw);
-    try plan.end();
-    return raw;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.begin(plan_mod.key("diffusiongemma-soft-signal-test", &.{rows}));
+        const f = plan.backend();
+        const failure: anyerror = blk: {
+            const adopted = plan.adoptAs(scores, 0x7465_7374) catch |err| break :blk err;
+            defer f.free(adopted);
+            const value = projectSoftSignal(&f, text, adopted, rows) catch |err| break :blk err;
+            const raw = plan.detach(value) catch |err| {
+                f.free(value);
+                break :blk err;
+            };
+            plan.end() catch |err| {
+                plan.inner.free(raw);
+                break :blk err;
+            };
+            return raw;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        if (failure == error.PlanDiverged and attempt == 0) continue;
+        return failure;
+    }
 }
 
 fn expectSoftSignalPlanMatchesEager(cb: *const ComputeBackend, source_arithmetic: bool) !void {
