@@ -28,6 +28,38 @@ pub const HotStandbyReadGate = union(enum) {
     standby: *const hot_standby_standby_mod.Standby,
     shared: *const hot_standby_public_gate_state.State,
 
+    /// Public state outlives every reader, including those opened before
+    /// promotion. Never borrow the mutable standby or primary handles.
+    pub const PrimaryStatement = struct {
+        state: *const hot_standby_public_gate_state.State,
+        generation: u64,
+
+        pub fn validate(self: @This()) !void {
+            if (self.generation != self.state.currentGeneration() or self.state.currentRole() != .primary)
+                return error.HAReadRequiresPrimary;
+            try self.state.checkRead(.{ .consistency = .primary });
+            if (self.generation != self.state.currentGeneration()) return error.HAReadRequiresPrimary;
+        }
+    };
+
+    /// A stale read can pass the deployment gate without acquiring primary
+    /// authority. Such a read must keep using the standby's existing path.
+    pub fn admitStatement(self: HotStandbyReadGate, consistency: ReadConsistency) !?PrimaryStatement {
+        const proof: PrimaryStatement = switch (self) {
+            .standby => {
+                try self.check(consistency);
+                return null;
+            },
+            .shared => |state| .{ .state = state, .generation = state.currentGeneration() },
+        };
+        if (consistency == .stale and proof.state.currentRole() != .primary) {
+            try self.check(consistency);
+            return null;
+        }
+        try proof.validate();
+        return proof;
+    }
+
     pub fn check(self: HotStandbyReadGate, consistency: ReadConsistency) !void {
         const request = hot_standby_read_gate_mod.Request{
             .consistency = switch (consistency) {

@@ -106,8 +106,32 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+	// Reject partial query results before losing the transport status.
+	query := method == http.MethodPost && strings.HasSuffix(path, "/query")
+	if response.StatusCode < 200 || response.StatusCode >= 300 || (query && response.StatusCode != http.StatusOK) {
+		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+		if response.StatusCode == http.StatusUnprocessableEntity && query {
+			var payload struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}
+			const maxErrorBytes = 64 << 10
+			raw, err := io.ReadAll(io.LimitReader(response.Body, maxErrorBytes+1))
+			if err == nil && len(raw) <= maxErrorBytes && json.Unmarshal(raw, &payload) == nil {
+				if payload.Error == "" {
+					payload.Error = payload.Code
+				}
+				// Preserve only public operation codes. Upstream messages, field
+				// names and sort diagnostics can contain private query data.
+				switch payload.Error {
+				case "query_candidate_budget_exceeded":
+					return nil, &candidateBudgetError{fmt.Errorf("%w (query_candidate_budget_exceeded)", failure)}
+				case "unsupported_query_request":
+					return nil, fmt.Errorf("%w (unsupported_query_request)", failure)
+				}
+			}
+		}
+		return nil, failure
 	}
 	limit := maxPublisherResponseBytes
 	if requested, ok := ctx.Value(responseLimitKey{}).(int); ok && requested > 0 && requested < limit {
@@ -127,6 +151,11 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	}
 	return data, nil
 }
+
+type candidateBudgetError struct{ error }
+
+func (e *candidateBudgetError) Unwrap() error                     { return e.error }
+func (*candidateBudgetError) AntflyCandidateBudgetExceeded() bool { return true }
 
 // A new shard may still be electing its first owner. Only the public batch
 // precommit response proves the server admitted no mutation. Never replay a

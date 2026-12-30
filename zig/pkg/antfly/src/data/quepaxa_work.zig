@@ -66,6 +66,33 @@ pub const Claim = struct {
     context_ready: bool = false,
 
     const magic = "QWO1";
+    const ordered = "QWO2";
+
+    /// The claim and its position-preserving close occupy one chosen slot.
+    /// Assignment storage keeps the original fixed-width claim encoding.
+    pub fn atStatement(self: Claim, a: std.mem.Allocator, close: []const u8) ![]u8 {
+        if (self.node == 0 or close.len == 0) return error.InvalidShardWorkClaim;
+        return std.mem.concat(a, u8, &.{ ordered, &self.encode(), close });
+    }
+
+    pub fn isStatement(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, ordered);
+    }
+
+    pub const Entry = struct { claim: Claim, close: ?[]const u8 = null };
+
+    pub fn entry(bytes: []const u8) !?Entry {
+        if (isStatement(bytes)) {
+            const offset = ordered.len + size;
+            if (bytes.len <= offset) return error.InvalidShardWorkClaim;
+            return .{
+                .claim = try decode(bytes[ordered.len..offset]) orelse return error.InvalidShardWorkClaim,
+                .close = bytes[offset..],
+            };
+        }
+        return .{ .claim = try decode(bytes) orelse return null };
+    }
+
     pub const size = magic.len + 17;
 
     pub fn encode(self: Claim) [size]u8 {
@@ -142,6 +169,15 @@ test "QuePaxa shard work transfers between voters bind activation to the configu
         .generation = 5,
         .configuration = 2,
     };
+    // The ordered form must bind the context proof as well as the close.
+    const command = try active.claim.atStatement(std.testing.allocator, "close");
+    defer std.testing.allocator.free(command);
+    const entry = (try Claim.entry(command)).?;
+    try std.testing.expectEqualDeep(active.claim, entry.claim);
+    try std.testing.expectEqualStrings("close", entry.close.?);
+    command[Claim.ordered.len + 20] = 2;
+    try std.testing.expectError(error.InvalidShardWorkClaim, Claim.entry(command));
+    try std.testing.expectError(error.InvalidShardWorkClaim, Claim.entry(command[0 .. Claim.ordered.len + Claim.size]));
     var bytes = active.encode();
     const restored = try Assignment.decode(&bytes);
     try std.testing.expectEqualDeep(active, restored);

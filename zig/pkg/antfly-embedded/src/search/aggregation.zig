@@ -49,9 +49,15 @@ fn DateHistogram(comptime Timestamp: type) type {
             self.buckets.deinit(self.alloc);
         }
         pub fn collect(self: *@This(), timestamp: Timestamp) !void {
-            const entry = try self.buckets.getOrPut(self.alloc, if (Timestamp == i128) try truncateSignedToInterval(timestamp, self.interval) else std.math.cast(u64, try truncateSignedToInterval(timestamp, self.interval)) orelse return error.InvalidAggregation);
+            _ = try self.collectWithKey(timestamp);
+        }
+        pub fn collectWithKey(self: *@This(), timestamp: Timestamp) !Timestamp {
+            const start = try truncateSignedToInterval(timestamp, self.interval);
+            const key = if (Timestamp == i128) start else std.math.cast(u64, start) orelse return error.InvalidAggregation;
+            const entry = try self.buckets.getOrPut(self.alloc, key);
             if (!entry.found_existing) entry.value_ptr.* = 0;
             entry.value_ptr.* += 1;
+            return key;
         }
         pub fn getCount(self: *const @This(), key: Timestamp) u64 {
             return self.buckets.get(key) orelse 0;
@@ -248,6 +254,7 @@ pub const TermsFacet = struct {
     pub fn collect(self: *TermsFacet, value: []const u8) !void {
         const gop = try self.counts.getOrPut(self.alloc, value);
         if (!gop.found_existing) {
+            errdefer _ = self.counts.remove(value);
             gop.key_ptr.* = try self.alloc.dupe(u8, value);
             gop.value_ptr.* = 0;
         }
@@ -424,6 +431,7 @@ pub const GeohashGridAgg = struct {
         const key = hash[0..self.precision];
         const gop = try self.counts.getOrPut(self.alloc, key);
         if (!gop.found_existing) {
+            errdefer _ = self.counts.remove(key);
             gop.key_ptr.* = try self.alloc.dupe(u8, key);
             gop.value_ptr.* = 0;
         }

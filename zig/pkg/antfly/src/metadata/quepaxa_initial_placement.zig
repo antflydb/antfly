@@ -23,10 +23,28 @@ const relations = @import("antfly_local_sources").system_catalog_relation_reconc
 const relation_command = @import("relation_reconciliation_command.zig");
 const restore_staging = @import("restore_staging.zig");
 const PlacementIntent = @import("../raft/reconciler.zig").PlacementIntent;
+const SplitRecord = @import("transition_state.zig").SplitTransitionRecord;
 
 const RestorePlacement = struct {
     proof: initial.RestoreReservation,
     canceling: bool,
+};
+
+const SplitPlacement = struct {
+    reservation: initial.SplitReservation,
+    voters: []const PlacementIntent,
+};
+
+const PrivateRanges = struct {
+    tables: std.ArrayList(manager.TableRecord) = .empty,
+    ranges: std.ArrayList(manager.RangeRecord) = .empty,
+    collected: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    fn add(self: *@This(), a: std.mem.Allocator, table: manager.TableRecord, range: manager.RangeRecord) !void {
+        const entry = try self.collected.getOrPut(a, table.table_id);
+        if (!entry.found_existing) try self.tables.append(a, table);
+        try self.ranges.append(a, range);
+    }
 };
 
 fn CaptureFor(comptime Store: type) type {
@@ -36,10 +54,10 @@ fn CaptureFor(comptime Store: type) type {
         store: Store,
         group: u64,
         previous: ?u64,
-        backend: initial.Backend,
+        backend: ?initial.Backend,
         hidden: std.AutoHashMapUnmanaged(u64, fk.InitialPlacementProof) = .empty,
         restoring: std.AutoHashMapUnmanaged(u64, RestorePlacement) = .empty,
-        splitting: std.AutoHashMapUnmanaged(u64, initial.SplitReservation) = .empty,
+        splitting: std.AutoHashMapUnmanaged(u64, SplitPlacement) = .empty,
         private_tables: []const manager.TableRecord = &.{},
         private_ranges: []const manager.RangeRecord = &.{},
         tables: []manager.TableRecord = &.{},
@@ -51,8 +69,12 @@ fn CaptureFor(comptime Store: type) type {
 
         pub fn open(self: *Capture, index: u64) !void {
             if (index == self.previous) return;
-            self.foreign_keys = (try self.store.relationReconciliationWork(self.group)).foreign_key_backfill;
-            if (self.foreign_keys != null) return;
+            if (self.backend != null) {
+                self.foreign_keys = (try self.store.relationReconciliationWork(self.group)).foreign_key_backfill;
+                if (self.foreign_keys != null) return;
+            }
+            const check_splits = self.backend == .quepaxa or try self.store.nextActiveSplitTransition(self.a, self.group, 0) != null;
+            if (self.backend == null and !check_splits) return;
             self.tables = try self.store.listTables(self.a, self.group);
             self.ranges = try self.store.listRanges(self.a, self.group);
             self.placements = try self.store.listPlacementIntents(self.a, self.group);
@@ -60,7 +82,13 @@ fn CaptureFor(comptime Store: type) type {
             var used: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (fences) |fence| try used.put(self.a, fence.group_id, {});
             for (self.placements) |row| try used.put(self.a, row.record.group_id, {});
-            try self.captureHiddenOwners(&used);
+            var pending: PrivateRanges = .{};
+            if (self.backend) |backend| try self.captureHiddenOwners(&used, &pending, backend);
+            if (check_splits) try self.captureSplits(&used, &pending, try self.store.listSplitTransitions(self.a, self.group));
+            self.private_tables = pending.tables.items;
+            self.private_ranges = pending.ranges.items;
+            // A disabled planner can only finish an already admitted split.
+            if (self.backend == null) self.ranges = self.ranges[0..0];
             var eligible_count: usize = 0;
             for (self.ranges) |range| {
                 if (used.contains(range.group_id)) continue;
@@ -78,7 +106,7 @@ fn CaptureFor(comptime Store: type) type {
             self.nodes = try self.store.listNodes(self.a, self.group);
         }
 
-        fn captureHiddenOwners(self: *Capture, used: *const std.AutoHashMapUnmanaged(u64, void)) !void {
+        fn captureHiddenOwners(self: *Capture, used: *const std.AutoHashMapUnmanaged(u64, void), pending: *PrivateRanges, backend: initial.Backend) !void {
             // Keep the ordinary topology projection public. These records are
             // local to the planner and carry the exact hidden reservation.
             const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
@@ -89,9 +117,6 @@ fn CaptureFor(comptime Store: type) type {
                 if (std.mem.eql(u8, work, "null")) break :owners private.initial_fk_owners[0..0];
                 break :owners private.initial_fk_owners;
             };
-            var tables: std.ArrayList(manager.TableRecord) = .empty;
-            var ranges: std.ArrayList(manager.RangeRecord) = .empty;
-            var collected_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (initial_owners) |owner| {
                 if (used.contains(owner.child_group_id)) continue;
                 const reservation = (try self.store.initialGroupReservation(self.group, owner.child_group_id)) orelse continue;
@@ -108,7 +133,7 @@ fn CaptureFor(comptime Store: type) type {
                 } else return error.InvalidGenerationPublication;
                 if (!initial.eligible(table, range)) continue;
                 const count = table.desired_replica_count;
-                if (self.backend == .quepaxa) {
+                if (backend == .quepaxa) {
                     if (!initial.supportsHostedVoterCount(count)) continue;
                 } else if (count != 3) continue;
                 const decision = self.store.fkInitialChildDecisionJson(self.a, self.group, .{
@@ -121,16 +146,14 @@ fn CaptureFor(comptime Store: type) type {
                     else => return err,
                 };
                 self.a.free(decision);
-                const collected = try collected_tables.getOrPut(self.a, table.table_id);
-                if (!collected.found_existing) try tables.append(self.a, table);
-                try ranges.append(self.a, range);
+                try pending.add(self.a, table, range);
                 try self.hidden.put(self.a, range.group_id, proof);
             }
             for (private.jobs_json) |bytes| {
                 const job = try std.json.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
                 if (!job.state.allowsInitialRestorePlacement()) continue;
                 for (job.plan.targets) |target| {
-                    if (!initial.eligibleRestore(target.table, self.backend)) continue;
+                    if (!initial.eligibleRestore(target.table, backend)) continue;
                     const table = for (private.tables) |table| {
                         if (table.table_id == target.table.table_id) break table;
                     } else return error.InvalidRestoreStaging;
@@ -139,9 +162,7 @@ fn CaptureFor(comptime Store: type) type {
                         const range = for (private.ranges) |range| {
                             if (range.group_id == reserved.group_id and range.table_id == table.table_id) break range;
                         } else return error.InvalidRestoreStaging;
-                        const collected = try collected_tables.getOrPut(self.a, table.table_id);
-                        if (!collected.found_existing) try tables.append(self.a, table);
-                        try ranges.append(self.a, range);
+                        try pending.add(self.a, table, range);
                         try self.restoring.put(self.a, range.group_id, .{
                             .proof = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest },
                             .canceling = job.state == .canceling,
@@ -149,7 +170,11 @@ fn CaptureFor(comptime Store: type) type {
                     }
                 }
             }
-            const splits = if (self.backend == .quepaxa) try self.store.listSplitTransitions(self.a, self.group) else &.{};
+        }
+
+        // A committed split inherits its source roster independently of
+        // the replacement worker's policy for new tables.
+        fn captureSplits(self: *Capture, used: *const std.AutoHashMapUnmanaged(u64, void), pending: *PrivateRanges, splits: []const SplitRecord) !void {
             for (splits) |record| {
                 if (record.phase != .bootstrap_peer or record.rollback_reason != null or used.contains(record.destination_group_id)) continue;
                 const destination = initial.splitDestination(record) orelse continue;
@@ -161,24 +186,32 @@ fn CaptureFor(comptime Store: type) type {
                     if (table.table_id == destination.table_id) break table;
                 } else continue;
                 if (!initial.splitEligible(table, source)) continue;
-                const source_is_quepaxa = for (self.placements) |current| {
-                    if (current.record.group_id == source.group_id and current.record.bootstrap_mode == .quepaxa_genesis) break true;
-                } else false;
-                if (!source_is_quepaxa) continue;
-                const collected = try collected_tables.getOrPut(self.a, table.table_id);
-                if (!collected.found_existing) try tables.append(self.a, table);
-                try ranges.append(self.a, destination);
-                try self.splitting.put(self.a, destination.group_id, initial.SplitReservation.fromRecord(record));
+                const voters = try self.a.alloc(PlacementIntent, table.desired_replica_count);
+                if (!splitDestinationPlacement(self.placements, source.group_id, destination.group_id, voters)) continue;
+                try pending.add(self.a, table, destination);
+                try self.splitting.put(self.a, destination.group_id, .{
+                    .reservation = initial.SplitReservation.fromRecord(record),
+                    .voters = voters,
+                });
             }
-            self.private_tables = tables.items;
-            self.private_ranges = ranges.items;
+        }
+
+        fn approvedVoters(self: *const Capture, split: ?SplitPlacement, owned: []PlacementIntent, allow_five: bool) ?[]const PlacementIntent {
+            if (split) |committed| return committed.voters;
+            const backend = self.backend orelse return null;
+            if (backend == .quepaxa) {
+                if (!initial.supportsHostedVoterCount(owned.len) or
+                    (owned.len == initial.max_hosted_voters and !allow_five)) return null;
+                for (owned) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
+            }
+            return owned;
         }
     };
 }
 
 /// The driver pins the assignment with the work read. It uses that cut for
 /// both relation backfill and placement publication.
-pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, profile: ?@import("antfly_local_sources").common_config.TenantProfile, comptime publish: anytype) !?u64 {
+pub fn run(group: anytype, previous: ?u64, backend: ?initial.Backend, profile: ?@import("antfly_local_sources").common_config.TenantProfile, comptime publish: anytype) !?u64 {
     const cfg = group.peer.log.config;
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
@@ -198,7 +231,7 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, profile: ?@
     }
     var available: std.ArrayListUnmanaged(manager.StoreRecord) = .empty;
     for (capture.stores) |store| {
-        if (backend == .quepaxa and (store.replica_root_incarnation == 0 or
+        if (backend != .raft and (store.replica_root_incarnation == 0 or
             std.mem.allEqual(u8, &store.replica_root_public_key, 0))) continue;
         if (active_nodes.contains(store.node_id) and store.api_url.len != 0 and store.raft_url.len != 0) try available.append(a, store);
     }
@@ -246,23 +279,8 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, profile: ?@
         } else continue;
         // Freeze a full initial voter set. Membership repair handles later
         // changes and can use the persisted per-replica generation.
-        var split_voters: [initial.max_hosted_voters]PlacementIntent = undefined;
-        const selected = if (split) |reservation| selected: {
-            // Split admission verified the source placement. A general pool
-            // candidate can still have a live registration after its voter
-            // was replaced for failed transport probes.
-            const count = table.desired_replica_count;
-            if (!initial.supportsHostedVoterCount(count)) continue;
-            const roster = split_voters[0..count];
-            if (!splitDestinationPlacement(capture.placements, reservation.source_group_id, shard, roster)) continue;
-            break :selected roster;
-        } else owned;
+        const selected = capture.approvedVoters(split, owned, group.allow_five_voter_shards) orelse continue;
         if (selected.len != table.desired_replica_count) continue;
-        if (backend == .quepaxa) {
-            if (!initial.supportsHostedVoterCount(selected.len) or
-                (selected.len == initial.max_hosted_voters and !group.allow_five_voter_shards)) continue;
-            for (selected) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
-        }
         const command: initial.Command = .{
             .table_id = table.table_id,
             .group_id = shard,
@@ -270,7 +288,7 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend, profile: ?@
             .fk_reservation = proof,
             .restore_reservation = if (restore) |entry| entry.proof else null,
             .canceling_restore = if (restore) |entry| entry.canceling else false,
-            .split_reservation = split,
+            .split_reservation = if (split) |committed| committed.reservation else null,
         };
         if (restore != null and backend == .raft) {
             const enrolled = group.enrollRaftRestorePlacementAt(cut) catch |err| switch (err) {
@@ -324,4 +342,74 @@ fn splitDestinationPlacement(placements: []const PlacementIntent, source: u64, d
         }
     }
     return true;
+}
+
+test "metadata raft apply store statement frontier recovers only admitted QuePaxa split voters after a placement policy change" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tables = [_]manager.TableRecord{.{ .table_id = 9, .name = "rows", .desired_replica_count = 5 }};
+    var ranges = [_]manager.RangeRecord{.{ .group_id = 17, .table_id = 9, .start_key = "", .split_attempt_epoch = 3 }};
+    const row: SplitRecord = .{
+        .transition_id = 5,
+        .attempt_epoch = ranges[0].split_attempt_epoch,
+        .source_group_id = 17,
+        .destination_group_id = 18,
+        .phase = .bootstrap_peer,
+        .split_key = "m",
+        .table_contract = .{ .table_id = 9, .table_name = "rows", .indexes_json = "{}" },
+    };
+    const nodes = [_]u64{ 3, 6, 1, 8, 4 };
+    var source: [nodes.len]PlacementIntent = undefined;
+    var pool: [nodes.len]PlacementIntent = undefined;
+    for (nodes, 0..) |node, i| {
+        // Metadata iteration order may differ from the committed voter order.
+        source[nodes.len - i - 1] = .{
+            .record = .{ .group_id = 17, .replica_id = i + 1, .local_node_id = node, .metadata_version = 7, .bootstrap_mode = .quepaxa_genesis },
+            .store_id = 100 + node,
+            .peer_node_ids = &nodes,
+        };
+        pool[i] = .{ .record = .{ .group_id = 18, .replica_id = i + 1, .local_node_id = node, .bootstrap_mode = .empty }, .store_id = 200 + node, .peer_node_ids = &nodes };
+    }
+    for ([_]?initial.Backend{ .raft, null, .quepaxa }) |policy| {
+        var capture = CaptureFor(void){
+            .a = a,
+            .store = {},
+            .group = 1,
+            .previous = null,
+            .backend = policy,
+            .tables = &tables,
+            .ranges = &ranges,
+            .placements = source[0..4],
+        };
+        var pending: PrivateRanges = .{};
+        const used: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        try capture.captureSplits(&used, &pending, &.{row});
+        capture.placements = &source;
+        var stale = row;
+        stale.attempt_epoch -= 1;
+        var rollback = row;
+        rollback.rollback_reason = "rollback";
+        try capture.captureSplits(&used, &pending, &.{ stale, rollback });
+        try std.testing.expectEqual(0, pending.ranges.items.len);
+        try std.testing.expectEqual(0, capture.splitting.count());
+
+        try capture.captureSplits(&used, &pending, &.{row});
+        try std.testing.expectEqual(1, pending.ranges.items.len);
+        const split = capture.splitting.get(18).?;
+        const voters = capture.approvedVoters(split, &pool, false).?;
+        const command: initial.Command = .{ .table_id = 9, .group_id = 18, .placements = voters, .split_reservation = split.reservation };
+        try command.validate();
+        try std.testing.expectEqualDeep(initial.SplitReservation.fromRecord(row), split.reservation);
+        for (voters, nodes) |voter, node| {
+            try std.testing.expectEqual(node, voter.record.local_node_id);
+            try std.testing.expectEqual(100 + node, voter.store_id);
+            try std.testing.expect(voter.record.bootstrap_mode == .quepaxa_genesis);
+        }
+        // A fresh five-voter placement cannot borrow the recovery authority.
+        const fresh = capture.approvedVoters(null, &pool, false);
+        if (policy == .raft) {
+            for (fresh.?) |voter| try std.testing.expect(voter.record.bootstrap_mode == .empty);
+        } else try std.testing.expect(fresh == null);
+    }
 }

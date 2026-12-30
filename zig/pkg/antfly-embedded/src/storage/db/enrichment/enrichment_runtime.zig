@@ -4890,6 +4890,11 @@ test "enrichment voter handoff cannot park a document or bypass the pipeline ret
         scope.enter(101);
         runtime.active_failure_fingerprint = 101;
         runtime.retry_error_has_request_identity = true;
+        var scheduler = ScopedReplay{ .state = .{ .scanned_sequence = 2 } };
+        defer scheduler.deinit(runtime.alloc);
+        runtime.retry_scheduler = &scheduler;
+        const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .asset, .index_name = "asset", .doc_key = "doc", .source_field = "body", .sequence = 2 };
+        try std.testing.expect(!try scheduleScannerRetry(&runtime, request, err));
         try std.testing.expectEqual(EnrichmentErrorDisposition.retryable_request, enrichmentErrorDisposition(err));
         try std.testing.expectEqual(err, FailureScope.assetPublicationFailure(&scope, err));
         try std.testing.expect(!scope.publication_failed);
@@ -51318,11 +51323,15 @@ const ExtractionReplayTest = struct {
     const source = "{\"url\":\"data:text/plain,silver%20submarine\",\"version\":\"1\",\"mime\":\"text/plain\"}";
 
     fn open(tmp: *std.testing.TmpDir) !DB {
+        return openProducer(tmp, "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"version_field\":\"version\",\"content_type_field\":\"mime\"}}}");
+    }
+
+    fn openProducer(tmp: *std.testing.TmpDir, producer: []const u8) !DB {
         const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/extraction", .{tmp.sub_path});
         defer a.free(path);
         var db = try DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false }, .enrichment = .{ .enable_without_producers = true } });
         errdefer db.close();
-        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"version_field\":\"version\",\"content_type_field\":\"mime\"}}}" });
+        try db.addEnrichment(.{ .name = "units", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json = producer });
         try db.addIndex(.{ .name = "pages", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"units\"}]}" });
         return db;
     }
@@ -51590,6 +51599,51 @@ test "producer readiness local receipt migration refuses an inconsistent publica
         defer parsed.deinit();
         try std.testing.expectEqual(generation + 1, parsed.value.generation);
         try std.testing.expect(extraction_completion.receiptCounts(&parsed.value, "doc", "units", saved.value.fingerprint.?) != null);
+    }
+}
+
+test "statement repair scoped receipt replay requires the same pinned resource version" {
+    const a = std.testing.allocator;
+    const resource =
+        \\{"url":"data:text/plain,silver%20submarine","content":{"resource":{"version":"r1","mime_type":"text/plain"}}}
+    ;
+    const pinned =
+        \\{"type":"document_extraction","config":{"source":{"version_field":"content.resource.version","content_type_field":"content.resource.mime_type"}}}
+    ;
+    const unbound =
+        \\{"type":"document_extraction","config":{}}
+    ;
+    // Publication and scoped consumer backfill may occur in separate scans.
+    // A reusable receipt needs a version even when the URL has not changed.
+    for ([_]bool{ false, true }) |bound| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db = try ExtractionReplayTest.openProducer(&tmp, if (bound) pinned else unbound);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "doc", .value = resource }}, .sync_level = .full_index });
+        try db.runUntilIdle();
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "units");
+        defer a.free(key);
+        const manifest = try db.core.store.get(a, key);
+        defer a.free(manifest);
+
+        var group = enrichment_worker.PendingDocumentGroup{ .doc_key = "doc", .sequence = db.core.nextDerivedSequence(), .producers = .empty };
+        defer group.producers.?.deinit(a);
+        try group.producers.?.put(a, "units", .{ .one = "pages" });
+        const runtime = db.enrichment_runtime.?;
+        var window = GeneratedReplayWindow{ .alloc = runtime.alloc, .receipt_group = &group };
+        defer window.deinit();
+        if (bound) {
+            const reused = runtime.skip_by_hash_count;
+            try ExtractionReplayTest.process(&db, &window);
+            try flushGeneratedReplayWindow(runtime, &window);
+            try std.testing.expectEqual(reused + 1, runtime.skip_by_hash_count);
+        } else {
+            try std.testing.expectError(error.ExtractionReprocessRequired, ExtractionReplayTest.process(&db, &window));
+        }
+        const after = try db.core.store.get(a, key);
+        defer a.free(after);
+        try std.testing.expectEqualSlices(u8, manifest, after);
     }
 }
 
@@ -54555,10 +54609,8 @@ fn publishLocalAssetOnce(runtime: *EnrichmentRuntime, writes: []const KVPair, va
         const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
         const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
         if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
-        if (dependency.publish.resolution.statement_coverage) {
-            const statements = reader.statement_audience_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
-            if (!try statements(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
-        }
+        if (dependency.publish.resolution.statement_coverage and !try reader.statementAudienceReady(runtime.alloc))
+            return error.TableTopologyProtocolUpgradeRequired;
         if (dependency.publish.resolution.inherited_rows.len != 0) {
             const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
             if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;

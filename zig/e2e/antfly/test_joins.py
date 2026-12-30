@@ -216,6 +216,9 @@ def test_distributed_right_join_returns_unmatched_right_rows(stateful_api):
 
     profile = _join_profile(result)
     assert profile["strategy_used"] == "broadcast"
+    # The coordinated scan includes empty owners. Counting matching rows
+    # would give three instead of the captured four-way fanout.
+    assert int(profile["groups_queried"]) == NUM_SHARDS
     assert int(profile["rows_unmatched_right"]) == 1
 
     hits = _result_hits(result)

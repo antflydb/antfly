@@ -166,7 +166,6 @@ def test_distributed_grouped_generation_survives_cold_data_quorum(
     request, monkeypatch, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_api_urls[0])
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "")
     api = request.getfixturevalue("stateful_api")

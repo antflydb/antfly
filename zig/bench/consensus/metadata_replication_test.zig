@@ -7,6 +7,26 @@ const Cluster = @import("http_cluster.zig").Cluster;
 const a = std.testing.allocator;
 const MetadataStore = antfly.metadata.ApplyStore;
 
+// Unconstrained relational rows use the native range protocol. Keep the
+// stored definition and transition contracts identical in the voter tests.
+const relational_row_schema =
+    \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+;
+
+fn advertiseStatementDecoder(cluster: *Cluster) void {
+    for (&cluster.peers) |*peer| CatalogProbe.decoder(peer, antfly.metadata.topology_protocol.statement_version);
+}
+
+fn proposeFirstDocumentUpsert(catalog: anytype, request_id: u128, table: antfly.metadata.TableRecord) !antfly.metadata.quepaxa_catalog.CommittedReceipt {
+    try std.testing.expect(table.awaitingStatementTimeline());
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = table };
+    const before = try catalog.readCut();
+    try std.testing.expectError(error.PrefixChanged, catalog.proposeAfter(before, request_id, command));
+    const enrolled = try catalog.readCut();
+    try std.testing.expectEqual(before.index + 1, enrolled.index);
+    return catalog.proposeAfter(enrolled, request_id, command);
+}
+
 fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     const store: *MetadataStore = @ptrCast(@alignCast(ctx));
     return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
@@ -727,9 +747,10 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expectEqual(before_retry.index, (try second.readCut()).index);
     try std.testing.expectEqual(null, try cluster.logs[1].committedRequest(payload.request));
 
-    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "after_enum" } };
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "after_enum", .schema_json = relational_row_schema } };
     const later = try second.proposeAfter(before_retry, 2, command);
     _ = try second.waitForApplied(later);
+    try std.testing.expect((try second_store.getTable(tmp, group, command.upsert_table.table_id)) != null);
     // Another local writer won while our preflight waited for the catalog
     // gate. This invocation has never reached consensus.
     submitted = false;
@@ -945,7 +966,7 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const Call = adapter.TestDriver.catalogCall;
     const publication = adapter.TestDriver.indexPublication;
     const group = 41;
-    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}" };
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .requires_statement_timeline = true };
     var cluster: Cluster = undefined;
     try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, "11111111111111111111111111111111".*);
     defer cluster.deinit();
@@ -964,11 +985,22 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const cut = try first.readCut();
     try std.testing.expectError(error.WrongCatalogCut, first.propose(3, .{ .complete_relational_index_source = "{}" }));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, first.proposeAfter(cut, 3, .{ .complete_relational_index_source = "{}" }));
-    const created = try first.proposeAfter(cut, 1, .{ .apply_table_topology = .{ .create = .{
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = table,
         .ranges = &.{.{ .group_id = 302, .range_id = 302, .table_id = table.table_id, .start_key = "" }},
-    } } });
+    } } };
+    // A committed command without the requirement advances the prefix but
+    // cannot install a table or any of its ranges.
+    var unmarked = create;
+    unmarked.apply_table_topology.create.table.requires_statement_timeline = false;
+    const declined = try first.proposeAfter(cut, 4, unmarked);
+    _ = try first.waitForApplied(declined);
+    try std.testing.expectEqual(null, try first_store.getTable(tmp, group, table.table_id));
+    try std.testing.expectEqual(null, try first_store.getRange(tmp, group, 302));
+    advertiseStatementDecoder(&cluster);
+    try std.testing.expectError(error.PrefixChanged, first.proposeAfter(try first.readCut(), 1, create));
+    const created = try first.proposeAfter(try first.readCut(), 1, create);
     _ = try first.waitForApplied(created);
     var schema_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(table.schema_json, &schema_digest, .{});
@@ -1539,7 +1571,7 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     const Catalog = catalog.Group(fixture.Group);
     const group = 41;
     const incarnation: antfly.metadata.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
-    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .min_ranges = 1 };
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true };
     const range_id = 301;
     var cluster: Cluster = undefined;
     try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
@@ -1555,19 +1587,31 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         .table = table,
         .ranges = &.{.{ .group_id = range_id, .range_id = range_id, .table_id = table.table_id, .start_key = "" }},
     } } };
+    // A valid object CREATE exercises proposals without a cut. Document
+    // creation also requires enrollment of the current decoder cohort.
+    const object_create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 8, .name = "lake", .storage = .{ .engine = .object }, .min_ranges = 0, .desired_replica_count = 0 },
+        .ranges = &.{},
+    } } };
     const created_at = blk: {
         var store = try MetadataStore.init(a, .{ .root_dir = source_path });
         defer store.deinit();
         const proposer = &cluster.peers[0];
         try std.testing.expectError(error.MissingMetadataCheckpoint, Catalog.open(proposer, &store, .recover));
         var mounted = try Catalog.open(proposer, &store, .enroll);
-        try std.testing.expectError(error.CatalogGenerationChanged, mounted.propose(1, create));
+        try std.testing.expectError(error.CatalogGenerationChanged, mounted.propose(1, object_create));
         try mounted.activate();
         try mounted.activate();
-        try std.testing.expectError(error.ReservedCatalogActivation, mounted.propose(0, create));
+        try std.testing.expectError(error.ReservedCatalogActivation, mounted.propose(0, object_create));
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.propose(1, create));
+        advertiseStatementDecoder(&cluster);
+        const before = try mounted.readCut();
+        try std.testing.expectError(error.PrefixChanged, mounted.proposeAfter(before, 1, create));
         const cut = try mounted.readCut();
+        try std.testing.expectEqual(before.index + 1, cut.index);
         const receipt = try mounted.proposeAfter(cut, 1, create);
-        try std.testing.expectEqual(2, receipt.index);
+        try std.testing.expectEqual(3, receipt.index);
         try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
         break :blk .{ .cut = cut, .receipt = receipt };
     };
@@ -1580,12 +1624,13 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         var store = try MetadataStore.init(a, .{ .root_dir = path });
         defer store.deinit();
         var mounted = try Catalog.open(peer, &store, .enroll);
-        try std.testing.expectEqual(2, (try mounted.waitForApplied(created_at.receipt)).applied_index);
+        try std.testing.expectEqual(created_at.receipt.index, (try mounted.waitForApplied(created_at.receipt)).applied_index);
         const cut = try mounted.readCut();
-        try std.testing.expectEqual(2, cut.index);
+        try std.testing.expectEqual(created_at.receipt.index, cut.index);
         try std.testing.expectEqualDeep(incarnation, (try store.getMetadataIncarnation(group)).?);
         const created = (try store.getTable(tmp, group, table.table_id)) orelse return error.MissingTable;
         try std.testing.expectEqualStrings(table.name, created.name);
+        try std.testing.expect(created.awaitingStatementTimeline());
 
         // The surviving quorum serves lake ownership and cleanup reads. A
         // denied or stale write must leave the cut usable for the DROP below.
@@ -1665,7 +1710,7 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         crossed_cut.prefix[0] ^= 1;
         try std.testing.expectError(error.WrongCatalogCut, mounted.proposeAfter(crossed_cut, 2, drop));
         const receipt = try mounted.proposeAfter(cut, 2, drop);
-        try std.testing.expectEqual(3, (try mounted.waitForApplied(receipt)).applied_index);
+        try std.testing.expectEqual(4, (try mounted.waitForApplied(receipt)).applied_index);
         const change = try source.waitForRoutingChange(observed, antfly.platform_time.monotonicNs() + std.time.ns_per_s, false);
         try std.testing.expectEqual(.advanced, change.disposition.?);
         try std.testing.expect(change.changed and change.token.revision > observed.revision);
@@ -1682,15 +1727,15 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     defer store.deinit();
     var mounted = try Catalog.open(peer, &store, .recover);
     try std.testing.expectEqualDeep(drop_receipt, try mounted.propose(2, drop));
-    try std.testing.expectEqual(3, (try mounted.waitForApplied(drop_receipt)).applied_index);
-    try std.testing.expectError(error.RequestConflict, mounted.propose(2, create));
+    try std.testing.expectEqual(drop_receipt.index, (try mounted.waitForApplied(drop_receipt)).applied_index);
+    try std.testing.expectError(error.RequestConflict, mounted.propose(2, object_create));
     var crossed = drop_receipt;
     crossed.prefix[0] ^= 1;
     try std.testing.expectError(error.WrongCatalogReceipt, mounted.waitForApplied(crossed));
     crossed = drop_receipt;
     crossed.incarnation[0] = '2';
     try std.testing.expectError(error.WrongCatalogReceipt, mounted.waitForApplied(crossed));
-    try std.testing.expectEqual(3, (try store.latestCheckpoint(group)).?.commit_index);
+    try std.testing.expectEqual(drop_receipt.index, (try store.latestCheckpoint(group)).?.commit_index);
     try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
@@ -1701,6 +1746,151 @@ fn waitForReaders(io: std.Io, registered: *const std.atomic.Value(u64), target: 
         if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.ReadNotQueued;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
+}
+
+const CatalogProbe = struct {
+    const fixture = @import("http_cluster.zig");
+    const Http = antfly.raft.transport.http_common;
+
+    inner: Http.RequestExecutor,
+    key: [32]u8,
+    refuse: bool = false,
+    only: ?u64 = null,
+
+    fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const frame = try fixture.Log.PeerProtocol.decode(&self.key, 1 << 20, req.body);
+        if (frame.message == .decoder_probe and (self.only == null or self.only.? == frame.to)) {
+            if (self.refuse) return error.ConnectionRefused;
+            return .{ .status = 503 };
+        }
+        return self.inner.execute(alloc, req);
+    }
+
+    fn decoder(voter: anytype, value: u16) void {
+        voter.mutex.lockUncancelable(voter.io);
+        defer voter.mutex.unlock(voter.io);
+        voter.config.decoder_version = value;
+    }
+};
+
+test "QuePaxa HTTP timeline enrollment needs every voter and a retry needs a live decoder quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const version = antfly.metadata.topology_protocol.statement_version;
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('a');
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    const peer = &cluster.peers[0];
+    var mounted = try catalog.Group(fixture.Group).open(peer, &store, .enroll);
+    try mounted.activate();
+    for (&cluster.peers) |*voter| CatalogProbe.decoder(voter, version);
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 7, .name = "events", .min_ranges = 1, .requires_statement_timeline = true },
+        .ranges = &.{.{ .table_id = 7, .range_id = 301, .group_id = 301, .start_key = "" }},
+    } } };
+    const before = try mounted.readCut();
+    var submitted = false;
+    CatalogProbe.decoder(&cluster.peers[2], version - 1);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeJournaledAfterObserved(before, create, &submitted));
+    CatalogProbe.decoder(&cluster.peers[2], version);
+    var fault: CatalogProbe = .{ .inner = peer.transport, .key = peer.log.config.peerKey(peer.config.key), .only = fixture.members[2] };
+    const broken: @TypeOf(peer.transport) = .{ .ptr = &fault, .vtable = &.{ .execute = CatalogProbe.exchange } };
+    defer peer.transport = fault.inner;
+    peer.transport = broken;
+    for ([_]bool{ false, true }) |refuse| {
+        fault.refuse = refuse;
+        try std.testing.expectError(error.MetadataMutationNotApplied, mounted.proposeJournaledAfterObserved(before, create, &submitted));
+        try std.testing.expect(!submitted);
+    }
+    peer.transport = fault.inner;
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    try std.testing.expectError(error.PrefixChanged, mounted.proposeJournaledAfterObserved(before, create, &submitted));
+    try std.testing.expect(!submitted);
+    const enrolled = try mounted.readCut();
+    try std.testing.expectEqual(before.index + 1, enrolled.index);
+
+    // Missing replies cannot count toward a quorum. A confirmed majority
+    // can proceed after enrollment even with the third voter unreachable.
+    fault.only = null;
+    peer.transport = broken;
+    try std.testing.expectError(error.MetadataMutationNotApplied, mounted.proposeJournaledAfterObserved(enrolled, create, &submitted));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqualDeep(enrolled, try mounted.readCut());
+    fault.only = fixture.members[2];
+    const receipt = try mounted.proposeJournaledAfterObserved(enrolled, create, &submitted);
+    try std.testing.expect(submitted);
+    _ = try mounted.waitForApplied(receipt);
+    try std.testing.expectEqual(enrolled.index + 1, receipt.index);
+    var after: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 7), try store.nextFreshStatement(group, &after, .{}));
+    try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
+}
+
+test "QuePaxa HTTP root enrollment distinguishes missing probes from an older voter before submission" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const proofs = antfly.metadata.consensus_proof_fixture;
+    const version = antfly.metadata.topology_protocol.sql_binding_pq_version;
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('4');
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    const peer = &cluster.peers[0];
+    var mounted = try catalog.Group(fixture.Group).open(peer, &store, .enroll);
+    try mounted.activate();
+
+    const Probe = CatalogProbe;
+    for (&cluster.peers) |*voter| Probe.decoder(voter, version);
+    Probe.decoder(&cluster.peers[2], version - 1);
+    const seed: [32]u8 = @splat(42);
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const proof = try proofs.enrollment(tmp, incarnation, 4, 4, .{ .seed = seed, .root_incarnation = 1, .public_key = key.public_key.toBytes() }, true);
+    const Call = adapter.TestDriver.catalogCall;
+    const enroll: Call = .{ .store_root_enroll = try std.json.parseFromSliceLeaky(@FieldType(Call, "store_root_enroll"), tmp, proof, .{}) };
+    const source = adapter.adminSource(&mounted);
+    const call = source.vtable.system_catalog.?;
+    var submitted = false;
+    const admin: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .sql_completion_submission = &submitted };
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, admin, enroll));
+    try std.testing.expect(!submitted);
+    Probe.decoder(&cluster.peers[2], version);
+
+    // Keep normal reads healthy. Lose only fresh decoder probes, through
+    // every bounded admission attempt, then let all voters answer again.
+    {
+        var fault: Probe = .{ .inner = peer.transport, .key = peer.log.config.peerKey(peer.config.key) };
+        peer.transport = .{ .ptr = &fault, .vtable = &.{ .execute = Probe.exchange } };
+        defer peer.transport = fault.inner;
+        for ([_]bool{ false, true }) |refuse| {
+            fault.refuse = refuse;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(version));
+            try std.testing.expectError(error.MetadataMutationNotApplied, call(source.ptr, tmp, admin, enroll));
+            try std.testing.expect(!submitted);
+        }
+    }
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    try std.testing.expectEqual(null, try store.topologyActivation(group));
+    const activation = mounted.topologyActivation(version);
+    const bytes = try std.json.Stringify.valueAlloc(tmp, activation, .{});
+    _ = try mounted.waitForApplied(try mounted.proposeAfter(before, 1, .{ .activate_topology_protocol = bytes }));
+    try std.testing.expectEqualDeep(activation, (try store.topologyActivation(group)).?);
 }
 
 test "QuePaxa HTTP restore audience activation requires every catalog voter" {
@@ -2174,7 +2364,14 @@ test "QuePaxa HTTP restore progress shares validation, application and removal w
     };
     var second = first;
     second.node_id = 3;
-    _ = try mounted.waitForApplied(try mounted.propose(40, .{ .upsert_table = .{ .table_id = 7, .name = "restoring" } }));
+    advertiseStatementDecoder(&cluster);
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "restoring", .requires_statement_timeline = true };
+    var unmarked = table;
+    unmarked.requires_statement_timeline = false;
+    const rejected = try mounted.proposeAfter(try mounted.readCut(), 39, .{ .upsert_table = unmarked });
+    _ = try mounted.waitForApplied(rejected);
+    try std.testing.expectEqual(null, try store.getTable(a, group, table.table_id));
+    _ = try mounted.waitForApplied(try proposeFirstDocumentUpsert(&mounted, 40, table));
     _ = try mounted.waitForApplied(try mounted.propose(41, .{ .upsert_range = .{
         .table_id = 7,
         .group_id = 71,
@@ -2213,6 +2410,35 @@ test "QuePaxa HTTP restore progress shares validation, application and removal w
     const after = try store.listRestoreProgress(a, group);
     defer store.freeRestoreProgress(a, after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
+
+    // Finishing the restore leaves the document table waiting for its first
+    // cut. Reject a fresh split both at planning and on replay of a stale plan.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const split: antfly.metadata.SplitTransitionRecord = .{
+        .transition_id = 101,
+        .attempt_epoch = 1,
+        .source_group_id = first.group_id,
+        .destination_group_id = 72,
+        .split_key = "doc:m",
+        .table_contract = .{
+            .table_id = table.table_id,
+            .table_name = table.name,
+            .schema_json = table.schema_json,
+            .indexes_json = table.indexes_json,
+            .source_identity = .{ .shard_id = first.group_id, .range_id = first.group_id },
+            .target_identity = .{ .shard_id = first.group_id, .range_id = first.group_id },
+        },
+    };
+    try std.testing.expectError(error.InvalidTableTransitionFence, mounted.planSplitReservation(tmp, split, 0, .{}));
+    const stale_split = try mounted.proposeAfter(try mounted.readCut(), 43, .{ .admit_split_transition = .{ .expected_source_epoch = 0, .record = split } });
+    _ = try mounted.waitForApplied(stale_split);
+    try std.testing.expectEqual(null, try store.nextActiveSplitTransition(tmp, group, 0));
+    const restored = (try store.getRange(tmp, group, first.group_id)) orelse return error.MissingRange;
+    try std.testing.expectEqual(0, restored.split_attempt_epoch);
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, table.table_id), try store.nextFreshStatement(group, &cursor, .{}));
 }
 
 test "QuePaxa HTTP retirement retry fences delayed failures and requires every decoder" {
@@ -2346,6 +2572,38 @@ test "QuePaxa HTTP retirement retry fences delayed failures and requires every d
     completed.relational_retirement_json = "";
     _ = try replace(admin.ptr, .{}, migrated, completed);
     try std.testing.expectEqualStrings("", (try store.getTable(tmp, group, table.table_id)).?.relational_retirement_json);
+}
+
+test "QuePaxa HTTP native statement work enrolls once and recovers with a quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const version = antfly.metadata.topology_protocol.statement_version;
+    const group = 55;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const owner = try mounted.claimWork(0);
+    for (cluster.peers[0..2]) |*peer| CatalogProbe.decoder(peer, version);
+    CatalogProbe.decoder(&cluster.peers[2], version - 1);
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.ensureStatementReady(owner));
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    CatalogProbe.decoder(&cluster.peers[2], version);
+    try mounted.ensureStatementReady(owner);
+    const enrolled = try mounted.readCut();
+    try std.testing.expectEqual(before.index + 1, enrolled.index);
+    try mounted.ensureStatementReady(owner);
+    try std.testing.expectEqualDeep(enrolled, try mounted.readCut());
+    cluster.stop(2);
+    try mounted.ensureStatementReady(owner);
+    try std.testing.expectEqualDeep(enrolled, try mounted.readCut());
 }
 
 test "QuePaxa HTTP fenced FK decoder activation uses all voters and survives a voter outage" {
@@ -2530,8 +2788,9 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         var store = try MetadataStore.init(a, .{ .root_dir = first_path });
         defer store.deinit();
         var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+        mounted.initial_placement_backend = .quepaxa;
         try mounted.activate();
-        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
+        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = relational_row_schema, .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table_id, .start_key = "" } });
         var reports = [_]metadata.table_manager.GroupStatusReport{.{ .group_id = source, .raft_term = 1 }};
         for (data_voters) |node| {
@@ -2643,6 +2902,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     var recovered = try MetadataStore.init(a, .{ .root_dir = second_path });
     defer recovered.deinit();
     var survivor = try Catalog.open(&cluster.peers[1], &recovered, .enroll);
+    survivor.initial_placement_backend = .quepaxa;
     const proof = .{ .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .source_group_id = record.source_group_id };
     _ = try survivor.readCut();
     const ordinary = try recovered.quepaxaReplicaAdmissionJson(temp, group, .{ .group_id = destination, .node_id = 11, .store_id = 111 });
@@ -2927,7 +3187,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         defer store.deinit();
         var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
         try mounted.activate();
-        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
+        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table, .name = "docs", .schema_json = relational_row_schema, .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table, .start_key = "" } });
 
         const source_receipts = try temp.alloc(protocol.Receipt, 2);
@@ -3008,7 +3268,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
             .table_contract = .{
                 .table_id = table,
                 .table_name = "docs",
-                .schema_json = "{}",
+                .schema_json = relational_row_schema,
                 .indexes_json = "{}",
                 .source_identity = .{ .shard_id = source, .range_id = source },
                 .target_identity = .{ .shard_id = source, .range_id = source },
@@ -3210,7 +3470,7 @@ test "QuePaxa HTTP catalog publishes a native return through the authenticated c
             peer.config.decoder_version = version;
         }
     };
-    try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
+    try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = relational_row_schema, .desired_replica_count = 3 } });
     try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = shard, .table_id = table_id, .start_key = "" } });
     const cutover = metadata.native_return_cutover;
     const evidence = metadata.consensus_proof_fixture;
@@ -3344,6 +3604,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try Fixture.apply(&mounted, .{ .upsert_table = .{
         .table_id = table_id,
         .name = table_name,
+        .schema_json = relational_row_schema,
         .desired_replica_count = 3,
     } });
     try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = shard, .table_id = table_id, .start_key = "" } });
@@ -3927,13 +4188,13 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
         .table_contract = .{
             .table_id = 7,
             .table_name = "docs",
-            .schema_json = "{}",
+            .schema_json = relational_row_schema,
             .indexes_json = "{}",
             .source_identity = .{ .shard_id = 72, .range_id = 72 },
             .target_identity = .{ .shard_id = 71, .range_id = 71 },
         },
     };
-    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .indexes_json = "{}", .desired_replica_count = 3 } });
+    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = relational_row_schema, .indexes_json = "{}", .desired_replica_count = 3 } });
     try Fixture.apply(&first, .{ .upsert_range = .{ .group_id = 71, .range_id = 71, .table_id = 7, .start_key = "doc:a", .end_key = "doc:m" } });
     try Fixture.apply(&first, .{ .upsert_range = .{ .group_id = 72, .range_id = 72, .table_id = 7, .start_key = "doc:m", .end_key = "doc:z" } });
     for (fixture.members) |node| {
@@ -4004,7 +4265,7 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
     var first_adapter: Adapter = .{ .group = &first, .work = original_work, .routing = routing };
     const first_port = first_adapter.port();
     const stale = try first_port.vtable.admission(first_port.ptr, temp, record, .{});
-    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 8, .name = "unrelated" } });
+    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 8, .name = "unrelated", .schema_json = relational_row_schema } });
     try std.testing.expectError(error.PrefixChanged, first_port.vtable.admit(first_port.ptr, stale, initial.admit_online_merge.next, .{}));
     const queued = try first_port.vtable.admission(first_port.ptr, temp, record, .{});
     try first_port.vtable.admit(first_port.ptr, queued, initial.admit_online_merge.next, .{});
@@ -4203,7 +4464,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
     try first.activate();
 
-    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "owned" } };
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "owned", .requires_statement_timeline = true } };
     try std.testing.expectError(error.NotLeader, first.acquireWork());
     var first_coordinator: catalog.WorkCoordinator = .{};
     var second_coordinator: catalog.WorkCoordinator = .{};
@@ -4223,10 +4484,12 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const queued = "{\"format_version\":6,\"job_id\":42,\"phase\":\"queued\"}";
     const running = "{\"format_version\":6,\"job_id\":42,\"phase\":\"running\"}";
     try std.testing.expectEqualStrings(queued, try first_jobs.create(tmp, key, queued, initial.generation));
-    const feed_table: antfly.metadata.TableRecord = .{ .table_id = 8, .name = "feed_source" };
-    const table_receipt = try first.propose(2, .{ .upsert_table = feed_table });
+    advertiseStatementDecoder(&cluster);
+    const feed_table: antfly.metadata.TableRecord = .{ .table_id = 8, .name = "feed_source", .requires_statement_timeline = true };
+    const table_receipt = try proposeFirstDocumentUpsert(&first, 2, feed_table);
     _ = try first.waitForApplied(table_receipt);
     const stored_table = (try first_store.getTable(tmp, group, feed_table.table_id)).?;
+    try std.testing.expect(stored_table.awaitingStatementTimeline());
     const feed_binding = (try antfly.metadata.table_manager.cloneRoutingTable(tmp, stored_table)).routing_storage_binding.?;
     const routing = try antfly.metadata.quepaxa_catalog_http.catalogSource(&first).routingSource();
     var routing_cut = try routing.linearizableSnapshot(null);
@@ -4322,7 +4585,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const published = (try second_store.getTable(tmp, group, 7)) orelse return error.MissingTable;
     try std.testing.expectEqualStrings("owned", published.name);
 
-    const observed_command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "observed_work" } };
+    const observed_command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "observed_work", .requires_statement_timeline = true } };
     const work_cut = try first.readWorkCut(handback);
     const request_count = first.peer.log.indexedRequestCount();
     try first.applyObservedWork(handback, work_cut, observed_command);
@@ -4396,7 +4659,7 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         try std.testing.expectError(error.InvalidReplicaEnrollment, Voter.openDirectory(io, dir.dir, "alias", cfg, mode));
     }
 
-    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "durable" } };
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "durable", .requires_statement_timeline = true };
     var receipt: catalog.CommittedReceipt = undefined;
     for ([_]Voter.Genesis.Mode{ .provision, .recover }) |mode| {
         var genesis = try Voter.openDirectory(io, dir.dir, "replica", cfg, mode);
@@ -4406,7 +4669,7 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         defer journal.close();
         var log = try genesis.openLog(a, &journal);
         defer log.deinit();
-        const peer_cfg: Peer.Config = .{ .key = @splat(71), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
+        const peer_cfg: Peer.Config = .{ .key = @splat(71), .decoder_version = antfly.metadata.topology_protocol.statement_version, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
         var voter: Voter = undefined;
         if (mode == .recover) {
             var other = try MetadataStore.init(a, .{ .root_dir = crossed });
@@ -4421,12 +4684,13 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         try std.testing.expect(!genesis.pending);
         if (mode == .provision) {
             try voter.catalog.activate();
-            receipt = try voter.catalog.propose(1, command);
+            receipt = try proposeFirstDocumentUpsert(&voter.catalog, 1, table);
             try std.testing.expectEqual(null, try store.getTable(tmp, group, 7));
         } else {
             try std.testing.expectEqual(receipt.index, (try voter.catalog.waitForApplied(receipt)).applied_index);
             const row = (try store.getTable(tmp, group, 7)) orelse return error.MissingTable;
             try std.testing.expectEqualStrings("durable", row.name);
+            try std.testing.expect(row.awaitingStatementTimeline());
         }
     }
 }
@@ -4460,11 +4724,22 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     try hosts[0].?.activate();
     const source = &hosts[0].?.voter.catalog;
     const token = try source.claimWork(0);
-    const receipt = try source.publishWork(token, 1, .{ .apply_table_topology = .{ .create = .{
+    // The object table has no owner installation. Its admission must stay
+    // stable while the hosted document table waits for its first timeline.
+    try source.applyObservedWork(token, null, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
-        .table = .{ .table_id = 7, .name = "hosted", .min_ranges = 1 },
-        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = 7, .start_key = "" }},
+        .table = .{ .table_id = 8, .name = "hosted-object", .storage = .{ .engine = .object }, .min_ranges = 0, .desired_replica_count = 0 },
+        .ranges = &.{},
     } } });
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 7, .name = "hosted", .min_ranges = 1, .requires_statement_timeline = true },
+        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = 7, .start_key = "" }},
+    } } };
+    // The first proposal enrolls all three voters and advances the prefix.
+    // Repeat the ownership check before committing the actual CREATE.
+    try std.testing.expectError(error.PrefixChanged, source.publishWork(token, 1, create));
+    const receipt = try source.publishWork(token, 1, create);
     hosts[0].?.deinit();
     hosts[0] = null;
 
@@ -4500,7 +4775,14 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     var cursor = try client.fetchRoutingToken(uri, null);
     defer cursor.deinit();
     try std.testing.expectEqualDeep(route.value.change_token, cursor.value);
-    var admission = try client.fetchDecisionAdmission(uri, .{ .table_id = 7, .table_name = "hosted" }, null);
+    try std.testing.expect(route.value.tables[0].awaitingStatementTimeline());
+    var pending = try client.fetchDecisionAdmission(uri, .{ .table_id = 7, .table_name = "hosted" }, null);
+    defer pending.deinit();
+    try std.testing.expect(!pending.value.stable);
+    try std.testing.expectEqual(cursor.value.revision, pending.value.catalog_revision);
+    const control = (try survivor.store.getTable(tmp, catalog_group, 8)) orelse return error.MissingTable;
+    try std.testing.expectEqual(.object, control.storage.engine);
+    var admission = try client.fetchDecisionAdmission(uri, .{ .table_id = control.table_id, .table_name = control.name }, null);
     defer admission.deinit();
     try std.testing.expect(admission.value.stable);
     try std.testing.expectEqual(cursor.value.revision, admission.value.catalog_revision);
@@ -4539,6 +4821,7 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     var first = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
     defer first.deinit();
     try std.testing.expectEqual(1, first.value.tables.len);
+    try std.testing.expect(first.value.tables[0].awaitingStatementTimeline());
     try std.testing.expectEqual(2, first.value.ranges.len);
     // Remove a derived row while leaving its version marker and authoritative
     // record intact. The HTTP mutation must repair the index before admission.
@@ -4561,6 +4844,8 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     try client.createTable(uri, name, definition);
     var recreated = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
     defer recreated.deinit();
+    try std.testing.expectEqual(1, recreated.value.tables.len);
+    try std.testing.expect(recreated.value.tables[0].awaitingStatementTimeline());
     try std.testing.expectEqual(2, recreated.value.ranges.len);
     for (first.value.ranges) |prior| for (recreated.value.ranges) |current| {
         try std.testing.expect(prior.group_id != current.group_id);
@@ -4652,10 +4937,6 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
         hosts[i] = try Server.Host.open(a, if (i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
-        // This voter rejoins below the restore floor later in the rolling
-        // history. Advertise that capability before the enrollment probe too.
-        if (history == .rolling_upgrade and i == 0)
-            hosts[i].?.voter.catalog.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_activation_decoder_version - 1;
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
         servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials, .control_only);
     }
@@ -4736,6 +5017,21 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     var absent = try client.fetchLinearizableTableRoutingSnapshot(leader_uri, "signed", null);
     defer absent.deinit();
     try std.testing.expectEqual(0, absent.value.tables.len);
+    const wire = antfly.metadata.topology_protocol;
+    const enrollment_floor = if (history == .rolling_upgrade) wire.privacy_version else wire.split_vector_bootstrap_version;
+    if (history != .selector_failure) {
+        phase.* = "store decoder enrollment";
+        // Negotiate the store floor before the first document CREATE.
+        // Statement enrollment independently requires every current voter.
+        const voter = hosts[0].?.voter.catalog.peer;
+        const current = voter.config.decoder_version;
+        if (history == .rolling_upgrade) CatalogProbe.decoder(voter, antfly.metadata.quepaxa_catalog.restore_activation_decoder_version - 1);
+        defer if (history == .rolling_upgrade) CatalogProbe.decoder(voter, current);
+        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(leader_uri));
+        try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
+        try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
+    }
+    phase.* = "signed document CREATE";
     try client.createTable(leader_uri, "signed", "{}");
     phase.* = "selector staging";
     if (history == .selector_failure) {
@@ -4769,11 +5065,6 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         try std.testing.expectEqual(1, route.value.tables.len);
         return;
     }
-    const wire = antfly.metadata.topology_protocol;
-    const enrollment_floor = if (history == .rolling_upgrade) wire.privacy_version else wire.split_vector_bootstrap_version;
-    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(leader_uri));
-    try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
-    try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
     phase.* = "enrichment";
     try client.putArtifactEnrichment(leader_uri, "signed", "turns",
         \\{"name":"turns","kind":"group","source":{"group_by":"thread","order_by":"ordinal","segment_by":"turn","field":"text","max_bytes":8192,"max_members":16}}
@@ -5146,6 +5437,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     var projected = try client.fetchLinearizableTableRoutingSnapshot(follower_uri, "signed", null);
     defer projected.deinit();
     try std.testing.expectEqual(1, projected.value.tables.len);
+    try std.testing.expect(projected.value.tables[0].awaitingStatementTimeline());
     var admin = try client.fetchPagedSnapshot(follower_uri, true, false, null);
     defer admin.deinit();
     try std.testing.expectEqual(1, admin.value.tables.len);
@@ -5195,8 +5487,12 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
     phase.* = "store readiness on a surviving quorum";
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
-    try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
-    try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
+    // The voter that limited store enrollment is offline. Its approval for privacy
+    // survives, but the majority cannot approve a higher enrollment.
+    for (0..2) |_| {
+        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
+    }
     var drop = try client.forwardTableDropMutationExact(follower_uri, "signed", .{
         .remaining_ms = 5000,
         .forwards_remaining = 2,
@@ -5819,7 +6115,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             .cohort_digest = @as([32]u8, @splat(9)),
             .targets = .{.{
                 .source_table_id = @as(u64, 1),
-                .table = antfly.metadata.TableRecord{ .table_id = 701, .name = "restore_authority_fixture", .schema_json = "{}", .desired_replica_count = 3 },
+                .table = antfly.metadata.TableRecord{ .table_id = 701, .name = "restore_authority_fixture", .schema_json = "{}", .desired_replica_count = 3, .requires_statement_timeline = true },
                 .ranges = &[_]antfly.metadata.RangeRecord{.{
                     .table_id = 701,
                     .group_id = restore_group,
@@ -5861,11 +6157,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     hosts[0] = try Server.Host.open(a, io, recovery_profile, peers[0].node_id, &peers, roots[0], key, null);
     const recovered_voter = &hosts[0].?.voter.catalog;
     const restore_decoder = antfly.metadata.quepaxa_catalog.restore_activation_decoder_version;
-    {
-        recovered_voter.peer.mutex.lockUncancelable(io);
-        defer recovered_voter.peer.mutex.unlock(io);
-        recovered_voter.peer.config.decoder_version = restore_decoder - 1;
-    }
+    CatalogProbe.decoder(recovered_voter.peer, restore_decoder - 1);
     const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
     servers[0] = try Server.start(a, io, hosts[0].?, local, local, credentials, .control_only);
     for (hosts) |host| {
@@ -5876,13 +6168,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalog(follower_uri, reserve_restore, forwarding, true));
     try std.testing.expectEqualDeep(prior_floor, try survivor.store.topologyActivation(group));
     try std.testing.expect((try survivor.store.loadRestoreStagingProgress(tmp, group, restore_id)) == null);
-    {
-        recovered_voter.peer.mutex.lockUncancelable(io);
-        defer recovered_voter.peer.mutex.unlock(io);
-        recovered_voter.peer.config.decoder_version = restore_decoder;
-    }
+    CatalogProbe.decoder(recovered_voter.peer, restore_decoder);
     const original_restore_owner = try survivor.claimWork(scope_owner.generation);
     const restore_peer = &hosts[2].?.voter.catalog;
+    const current_decoder = restore_peer.peer.config.decoder_version;
     const restore_owner = try restore_peer.claimWork(original_restore_owner.generation);
     var owned_reservation: CatalogCall = .{ .restore_worker_apply = .{
         .owner = original_restore_owner,
@@ -5945,11 +6234,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqual(null, try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner }));
     _ = try survivor.readCut();
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);
-    {
-        recovered_voter.peer.mutex.lockUncancelable(io);
-        defer recovered_voter.peer.mutex.unlock(io);
-        recovered_voter.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
-    }
+    CatalogProbe.decoder(recovered_voter.peer, antfly.metadata.quepaxa_catalog.restore_placement_decoder_version);
     phase.* = "restore placement reservation fence";
     var retained_restore = (try survivor.store.loadRestoreStaging(tmp, group, restore_id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
     defer retained_restore.deinit();
@@ -5979,36 +6264,20 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try survivor.ensureRestorePlacementReady();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = restore_decoder;
-    }
+    CatalogProbe.decoder(restore_peer.peer, restore_decoder);
     try std.testing.expectError(error.ApplicationDecoderUnavailable, survivor.ensureRestorePlacementReady());
     phase.* = "restore placement surviving quorum";
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
-    }
+    CatalogProbe.decoder(restore_peer.peer, antfly.metadata.quepaxa_catalog.restore_placement_decoder_version);
     try survivor.ensureRestorePlacementReady();
     // The two surviving voters can now decode cancellation too. This is
     // insufficient to enroll it. Previously enrolled placement must remain
     // available without writing a new capability on just these two votes.
     phase.* = "restore placement without cancellation enrollment";
     const before_optional = try survivor.readCut();
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_cancel_placement_decoder_version;
-    }
+    CatalogProbe.decoder(restore_peer.peer, antfly.metadata.quepaxa_catalog.restore_cancel_placement_decoder_version);
     try survivor.ensureRestorePlacementReady();
     try std.testing.expectEqualDeep(before_optional, try survivor.readCut());
-    {
-        restore_peer.peer.mutex.lockUncancelable(io);
-        defer restore_peer.peer.mutex.unlock(io);
-        restore_peer.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
-    }
+    CatalogProbe.decoder(restore_peer.peer, antfly.metadata.quepaxa_catalog.restore_placement_decoder_version);
     phase.* = "restore placement reconciliation";
     for (0..8) |_| {
         _ = try restore_peer.reconcileInitialPlacements(null, .quepaxa, .{ .metadata_work = restore_owner });
@@ -6044,6 +6313,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expect(!restored_scope.published);
     try std.testing.expect(admitted_owner.genesis.matchesPlacement(admitted_owner.intent));
     phase.* = "restore placement retry";
+    // With voter zero offline both survivors must decode the reserved
+    // document timeline, including a retry of the same restore plan.
+    CatalogProbe.decoder(restore_peer.peer, current_decoder);
     const retried_restore = try client.forwardSystemCatalog(peer_uri, reserve_restore, forwarding, true);
     defer a.free(retried_restore);
     try std.testing.expectEqualStrings(admitted_restore, retried_restore);
@@ -6072,8 +6344,12 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer full_restore.deinit();
     try std.testing.expectEqualDeep(compact_restore.value.progress, full_restore.value.progress);
     try std.testing.expect(full_restore.value.receipt == null);
-    const restored_plan = try std.json.parseFromSliceLeaky(struct { plan: struct { id: [16]u8 } }, tmp, full_restore.value.job_json.?, .{ .ignore_unknown_fields = true });
+    const restored_plan = try std.json.parseFromSliceLeaky(struct {
+        plan: struct { id: [16]u8, targets: []const struct { table: struct { requires_statement_timeline: bool } } },
+    }, tmp, full_restore.value.job_json.?, .{ .ignore_unknown_fields = true });
     try std.testing.expectEqual(restore_id, restored_plan.plan.id);
+    try std.testing.expectEqual(1, restored_plan.plan.targets.len);
+    try std.testing.expect(restored_plan.plan.targets[0].table.requires_statement_timeline);
 
     phase.* = "restore provisioning snapshot";
     var assigned_projection = try client.fetchProvisioningSnapshot(peer_uri, restore_node, null);
@@ -6180,13 +6456,13 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     defer canceled_genesis.deinit();
     try std.testing.expectEqual(restore_id, canceled_genesis.value.restore_reservation.?.plan_id);
 
-    const source_table: antfly.metadata.TableRecord = .{ .table_id = 901, .name = "rewrite_donor_fixture", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}", .min_ranges = 1, .desired_replica_count = 3 };
+    const source_table: antfly.metadata.TableRecord = .{ .table_id = 901, .name = "rewrite_donor_fixture", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}", .min_ranges = 1, .desired_replica_count = 3, .requires_statement_timeline = true };
     const source_range: antfly.metadata.RangeRecord = .{ .group_id = 902, .table_id = source_table.table_id, .range_id = 902, .start_key = "" };
     var destination = source_table;
     destination.table_id = 903;
     const destination_range: antfly.metadata.RangeRecord = .{ .group_id = 904, .table_id = destination.table_id, .range_id = 904, .doc_identity_shard_id = 904, .doc_identity_range_id = 904, .start_key = "" };
     phase.* = "restore source table placement";
-    const source_create = try survivor.propose(1310, .{ .apply_table_topology = .{ .create = .{
+    const source_create = try survivor.proposeAfter(try survivor.readCut(), 1310, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = source_table,
         .ranges = &.{source_range},

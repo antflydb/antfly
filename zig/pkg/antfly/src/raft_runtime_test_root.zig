@@ -126,6 +126,7 @@ test "raft scheduler ready priority cannot starve consensus ticks" {
 
 test {
     _ = runtime_loop;
+    _ = @import("raft/return_admission.zig");
     std.testing.refAllDecls(@import("raft/host.zig"));
     _ = hosted_shard_ops;
     _ = service;

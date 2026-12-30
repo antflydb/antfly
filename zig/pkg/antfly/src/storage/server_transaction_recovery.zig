@@ -38,6 +38,51 @@ fn resolveParticipant(config: Config, txn: transactions_mod.TxnSummary, particip
     }
 }
 
+fn recoverTimeline(alloc: Allocator, manager: *transactions_mod.TxnManager, config: Config, txn: transactions_mod.TxnSummary, summary: *RunSummary, now_ns: u64) !bool {
+    const owner = switch (txn.timeline_recovery) {
+        .decision => |proof| proof.owner,
+        .invalid => return error.InvalidTimelineDecision,
+        .participant => return false,
+        .pending => |candidate| {
+            const authority = candidate orelse return false;
+            const submit = config.enqueue_pending_fn orelse return false;
+            if (!config.replicated_metadata or txn.created_at == 0 or txn.created_at >= now_ns -| config.cutoff_ns)
+                return false;
+            const pending = try manager.readRecoveryPending(alloc, txn);
+            defer pending.deinit(alloc);
+            const context = config.resolver_ctx orelse return error.MissingParticipantResolver;
+            summary.notification_attempts += 1;
+            submit(context, authority.owner, txn.txn_id, pending) catch |err| {
+                summary.notification_failures += 1;
+                return err;
+            };
+            // Pending work remains outstanding until a decision is durable.
+            return false;
+        },
+        .legacy => unreachable,
+    };
+    if (!config.canEnqueueTimeline()) return false;
+    const decision = try manager.readRecoveryDecision(alloc, txn);
+    defer decision.deinit(alloc);
+    const retry_cut = @min(now_ns -| config.cutoff_ns, now_ns -| config.retained_terminal_ns);
+    // Retirement is certified by the local durable decision and all member
+    // acknowledgements. Until ordered purge is eligible, replay would only
+    // launch a redundant leader probe for every retained transaction. Leave
+    // the record in the normal scan so GC can resume after a restart.
+    if (decision.retired and decision.resolutionTimestamp() >= retry_cut) return true;
+    // A queue receipt is not delivery. Keep a bounded follow-up on the
+    // durable cursor even on saturation or a subsequent dispatch failure.
+    if (!decision.retired and summary.pending_delivery == null) summary.pending_delivery = txn.txn_id;
+    // A drained group can enqueue hints even when it cannot claim legacy work.
+    const ctx = config.resolver_ctx orelse return error.MissingParticipantResolver;
+    summary.notification_attempts += 1;
+    config.enqueue_timeline_fn.?(ctx, owner, decision, retry_cut) catch |err| {
+        summary.notification_failures += 1;
+        return err;
+    };
+    return false;
+}
+
 const AcknowledgementWindow = struct {
     members: [64][]const u8 = undefined,
     count: usize = 0,
@@ -86,6 +131,25 @@ pub const Runtime = driver.Driver(Policy);
 
 const Policy = struct {
     pub const Config = @import("server_transaction_recovery_contract.zig").Config;
+    pub fn deliver(alloc: Allocator, store: backend_erased.Store, config: @This().Config, id: transactions_mod.TxnId, now: u64) !RunSummary {
+        var borrowed = store;
+        var manager = try transactions_mod.TxnManager.init(alloc, &borrowed);
+        defer manager.deinit();
+        var summary = RunSummary{};
+        const item = try manager.deliverySummary(id) orelse return summary;
+        summary.recovery.scanned_records = 1;
+        // The ordinary resolver rechecks the owner, roster, decision and
+        // version. A notification supplies none of that authority.
+        _ = recoverTimeline(alloc, &manager, config, item, &summary, now) catch |err| {
+            if (err == error.InvalidTimelineDecision) return err;
+            summary.record_failures += 1;
+            summary.pending_delivery = id;
+            return summary;
+        };
+        if (summary.pending_delivery != null) summary.recovery.deferred_unresolved = 1;
+        return summary;
+    }
+
     pub const runPage = runRecoveryPageWithConfig;
     pub fn validate(config: @This().Config) !void {
         if (config.enabled and (config.resolve_participant_fn == null or config.resolver_ctx == null)) return error.MissingParticipantResolver;
@@ -196,6 +260,23 @@ fn runRecoveryPageWithConfig(
     transaction: for (page.items) |txn| {
         defer last_visited = txn.txn_id;
         summary.recovery.scanned_records += 1;
+        if (txn.timeline_recovery != .legacy) {
+            completion_scanned += 1;
+            const done = recoverTimeline(alloc, &manager, config, txn, &summary, now_ns) catch |err| blk: {
+                summary.record_failures += 1;
+                if (err == error.ResourceBudgetExceeded or err == error.OutOfMemory) {
+                    // The prefix used the available worker slots. Retry the
+                    // first unscheduled hint before wrapping to that prefix.
+                    summary.recovery.deferred_unresolved += 1;
+                    if (txn.timeline_recovery == .decision) summary.pending_delivery = txn.txn_id;
+                    summary.next_scan_after = last_visited;
+                    break :transaction;
+                }
+                break :blk false;
+            };
+            if (!done) summary.recovery.deferred_unresolved += 1;
+            continue :transaction;
+        }
         if (try manager.getCompletionAdmission(alloc, txn.txn_id)) |saved| {
             completion_scanned += 1;
             var retained = saved;
@@ -403,6 +484,257 @@ fn runRecoveryPageWithConfig(
 }
 
 const initRuntimeStore = driver.initRuntimeStore;
+
+test "transaction recovery gives each coalesced decision its own initial window" {
+    var schedule: driver.DeliverySchedule = .{ .scan_due = 5000 };
+    const first: transactions_mod.TxnId = @splat(1);
+    const next: transactions_mod.TxnId = @splat(2);
+    var batch: [driver.DeliverySchedule.quantum]transactions_mod.TxnId = undefined;
+    try std.testing.expect(schedule.offerAt(first, 0));
+    try std.testing.expectEqual(0, schedule.take(0, &batch));
+    try std.testing.expect(!schedule.offerAt(next, 249));
+    try std.testing.expect(!schedule.offerAt(first, 249));
+    try std.testing.expectEqual(1, schedule.take(250, &batch));
+    try std.testing.expectEqual(first, batch[0]);
+    schedule.finish(250, false);
+    try std.testing.expectEqual(249, schedule.delay(250));
+    schedule.fromScan(next, 400);
+    try std.testing.expectEqual(0, schedule.take(498, &batch));
+    try std.testing.expectEqual(1, schedule.take(499, &batch));
+    try std.testing.expectEqual(next, batch[0]);
+}
+
+test "transaction recovery drains mature decisions under continuous arrivals" {
+    var schedule: driver.DeliverySchedule = .{ .scan_due = 5000 };
+    var batch: [driver.DeliverySchedule.quantum]transactions_mod.TxnId = undefined;
+    const count = 2 * driver.DeliverySchedule.capacity;
+    const ticks = 250 / 25;
+    for (0..count + ticks) |i| {
+        const now: u64 = @as(u64, @intCast(i)) * 25;
+        if (i < count) _ = schedule.offerAt(@splat(@intCast(i)), now);
+        const n = schedule.take(now, &batch);
+        if (i < ticks) {
+            try std.testing.expectEqual(0, n);
+            continue;
+        }
+        try std.testing.expectEqual(1, n);
+        try std.testing.expectEqual(i - ticks, @as(usize, batch[0][0]));
+        schedule.finish(now, false);
+    }
+    try std.testing.expectEqual(0, schedule.count);
+}
+
+test "transaction recovery coalesces decision signals and bounds unresolved delivery delay" {
+    var schedule: driver.DeliverySchedule = .{};
+    schedule.scan_due = 5000;
+    const id: transactions_mod.TxnId = @splat(42);
+    try std.testing.expect(schedule.offer(id));
+    var batch: [driver.DeliverySchedule.quantum]transactions_mod.TxnId = undefined;
+    try std.testing.expectEqual(0, schedule.take(0, &batch));
+    for (0..100) |_| try std.testing.expect(!schedule.offer(id));
+    // Repeated maintenance observations cannot postpone a point.
+    for (1..10) |i| schedule.fromScan(id, i * 25);
+    try std.testing.expectEqual(0, schedule.take(249, &batch));
+    try std.testing.expectEqual(1, schedule.delay(249));
+    try std.testing.expectEqual(1, schedule.take(250, &batch));
+    try std.testing.expectEqual(id, batch[0]);
+    var now: u64 = 250;
+    for ([_]u64{ 250, 500, 1000, 1000 }) |delay| {
+        try std.testing.expect(schedule.offer(id));
+        schedule.finish(now, true);
+        try std.testing.expectEqual(delay, schedule.delay(now));
+        now += delay;
+        try std.testing.expectEqual(1, schedule.take(now, &batch));
+    }
+    schedule.finish(now, false);
+    try std.testing.expectEqual(5000 - now, schedule.delay(now));
+    for (0..driver.DeliverySchedule.capacity + 5) |i| {
+        const key: transactions_mod.TxnId = @splat(@intCast(i));
+        try std.testing.expectEqual(i == 0, schedule.offer(key));
+    }
+    try std.testing.expectEqual(driver.DeliverySchedule.capacity, schedule.count);
+    try std.testing.expectEqual(0, schedule.take(4900, &batch));
+    try std.testing.expectEqual(100, schedule.delay(4900));
+    for (0..driver.DeliverySchedule.capacity / batch.len) |i| {
+        try std.testing.expectEqual(batch.len, schedule.take(5150 + i * 25, &batch));
+        for (batch, 0..) |key, j| try std.testing.expectEqual(i * batch.len + j, @as(usize, key[0]));
+    }
+    try std.testing.expectEqual(0, schedule.count);
+
+    // Requeueing a full sweep of unresolved records must not turn the
+    // short drain delay into an unbounded retry cadence.
+    schedule.scan_due = 10000;
+    for (0..driver.DeliverySchedule.capacity) |i| _ = schedule.offer(@splat(@intCast(i)));
+    try std.testing.expectEqual(0, schedule.take(5500, &batch));
+    now = 5750;
+    for (0..driver.DeliverySchedule.capacity / batch.len) |_| {
+        try std.testing.expectEqual(batch.len, schedule.take(now, &batch));
+        for (batch) |key| _ = schedule.offer(key);
+        schedule.finish(now, true);
+        now += 25;
+    }
+    try std.testing.expectEqual(0, schedule.take(now, &batch));
+    try std.testing.expectEqual(225, schedule.delay(now));
+}
+
+test "transaction recovery never sends a timeline abort through a version-only resolver" {
+    const a = std.testing.allocator;
+    const native = @import("antfly_local_sources").storage_statement_read_fence;
+    const receipts = native.test_receipts;
+    const identity = transactions_mod.RecoveryOwner{ .lineage = @splat(6), .incarnation = @splat(7) };
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "timeline-recovery" });
+    defer store.deinit();
+    var manager = try transactions_mod.TxnManager.init(a, &store);
+    defer manager.deinit();
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        _ = try receipts.stageVisibility(&write, .{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, .{ .baseline = native.timeline.Time.tick(1) });
+        try write.commit();
+    }
+    const id: transactions_mod.TxnId = @splat(11);
+    try manager.initTransactionWithParticipantsCreatedAtAndRole(id, 100, 100, &.{ "A", "B" }, true);
+    const Recorder = struct {
+        legacy: usize = 0,
+        queued: usize = 0,
+        expect_retired: bool = false,
+        hints: usize = 0,
+        saturated: bool = false,
+        fn hint(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, key: transactions_mod.TxnId, state: transactions_mod.ParticipantState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(identity, owner);
+            try std.testing.expectEqual(id, key);
+            try std.testing.expect(state.phase == .begun and state.ordinal == 0 and state.created_at == 100 and state.timestamp == 100);
+            try std.testing.expectEqualStrings("B", state.members[1]);
+            self.hints += 1;
+        }
+        fn owns(ptr: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.legacy += 1;
+            return false;
+        }
+        fn unavailable(ptr: *anyopaque, _: []const u8) !?@import("server_transaction_recovery_contract.zig").Scope {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.legacy += 1;
+            return null;
+        }
+        fn old(ptr: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.legacy += 1;
+            return error.InvalidTimelineDecision;
+        }
+        fn enqueue(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, retry_cut: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(identity, owner);
+            if (self.saturated) return error.ResourceBudgetExceeded;
+            try std.testing.expectEqual(id, decision.id);
+            try std.testing.expectEqual(transactions_mod.TxnStatus.aborted, decision.status);
+            try std.testing.expect(decision.logical == null);
+            try std.testing.expectEqual(@as(u64, 0), decision.version);
+            try std.testing.expectEqual(@as(u64, 200), decision.resolutionTimestamp());
+            try std.testing.expectEqual(2, decision.participants.len);
+            try std.testing.expectEqualStrings("B", decision.participants[1]);
+            try std.testing.expectEqual(@as(u64, if (self.expect_retired) 300 else 0), retry_cut);
+            try std.testing.expectEqual(self.expect_retired, decision.retired);
+            self.queued += 1;
+        }
+    };
+    var recorder = Recorder{};
+    var cfg = Config{ .enabled = true, .cutoff_ns = 1, .replicated_metadata = true, .resolver_ctx = &recorder, .owns_recovery_fn = Recorder.owns, .resolve_participant_fn = Recorder.old };
+    const pending = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, pending.recovery.deferred_unresolved);
+    cfg.enqueue_pending_fn = Recorder.hint;
+    _ = try runRecoveryPageWithConfig(a, store, cfg, 101, null, 1);
+    try std.testing.expectEqual(0, recorder.hints);
+    cfg.replicated_metadata = false;
+    const local_pending = try runRecoveryPageWithConfig(a, store, cfg, 102, null, 1);
+    try std.testing.expectEqual(1, local_pending.recovery.deferred_unresolved);
+    try std.testing.expectEqual(0, recorder.hints);
+    cfg.replicated_metadata = true;
+    const expired = try runRecoveryPageWithConfig(a, store, cfg, 102, null, 1);
+    try std.testing.expectEqual(1, recorder.hints);
+    try std.testing.expectEqual(1, expired.recovery.deferred_unresolved);
+    const scanned = try manager.listTransactionsPage(a, null, 1);
+    defer a.free(scanned.items);
+    var stale = scanned.items[0];
+    stale.created_at += 1;
+    try std.testing.expectError(error.InvalidTimelineDecision, manager.readRecoveryPending(a, stale));
+    _ = try manager.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
+        .timeline_decision = .{ .entry = .{ .owner = identity, .term = 1, .index = 2, .predecessor = 1 }, .commit = null },
+    });
+    try std.testing.expectError(error.InvalidTimelineDecision, manager.readRecoveryPending(a, scanned.items[0]));
+    const missing = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, missing.recovery.deferred_unresolved);
+    try std.testing.expect(missing.pending_delivery == null);
+    cfg.enqueue_timeline_fn = Recorder.enqueue;
+    cfg.open_scope_fn = Recorder.unavailable;
+    cfg.replicated_metadata = false;
+    const local_decision = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, local_decision.recovery.deferred_unresolved);
+    try std.testing.expect(local_decision.pending_delivery == null);
+    try std.testing.expectEqual(0, recorder.queued);
+    cfg.replicated_metadata = true;
+    recorder.saturated = true;
+    const cursor: transactions_mod.TxnId = @splat(10);
+    const blocked = try runRecoveryPageWithConfig(a, store, cfg, 500, cursor, 1);
+    try std.testing.expectEqual(id, blocked.pending_delivery.?);
+    try std.testing.expectEqual(cursor, blocked.next_scan_after.?);
+    try std.testing.expectEqual(1, blocked.recovery.deferred_unresolved);
+    try std.testing.expectEqual(0, recorder.queued);
+    recorder.saturated = false;
+    const queued = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(id, queued.pending_delivery.?);
+    try std.testing.expectEqual(0, queued.notification_successes);
+    try std.testing.expectEqual(1, queued.recovery.deferred_unresolved);
+    try std.testing.expectEqual(1, recorder.queued);
+    // The normal page cursor is past this key. A point retry neither
+    // waits for wraparound nor treats a queued hint as a delivery receipt.
+    const behind = try runRecoveryPageWithConfig(a, store, cfg, 500, id, 1);
+    try std.testing.expectEqual(0, behind.recovery.scanned_records);
+    const direct = try Policy.deliver(a, store, cfg, id, 500);
+    try std.testing.expectEqual(1, direct.recovery.scanned_records);
+    try std.testing.expectEqual(id, direct.pending_delivery.?);
+    try std.testing.expectEqual(0, direct.notification_successes);
+    try std.testing.expectEqual(2, recorder.queued);
+    const missing_id = try Policy.deliver(a, store, cfg, @splat(77), 500);
+    try std.testing.expectEqual(0, missing_id.recovery.scanned_records);
+    try std.testing.expect(missing_id.pending_delivery == null);
+    try std.testing.expectEqual(0, recorder.legacy);
+
+    // Model a fully retired coordinator. A fresh scan must still surface
+    // the durable decision after all participant ACKs were installed.
+    try manager.markParticipantsResolvedExtraBatch(id, &.{ "A", "B" }, .{});
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        var buf: [29]u8 = undefined;
+        const outcome = receipts.visibility.Outcome{ .commit = null, .ordinal = 0, .certified = true };
+        try write.put(&receipts.visibility.decisionKey(id), outcome.encode(id, &buf));
+        try write.commit();
+    }
+    cfg.retained_terminal_ns = 200;
+    for ([_]u64{ 201, 399, 400 }) |now| {
+        const retained = try runRecoveryPageWithConfig(a, store, cfg, now, null, 1);
+        try std.testing.expectEqual(1, retained.recovery.scanned_records);
+        try std.testing.expect(retained.pending_delivery == null);
+        try std.testing.expectEqual(0, retained.notification_attempts);
+        try std.testing.expectEqual(0, retained.recovery.deferred_unresolved);
+        try std.testing.expectEqual(2, recorder.queued);
+    }
+    const closed = try Policy.deliver(a, store, cfg, id, 300);
+    try std.testing.expect(closed.pending_delivery == null);
+    try std.testing.expectEqual(0, closed.notification_attempts);
+    recorder.expect_retired = true;
+    const retired = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
+    try std.testing.expectEqual(1, retired.notification_attempts);
+    try std.testing.expectEqual(0, retired.notification_successes);
+    try std.testing.expectEqual(1, retired.recovery.deferred_unresolved);
+    try std.testing.expect(retired.pending_delivery == null);
+    try std.testing.expectEqual(3, recorder.queued);
+    try std.testing.expectEqual(0, recorder.legacy);
+}
 
 const TestResolver = struct {
     fn resolve(_: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: transactions_mod.TxnStatus, _: u64) !void {}
@@ -948,6 +1280,134 @@ test "transaction recovery executes production pass on borrowed VoprIo" {
     try vopr_io.ensureNoCapabilityViolation();
 }
 
+test "transaction recovery worker retries a notified coordinator behind the scan cursor on borrowed VoprIo" {
+    const vopr = @import("vopr");
+    const alloc = std.testing.allocator;
+    const identity = transactions_mod.RecoveryOwner{ .lineage = @splat(6), .incarnation = @splat(7) };
+    const id: transactions_mod.TxnId = @splat(11);
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn owns(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn ack(_: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: []const u8) !void {
+            unreachable;
+        }
+        fn cleanup(_: *anyopaque, _: transactions_mod.TxnId, _: []const u8, _: u64, _: u64) !void {
+            unreachable;
+        }
+        fn enqueue(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(identity, owner);
+            try std.testing.expectEqual(id, decision.id);
+            try std.testing.expectEqual(transactions_mod.TxnStatus.aborted, decision.status);
+            self.calls += 1;
+            if (self.calls == 1) return error.ResourceBudgetExceeded;
+        }
+
+        fn run(io: std.Io) !void {
+            const native = @import("antfly_local_sources").storage_statement_read_fence;
+            var backend = mem_backend.Backend.init(alloc, .{});
+            defer backend.close();
+            var store = try backend.runtimeStore(alloc, .{ .name = "vopr-point-recovery" });
+            defer store.deinit();
+            var manager = try transactions_mod.TxnManager.init(alloc, &store);
+            defer manager.deinit();
+            {
+                var write = try store.beginWrite();
+                errdefer write.abort();
+                _ = try native.test_receipts.stageVisibility(&write, .{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, .{ .baseline = native.timeline.Time.tick(1) });
+                try write.commit();
+            }
+            // Leave a second record ahead of the one-record page cursor.
+            for ([_]transactions_mod.TxnId{ id, @splat(12) }) |key|
+                try manager.initTransactionWithParticipantsCreatedAtAndRole(key, 100, 100, &.{ "A", "B" }, true);
+
+            var owner = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+                .backend = .manual,
+                .borrowed_io = .{ .general = io },
+            });
+            defer owner.deinit();
+            var clock = platform_clock.ManualClock{ .now_realtime_ns = 500 };
+            var probe: @This() = .{};
+            const config = Config{
+                .enabled = true,
+                .interval_ms = 60_000,
+                .max_records_per_run = 1,
+                .replicated_metadata = true,
+                .clock = clock.clock(),
+                .resolver_ctx = &probe,
+                .resolve_participant_fn = TestResolver.resolve,
+                .owns_recovery_fn = owns,
+                .acknowledge_participant_fn = ack,
+                .cleanup_transaction_fn = cleanup,
+                .enqueue_timeline_fn = enqueue,
+            };
+            // Notifications need both replication and a queue callback.
+            for ([_]bool{ false, true }) |replicated| {
+                var scan_only = config;
+                scan_only.replicated_metadata = replicated;
+                if (replicated) scan_only.enqueue_timeline_fn = null;
+                var scanner = try Runtime.init(alloc, &store, owner.ptr(), scan_only);
+                defer scanner.deinit();
+                scanner.notifyDelivery(id);
+                try std.testing.expectEqual(0, scanner.delivery_schedule.count);
+            }
+            var runtime = try Runtime.init(alloc, &store, owner.ptr(), config);
+            defer runtime.deinit();
+            try runtime.start();
+            // Let the initial pass park while the coordinator is still pending.
+            try io.sleep(.fromMilliseconds(1), .awake);
+            try std.testing.expectEqual(1, runtime.stats().runs);
+            try std.testing.expectEqual(@as(?transactions_mod.TxnId, id), runtime.scan_after);
+
+            _ = try manager.resolveIntentsWithExtraBatch(id, .aborted, 200, .{
+                .timeline_decision = .{ .entry = .{ .owner = identity, .term = 1, .index = 2, .predecessor = 1 }, .commit = null },
+            });
+            runtime.notifyDelivery(id);
+            try io.sleep(.fromMilliseconds(249), .awake);
+            try std.testing.expectEqual(0, probe.calls);
+            try io.sleep(.fromMilliseconds(2), .awake);
+            try std.testing.expectEqual(1, probe.calls);
+            try io.sleep(.fromMilliseconds(250), .awake);
+            try std.testing.expectEqual(2, probe.calls);
+            const stats = runtime.stats();
+            try std.testing.expectEqual(3, stats.runs);
+            try std.testing.expectEqual(1, stats.notification_failures);
+            try std.testing.expectEqual(0, stats.notification_successes);
+            try std.testing.expectEqual(@as(?transactions_mod.TxnId, id), runtime.scan_after);
+        }
+    };
+
+    var sim = try vopr.vopr_io.VoprIo.init(.{
+        .required = .of(&.{ .clock_read, .task_scheduling, .synchronization, .sleep }),
+    });
+    defer sim.deinit();
+    var future = try sim.io().concurrent(Probe.run, .{sim.io()});
+    errdefer _ = sim.cancelAndDrainTasksForTeardown(alloc, 128) catch {};
+    const scheduler = sim.scheduler();
+    var enabled: vopr.transition.List = .{};
+    defer enabled.deinit(alloc);
+    var events: vopr.event.Sink = .{};
+    defer events.deinit(alloc);
+    for (0..128) |_| {
+        if (scheduler.quiescent()) break;
+        enabled.items.clearRetainingCapacity();
+        try scheduler.enumerateReady(&enabled, alloc);
+        try enabled.canonicalize();
+        try std.testing.expect(enabled.items.items.len != 0);
+        // Drain runnable work before advancing to the next virtual deadline.
+        const next = for (enabled.items.items) |candidate| {
+            if (!std.mem.eql(u8, candidate.name, "vopr-io.time_advance")) break candidate;
+        } else enabled.items.items[0];
+        try scheduler.executeReady(next.id, &events, alloc);
+    }
+    try std.testing.expect(scheduler.quiescent());
+    try future.await(sim.io());
+    try sim.ensureNoCapabilityViolation();
+}
+
 test "replicated recovery batches proven followers preserves uncertain debt and retains self handoff" {
     const alloc = std.testing.allocator;
     const Recorder = struct {
@@ -1212,7 +1672,11 @@ const OwnedServerRuntime = struct {
     fn runOnce(ptr: *anyopaque) anyerror!void {
         return try owner(ptr).runtime.runOnce();
     }
+    fn notifyDelivery(ptr: *anyopaque, id: transactions_mod.TxnId) void {
+        owner(ptr).runtime.notifyDelivery(id);
+    }
     const vtable: local_contract.OwnedRuntime.VTable = .{
+        .notify_delivery = notifyDelivery,
         .deinit = deinit,
         .start = start,
         .stop = stop,

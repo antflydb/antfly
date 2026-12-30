@@ -41,6 +41,23 @@ pub const Config = struct {
     clock: platform_clock.Clock = platform_clock.Clock.real(),
     resolver_ctx: ?*anyopaque = null,
     resolve_participant_fn: ?ResolveParticipantFn = null,
+    /// Expiration is a hint only. The current leader must recheck the
+    /// pending identity and timeout under proposal admission before abort.
+    enqueue_pending_fn: ?*const fn (
+        *anyopaque,
+        transactions_mod.RecoveryOwner,
+        transactions_mod.TxnId,
+        transactions_mod.ParticipantState,
+    ) anyerror!void = null,
+    /// Enqueue a copy of this borrowed decision. The worker revalidates
+    /// consensus authority before delivery, acknowledgement or collection.
+    /// A successful enqueue leaves recovery outstanding.
+    enqueue_timeline_fn: ?*const fn (
+        *anyopaque,
+        transactions_mod.RecoveryOwner,
+        transactions_mod.CoordinatorDecision,
+        u64, // conservative retry cutoff for this scan, zero before expiry
+    ) anyerror!void = null,
     /// External votes require the exact durable admission on every delivery.
     /// Missing support retains recovery debt rather than dropping authority.
     resolve_external_participant_fn: ?*const fn (
@@ -94,4 +111,8 @@ pub const Config = struct {
         commit_version: u64,
     ) anyerror!void = null,
     resolution_extra_hooks: transactions_mod.TxnManager.RecoveryExtraBatchHooks = .{},
+
+    pub fn canEnqueueTimeline(self: *const @This()) bool {
+        return self.replicated_metadata and self.enqueue_timeline_fn != null;
+    }
 };

@@ -2719,6 +2719,64 @@ fn ownerTextMemoryEventually(owner: *client.Owner, table_name: []const u8) !clie
     }
 }
 
+test "selected owner readiness compiled internal LEANN query stays bounded across timeline activation and reopen" {
+    const imports = @import("antfly_local_sources");
+    const a = std.testing.allocator;
+    var directory = try imports.common_test_directory.TestDirectory.init("owner-bounded-leann");
+    defer directory.cleanup();
+    const open: abi.OpenRequest = .{
+        .path = .fromSlice(std.mem.span(directory.path().ptr)),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .lsm_root_generation = 1,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+        .has_initial_range = 1,
+        .initial_range_start = .fromSlice("a"),
+        .initial_range_end = .fromSlice("m"),
+        .indexes_json = .fromSlice(
+            \\{"profiles":{"type":"embeddings","external":true,"dimension":8,"algorithm":"leann","leann":{"max_degree":16}}}
+        ),
+    };
+    const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("a", "m");
+    const instant = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed").tick(4);
+    var entry: imports.storage_db_apply_receipts.visibility.Entry = undefined;
+    for ([_]bool{ false, true }) |reopened| {
+        var owner = try client.Owner.open(open);
+        defer owner.deinit();
+        const held = try owner.timelineOwner("docs", 7001);
+        if (!reopened) {
+            // The baseline adopts existing indexed rows. Once installed,
+            // the old unpinned dense executor must never serve this query.
+            var batch = try owner.batchJson("docs",
+                \\{"inserts":{"b":{"body":"left","_embeddings":{"profiles":[1,0,0,0,0,0,0,0]}},"k":{"body":"right","_embeddings":{"profiles":[0.5,0.5,0,0,0,0,0,0]}}},"sync_level":"full_index"}
+            );
+            defer batch.deinit();
+            entry = .{ .owner = .{ .lineage = @splat(1), .incarnation = held.binding.domain().? }, .term = 1, .index = 1, .predecessor = 0 };
+            _ = try held.applyOrderedTimelineBaseline(entry, instant, bounds);
+        } else {
+            _ = try @import("committed_entry_fixture.zig").verifyTimelineBaseline(held, entry, instant, bounds);
+        }
+        // This is the bare internal group POST shape. Leave spare hit
+        // capacity so a duplicate or a foreign posting cannot be hidden.
+        var response = try owner.queryJson("docs",
+            \\{"embeddings":{"profiles":[1,0,0,0,0,0,0,0]},"indexes":["profiles"],"limit":4}
+        );
+        defer response.deinit();
+        try std.testing.expect(response.identityReadGeneration() != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.bytes(), .{});
+        defer parsed.deinit();
+        const results = parsed.value.object.get("responses").?.array.items;
+        try std.testing.expectEqual(1, results.len);
+        const hits = results[0].object.get("hits").?.object.get("hits").?.array.items;
+        try std.testing.expectEqual(2, hits.len);
+        try std.testing.expectEqualStrings("b", hits[0].object.get("_id").?.string);
+        try std.testing.expectEqualStrings("k", hits[1].object.get("_id").?.string);
+    }
+}
+
 test "opaque storage owner preserves dense profiles and captured identity" {
     const alloc = std.testing.allocator;
     const path = "/tmp/antfly-owner-dense-profile";
@@ -7268,6 +7326,116 @@ test "time series owner query preserves invalid histogram class before runtime c
     defer healthy.deinit();
 }
 
+test "selected owner readiness compiled statement base owns the whole route" {
+    const a = std.testing.allocator;
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const identity = "11111111111111111111111111111111".*;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows", .requires_statement_timeline = true } });
+    try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
+    try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
+    var ranges: [2]@import("../metadata/storage/statement_activation.zig").Base.Range = undefined;
+    try std.testing.expect(try store.statementBase(group, identity, 9, &.{301}, ranges[0..1], .{}) == null);
+    try std.testing.expect(try store.statementBase(group, identity, 9, &.{ 302, 301 }, &ranges, .{}) == null);
+    const base = try store.statementBase(group, identity, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementBase;
+    try std.testing.expect(base.ranges.ptr == ranges[0..].ptr);
+    try std.testing.expect(!@hasField(@TypeOf(base), "predecessor"));
+    try std.testing.expectEqual(@as(u64, 301), base.ranges[0].group);
+    try std.testing.expectEqual(@as(u64, 302), base.ranges[1].group);
+    try std.testing.expect(!std.meta.eql(base.ranges[0].bounds, base.ranges[1].bounds));
+}
+
+test "selected owner readiness compiled timeline preparation survives store replacement" {
+    const a = std.testing.allocator;
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const incarnation = "11111111111111111111111111111111".*;
+    const enrollment = @import("../metadata/store_root_enrollment.zig");
+    const timeline = @import("../metadata/storage/statement_activation.zig");
+    const seed: [32]u8 = @splat(9);
+    const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const signed = try enrollment.Request.sign(.{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = key }, seed);
+    const registration = try std.json.Stringify.valueAlloc(a, signed, .{});
+    defer a.free(registration);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    const ids = [_]u64{ 301, 302 };
+    const bytes = blk: {
+        var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+        try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = @import("../metadata/table_manager.zig").node_lifecycle_active } });
+        try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = key, .live = true, .role = "data" } });
+        try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = registration });
+        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows", .requires_statement_timeline = true } });
+        try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
+        try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
+        // Creation submits version zero. Apply assigns fence one, which
+        // is the version each owner must attest in the initial cut.
+        for (ids) |id| try store.applyStandaloneCommand(group, .{ .upsert_replica_intent = .{
+            .expected_metadata_version = null,
+            .expected_version_fence = 0,
+            .expected_target_drain_requested = false,
+            .replacement = .{ .record = .{ .group_id = id, .local_node_id = 2, .replica_id = id, .metadata_version = 0 }, .store_id = 3, .peer_node_ids = &.{2} },
+        } });
+        const fences = try store.listPlacementVersionFences(a, group);
+        defer a.free(fences);
+        try std.testing.expectEqual(ids.len, fences.len);
+        for (fences) |fence| try std.testing.expectEqual(1, fence.version);
+        var ranges: [2]timeline.Base.Range = undefined;
+        const base = try store.statementBase(group, incarnation, 9, &ids, &ranges, .{}) orelse return error.MissingStatementBase;
+        var parts: [2]timeline.Range = undefined;
+        for (&parts, ranges) |*part, route| part.* = .{
+            .placement = .{ .node = 2, .store = 3, .replica = route.group, .version = 1, .root = 7 },
+            .group = route.group,
+            .shard = route.shard,
+            .range = route.range,
+            .bounds = route.bounds,
+            .primary_root = route.group + 100,
+        };
+        const intent = timeline.Intent{ .table = 9, .definition = base.definition, .incarnation = incarnation, .metadata_group = group, .generation = base.generation, .baseline = 1, .ranges = &parts };
+        const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
+        errdefer a.free(encoded);
+        try store.applyStandaloneCommand(group, .{ .prepare_statement_timeline = encoded });
+        const applied = try store.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
+        defer a.free(applied);
+        try std.testing.expectEqualSlices(u8, encoded, applied);
+        break :blk encoded;
+    };
+    defer a.free(bytes);
+    var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
+    defer reopened.deinit();
+    const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
+    try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
+    try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
+    try std.testing.expectError(error.ConflictingMetadataAdmission, reopened.snapshotBuilder().proposalAdmission(group + 1));
+    const observed = try reopened.statementProtocol(group, .{});
+    try std.testing.expectEqual(.native, observed.format);
+    try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
+    const recovered = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
+    defer a.free(recovered);
+    try std.testing.expectEqualSlices(u8, bytes, recovered);
+    var ranges: [2]timeline.Base.Range = undefined;
+    // A fresh coordinator may resume this intent, never start over.
+    try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &ids, &ranges, .{}) == null);
+    var cursor: u64 = 0;
+    // A direct upsert has no CREATE reservation. Its receipt is available
+    // by ID, but cannot nominate the table for initialization.
+    // A prepared CREATE must resume after replacement, but must not start
+    // another preparation against the fenced route.
+    try std.testing.expectEqual(@as(?u64, 9), try reopened.nextFreshStatement(group, &cursor, .{}));
+    try std.testing.expectEqual(9, cursor);
+    try std.testing.expect(try reopened.nextFreshStatement(group, &cursor, .{}) == null);
+    try std.testing.expectEqual(0, cursor);
+}
+
 test "selected owner readiness compiled projections retain independent query control versions" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7277,17 +7445,24 @@ test "selected owner readiness compiled projections retain independent query con
     var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
     defer store.deinit();
     const group = 7303;
+    try std.testing.expectEqual(.empty, (try store.statementProtocol(group, .{})).state);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementProtocol(group, .{ .deadline_ns = 0 }));
+    // Cold reads must cross the compiled boundary even for an absent head.
+    var ranges: [1]@import("../metadata/storage/statement_activation.zig").Base.Range = undefined;
+    try std.testing.expect(try store.statementBase(group, @splat(1), 7, &.{9}, &ranges, .{}) == null);
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.getStatementPreparationWithBudget(a, group, 7, .{ .deadline_ns = 0 }));
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "rows" } });
     const input: @import("../metadata/api.zig").OwnerReadinessRequest = .{ .table_id = 7, .owners = &.{.{ .group_id = 3, .shard_id = 3, .range_id = 3 }} };
     try std.testing.expectEqual(.topology_changed, (try store.ownerReadiness(a, group, input, .{})).status);
     const checks = try store.ownerReadinessTransitions(a, group, input, .{});
     defer a.free(checks);
     try std.testing.expectEqual(@as(usize, 0), checks.len);
+    try std.testing.expectEqual(.unidentified, (try store.statementProtocol(group, .{})).state);
     // A storage header cannot substitute for the independently versioned
     // shared query control, even when the outer projection header is valid.
     const invalid_control_version = if (abi.abi_version != abi.query_abi_version) abi.abi_version else abi.query_abi_version + 1;
     const contract = @import("../metadata/storage/raft_apply_contract.zig");
-    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input } }) |projection| {
+    for ([_]contract.CatalogProjectionRequest{ .{ .owner_readiness = input }, .{ .owner_readiness_transitions = input }, .{ .statement_base = .{ .incarnation = @splat(1), .table = 7, .ids = &.{9} } }, .statement_protocol }) |projection| {
         const bytes = try std.json.Stringify.valueAlloc(a, projection, .{});
         defer a.free(bytes);
         var rejected: abi.OwnedBytes = .{};

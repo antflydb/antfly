@@ -330,10 +330,18 @@ pub const HttpWriter = struct {
         try context.ensureActive();
         var response = try client.fetchGroupBatchWithForwarding(self.base_uri, group, table_path, encoded, timeout, forwarding, &cancellation, fence);
         defer response.deinit(a);
-        const Counts = struct { inserted: u64, deleted: u64, transformed: u64 };
+        const Counts = struct {
+            inserted: u64,
+            deleted: u64,
+            transformed: u64,
+            decision_receipt: ?metadata.CatalogRouteFence.DecisionReceipt = null,
+        };
         var counts = std.json.parseFromSlice(Counts, a, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.RaftBatchWriteOutcomeUnknown;
         defer counts.deinit();
         if (counts.value.inserted != request.writes.len or counts.value.deleted != request.deletes.len or counts.value.transformed != request.transforms.len) return error.RaftBatchWriteOutcomeUnknown;
+        if (authority.catalog.admission_decision) |out| if (counts.value.decision_receipt) |receipt| {
+            out.* = receipt;
+        };
         return {};
     }
     const LimitedExecutor = struct {

@@ -238,6 +238,14 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
+    const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in statement timeline traces for isolated qualification") orelse false;
+    production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal);
+    // Tracing is observational. Only the isolated failure ladder may compile
+    // workers that park storage or deliberately withhold transaction delivery.
+    const test_faults = b.option(bool, "statement-test-faults", "Enable statement fault injection for isolated qualification only") orelse false;
+    if (test_faults and !trace_terminal)
+        @panic("-Dstatement-test-faults=true requires -Dstatement-terminal-trace=true");
+    production_build_options.addOption(bool, "statement_test_faults", test_faults);
     if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {
         if (optimize != .debug) @panic("-Dtest-ttl-handoff requires -Doptimize=Debug");
         production_build_options.addOption(bool, "test_ttl_handoff", true);
@@ -1536,6 +1544,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .build_info = build_info,
 
         .build_options = build_options,
+        .statement_terminal_trace = trace_terminal,
         .lake_execution_options = lake_source_module,
         .lake_provider_options = lake_source_module,
         .local_inference = local_inference,

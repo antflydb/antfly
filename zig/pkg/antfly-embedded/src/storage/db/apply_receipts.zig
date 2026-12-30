@@ -22,6 +22,126 @@ const docstore_mod = @import("../docstore.zig");
 const internal_keys = @import("../internal_keys.zig");
 pub const OrderedApplyReceipt = @import("types.zig").OrderedApplyReceipt;
 
+const policy = @import("mutation_admission.zig");
+const outbox = @import("durable_outbox.zig");
+pub const ClientKey = [internal_keys.client_receipt_prefix.len + @sizeOf(policy.Digest)]u8;
+
+pub fn clientKey(client: policy.ClientReceipt) ClientKey {
+    return internal_keys.client_receipt_prefix ++ client.key;
+}
+
+/// Client retries are independent of replaying an ordered position. Never
+/// rotate this entry when a different client or a new leader makes progress.
+pub fn clientHistory(alloc: Allocator, store: *docstore_mod.DocStore, client: policy.ClientReceipt) !policy.History {
+    const bytes = store.get(alloc, &clientKey(client)) catch |err| switch (err) {
+        error.NotFound => return .absent,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    return (try decodeClientMarker(bytes)).history;
+}
+
+/// Read the marker through the same transaction that supplied the observed
+/// timeline. A second store lookup would race replacement and ordered apply.
+pub fn clientHistoryTxn(txn: anytype, key: policy.Digest) !policy.History {
+    return (try clientRecordTxn(txn, key)).history;
+}
+
+fn clientRecordTxn(txn: anytype, key: policy.Digest) !ClientRecord {
+    const physical: ClientKey = internal_keys.client_receipt_prefix ++ key;
+    const bytes = txn.get(&physical) catch |err| switch (err) {
+        error.NotFound => return .{ .history = .absent },
+        else => return err,
+    };
+    return decodeClientMarker(bytes);
+}
+
+const history_len = @sizeOf(policy.History.Bytes);
+const OutboxId = outbox.Id;
+const Link = enum(u8) { batch = 1, batch_and_replay = 2 };
+const batch_end = history_len + 1 + @sizeOf(OutboxId);
+const replay_end = batch_end + @sizeOf(OutboxId);
+const checksum_len = @sizeOf(u32);
+const Checksum = @import("antfly_hash").Crc32;
+
+const ClientRecord = struct {
+    history: policy.History,
+    batch: ?OutboxId = null,
+    replay: ?OutboxId = null,
+};
+
+fn decodeClientMarker(bytes: []const u8) !ClientRecord {
+    if (bytes.len != history_len and bytes.len != batch_end + checksum_len and bytes.len != replay_end + checksum_len)
+        return error.CorruptOutcomeMarker;
+    const history = try policy.History.decode(bytes[0..history_len].*);
+    if (history != .committed and history != .rejected) return error.CorruptOutcomeMarker;
+    if (bytes.len == history_len) return .{ .history = history };
+    const end = bytes.len - checksum_len;
+    const expected: Link = if (end == replay_end) .batch_and_replay else .batch;
+    if (history != .committed or bytes[history_len] != @backingInt(expected) or
+        std.mem.readInt(u32, bytes[end..][0..checksum_len], .little) != Checksum.hash(bytes[0..end]))
+        return error.CorruptOutcomeMarker;
+    return .{
+        .history = history,
+        .batch = bytes[history_len + 1 .. batch_end].*,
+        .replay = if (end == replay_end) bytes[batch_end..replay_end].* else null,
+    };
+}
+
+pub const ClientObservation = struct {
+    history: policy.History,
+    durability: enum { unlinked, pending, confirmed } = .unlinked,
+};
+
+fn pendingOutbox(txn: anytype, kind: outbox.Kind, id: OutboxId) !bool {
+    _ = txn.get(&outbox.keyFor(kind, id)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Only the original publisher stores these links. Both outbox keys are
+/// installed with the marker and retired after their own remote gate.
+/// Observe all three at one cut, including after a crash during retirement.
+pub fn observeClient(store: *docstore_mod.DocStore, client: policy.ClientReceipt) !ClientObservation {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const record = try clientRecordTxn(&txn, client.key);
+    const batch = record.batch orelse return .{ .history = record.history };
+    const pending = try pendingOutbox(&txn, .batch, batch) or
+        (record.replay != null and try pendingOutbox(&txn, .replay, record.replay.?));
+    return .{ .history = record.history, .durability = if (pending) .pending else .confirmed };
+}
+
+pub const ClientMarker = struct {
+    key: ClientKey = undefined,
+    value: [replay_end + checksum_len]u8 = undefined,
+
+    pub fn bind(self: *ClientMarker, client: policy.ClientReceipt, rejection: ?policy.Rejection) docstore_mod.KVPair {
+        const result: policy.History = if (rejection) |reason|
+            .{ .rejected = .{ .fingerprint = client.digest, .reason = reason } }
+        else
+            .{ .committed = client.digest };
+        self.key = clientKey(client);
+        self.value[0..history_len].* = result.encode();
+        return .{ .key = &self.key, .value = self.value[0..history_len] };
+    }
+
+    pub fn bindCommit(self: *ClientMarker, client: policy.ClientReceipt, batch_key: ?[]const u8, replay_key: ?[]const u8) !docstore_mod.KVPair {
+        const plain = self.bind(client, null);
+        const batch = batch_key orelse return plain;
+        self.value[history_len] = @backingInt(if (replay_key == null) Link.batch else Link.batch_and_replay);
+        self.value[history_len + 1 .. batch_end].* = try outbox.idFor(batch, .batch);
+        const end: usize = if (replay_key) |replay| blk: {
+            self.value[batch_end..replay_end].* = try outbox.idFor(replay, .replay);
+            break :blk replay_end;
+        } else batch_end;
+        std.mem.writeInt(u32, self.value[end..][0..checksum_len], Checksum.hash(self.value[0..end]), .little);
+        return .{ .key = &self.key, .value = self.value[0 .. end + checksum_len] };
+    }
+};
+
 pub const ordered_apply_receipt_value_len = 2 * @sizeOf(u64);
 
 pub fn orderedApplyReceiptWrite(
@@ -65,6 +185,80 @@ fn decodeOrderedReceipt(raw: []const u8) !OrderedApplyReceipt {
     };
     if (identity.term == 0 or identity.index == 0) return error.CorruptOrderedApplyReceipt;
     return identity;
+}
+
+pub const visibility = @import("../statement_range.zig");
+
+/// Call before staging user effects in the same primary transaction. A
+/// duplicate has no effects. Once activated, every ordered operation must
+/// participate, so a skipped legacy receipt cannot extend the timeline.
+pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibility.Command) !OrderedApplyDisposition {
+    return stageCommand(txn, entry, command, null);
+}
+
+fn stageCommand(txn: anytype, entry: visibility.Entry, command: visibility.Command, successor: ?*const visibility.SuccessorRecord) !OrderedApplyDisposition {
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = try readOrderedApplyReceiptTxn(txn);
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior.?);
+        if (command == .baseline) try visibility.verifyInstall(txn, entry, command.baseline, successor);
+        return .already_applied;
+    }
+    if (prior) |last| {
+        if (entry.term < last.term or last.index != entry.predecessor)
+            return error.InvalidTimelinePosition;
+    } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
+    try visibility.stage(txn, entry, command, successor);
+    return writeMarker(txn, marker);
+}
+
+pub fn stageSeal(txn: anytype, entry: visibility.Entry, prior_term: u64, action: visibility.SealAction, seal: visibility.SourceSeal) !OrderedApplyDisposition {
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
+    const disposition = try orderedApplyDisposition(prior, marker);
+    // The Raft delegate verified the exact persisted command identity
+    // before dispatch. A crash can leave the native head several commands
+    // ahead of its watermark, even past a release and a new prepare. Do
+    // not require the later head to be drained or hold this old seal.
+    if (prior.index > marker.index) {
+        if (prior.term < marker.term) return error.InvalidTimelinePosition;
+        try visibility.verifyHead(txn, entry.owner, prior);
+        return .already_applied;
+    }
+    try visibility.stageSeal(txn, entry, prior_term, action, seal, disposition == .already_applied);
+    if (disposition == .already_applied) return disposition;
+    return writeMarker(txn, marker);
+}
+
+/// Only called during a fenced cutover after validating the complete
+/// source cover. A retained receiver must name its own parent explicitly.
+/// Never adopt a remote receipt as the local ordered cursor.
+pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !OrderedApplyDisposition {
+    const floor = try visibility.successorFloor(entry.owner, parents);
+    const record = try visibility.successorRecord(entry, bounds, parents, receiver);
+    const slot = switch (receiver) {
+        .split_destination => return stageCommand(txn, entry, .{ .baseline = floor }, &record),
+        .split_source => @as(usize, 0),
+        .retained => |ordinal| ordinal,
+    };
+    const parent = parents[slot];
+    if (entry.predecessor != parent.position.index) return error.InvalidTimelinePosition;
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior);
+        try visibility.verifyInstall(txn, entry, floor, &record);
+        return .already_applied;
+    }
+    try visibility.rebindParent(txn, entry, parent, floor, &record);
+    return writeMarker(txn, marker);
+}
+
+fn writeMarker(txn: anytype, marker: OrderedApplyReceipt) !OrderedApplyDisposition {
+    var buf: [ordered_apply_receipt_value_len]u8 = undefined;
+    const write = orderedApplyReceiptWrite(marker, &buf);
+    try txn.put(write.key, write.value);
+    return .apply;
 }
 
 pub const OrderedApplyDisposition = enum { apply, already_applied };
@@ -170,6 +364,26 @@ pub fn readReplicationAppliedSequenceTxn(txn: anytype) !u64 {
     };
     if (raw.len != replication_applied_lsn_value_len) return error.CorruptReplicationAppliedSequence;
     return std.mem.readInt(u64, raw[0..replication_applied_lsn_value_len], .little);
+}
+
+test "storage.hot_standby client marker binds both outbox identities and rejects damaged links" {
+    const t = std.testing;
+    const client = try policy.ClientReceipt.init("docs", 3, 7, @splat(4));
+    var marker: ClientMarker = .{};
+    const plain = marker.bind(client, null);
+    try t.expectEqual(history_len, plain.value.len);
+    try t.expect((try decodeClientMarker(plain.value)).batch == null);
+    const batch = try outbox.durableReplicationOutboxKeyAlloc(t.allocator, .batch, 8, 1, "batch");
+    defer t.allocator.free(batch);
+    const replay = try outbox.durableReplicationOutboxKeyAlloc(t.allocator, .replay, 8, 1, "replay");
+    defer t.allocator.free(replay);
+    const linked = try marker.bindCommit(client, batch, replay);
+    const decoded = try decodeClientMarker(linked.value);
+    try t.expectEqualSlices(u8, batch, &outbox.keyFor(.batch, decoded.batch.?));
+    try t.expectEqualSlices(u8, replay, &outbox.keyFor(.replay, decoded.replay.?));
+    try t.expectError(error.CorruptOutcomeMarker, decodeClientMarker(linked.value[0 .. linked.value.len - 1]));
+    marker.value[batch_end] ^= 1;
+    try t.expectError(error.CorruptOutcomeMarker, decodeClientMarker(linked.value));
 }
 
 test "storage.hot_standby apply receipts preserve independent Raft and HA encodings" {

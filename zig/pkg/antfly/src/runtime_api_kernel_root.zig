@@ -15,6 +15,9 @@
 
 //! Compiled owner of the api_kernel runtime entry points.
 
+const options = @import("build_options");
+pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
+
 pub const antfly_sources = @import("source_owner_common.zig");
 
 /// Inline compatibility owner; native builds select the separate control root.

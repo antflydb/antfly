@@ -351,6 +351,9 @@ func (c *GoogleConnector) enumerateDrive(ctx context.Context, client *http.Clien
 					continue
 				}
 				export := googleWorkspaceTextExport(item.MIME)
+				if item.MIME == googleSheetMIME {
+					export = workbookExportMIME
+				}
 				size := int64(maxImportSourceObjectBytes)
 				if item.Size != "" && export == "" {
 					var err error
@@ -392,7 +395,8 @@ func (c *GoogleConnector) readWithin(ctx context.Context, client *http.Client, r
 	if limit < 0 || limit > maxImportSourceObjectBytes {
 		return nil, ErrInvalidInput
 	}
-	if configString(o.Metadata, "mime_type") == "application/vnd.google-apps.spreadsheet" {
+	workbook := c.ProviderName == ProviderGoogleDrive && configString(o.Metadata, "mime_type") == googleSheetMIME
+	if workbook && configString(o.Metadata, "export_mime_type") != workbookExportMIME {
 		return nil, fmt.Errorf("%w: whole-workbook extraction is not supported; first-sheet CSV must not be presented as a complete workbook", ErrInvalidInput)
 	}
 	var path string
@@ -446,7 +450,7 @@ func (c *GoogleConnector) readWithin(ctx context.Context, client *http.Client, r
 		return nil, err
 	}
 	if len(data) > limit {
-		return nil, fmt.Errorf("%w: source exceeds byte limit", ErrInvalidInput)
+		return nil, ErrSourceByteLimit
 	}
 	if c.ProviderName == ProviderGCS && int64(len(data)) != o.Size {
 		return nil, fmt.Errorf("GCS source length changed")
@@ -464,6 +468,9 @@ func (c *GoogleConnector) readWithin(ctx context.Context, client *http.Client, r
 		if err := c.checkDriveRevision(ctx, client, configString(o.Metadata, "file_id"), o.Revision); err != nil {
 			return nil, err
 		}
+	}
+	if workbook {
+		return extractWorkbook(ctx, data, limit)
 	}
 	return data, nil
 }

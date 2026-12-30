@@ -193,6 +193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "table contract keeps operational create request failures on the internal error path",
         "api http server rejects unsupported table index before metadata publication",
         "api http server serves table create and drop",
+        "api http server table create waits for every placed leader",
         "api http server serves table metadata routes against real metadata service",
         "api http server create table with replication sources returns encoded table detail",
         "api http server lists cluster backups through public route",
@@ -283,6 +284,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "reranker admission precedes candidate rendering",
         "reranker component paging includes the post-rerank offset",
         "reranker paging preserves the underlying retrieval total",
+        "native join binds the retained right reader",
+        "distributed join pinned shuffle",
         "distributed join context forwards one absolute deadline to every query callback",
         "distributed join ownership and transport failures remain retryable and fail closed",
         "distributed join search hit JSON normalizes non-finite scores",
@@ -1242,6 +1245,47 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, raft_transition_runtime_docid_test_mod, true);
     raft_transition_runtime_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const statement_admission = b.step("antfly-statement-admission-test", "Verify the installed routing epoch and ordered transaction completion");
+    // Transaction implementation and consumer tests have distinct owners.
+    inline for (.{
+        api_table_reads_docid_test_mod,
+        write_implementation_module,
+        api_transactions_docid_test_mod,
+    }, .{
+        &[_][]const u8{ "authoritative write routing pins keys and identity", "decision dispatch uses an epoch-bound candidate" },
+        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "retained read client search cohort ordinary status keeps one deadline" },
+        &[_][]const u8{
+            "participant resolution separates admission from ambiguous delivery",
+            "hosted participant bulk acknowledgements preserve delivery errors without renegotiation",
+            "api http client transports txn resolve cancellation and visibility reason",
+            "distributed txn metadata recovery uses the same decision and deadline on surviving voters",
+            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
+            "distributed txn retries an ambiguous coordinator decision under the same id",
+            "distributed txn bounds unresolved coordinator decision retries",
+        },
+    }) |admission_module, admission_filters| {
+        const focused = b.addTest(.{
+            .root_module = admission_module,
+            .filters = admission_filters,
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        statement_admission.dependOn(&addFilteredTestRunArtifact(b, focused).step);
+    }
+    // The descriptor deadline regression calls the real owner write source
+    // and needs its ABI. Keep the archive off unrelated HTTP closures.
+    const owner_admission = @import("linked_tests.zig").add(b, .{
+        .name = "statement-owner-admission-tests",
+        .root_module = options.api_http_runtime_test_mod,
+        .filters = &.{
+            "internal transaction HTTP responses prove not-proposed only before decision",
+            "source owner visibility wait bounds descriptor acquisition",
+            "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
+            "retained read client search cohort bounds completed prefix refresh to one Raft mount",
+            "retained read client search cohort keeps one pin when its completed prefix advances",
+            "retained read client search cohort drains a statement owner after the last shared pin",
+        },
+    });
+    statement_admission.dependOn(&owner_admission.run(b).step);
     const api_transactions_docid_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
         .filters = &.{
@@ -1301,7 +1345,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn participant fanout is bounded and concurrent",
             "distributed txn scoped follower redelivery",
+            "distributed txn acknowledgement windows release parallel delivery slots after a lost reply",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
+            "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts",
             "hosted participant bulk acknowledgements",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
             "distributed txn coordinator abort retries only a confirmed pending decision within one deadline",
@@ -1322,6 +1368,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "resident writer repair state distinguishes clean and metadata-pending writers",
             "api http client preserves group doc identity conflicts",
             "api http client transports txn resolve cancellation and visibility reason",
+            "participant resolution separates admission from ambiguous delivery",
             "resolve group routes uses one router-owned snapshot callback for fanout",
             "system catalog parallel hosted candidate fanout sends only owned keys",
             "api http client preserves public batch retry safety classifications",
@@ -1420,7 +1467,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "requiresCoordinatorFusion gates",
             "graphRetrieverFusionRequest widens",
             "union requests keep the coordinator window",
-            "distributed reachable collects",
+            "distributed reachable",
             "retained read owner",
             "retained read RPC",
             "algebraic partial response base64",
@@ -1553,6 +1600,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "public table batch handler maps doc identity unavailable errors",
             "public table batch handler maps write unavailable errors",
             "public table batch handler exposes pending HA durability without claiming rollback",
+            "public table batch handler returns accepted for durable pending commits",
             "public table batch handler preserves ambiguous write outcomes",
             "public table batch handler maps HA write gate errors",
             "public table batch handler returns concise dense repair backpressure",
@@ -1655,12 +1703,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed graph traverse routes cross-table frontier by table generation",
             "distributed graph metrics reject personalized reads before transport",
             "distributed path queries reject metric clauses before path search",
-            "legacy graph expansion wire omits new controls and remains budget fenced",
-            "graph expand remote retries legacy wire only with a full scan ceiling",
-            "legacy graph hydrate wire omits metric fields in both directions",
-            "legacy graph edges request requires the full physical scan ceiling",
-            "legacy graph wire admits direct indexes and fences contributor indexes",
-            "graph hydrate and edges remote retry legacy wire safely",
+            "graph expansion wire requires a pinned clock and physical scan budget",
+            "graph expand remote rejects downgrade in one RPC",
+            "graph hydrate wire requires metric fields in both directions",
+            "graph edges wire requires a pinned clock and physical scan budget",
+            "graph edge reads distinguish direct and contributor indexes",
+            "graph hydrate and edges remote reject downgrade in one RPC",
+            "graph edges remote preserves failed decode observations",
             "distributed metric postprocessing enforces the complete candidate ceiling",
         }),
         .test_runner = .{
@@ -1701,8 +1750,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed preflight releases",
         "time series temporal owner fanout bounds waves",
         "external lake native reader pool amortizes",
+        "distributed join retries only rejected admission",
+        "distributed join rejects delivery when the request ends during retained snapshot release",
+        "distributed join finalizer refuses to replace",
+        "distributed join binding preserves deadline",
+        "distributed query reacquires authoritative routing",
+        "distributed query rejects a stale physical range",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
+        "remote group query",
+        "public graph metric borrowed wire document authority rejects missing capability",
         "captured control reads on a metadata voter require the selected authenticated owner",
     };
     const lib_api_distributed_query_availability_tests = @import("linked_tests.zig").add(b, .{
@@ -1754,6 +1811,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_writes_docid_test_mod,
         .filters = &.{
             "api http client requires explicit not-proposed marker and tracks delivery phase",
+            "identified forwarding escapes a literal table",
+            "unrecognized routing responses never authorize a second identified proposal",
             "api http client preserves committed visibility outcomes for forwarded raft batches",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -2003,6 +2062,30 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     const run_api_transactions_docid_tests = addFilteredTestRunArtifact(b, api_transactions_docid_tests);
     b.step("antfly-api-transaction-commit-test", "Run routed transaction commit and entity promotion contracts").dependOn(&run_api_transactions_docid_tests.step);
+    // Keep the two-owner regression runnable without compiling every
+    // distributed writer and all storage test implementations.
+    const hourly_filters = &.{"hourly statement phase benchmark"};
+    const hourly_tests = b.addTest(.{
+        .name = "api-hourly-statement-bench",
+        .root_module = write_implementation_module,
+        .filters = hourly_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const hourly_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hourly_tests, hourly_filters);
+    hourly_run.setEnvironmentVariable("ANTFLY_HOURLY_BENCH", "1");
+    hourly_run.has_side_effects = true;
+    b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
+
+    const ranked_cohort_filters = &.{ "metadata.query filtered member counts", "metadata.query routing preserves explicit text", "ranked relation aggregates keep full ordered input", "distributed txn acknowledgement windows reject misdirected", "distributed txn acknowledgement windows bind cross-table", "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery", "retained page contributions", "api query contract empty fields", "api query contract ordered aggregates retain hidden inputs", "retained relation aggregates use private rows", "external lake native split cover" };
+    const ranked_cohort_tests = b.addTest(.{
+        .name = "api-ranked-cohort-tests",
+        .root_module = write_implementation_module,
+        .filters = ranked_cohort_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-api-ranked-cohort-test", "Verify pinned statistics, aggregation and paging across resident owners")
+        .dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, ranked_cohort_tests, ranked_cohort_filters).step);
+
     const write_implementation_tests = b.addTest(.{
         .name = "api-table-write-implementation-tests",
         .root_module = write_implementation_module,
@@ -2040,11 +2123,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
+    const graph_scope_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "distributed reachable", "retained read client admission retries", "retained read owner owns controls" });
+    graph_scope_run.addArg("--require-no-skips");
+    b.step("antfly-api-graph-scope-test", "Verify pinned graph scope admission and owner binding").dependOn(&graph_scope_run.step);
     const normalization_transport_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"retained read client"});
     normalization_transport_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-normalization-transport-test", "Verify exact normalization errors, owned pages and non-replayable retained-read failures")
         .dependOn(&normalization_transport_run.step);
-    const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "retained read client", "retained read owner" });
+    const owner_auth_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"remote credential-filtered lookup requires owner acknowledgement"});
+    owner_auth_run.addArg("--require-no-skips");
+    b.step("antfly-api-owner-authorization-test", "Verify filtered projection acknowledgement at the remote owner").dependOn(&owner_auth_run.step);
+    // The consumer owns relational cursors and the catalog router. The
+    // implementation-only cohort test root deliberately omits these suites.
+    const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{
+        "hosted retained local and remote carriers finalize",                      "retained single-carrier window moves",
+        "retained read client",                                                    "retained read owner",
+        "relational statement retries unavailable capture",                        "catalog backed router",
+        "resolve group routes uses one router-owned snapshot callback for fanout",
+    });
     retained_snapshot_run.addArg("--require-no-skips");
     b.step("antfly-api-retained-snapshot-test", "Verify retained snapshot lifetimes, authenticated renewal and ambiguous transport cleanup")
         .dependOn(&retained_snapshot_run.step);
@@ -2069,7 +2165,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         b.top_level_steps.get(name).?.step.dependOn(&b.top_level_steps.get("aggregation-plan-test").?.step);
     const rewrite_admission_contract_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
-        .filters = &.{ "distributed txn rewrite admission", "relational integrity restore staging rewrite intent" },
+        .filters = &.{ "distributed txn rewrite admission", "relational integrity restore staging rewrite intent", "SQL TRUNCATE derives fresh document timelines" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-rewrite-admission-contract-test", "Verify scoped rewrite admission and durable intent binding")
@@ -2386,6 +2482,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db runtime relabel cannot reuse cached index serviceability",
             "provisioned read cache retirement is allocation-free after entry installation",
             "provisioned group storage prunes stale visible root generations",
+            "provisioned Raft snapshot install retains the right side during an active split",
             "provisioned Raft snapshot install publishes a fenced group generation",
             "provisioned Raft snapshot install rejects a changed catalog contract",
             "prepared generation publication rolls back before serving admission",
@@ -3877,7 +3974,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .hosted_recovery_tests = hosted_recovery_tests,
         .hosted_recovery_step = hosted_recovery_step,
         // Alias metadata fixtures exercise native WAL calls just like table reads.
-        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
+        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ owner_admission.executable, public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
         .run_api_public_table_http_docid_tests = run_api_public_table_http_docid_tests,
         .run_raft_transition_runtime_docid_tests = run_raft_transition_runtime_docid_tests,
         .run_api_table_writes_production_regression_unit_tests = run_api_table_writes_production_regression_unit_tests,

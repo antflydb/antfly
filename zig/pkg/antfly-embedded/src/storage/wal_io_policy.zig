@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Optional device-pressure experiments. No authority or acknowledgement
-//! decision depends on the outcome of a reservation or the sync fan-out.
+//! Opportunistic WAL extent reservation. Commit durability never depends
+//! on the result of a preallocation attempt.
 const std = @import("std");
 
 pub const max_extent = 24 << 20;
@@ -26,37 +26,11 @@ pub fn extent(previous: u64, limit: u64, available: ?u64) u64 {
     return bytes;
 }
 
-pub const Demand = struct {
-    active: std.atomic.Value(usize) = .init(0),
-
-    pub fn enter(self: *Demand) void {
-        _ = self.active.fetchAdd(1, .acq_rel);
-    }
-
-    pub fn leave(self: *Demand) void {
-        const old = self.active.fetchSub(1, .acq_rel);
-        std.debug.assert(old != 0);
-    }
-
-    pub fn serializeBuilder(self: *const Demand) bool {
-        return self.active.load(.acquire) != 0;
-    }
-};
-
-test "source vector payloads published readers and WAL suffix progress obey extent and foreground limits" {
+test "source vector payloads published readers and WAL suffix progress obey extent limits" {
     const mib = 1 << 20;
     try std.testing.expectEqual(0, extent(mib, 64 * mib, 4096 * mib));
     try std.testing.expectEqual(0, extent(64 * mib, 64 * mib, null));
     try std.testing.expectEqual(0, extent(64 * mib, 64 * mib, 1025 * mib));
     try std.testing.expectEqual(16 * mib, extent(64 * mib, 16 * mib, 4096 * mib));
     try std.testing.expectEqual(max_extent, extent(64 * mib, 64 * mib, 4096 * mib));
-    var demand = Demand{};
-    try std.testing.expect(!demand.serializeBuilder());
-    demand.enter();
-    demand.enter();
-    try std.testing.expect(demand.serializeBuilder());
-    demand.leave();
-    try std.testing.expect(demand.serializeBuilder());
-    demand.leave();
-    try std.testing.expect(!demand.serializeBuilder());
 }

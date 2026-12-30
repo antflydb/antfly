@@ -55,7 +55,33 @@ pub const CollectDocumentWritesProfile = struct {
     store_hits: usize = 0,
 };
 
+/// All pages of a journal batch must read the same afterimages, even when
+/// replay releases its apply guard between pages. Inline documents do not
+/// need a reader. Open it lazily on the first unit or primary lookup.
+pub const TextReplayInput = struct {
+    sequence: ?u64 = null,
+    txn: ?docstore_mod.DocStore.Txn = null,
+
+    pub fn release(self: *@This()) void {
+        if (self.txn) |*txn| txn.abort();
+        self.txn = null;
+    }
+
+    fn reader(self: *@This(), store: *docstore_mod.DocStore, manager: *index_manager_mod.IndexManager, name: []const u8, units: bool) !*docstore_mod.DocStore.Txn {
+        if (self.txn == null) {
+            self.txn = if (self.sequence) |sequence|
+                try manager.beginTextReplayRead(store, name, sequence)
+            else if (units)
+                try store.beginReadTxnWithBlockCacheAdmission(.transient)
+            else
+                try store.beginProbeTxn();
+        }
+        return &self.txn.?;
+    }
+};
+
 pub const CollectTextDocumentWritesOptions = struct {
+    replay_input: ?*TextReplayInput = null,
     publication_context: ?index_manager_mod.TextPublicationContext = null,
     /// Only positioned, key-only replay can split without renumbering.
     /// Stop after crossing this many retained unit bytes (one large unit
@@ -318,9 +344,10 @@ pub fn collectTextDocumentWritesForIndex(
     }
 
     var has_pending_inline = false;
-    var txn: docstore_mod.DocStore.Txn = undefined;
-    var opened = false;
-    defer if (opened) txn.abort();
+    var local: TextReplayInput = .{};
+    defer local.release();
+    const source = opts.replay_input orelse &local;
+    var has_units = false;
     var units: UnitCursor = .{};
     defer units.close();
     var result = CollectedTextDocumentWrites{ .alloc = alloc, .consumed = documents.len };
@@ -341,7 +368,8 @@ pub fn collectTextDocumentWritesForIndex(
         if (!documentTargetsTextIndex(doc, index_name, chunk_backed)) continue;
         const unit = internal_keys.isDocumentUnitArtifactRecordKey(doc.key);
         if (trust_inline and doc.cleaned_value != null) {
-            const projected = try textualAssetFullTextProjectionAlloc(
+            const projected = try textualAssetProjectionForIndexAlloc(
+                index_name,
                 alloc,
                 index_manager,
                 doc.key,
@@ -373,11 +401,9 @@ pub fn collectTextDocumentWritesForIndex(
         if (unit) {
             // Head, name index and payload must come from one snapshot.
             // Consume in journal order, before sorting other keys for I/O.
-            if (!opened) {
-                txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
-                opened = true;
-            }
-            if (try units.collect(alloc, &txn, index_manager, index_name, opts, doc.key, &result)) {
+            has_units = true;
+            const unit_read = try source.reader(store, index_manager, index_name, true);
+            if (try units.collect(alloc, unit_read, index_manager, index_name, opts, doc.key, &result)) {
                 if (opts.unit_page_bytes) |limit| if (units.bytes >= limit or units.count >= 1024) {
                     result.consumed = offset + 1;
                     break;
@@ -395,11 +421,7 @@ pub fn collectTextDocumentWritesForIndex(
 
     if (pending.items.len == 0) return result;
     units.close();
-    const has_units = opened;
-    if (!opened) {
-        txn = try store.beginProbeTxn();
-        opened = true;
-    }
+    const txn = try source.reader(store, index_manager, index_name, false);
     const SortContext = struct {};
     std.mem.sort(PendingTextWrite, pending.items, SortContext{}, struct {
         fn lessThan(_: SortContext, lhs: PendingTextWrite, rhs: PendingTextWrite) bool {
@@ -419,7 +441,7 @@ pub fn collectTextDocumentWritesForIndex(
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
     for (read_keys, read_values) |key, *value| {
-        if (!has_units or !internal_keys.isDocumentUnitArtifactRecordKey(key)) value.* = try members.override(&txn, key, value.*);
+        if (!has_units or !internal_keys.isDocumentUnitArtifactRecordKey(key)) value.* = try members.override(txn, key, value.*);
     }
 
     const available_values = availableDocumentValueCount(pending.items, read_values, has_pending_inline);
@@ -455,12 +477,13 @@ pub fn collectTextDocumentWritesForIndex(
     var document_bytes_offset: usize = 0;
 
     for (pending.items, 0..) |item, i| {
-        if (read_values[i] == null and try replayDocumentIsDurablyDeleted(alloc, &txn, item.doc_key)) continue;
+        if (read_values[i] == null and try replayDocumentIsDurablyDeleted(alloc, txn, item.doc_key)) continue;
         const value = read_values[i] orelse item.inline_value orelse {
             result.missing_required += 1;
             continue;
         };
-        const projected = try textualAssetFullTextProjectionAlloc(
+        const projected = try textualAssetProjectionForIndexAlloc(
+            index_name,
             alloc,
             index_manager,
             item.doc_key,
@@ -596,7 +619,17 @@ pub fn textualAssetFullTextProjectionAlloc(
     key: []const u8,
     raw: []const u8,
 ) !?[]u8 {
-    return projectTextAssetAlloc(alloc, index_manager, key, raw, .acquire);
+    return projectTextAssetAlloc(alloc, index_manager, key, raw, .{ .live = null });
+}
+
+fn textualAssetProjectionForIndexAlloc(
+    index_name: []const u8,
+    alloc: Allocator,
+    index_manager: *index_manager_mod.IndexManager,
+    key: []const u8,
+    raw: []const u8,
+) !?[]u8 {
+    return projectTextAssetAlloc(alloc, index_manager, key, raw, .{ .live = index_name });
 }
 
 pub fn projectTextAssetAlloc(
@@ -604,7 +637,9 @@ pub fn projectTextAssetAlloc(
     index_manager: *index_manager_mod.IndexManager,
     key: []const u8,
     raw: []const u8,
-    comptime catalog: enum { catalog_locked, acquire },
+    // Rebuild may be projecting a private candidate that has not yet
+    // replaced the installed index. Its caller already holds the catalog.
+    selection: union(enum) { live: ?[]const u8, candidate_selects_text: bool },
 ) !?[]u8 {
     const name_body = internal_keys.assetArtifactNameBody(key) orelse return null;
     var name_buffer_storage: [256]u8 align(@alignOf(std.c.max_align_t)) = undefined;
@@ -623,12 +658,16 @@ pub fn projectTextAssetAlloc(
     {
         // Replay collects before taking the per-index apply guard. Keep
         // borrowed catalog bytes pinned only through the field name.
-        if (catalog == .acquire) index_manager.catalog_mutex.lockShared();
-        defer if (catalog == .acquire) index_manager.catalog_mutex.unlockShared();
+        if (selection == .live) index_manager.catalog_mutex.lockShared();
+        defer if (selection == .live) index_manager.catalog_mutex.unlockShared();
         const enrichment = index_manager.getEnrichment(.asset, name) orelse return null;
         name_scratch.clearAndFree(name_alloc);
         if (assetContentTypeIsJson(enrichment.content_type)) return null;
-        const field = if (enrichment.source_field.len > 0) enrichment.source_field else "text";
+        const scalar_text = std.mem.eql(u8, enrichment.content_type, "text/plain") and switch (selection) {
+            .live => |index_name| if (index_name) |index| index_manager.selectsScalarAssetTextLocked(index, key) else false,
+            .candidate_selects_text => |selected| selected,
+        };
+        const field = if (!scalar_text and enrichment.source_field.len > 0) enrichment.source_field else "text";
         try out.append(alloc, '{');
         try appendJsonString(alloc, &out, field);
     }

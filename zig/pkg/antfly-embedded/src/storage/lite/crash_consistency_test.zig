@@ -2133,6 +2133,70 @@ test "WS4 phase 2 round 2: a synchronous full_text write lands in one native com
     }
 }
 
+test "statement repair native graph publication cannot acknowledge a paused worker's older edge" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testAflitePath(a, tmp);
+    defer a.free(path);
+    var handle = try openDbWithIo(a, path, std.testing.io, true);
+    defer handle.close();
+    const db = &handle.db;
+    try db.addIndex(.{ .name = "gr_idx", .kind = .graph, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "seed", .value = "{}" },
+        .{ .key = "older", .value = "{}" },
+        .{ .key = "newer", .value = "{}" },
+        .{ .key = "one", .value = "{}" },
+        .{ .key = "two", .value = "{}" },
+    }, .sync_level = .full_index });
+    try db.runUntilIdle();
+    try db.runDerivedUntilTargets(db.core.nextDerivedSequence(), &.{"gr_idx"});
+    const entry = db.core.graphIndex("gr_idx") orelse return error.CrashConsistencyMissingGraphIndex;
+    try std.testing.expect(entry.index.forwardCatalogScope() != null and entry.index.reverseCatalogScope() != null);
+    try std.testing.expect(db.executor.hasWorkers());
+    {
+        try std.testing.expect(try db.executor.pauseWorker("gr_idx"));
+        defer db.executor.resumeWorker("gr_idx");
+        // An _edges document also clears the source's previous edges and
+        // therefore always bypasses inline publication. Use the same direct
+        // single-edge shape for both the caught-up control and the later gap.
+        const seed = db.core.nextDerivedSequence();
+        try std.testing.expectEqual(@as(?u64, seed), db.executor.appliedSequence("gr_idx"));
+        try db.batchInternal(.{ .graph_writes = &.{
+            .{ .index_name = "gr_idx", .source = "seed", .target = "one", .edge_type = "links" },
+        }, .sync_level = .full_index }, null, .{ .wait_for_sync_level = false });
+        const prior = db.core.nextDerivedSequence();
+        try std.testing.expect(prior > seed);
+        // With the worker paused only inline publication could advance both.
+        try std.testing.expectEqual(prior, try db.core.loadAppliedSequence(a, "gr_idx"));
+        try std.testing.expectEqual(@as(?u64, prior), db.executor.appliedSequence("gr_idx"));
+        try db.batch(.{ .graph_writes = &.{
+            .{ .index_name = "gr_idx", .source = "older", .target = "one", .edge_type = "links" },
+        }, .sync_level = .write });
+        const gap = db.core.nextDerivedSequence();
+        try std.testing.expect(gap > prior);
+        try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "gr_idx", .graph, prior));
+        // Separate post-commit visibility from the primary commit so the test
+        // can inspect the checkpoint before resuming the paused consumer.
+        try db.batchInternal(.{ .graph_writes = &.{
+            .{ .index_name = "gr_idx", .source = "newer", .target = "two", .edge_type = "links" },
+        }, .sync_level = .full_index }, null, .{ .wait_for_sync_level = false });
+        const next = db.core.nextDerivedSequence();
+        try std.testing.expect(next > gap);
+        try std.testing.expect(try db.core.loadAppliedSequence(a, "gr_idx") < gap);
+        try std.testing.expectEqual(next, try db.managedIndexReplayTargetSequence(a, "gr_idx", .graph, prior));
+    }
+    try db.runUntilIdle();
+    for ([_][]const u8{ "older", "newer" }, [_][]const u8{ "one", "two" }) |source, target| {
+        const edges = try db.getEdges(a, "gr_idx", source, "links", .out);
+        defer graph_mod.GraphIndex.freeEdges(a, edges);
+        try std.testing.expectEqual(@as(usize, 1), edges.len);
+        try std.testing.expectEqualStrings(target, edges[0].target);
+    }
+}
+
 test "WS4-for-graph: a synchronous graph edge write lands in one native commit and is queryable immediately" {
     // Graph analog of the full_text round 2 test above (lite-single-
     // commit-write-path.md §3.3a's graph extension): default Lite
@@ -2292,6 +2356,16 @@ test "WS4-for-dense: a synchronous dense vector write lands in one native commit
     // cost this single vector insert pays on its own. 7 is comfortably
     // above the observed 5, not tight to it.
     try std.testing.expect(commits_for_this_write <= 7);
+    // The physical root must certify the same prefix as the primary at
+    // acknowledgement, before a background catch-up could repair the cursor.
+    {
+        const manager = handle.db.core.index_manager;
+        var guard = try manager.lockManagedIndexApply(.{ .name = "dv_idx", .kind = .dense_vector });
+        defer guard.unlock();
+        const checkpoint = manager.denseProjectionCheckpointMetadata("dv_idx") orelse return error.MissingProjectionCheckpoint;
+        try std.testing.expectEqual(handle.db.core.nextDerivedSequence(), checkpoint.applied_sequence);
+        try std.testing.expect(checkpoint.status == .clean);
+    }
 
     {
         var result = try handle.db.search(allocator, .{
@@ -2322,6 +2396,121 @@ test "WS4-for-dense: a synchronous dense vector write lands in one native commit
         defer result.deinit();
         try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     }
+}
+
+test "WS4-for-dense: workerless inline publication preserves a delete gap and cold reopen" {
+    const a = std.testing.allocator;
+    const state = @import("../db/derived/apply_state.zig");
+    const Fixture = struct {
+        fn open(file_path: []const u8, create: bool) !DbHandle {
+            var owner = if (create)
+                try backend.Handle.createWithOptions(a, file_path, .{ .exclusive = true, .io = std.testing.io })
+            else
+                try backend.Handle.open(a, file_path, .{ .io = std.testing.io });
+            errdefer owner.deinit();
+            const identity = connection.identityOpenOptions(create);
+            var opts: db_mod.OpenOptions = .{
+                .open_mode = .writer,
+                .identity_namespace = identity.identity_namespace,
+                .prefer_existing_identity_namespace = identity.prefer_existing_identity_namespace,
+                .start_index_workers = false,
+                .start_independent_maintenance = false,
+                .start_optional_runtimes = false,
+            };
+            try owner.configureDbOpenOptions(&opts);
+            return .{ .backend = owner, .db = try db_mod.DB.open(a, file_path, opts) };
+        }
+
+        fn check(db: *db_mod.DB, expected: u64, key: []const u8) !void {
+            try std.testing.expect(!db.executor.hasWorkers());
+            try std.testing.expectEqual(expected, db.core.nextDerivedSequence());
+            const manager = db.core.index_manager;
+            const entry = manager.denseIndex("dv_idx") orelse return error.IndexNotFound;
+            // Inspect physical and durable progress before any search can
+            // request a fresh pair or lazy recovery can hide stale postings.
+            const durable = try state.loadProjectionCheckpoint(a, db.core.store, "dv_idx");
+            const physical = blk: {
+                var guard = try manager.lockManagedIndexApply(.{ .name = "dv_idx", .kind = .dense_vector });
+                defer guard.unlock();
+                break :blk manager.denseProjectionCheckpointMetadata("dv_idx") orelse return error.MissingProjectionCheckpoint;
+            };
+            try std.testing.expectEqual(expected, physical.applied_sequence);
+            try std.testing.expectEqual(expected, durable.applied_sequence);
+            try std.testing.expect(physical.status == .clean and durable.status == .clean);
+            try std.testing.expectEqual(physical.generation, durable.generation);
+            try std.testing.expectEqual(physical.config_hash, durable.config_hash);
+            try std.testing.expectEqual(@as(u64, 1), entry.index.publishedActiveCount());
+            var result = try db.search(a, .{
+                .index_name = "dv_idx",
+                .query = .{ .dense_knn = .{ .vector = &.{ 1.0, 0.0 }, .k = 2 } },
+                .limit = 2,
+                .search_effort = 1.0,
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            try std.testing.expectEqualStrings(key, result.hits[0].id);
+            // Embedding-only writes have no stored body. Require hydration
+            // from the matching primary view, including after a cold open.
+            const expected_body = try std.fmt.allocPrint(a, "{{\"marker\":\"{s}\"}}", .{key});
+            defer a.free(expected_body);
+            try std.testing.expectEqualStrings(expected_body, result.hits[0].stored_data orelse return error.MissingDensePrimary);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testAflitePath(a, tmp);
+    defer a.free(path);
+    const tip = blk: {
+        var handle = try Fixture.open(path, true);
+        defer handle.close();
+        const db = &handle.db;
+        try db.addIndex(.{
+            .name = "dv_idx",
+            .kind = .dense_vector,
+            .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}",
+        });
+        try db.batch(.{ .writes = &.{.{
+            .key = "old",
+            .value = "{\"marker\":\"old\",\"_embeddings\":{\"dv_idx\":[1.0,0.0]}}",
+        }}, .sync_level = .full_index });
+        const first = db.core.nextDerivedSequence();
+        try Fixture.check(db, first, "old");
+
+        try db.batch(.{ .deletes = &.{"old"}, .sync_level = .write });
+        const gap = db.core.nextDerivedSequence();
+        try std.testing.expect(gap > first);
+        try std.testing.expectEqual(first, try db.core.loadAppliedSequence(a, "dv_idx"));
+        try db.batch(.{ .writes = &.{.{
+            .key = "new",
+            .value = "{\"marker\":\"new\",\"_embeddings\":{\"dv_idx\":[0.0,1.0]}}",
+        }}, .sync_level = .full_index });
+        const done = db.core.nextDerivedSequence();
+        try std.testing.expect(done > gap);
+        try Fixture.check(db, done, "new");
+        break :blk done;
+    };
+
+    // Do not runUntilIdle after reopen. The acknowledged prefix must
+    // already own the matching serving root, even without a worker.
+    var reopened = try Fixture.open(path, false);
+    defer reopened.close();
+    const cold = &reopened.db;
+    try Fixture.check(cold, tip, "new");
+
+    // A stale progress-v2 mirror can otherwise be silently preserved by
+    // the next inline commit and appear legitimate once the tip advances.
+    const trusted = try state.loadProjectionCheckpoint(a, cold.core.store, "dv_idx");
+    var future = trusted;
+    future.applied_sequence = tip + 1;
+    try state.saveProjectionCheckpoint(cold.core.store, "dv_idx", future);
+    try std.testing.expectError(error.ArtifactRepairRequired, cold.batch(.{ .writes = &.{.{
+        .key = "rejected",
+        .value = "{\"marker\":\"rejected\",\"_embeddings\":{\"dv_idx\":[1.0,1.0]}}",
+    }}, .sync_level = .full_index }));
+    try std.testing.expectEqualDeep(future, try state.loadProjectionCheckpoint(a, cold.core.store, "dv_idx"));
+    try state.saveProjectionCheckpoint(cold.core.store, "dv_idx", trusted);
+    try Fixture.check(cold, tip, "new");
 }
 
 test "WS4-for-dense round 2: an update stays inline, a delete falls back, and both land correctly" {

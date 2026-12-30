@@ -381,12 +381,12 @@ pub fn parse(a: Allocator, body: []const u8) !graph.GraphExpandResponse {
             }
             try parser.expect(.array_end);
         },
-        1 => scanned = try parser.read(?u32),
+        1 => scanned = try parser.read(u32),
         else => unreachable,
     };
-    if (seen & 1 == 0) return error.MissingField;
     try parser.expect(.end_of_document);
-    return .{ .expansions = try expansions.toOwnedSlice(a), .scanned_rows = scanned orelse @intCast(graph.graph_pattern_mod.default_max_explored_edges) };
+    if (seen & 1 == 0 or scanned == null) return error.MissingField;
+    return .{ .expansions = try expansions.toOwnedSlice(a), .scanned_rows = scanned.? };
 }
 
 test "public graph metric borrowed wire decoder retires scratch after failed shrink" {

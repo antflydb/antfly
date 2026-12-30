@@ -145,6 +145,9 @@ pub const ShardWriteIdentity = struct {
     group: u64,
     id: u128,
     windowed_incarnation: ?[32]u8 = null,
+    /// Trusted ingress can restrict a request to a prior terminal outcome.
+    /// Never forwarded or encoded as part of a replicated mutation.
+    receipt_only: bool = false,
 };
 
 /// Borrowed by one synchronous public batch. Both the coordinator and the
@@ -176,12 +179,17 @@ pub const RequestContext = struct {
     pub fn markSQLSubmission(self: RequestContext) void {
         if (self.sql_completion_submission) |observed| observed.* = true;
     }
+    /// Local correlation only. No request pointers or client-supplied IDs.
+    write_trace_id: u128 = 0,
     /// Incarnation attested when a pgwire portal bound its physical targets.
     /// PUT enrichment with If-None-Match: * must not update a prior declaration.
     create_artifact_only: bool = false,
     model_catalog_guard: ?[32]u8 = null,
     bound_catalog_incarnation: ?[16]u8 = null,
     batch_identity: ?ShardWriteIdentity = null,
+    /// Owned by the authenticated forwarding handler until synchronous
+    /// delivery returns. Never a user-provided or persisted authority.
+    batch_submission: ?*@import("../storage/db/types.zig").mutation_admission.Submission = null,
     batch_failure: ?*BatchFailure = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.
@@ -289,6 +297,10 @@ pub const RequestContext = struct {
     admission: ?*AdmissionReservation = null,
     /// Borrowed for the duration of the operation. This is deliberately
     /// request-scoped: std.Io tasks may resume on a different worker thread.
+    /// Owned by the synchronous public batch adapter. Only the coordinator
+    /// writes this receipt. Background decisions never retain the context.
+    batch_decision: ?*?@import("../storage/db/types.zig").StatementMinimum = null,
+
     diagnostics: ?*RequestDiagnostics = null,
     /// Durable hash of an externally sourced table definition that was
     /// authorized before asynchronous restore admission.

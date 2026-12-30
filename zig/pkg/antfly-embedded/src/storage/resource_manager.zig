@@ -202,6 +202,11 @@ pub const Slice = enum(u8) {
     sql_execution_working_set,
     /// Shared scalar graph predicate membership across indexes and snapshots.
     graph_predicate_cache,
+    /// Private inventory arrays and immutable deletion cells, charged
+    /// independently from file-backed segment residency.
+    full_text_statement_visibility,
+    /// Temporary primary bodies and numeric parsing during statement reduction.
+    search_aggregation_working_set,
 
     pub fn name(self: Slice) []const u8 {
         return switch (self) {
@@ -242,6 +247,8 @@ pub const Slice = enum(u8) {
             .lsm_read_working_set => "lsm.read_working_set",
             .sql_execution_working_set => "sql.execution_working_set",
             .graph_predicate_cache => "graph.predicate_cache",
+            .full_text_statement_visibility => "full_text.statement_visibility",
+            .search_aggregation_working_set => "search.aggregation_working_set",
         };
     }
 };
@@ -399,7 +406,15 @@ pub const Policy = struct {
     hard_action: PressureAction = .report,
 };
 
+// File extents are a retention charge, separate from resident heap bytes.
+pub const DenseFileBudget = cache_budget.CacheBudget;
+pub const default_dense_retained_file_bytes = 1024 * 1024 * 1024;
+
 pub const Options = struct {
+    dense_retained_file_bytes: usize = default_dense_retained_file_bytes,
+    /// Shared advisory limit for retired files and Lite growth since the oldest local reader pin.
+    /// Zero disables this gate. Disk bytes never count against resident memory.
+    statement_retained_file_limit_bytes: u64 = 1024 * 1024 * 1024,
     /// Aggregate host-memory budget for every memory slice owned by this
     /// manager. A zero limit preserves the legacy unlimited behavior for
     /// tests and callers that do not own a process envelope.
@@ -482,6 +497,8 @@ pub const Options = struct {
             .lsm_read_working_set = .{ .soft_limit_bytes = 64 * 1024 * 1024, .hard_limit_bytes = 128 * 1024 * 1024 },
             .sql_execution_working_set = .{ .soft_limit_bytes = 256 * 1024 * 1024, .hard_limit_bytes = 512 * 1024 * 1024 },
             .graph_predicate_cache = .{ .soft_limit_bytes = 48 * 1024 * 1024, .hard_limit_bytes = 64 * 1024 * 1024 },
+            .search_aggregation_working_set = .{ .soft_limit_bytes = 48 * MiB, .hard_limit_bytes = 64 * MiB },
+            .full_text_statement_visibility = .{ .soft_limit_bytes = 48 * 1024 * 1024, .hard_limit_bytes = 64 * 1024 * 1024 },
         }).values;
     }
 
@@ -525,6 +542,8 @@ pub const Options = struct {
             .lsm_read_working_set = .{ .soft_action = .report, .hard_action = .reject_work },
             .sql_execution_working_set = .{ .soft_action = .report, .hard_action = .reject_work },
             .graph_predicate_cache = .{ .soft_action = .shrink_cache, .hard_action = .shrink_cache },
+            .search_aggregation_working_set = .{ .soft_action = .defer_background_work, .hard_action = .reject_work },
+            .full_text_statement_visibility = .{ .soft_action = .defer_background_work, .hard_action = .reject_work },
         }).values;
     }
 };
@@ -1204,6 +1223,13 @@ pub const StorageIo = struct {
             return result;
         }
 
+        pub fn forHydration(req: anytype) Request {
+            var result = fromSearch(req);
+            if (result.cancel == null) result.cancel = request.cancel;
+            if (request.deadline_ns) |outer| result.deadline_ns = @min(outer, result.deadline_ns orelse outer);
+            return result;
+        }
+
         fn expired(raw: *const anyopaque) bool {
             const req: *const Request = @ptrCast(@alignCast(raw));
             if (req.deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return true;
@@ -1483,8 +1509,19 @@ test "storage io reservations cancel queued search and return racing permits" {
     var held: [6]StorageIo.Lease = undefined;
     for (&held) |*lease| lease.* = try StorageIo.acquireControlled(&manager, .interactive, null, .{});
     defer for (&held) |*lease| lease.release();
+    // A fanout worker has no inherited search scope. Its statement
+    // cancellation must remove the waiter while all slots are still held.
+    const Token = struct {
+        ptr: ?*const anyopaque,
+        is_cancelled_fn: ?*const fn (*const anyopaque) bool,
+    };
+    const hydration = StorageIo.Request.forHydration(.{
+        .execution_deadline_ns = null,
+        .cancellation = @as(?Token, .{ .ptr = &probe, .is_cancelled_fn = Probe.stop }),
+    });
+    try std.testing.expect(hydration.cancel != null);
     probe.calls = 0;
-    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, control));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, hydration));
     try std.testing.expectEqual(0, lane.queued);
     try std.testing.expectEqual(6, lane.active);
     try std.testing.expect(!manager.storage_io.readPressure());
@@ -1674,7 +1711,6 @@ pub const ResourceManager = struct {
     dense_defer_age_repack: bool = false,
     dense_adaptive_row_idle: bool = false,
     dense_deferred_source_capture: bool = false,
-    dense_coalesced_replay_deletes: bool = false,
     dense_reused_delete_vectors: bool = false,
     dense_stable_posting_origins: bool = false,
     dense_posting_row_deltas: bool = false,
@@ -1734,6 +1770,12 @@ pub const ResourceManager = struct {
     disk_safety_floor_divisor: u64,
     disk_safety_floor_max_bytes: u64,
     capacity_domains: std.AutoHashMapUnmanaged(CapacityDomainId, MutableCapacityDomain) = .empty,
+    dense_retained_files: DenseFileBudget,
+    statement_retained_file_limit_bytes: u64,
+    // Non-overlapping with retired files. Counts the active Lite file's
+    // page span added since its oldest pin, including live replacements.
+    statement_pinned_growth_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    statement_retained_file_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
     query_embedding_cache_budget: cache_budget.CacheBudget,
     query_embedding_cache_ttl_ns: u64,
     query_embedding_max_inflight: usize,
@@ -1777,6 +1819,8 @@ pub const ResourceManager = struct {
             .disk_safety_floor_bytes = options.disk_safety_floor_bytes,
             .disk_safety_floor_divisor = options.disk_safety_floor_divisor,
             .disk_safety_floor_max_bytes = options.disk_safety_floor_max_bytes,
+            .dense_retained_files = DenseFileBudget.init(options.dense_retained_file_bytes),
+            .statement_retained_file_limit_bytes = options.statement_retained_file_limit_bytes,
             .query_embedding_cache_budget = cache_budget.CacheBudget.init(options.query_embedding_cache_bytes),
             .query_embedding_cache_ttl_ns = options.query_embedding_cache_ttl_ns,
             .query_embedding_max_inflight = @max(@as(usize, 1), options.query_embedding_max_inflight),
@@ -1864,7 +1908,6 @@ pub const ResourceManager = struct {
             .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
             .dense_replay_slices = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_REPLAY_SLICES"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),
-            .dense_coalesced_replay_deletes = dense_perf.enabled("ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"),
             .dense_reused_delete_vectors = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS"),
             .dense_stable_posting_origins = dense_perf.enabled("ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS"),
             .dense_posting_row_deltas = dense_perf.enabled("ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS"),
@@ -4711,6 +4754,31 @@ pub const ResourceManager = struct {
             }
             self.waitForPressureChange(decision.change_epoch);
         }
+    }
+
+    /// Retirement and final release can run under backend locks. A separate
+    /// disk counter avoids re-entering the manager or invoking reclaimers.
+    pub fn chargeRetiredFile(self: *ResourceManager, bytes: u64) void {
+        _ = self.statement_retained_file_bytes.fetchAdd(bytes, .release);
+    }
+
+    pub fn dischargeRetiredFile(self: *ResourceManager, bytes: u64) void {
+        const prior = self.statement_retained_file_bytes.fetchSub(bytes, .release);
+        std.debug.assert(prior >= bytes);
+    }
+
+    /// Check the aggregate and the resources pinned by a single published
+    /// search statement under one observation of the resource ledger.
+    pub fn statementRetentionPressureIsHard(self: *ResourceManager) bool {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (pressureFor(self.memory.budget, self.memory.used_bytes) == .hard) return true;
+        if (self.statement_retained_file_limit_bytes != 0 and
+            (self.statement_retained_file_bytes.load(.acquire) +| self.statement_pinned_growth_bytes.load(.acquire)) > self.statement_retained_file_limit_bytes) return true;
+        inline for (.{ .full_text_segment_residency, .full_text_statement_visibility, .lite_docstore_snapshot_cache, .lite_native_page_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
+            if (self.slicePressureLocked(slice) == .hard) return true;
+        }
+        return false;
     }
 
     /// Returns whether replay retention has reached a hard limit while a

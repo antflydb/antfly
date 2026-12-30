@@ -282,20 +282,40 @@ pub fn currentIdentityReadGenerationForDb(requested: ?u64, db: *db_mod.DB) !u64 
     return try db.currentIdentityReadGenerationForRequest(requested);
 }
 
+/// The checkpoint, physical cells and any correcting facts must share one
+/// storage root. Sample the live worker *before* pinning that root. A worker
+/// may finish a whole window ahead of its checkpoint, but its maximum effect
+/// sequence alone cannot certify a contiguous prefix (e.g. shadow backfill).
+pub fn algebraicCoverageAtCut(txn: anytype, entry: anytype, live: ?u64, target: u64) !?u64 {
+    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return null;
+    if ((live orelse 0) > target or !try entry.index.effectsWithinCut(txn, target)) return null;
+    const state = @import("db/derived/apply_state.zig");
+    const progress = state.loadProgressTxn(txn, entry.config.name) catch |err| switch (err) {
+        error.InvalidDerivedApplyState => return null,
+        else => return err,
+    };
+    const record = progress orelse return if (target == 0) 0 else null;
+    if (record.status != .clean or record.applied_sequence > target) return null;
+    if (record.config_hash != @import("db/types.zig").indexConfigHash(entry.config) and
+        (record.config_hash != 0 or target != 0)) return null;
+    // Partial windows are corrected from the durable checkpoint, with
+    // before-images and replay records borrowed from this same transaction.
+    return if (live == target) target else record.applied_sequence;
+}
+
 pub fn algebraicIndexFreshEnoughForName(
     alloc: std.mem.Allocator,
     index_name_opt: ?[]const u8,
     db: *db_mod.DB,
 ) !bool {
     if (comptime storage_engine.enabled) return storage_engine.call("queryAlgebraicIndexFreshEnoughForName", .{ alloc, index_name_opt, db });
-    const entry = db.core.index_manager.algebraicIndex(index_name_opt) orelse return false;
-    if (entry.index.hasErrors()) return false;
-    const target_sequence = db.core.nextDerivedSequence();
-    var applied_sequence = try db.core.loadAppliedSequence(alloc, entry.config.name);
-    if (db.executor.appliedSequence(entry.config.name)) |live_applied| {
-        applied_sequence = @max(applied_sequence, live_applied);
-    }
-    return applied_sequence >= target_sequence;
+    const entry = db.core.index_manager.servingAlgebraicIndex(index_name_opt) orelse return false;
+    const live = db.executor.appliedSequence(entry.config.name);
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    const target = db.core.nextDerivedSequence();
+    if (try db.core.store.lastReplaySequenceFromTxn(&txn, 0) != target) return false;
+    return try algebraicCoverageAtCut(&txn, entry, live, target) == target;
 }
 
 pub fn collectTextStatsFromDbForRequest(
@@ -365,29 +385,79 @@ pub fn collectAlgebraicPartialsFromDbForRequest(
     request: ParsedAlgebraicPartialsRequest,
 ) ![]db_mod.algebraic.distributed.Partial {
     if (comptime storage_engine.enabled) return storage_engine.call("queryCollectAlgebraicPartialsFromDbForRequest", .{ alloc, db, request });
+    var lease = try db.beginQueryReadLease();
+    var capturing = true;
+    defer if (capturing) lease.release();
+    var policy = try lease.retainPolicy();
+    defer policy.release();
+    const target = db.core.nextDerivedSequence();
     const generation = try db.currentIdentityReadGenerationForRequest(request.identity_read_generation);
-    const entry = if (request.index_name) |index_name|
-        db.core.index_manager.algebraicIndex(index_name) orelse return error.UnsupportedQueryRequest
-    else
-        db.core.index_manager.algebraicIndex(null) orelse return error.UnsupportedQueryRequest;
-    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return error.UnsupportedQueryRequest;
-    if (!(try algebraicIndexFreshEnoughForName(alloc, request.index_name, db))) return error.UnsupportedQueryRequest;
+    const catalog = &db.core.index_manager.catalog_mutex;
+    catalog.lockShared();
+    defer if (capturing) catalog.unlockShared();
+    const entry = db.core.index_manager.algebraicIndex(request.index_name) orelse return error.UnsupportedQueryRequest;
+    if (db.core.index_manager.repairUnavailableAssumeCatalog(entry.config.name)) return error.UnsupportedQueryRequest;
+    const live = db.executor.appliedSequence(entry.config.name);
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    if (try db.core.store.lastReplaySequenceFromTxn(&txn, 0) != target or
+        try algebraicCoverageAtCut(&txn, entry, live, target) != target) return error.UnsupportedQueryRequest;
+
+    // Retain the physical namespace, including dynamically promoted sketches.
+    // Neither planning nor execution may borrow the mutable catalog past here.
+    const name = try alloc.dupe(u8, entry.index.name);
+    defer alloc.free(name);
+    const namespace = try alloc.dupe(u8, entry.index.storage_namespace);
+    defer alloc.free(namespace);
+    const config = try entry.index.partialReaderConfigAlloc(alloc);
+    defer alloc.free(config);
+    const counters = entry.index.partial_counters.retain();
+    defer counters.release();
+    const ready = entry.index.projection_config_ready;
+    capturing = false;
+    catalog.unlockShared();
+    lease.release();
+
+    try policy.checkCurrent();
+    var store = txn.borrowStatementStore() catch |err| switch (err) {
+        error.ReadSnapshotForkUnsupported => return error.UnsupportedQueryRequest,
+    };
+    defer store.close();
+    var index = try db_mod.algebraic.index.Index.openWithPartialCounters(alloc, name, namespace, config, counters);
+    defer index.close();
+    index.projection_config_ready = ready;
+    const partials = collectAlgebraicPartialsAtCut(alloc, &store, &index, request, generation) catch |err| switch (err) {
+        error.ReadSnapshotForkUnsupported => return error.UnsupportedQueryRequest,
+        else => return err,
+    };
+    errdefer db_mod.algebraic.distributed.freePartials(alloc, partials);
+    try policy.checkCurrent();
+    return partials;
+}
+
+fn collectAlgebraicPartialsAtCut(
+    alloc: std.mem.Allocator,
+    store: *@import("docstore.zig").DocStore,
+    index: *db_mod.algebraic.index.Index,
+    request: ParsedAlgebraicPartialsRequest,
+    generation: u64,
+) ![]db_mod.algebraic.distributed.Partial {
     if (request.tensor_program) |*program| {
         const access_path_values = try algebraicTensorAccessPathValuesAlloc(alloc, request.tensor_access_paths);
         defer if (access_path_values.len > 0) alloc.free(access_path_values);
         var view = try program.asProgramAlloc(alloc);
         defer view.deinit(alloc);
-        if (try entry.index.scanDistributedPartialsForTensorProgramAtGeneration(db.core.store, access_path_values, view.program, generation)) |partials| {
+        if (try index.scanDistributedPartialsForTensorProgramAtGeneration(store, access_path_values, view.program, generation)) |partials| {
             return partials;
         }
-        const exprs = try algebraicTensorProgramOutputExpressionsForIndexAlloc(alloc, entry.index, request.tensor_access_paths, program);
+        const exprs = try algebraicTensorProgramOutputExpressionsForIndexAlloc(alloc, index, request.tensor_access_paths, program);
         defer if (exprs.len > 0) alloc.free(exprs);
-        return try entry.index.scanDistributedPartialsForExpressions(db.core.store, exprs);
+        return try index.scanDistributedPartialsForExpressions(store, exprs);
     }
     try validateAlgebraicPartialsAccessPaths(alloc, request.tensor_access_paths, request.tensor_exprs);
     const exprs = try parsedAlgebraicTensorExpressionsAlloc(alloc, request.tensor_exprs);
     defer if (exprs.len > 0) alloc.free(exprs);
-    return try entry.index.scanDistributedPartialsForExpressions(db.core.store, exprs);
+    return try index.scanDistributedPartialsForExpressions(store, exprs);
 }
 
 pub fn algebraicTensorProgramOutputExpressionsForIndexAlloc(
@@ -532,53 +602,149 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     if (requests.len == 0) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_unsupported_temporal_shape, .{});
     var lease = try db.beginQueryReadLease();
-    defer lease.release();
+    var capturing = true;
+    defer if (capturing) lease.release();
     _ = try db.currentIdentityReadGenerationForRequest(req.identity_read_generation);
-    const entry = db_mod.aggregations.resolveTemporalAlgebraicIndex(db.core.index_manager, req.index_name) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_missing_temporal_index, .{});
-    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_index_not_ready, .{});
-    if (!(try algebraicIndexFreshEnoughForName(a, entry.config.name, db))) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
     const time = @import("antfly_platform").time;
     if (schema) |view| if (!contract.temporalRangeVisibleThroughDeadline(req, constraints, view.tableSchema().ttl_field, view.visibilityTtlDurationNs(), time.realtimeNs(), time.monotonicNs())) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_ttl_visibility, .{});
-    const signature = try std.json.Stringify.valueAlloc(a, .{ .name = entry.index.name, .config = entry.index.config() }, .{});
-    var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
-    var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
-    const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget };
-    if (wire.shards_json) |json| {
-        if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-        const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
-        for (shards) |shard| if (!std.mem.eql(u8, shard.signature, signature) or shard.partials.len != requests.len) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_schema_changed, .{});
-        const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, requests.len);
-        var total_cells: usize = 0;
-        for (requests, 0..) |request, i| {
-            var partials = std.ArrayList(db_mod.algebraic.distributed.Partial).empty;
-            for (shards) |shard| {
-                const cells = shard.partials[i];
-                total_cells += cells.len;
-                if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-                try partials.appendSlice(a, cells);
+    var policy = try lease.retainPolicy();
+    defer policy.release();
+    const catalog = &db.core.index_manager.catalog_mutex;
+    catalog.lockShared();
+    defer if (capturing) catalog.unlockShared();
+    const entry = switch (db_mod.aggregations.selectTemporalAlgebraicIndexAssumeCatalog(db.core.index_manager, req.index_name)) {
+        .ready => |ready| ready,
+        .decline => |reason| return std.json.Stringify.valueAlloc(alloc, reason, .{}),
+    };
+    const live = db.executor.appliedSequence(entry.config.name);
+    const store = db.core.store;
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    // Group commit can cross the apply admission boundary. Only certify
+    // the namespace if this transaction has the exact replay watermark.
+    const target = db.core.nextDerivedSequence();
+    if (try store.lastReplaySequenceFromTxn(&txn, 0) != target)
+        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady())
+        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_index_not_ready, .{});
+    if (try algebraicCoverageAtCut(&txn, entry, live, target) != target)
+        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+    const projection = try TemporalProjection.capture(a, entry.index);
+    capturing = false;
+    catalog.unlockShared();
+    lease.release();
+
+    try execution.check();
+    try policy.checkCurrent();
+    const result = try projection.execute(alloc, store, &txn, requests, constraints, execution, wire.shards_json);
+    errdefer alloc.free(result);
+    try execution.check();
+    try policy.checkCurrent();
+    return result;
+}
+
+/// Immutable interpretation of materialized rows. Owned by the statement
+/// arena. Always use the same primary transaction for the physical cells.
+pub const TemporalProjection = struct {
+    primary_total: ?u64 = null,
+    require_matched_total: bool = false,
+    delta_after: ?u64 = null,
+    changes: ?[]const db_mod.algebraic.index.TemporalChange = null,
+    name: []const u8,
+    namespace: []const u8,
+    config: []const u8,
+    ready: bool,
+
+    pub fn capture(a: std.mem.Allocator, index: anytype) !TemporalProjection {
+        return .{
+            .name = try a.dupe(u8, index.name),
+            .namespace = try a.dupe(u8, index.storage_namespace),
+            .config = try std.json.Stringify.valueAlloc(a, index.config(), .{}),
+            .ready = index.projection_config_ready,
+        };
+    }
+
+    pub fn execute(projection: TemporalProjection, alloc: std.mem.Allocator, store: anytype, txn: anytype, requests: []const db_mod.aggregations.SearchAggregationRequest, constraints: []const db_mod.aggregations.FixedConstraint, execution: @import("../search/query.zig").ExecutionControl, shards_json: ?[]const u8) ![]u8 {
+        try execution.check();
+        if (shards_json == null and projection.delta_after != null and projection.changes == null)
+            return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var index = try db_mod.algebraic.index.Index.openWithStorageNamespace(alloc, projection.name, projection.namespace, projection.config);
+        defer index.close();
+        index.projection_config_ready = projection.ready;
+        const signature = try std.json.Stringify.valueAlloc(a, .{ .name = projection.name, .config = index.config() }, .{});
+        var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
+        var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
+        const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = txn, .temporal_changes = projection.changes };
+        if (shards_json) |json| {
+            if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+            const shards = try std.json.parseFromSliceLeaky([]const contract.TemporalShard, a, json, .{});
+            for (shards) |shard| if (!std.mem.eql(u8, shard.signature, signature) or shard.partials.len != requests.len) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_schema_changed, .{});
+            const results = try a.alloc(db_mod.aggregations.SearchAggregationResult, requests.len);
+            var total_cells: usize = 0;
+            for (requests, 0..) |request, i| {
+                var partials = std.ArrayList(db_mod.algebraic.distributed.Partial).empty;
+                for (shards) |shard| {
+                    const cells = shard.partials[i];
+                    total_cells += cells.len;
+                    if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+                    try partials.appendSlice(a, cells);
+                }
+                try execution.check();
+                var merged = try db_mod.algebraic.distributed.mergePartialsWithControlAlloc(a, partials.items, execution);
+                defer merged.deinit(a);
+                results[i] = (try db_mod.aggregations.temporalAggregationFromDistributedPartialsAlloc(a, &index, request, constraints, merged, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
             }
             try execution.check();
-            var merged = try db_mod.algebraic.distributed.mergePartialsWithControlAlloc(a, partials.items, execution);
-            defer merged.deinit(a);
-            results[i] = (try db_mod.aggregations.temporalAggregationFromDistributedPartialsAlloc(a, entry.index, request, constraints, merged, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            const output = try std.json.Stringify.valueAlloc(alloc, results, .{});
+            errdefer alloc.free(output);
+            try execution.check();
+            return output;
+        }
+        const partials = try a.alloc([]const db_mod.algebraic.distributed.Partial, requests.len);
+        var total_cells: usize = 0;
+        for (requests, 0..) |request, i| {
+            partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, if (projection.delta_after != null) contract.TemporalDecline.scan_stale_temporal_index else contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            total_cells += partials[i].len;
+            if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
         }
         try execution.check();
-        return std.json.Stringify.valueAlloc(alloc, results, .{});
+        // Terms need a separate partition of the input, including rows with
+        // no group key. Use the same snapshot, delta and shared scan budget.
+        // The planner rejects layouts with unproved extra group dimensions.
+        const matched_total: ?u64 = if (projection.require_matched_total) total: {
+            if (requests.len == 0 or requests[0].aggregations.len != 1 or ctx.statement_txn == null) return error.UnsupportedQueryRequest;
+            const counts = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, requests[0].aggregations[0], constraints, ctx)) orelse
+                return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            if (counts.len > contract.temporal_max_cells - total_cells)
+                return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+            var sum: u64 = 0;
+            for (counts) |cell| {
+                try execution.check();
+                if (cell.law_id != .count) return error.InvalidAggregation;
+                const count = std.fmt.parseInt(u64, cell.value, 10) catch return error.InvalidAggregation;
+                sum = try std.math.add(u64, sum, count);
+            }
+            break :total sum;
+        } else null;
+        const pending_keys = if (projection.changes) |changes| changes.len else 0;
+        const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{
+            .pending_keys = if (pending_keys != 0 and total_cells != 0) @intCast(pending_keys) else null,
+            .signature = signature,
+            .partials = partials,
+            .primary_total = projection.primary_total,
+            .matched_total = matched_total,
+        }, .{ .emit_null_optional_fields = false });
+        if (response.len > contract.temporal_max_bytes) {
+            alloc.free(response);
+            return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+        }
+        errdefer alloc.free(response);
+        try execution.check();
+        return response;
     }
-    const partials = try a.alloc([]const db_mod.algebraic.distributed.Partial, requests.len);
-    var total_cells: usize = 0;
-    for (requests, 0..) |request, i| {
-        partials[i] = (try db_mod.aggregations.temporalPartialsAlloc(a, entry.index, db.core.store, request, constraints, ctx)) orelse return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
-        total_cells += partials[i].len;
-        if (total_cells > contract.temporal_max_cells) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-    }
-    try execution.check();
-    const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials }, .{});
-    if (response.len > contract.temporal_max_bytes) {
-        alloc.free(response);
-        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
-    }
-    return response;
-}
+};

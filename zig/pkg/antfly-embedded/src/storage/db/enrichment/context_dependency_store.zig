@@ -67,14 +67,12 @@ const ctx = @import("context_sources.zig");
 pub const Digest = ctx.Digest;
 pub const StatementAudience = @import("statement_audience.zig").StatementAudience;
 
-/// Mirrors `internal_keys` layout. Document-scoped kinds follow the encoded
-/// document key; global hint families live in the replay namespace under
-/// `GlobalReplayKind.context_dependency`.
-pub const user_namespace: u8 = 0x01;
-pub const replay_namespace: u8 = 0x02;
+const replay_keys = @import("../../internal_keys.zig");
+pub const user_namespace = replay_keys.user_namespace;
+pub const replay_namespace = replay_keys.replay_namespace;
 pub const state_kind: u8 = 0x5c;
 pub const history_kind: u8 = 0x5d;
-pub const global_kind: u8 = 0x5e;
+pub const global_kind: u8 = @backingInt(replay_keys.GlobalReplayKind.context_dependency);
 pub const subscription_family: u8 = 0x01;
 pub const impact_family: u8 = 0x02;
 pub const debounce_family: u8 = 0x03;
@@ -182,11 +180,11 @@ pub fn historyKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact: []const 
 }
 
 pub fn globalRootPrefix() [3]u8 {
-    return .{ replay_namespace, 0xff, global_kind };
+    return replay_keys.globalReplayPrefix(.context_dependency);
 }
 
 pub fn familyPrefix(family: u8) [4]u8 {
-    return .{ replay_namespace, 0xff, global_kind, family };
+    return globalRootPrefix() ++ [_]u8{family};
 }
 
 pub fn subscriptionTuplePrefix(spec: Digest, tuple: Digest) [4 + 64]u8 {
