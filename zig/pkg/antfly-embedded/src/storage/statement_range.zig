@@ -336,12 +336,13 @@ pub const ArtifactEffect = struct {
     /// Context dependencies and LEANN records belong to the stamped range.
     /// They have no artifact namespace and cannot carry a document effect.
     pub fn isControl(req: Request) bool {
-        return req.context_dependency != null or req.leann_record != null or namespace(req) != null;
+        return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or namespace(req) != null;
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
         if (req.dag_source_fence) |command| return command.namespace;
         if (req.group_source) |command| return command.namespace;
+        if (req.resolver_review) |command| return command.namespace;
         if (req.artifact_catalog) |command| return command.namespace;
         if (req.artifact_publication) |command| return command.namespace;
         if (req.artifact_publication_transport) |command| return command.namespace;
@@ -371,6 +372,13 @@ pub const ArtifactEffect = struct {
         }
     }
 
+    pub fn requireGraphCleanup(req: Request) !void {
+        // Local scans can produce different work on different voters. The
+        // replicated effect must be the owner's bounded, guarded plan.
+        if (!req.graph_endpoint_cleanup or !req.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
+        return @import("db/types.zig").validateGraphEndpointCleanupCommand(req);
+    }
+
     pub fn requireIsolated(alloc: std.mem.Allocator, req: Request, clock: RowClock) !void {
         if (clock.history_commit_ns != null or req.sync_level != .write or req.timestamp_ns != 0 or
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
@@ -389,6 +397,8 @@ pub const ArtifactEffect = struct {
             try @import("db/types.zig").validateContextDependencyCommand(req);
             return command.validateStampedEffects(alloc);
         }
+        if (req.graph_endpoint_cleanup) return requireGraphCleanup(req);
+        if (req.resolver_review != null) return @import("db/types.zig").validateResolverReviewCommand(req);
         if (req.leann_record != null) return @import("db/types.zig").validateLeannRecordCommand(req);
         try @import("db/types.zig").validateContextArtifactOutputBinding(req);
         if (req.artifact_catalog != null) return @import("db/artifact_inventory.zig").validateRequest(req);

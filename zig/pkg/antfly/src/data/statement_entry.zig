@@ -3834,6 +3834,60 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, notice));
     }
     {
+        const ns = fence.route.identity_namespace;
+        var review: Request = .{ .sync_level = .write, .resolver_review = .{
+            .namespace = local.storage_db_online_source_contract.namespaceBytes(.{
+                .table_id = ns.table_id,
+                .shard_id = ns.shard_id,
+                .range_id = ns.range_id,
+            }),
+            .resolver = "concepts",
+            .document = "source",
+            .source_artifact = "raw",
+            .resolution_artifact = "resolved",
+            .local_id = "candidate",
+            .expected_hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            .config_generation = 2,
+            .curation_revision = 3,
+            .decision = .suppressed,
+            .table = "items",
+            .key = "",
+        } };
+        const bytes = try encode(a, target, payload, review);
+        defer a.free(bytes);
+        var decoded = try decode(a, target, bytes);
+        defer decoded.deinit(a);
+        try std.testing.expectEqualDeep(review.resolver_review, decoded.rows.?.req.resolver_review);
+        review.resolver_review.?.namespace[23] ^= 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, review));
+        review.resolver_review.?.namespace[23] ^= 1;
+        review.writes = &.{.{ .key = "injected", .value = "{}" }};
+        try std.testing.expectError(error.InvalidResolverCurationRequest, encode(a, target, payload, review));
+    }
+    {
+        const cleanup = (local.storage_db_selected_root.db.types.GraphEndpointCleanupStatus{
+            .guards = &.{.{ .endpoint = "01", .generation = 4 }},
+            .graph_deletes = &.{.{ .index_name = "links", .source = "00", .target = "01", .edge_type = "link" }},
+        }).request();
+        const command = try encode(a, target, payload, cleanup);
+        defer a.free(command);
+        var decoded = try decode(a, target, command);
+        defer decoded.deinit(a);
+        try std.testing.expect(decoded.needsGraphReplayIndexes());
+        try std.testing.expectEqualDeep(cleanup.graph_endpoint_cleanup_guards, decoded.rows.?.req.graph_endpoint_cleanup_guards);
+        try std.testing.expectEqualDeep(cleanup.graph_deletes, decoded.rows.?.req.graph_deletes);
+        var injected = cleanup;
+        injected.deletes = &.{"00"};
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        injected = cleanup;
+        injected.graph_endpoint_cleanup_guards = &.{};
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        injected = cleanup;
+        injected.graph_endpoint_cleanup_planned = false;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, cleanup));
+    }
+    {
         const plan: Request = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };
         const command = try encode(a, target, payload, plan);
         defer a.free(command);

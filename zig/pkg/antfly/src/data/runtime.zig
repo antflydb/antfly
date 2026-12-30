@@ -15603,13 +15603,7 @@ pub const DataServer = struct {
         var status = (try readGraphCleanupStatus(job, .leader_lease, server.dataRaftBudget(5 * std.time.ns_per_s))) orelse return;
         defer status.deinit();
         probe_dag = job.declared_dag or status.value.dag_activation_pending;
-        if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{
-            .discovery = .cached,
-            .required_local_work = authority,
-            .allow_remote_forward = false,
-            .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown),
-            .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
-        }, 5 * std.time.ns_per_s);
+        if (status.value.pending) try publishGraphCleanup(job, .{ .raft = authority });
     }
 
     fn localRaftWorkLocked(self: *DataServer, group_id: u64) ?RaftLocalWork {
@@ -15649,7 +15643,15 @@ pub const DataServer = struct {
             server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag, .{ .cancellation = cancellation, .owner = .{ .quepaxa = token } }) catch |err|
                 std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
         }
-        if (!pending) return;
+        if (pending) try publishGraphCleanup(job, .{ .quepaxa = token });
+    }
+
+    fn publishGraphCleanup(job: *GraphCleanupJob, work: ShardWork) !void {
+        // A sweep only hints at pending work. Read the guarded deletion plan
+        // after acquiring authority and binding the current range, then carry
+        // both fences to the ordered publication without forwarding.
+        const server = job.server;
+        const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
         const source = server.write_source.catalog;
         var budget = source.budget(null);
         budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
@@ -15658,7 +15660,7 @@ pub const DataServer = struct {
         antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
         var status = (try readGraphCleanupStatus(job, .read_index, budget)) orelse return;
         defer status.deinit();
-        if (status.value.pending) try mounted.batchOwned(server.alloc, fence, job.table, status.value.request(), cancellation, token);
+        if (status.value.pending) try server.submitOwnedRoutedBatch(server.alloc, fence, job.table, status.value.request(), cancellation, work);
     }
 
     fn readGraphCleanupStatus(job: *GraphCleanupJob, consistency: @import("../raft/read_gate.zig").ReadConsistency, budget: antfly.public_api.table_catalog.RoutingBudget) !?std.json.Parsed(antfly.db.types.GraphEndpointCleanupStatus) {
@@ -34189,6 +34191,30 @@ pub const DataServer = struct {
         return self.sealDagSourceOnRouteWithWork(alloc, table_name, source_route, transaction, owner, commit_version, cancellation, null, null);
     }
 
+    fn submitOwnedRoutedBatch(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        admission: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        request: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        captured: ShardWork,
+    ) !void {
+        const group = admission.route.group_id;
+        return switch (captured) {
+            .standalone => error.NotLeader,
+            .raft => |raft| self.proposeRoutedRaftBatch(alloc, admission, table_name, request, cancellation, raft),
+            .quepaxa => |token| owned: {
+                if (token.group != group) return error.ShardWorkChanged;
+                const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
+                break :owned switch (host.route(group)) {
+                    .mounted => |mounted| mounted.batchOwned(alloc, admission, table_name, request, cancellation, token),
+                    .raft, .unavailable => error.ShardWorkChanged,
+                };
+            },
+        };
+    }
+
     fn sealDagSourceOnRouteWithWork(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -34218,21 +34244,7 @@ pub const DataServer = struct {
                 .dag_source_seal_version = commit_version,
             } },
         };
-        if (work) |captured| {
-            const group = admission.route.group_id;
-            return switch (captured) {
-                .standalone => error.NotLeader,
-                .raft => |raft| self.proposeRoutedRaftBatch(alloc, admission, table_name, request, cancellation, raft),
-                .quepaxa => |token| owned: {
-                    if (token.group != group) return error.ShardWorkChanged;
-                    const host = self.quepaxa_shards orelse return error.ShardWorkChanged;
-                    break :owned switch (host.route(group)) {
-                        .mounted => |mounted| mounted.batchOwned(alloc, admission, table_name, request, cancellation, token),
-                        .raft, .unavailable => error.ShardWorkChanged,
-                    };
-                },
-            };
-        }
+        if (work) |captured| return self.submitOwnedRoutedBatch(alloc, admission, table_name, request, cancellation, captured);
         try self.replicatedBatcher().batchGroupParticipant(alloc, admission, table_name, request, cancellation);
     }
 
@@ -39030,6 +39042,7 @@ pub const DataServer = struct {
             try @import("statement_entry.zig").checkGroupedOwner(&fence, command);
             return @import("antfly_local_sources").storage_db_apply_receipts.visibility.ArtifactEffect.requireOrderedGroupSource(req);
         }
+        if (req.graph_endpoint_cleanup) return @import("antfly_local_sources").storage_db_apply_receipts.visibility.ArtifactEffect.requireGraphCleanup(req);
         if (req.context_dependency != null) return antfly.db.types.validateContextDependencyCommand(req);
         try antfly.db.types.validateLeannRecordCommand(req);
     }
@@ -39046,7 +39059,7 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
-        if (incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null)
+        if (incoming_req.graph_endpoint_cleanup or incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null)
             try requireMaintenanceWork(group_id, incoming_req, route);
         if (incoming_req.dag_source_fence != null) {
             if (route.write_route_fence) |fence| {
@@ -39966,7 +39979,7 @@ pub const DataServer = struct {
                     (route.write_identity != null or (linked_storage and proposal_fence.?.statement_timeline != null and
                         (paired_begin or requirements.packet(req, true) != .none or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                             req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
-                            req.context_dependency != null or req.group_source != null or req.dag_source_fence != null)));
+                            req.context_dependency != null or req.group_source != null or req.dag_source_fence != null or req.resolver_review != null or req.graph_endpoint_cleanup)));
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
@@ -40370,7 +40383,10 @@ pub const DataServer = struct {
                         // Topology controls carry no row time. Preserve the
                         // submitted command if this attempt loses leadership
                         // after sampling the local clock and has to forward.
-                        if (stamped != null and req.relational_topology != null) proposal_req.timestamp_ns = req.timestamp_ns;
+                        // These are isolated effects. The statement clock orders
+                        // them, so the row timestamp must stay at admission's zero.
+                        if (stamped != null and (req.relational_topology != null or req.graph_endpoint_cleanup))
+                            proposal_req.timestamp_ns = req.timestamp_ns;
                         if (dag_source_admission) |admission| {
                             proposal_req.dag_source_fence = admission.command;
                         }
@@ -91195,6 +91211,12 @@ fn implementationTests() type {
             var injected = plan;
             injected.deletes = &.{"doc"};
             try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireMaintenanceWork(3, injected, route));
+            const cleanup = (antfly.db.types.GraphEndpointCleanupStatus{
+                .guards = &.{.{ .endpoint = "01", .generation = 4 }},
+                .graph_deletes = &.{.{ .index_name = "links", .source = "00", .target = "01", .edge_type = "link" }},
+            }).request();
+            try DataServer.requireMaintenanceWork(3, cleanup, route);
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, cleanup, remote_source));
             var mixed = req;
             mixed.deletes = &.{"doc"};
             try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireMaintenanceWork(3, mixed, route));

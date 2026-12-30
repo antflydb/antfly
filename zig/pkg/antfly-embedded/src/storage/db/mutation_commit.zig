@@ -523,6 +523,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 prepared_row_allocator.captureIoDomain();
                 return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
             }
+            // The isolated command has already been validated. Its inner
+            // batch carries no user rows. Commit the curation and its replay
+            // sequence together with control progress at the same log index.
+            const timeline_review = opts.timeline_clock != null and opts.resolver_review_command != null;
+            const timeline_cleanup = opts.timeline_clock != null and incoming_req.graph_endpoint_cleanup;
+            if (timeline_cleanup) {
+                try @import("../statement_range.zig").ArtifactEffect.requireGraphCleanup(incoming_req);
+            }
             const timeline_group = opts.timeline_clock != null and opts.group_source_command != null;
             if (timeline_group) {
                 // DB extracts the isolated command into the execution options.
@@ -1477,7 +1485,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
-                else if (timeline_merge or timeline_group)
+                else if (timeline_merge or timeline_group or timeline_review or timeline_cleanup)
                     .{ .control = opts.timeline_clock.?.lineage }
                 else
                     .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
@@ -1537,7 +1545,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (row_producer == .scoped_source) return error.InvalidSourceAdmission;
                     // The isolated, stamped worker mutates only private units.
                     // Keep the physical owner check after legacy producer closure.
-                    break :ordinary if ((ordered_topology or timeline_group) and row_producer == .unlabelled) policy.Producer.ordinary else row_producer;
+                    break :ordinary if ((ordered_topology or timeline_group or timeline_review or timeline_cleanup) and row_producer == .unlabelled) policy.Producer.ordinary else row_producer;
                 };
                 if (opts.transaction_resolution != null and opts.transaction_resolution.?.legacy_terminal != null) {
                     const resolution = opts.transaction_resolution.?;

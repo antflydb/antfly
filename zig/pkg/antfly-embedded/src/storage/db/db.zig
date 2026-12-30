@@ -15168,6 +15168,12 @@ pub const DB = struct {
         try @import("artifact_publication_transport.zig").validateBatchRequest(req);
         try @import("resolver_review.zig").validateRequest(req);
         if (req.resolver_review) |command| {
+            if (opts.timeline_clock) |clock| {
+                if (opts.ordered_apply_receipt == null) return error.InvalidTimelinePosition;
+                try apply_receipts.visibility.ArtifactEffect.requireIsolated(self.alloc, req, clock);
+                const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+                if (!std.meta.eql(namespace, command.namespace)) return error.IdentityNamespaceMismatch;
+            }
             var review_opts = opts;
             review_opts.resolver_review_command = &command;
             review_opts.restore_replication_request = req;
@@ -203653,6 +203659,53 @@ test "db graph owner revival retained input replay cannot overwrite a newer inpu
         sequence += 1;
     }
     try std.testing.expect(!try db.core.store.hasGraphEndpointCleanup());
+}
+
+test "statement repair graph endpoint cleanup commits only control progress and replays exactly once" {
+    const alloc = std.testing.allocator;
+    const vis = apply_receipts.visibility;
+    var directory = try TestDirectory.init("ordered-owner-cleanup");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    const contract = @import("../graph_cleanup_contract.zig");
+    const key = try contract.ownerJobKeyAlloc(alloc, "owner");
+    defer alloc.free(key);
+    const value = try contract.encodeOwnerJobAlloc(alloc, .{ .owner = "owner", .generation = 7, .phase = .inputs });
+    defer alloc.free(value);
+    try db.core.store.put(key, value);
+    var page = (try db.prepareGraphEndpointCleanupBatch(alloc)).?;
+    defer page.deinit();
+    try std.testing.expect(page.request().merge_artifacts.len > 0);
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const initial = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+    const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 42 };
+    const position: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const req = page.request();
+    try vis.ArtifactEffect.requireIsolated(alloc, req, clock);
+    for (0..2) |_| {
+        try db.applyOrderedTimelineMutation(req, position, clock, true);
+        const advanced = try db.core.store.get(alloc, key);
+        defer alloc.free(advanced);
+        try std.testing.expectEqual(contract.OwnerPhase.chunks, (try contract.decodeOwnerJob(key, advanced)).phase);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const current = try vis.Progress.load(&read, owner);
+        try std.testing.expectEqual(position, current.position);
+        try std.testing.expectEqual(initial.last, current.last);
+        try std.testing.expectEqual(initial.closed, current.closed);
+    }
 }
 
 test "db graph cleanup lookup carries and applies owner replay afterimages" {

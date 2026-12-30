@@ -309,7 +309,9 @@ fn copyFailure(cause: anyerror, verifier: anytype, point: visibility.Progress, b
     const current = verifier.drainedParent(point.owner.lineage, bounds) catch |err|
         return if (incompatible(err)) error.InvalidTimelinePosition else err;
     request.ensureActive() catch |err| return err;
-    return if (std.meta.eql(point, current)) cause else error.InvalidTimelinePosition;
+    if (!std.meta.eql(point, current)) return error.InvalidTimelinePosition;
+    std.log.warn("ordered merge copy ineligible at index={d} err={s}", .{ point.position.index, @errorName(cause) });
+    return cause;
 }
 
 fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublication, server: anytype, input: anytype, grant: Split.ParentGrant, verifier: anytype, target: entries.Target, point: visibility.Progress, plan: *const Split.Prepared, route: activation.Range, request: Request) !Step {

@@ -3007,6 +3007,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         try commands.validateBackup(rows, &read.fence);
                 } else if (rows.transaction != null) {
                     try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.* == .purge else false);
+                } else if (rows.resolver_review != null) {
+                    if (self.binding.native_first or identity != null or write.decision != null or read.participant != null or
+                        read.work != null or read.control != null or rows.sync_level != .write) return error.UnsupportedTableCommand;
+                    try types.validateResolverReviewCommand(rows);
                 } else try requireRows(rows);
                 const reqs = try runtime.DataServer.sharedBatchRequirements(alloc, rows);
                 if (reqs.version > active) return error.UnsupportedRaftBatchProtocolVersion;
@@ -3184,7 +3188,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (read.work == null or read.control != null or predecessor != null) return error.ShardWorkChanged;
                     try checkGroupSourceKey(alloc, &routing, read.fence, command);
                 }
-                const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
+                if (rows.graph_endpoint_cleanup) {
+                    if (read.work == null or read.control != null or predecessor != null) return error.ShardWorkChanged;
+                    try local.storage_db_apply_receipts.visibility.ArtifactEffect.requireGraphCleanup(rows);
+                }
+                if (rows.resolver_review != null) {
+                    if (read.work != null or read.control != null or purpose == .client) return error.UnsupportedTableCommand;
+                    try types.validateResolverReviewCommand(rows);
+                    const key = try rows.resolver_review.?.ownerDocumentAlloc(alloc);
+                    defer alloc.free(key);
+                    try checkKey(&routing, read.fence, key);
+                }
+                const ordered_control = read.control != null or predecessor != null or rows.group_source != null or rows.graph_endpoint_cleanup or rows.resolver_review != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
                 const record = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
@@ -7581,7 +7596,7 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
 // isolated work before dispatch so a second control cannot select another arm.
 fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
     const retirement = if (req.relational_topology) |control| control.fence.role == .document_retirement_source else false;
-    if (!retirement and req.leann_record == null and req.context_dependency == null and req.dag_source_fence == null and req.group_source == null) {
+    if (!retirement and !req.graph_endpoint_cleanup and req.leann_record == null and req.context_dependency == null and req.dag_source_fence == null and req.group_source == null) {
         if (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)
             return error.TopologyChanged;
         return;
@@ -7603,6 +7618,7 @@ fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRout
         })) return error.IdentityNamespaceMismatch;
         return;
     }
+    if (req.graph_endpoint_cleanup) return local.storage_db_apply_receipts.visibility.ArtifactEffect.requireGraphCleanup(req);
     if (req.context_dependency != null) return types.validateContextDependencyCommand(req);
     try types.validateLeannRecordCommand(req);
 }
@@ -7765,6 +7781,15 @@ test "QuePaxa installed maintenance isolates commands under the selected mounted
         .fence = .{ .activation = @splat(1), .snapshot = @splat(2) },
         .action = .acquire,
     } };
+    const cleanup = (types.GraphEndpointCleanupStatus{
+        .guards = &.{.{ .endpoint = "01", .generation = 4 }},
+        .graph_deletes = &.{.{ .index_name = "links", .source = "00", .target = "01", .edge_type = "link" }},
+    }).request();
+    try validateMaintenanceRoute(cleanup, fence, work);
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(cleanup, fence, null));
+    var unbound = work;
+    unbound.mount_generation = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(cleanup, fence, unbound));
     try validateMaintenanceRoute(dag, fence, work);
     try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(dag, fence, null));
     var foreign = dag;
