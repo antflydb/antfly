@@ -310,6 +310,7 @@ type extractionQualification struct {
 	SecondaryCompared   int                `json:"v2_compared_pages,omitempty"`
 	Compared            int                `json:"compared_pages,omitempty"`
 	AdvisoryPages       int                `json:"advisory_literal_pages,omitempty"`
+	AIVerifiedPages     int                `json:"ai_verified_literal_pages,omitempty"`
 	VerifiedPages       int                `json:"verified_literal_pages,omitempty"`
 	BaselineFailures    int                `json:"baseline_failed_pages,omitempty"`
 	RetainedFailures    int                `json:"still_failed_pages,omitempty"`
@@ -401,6 +402,8 @@ func qualifyCmd(args []string) error {
 			end := map[string]any{"end": true, "coverage": *coverage, "advisory_pages": q.AdvisoryPages, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline, "review": q.queueCounts, "unverified_records": q.Unverified}
 			if pipeline.units == correctedUnits {
 				end["secondary_baseline"] = secondaryUnits
+				end["verified_literal_pages"] = q.VerifiedPages
+				end["ai_verified_literal_pages"] = q.AIVerifiedPages
 			}
 			err = issues.Encode(end)
 		}
@@ -621,6 +624,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			q.Compared += result.Compared
 			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
+			q.AIVerifiedPages += result.AIVerifiedPages
 			q.AdvisoryPages += result.AdvisoryPages
 			q.RedactedPages += result.RedactedPages
 			q.ObscuredPages += result.ObscuredPages
@@ -1048,6 +1052,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		return q, err
 	}
 	q.VerifiedPages = receipts.pages
+	q.AIVerifiedPages = receipts.aiPages
 	q.AdvisoryPages = receipts.advisory
 	q.PendingVerification, q.SolidPanelFailures = pendingVerification, panelFailures
 	q.ConfirmedPages = receipts.confirmed

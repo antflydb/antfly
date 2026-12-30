@@ -246,7 +246,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				break
 			}
 			for k, e := range tx.Tables["decisions"].Inserts {
-				if strings.Contains(k, ":verified:") {
+				if strings.Contains(k, ":ai:") {
+					if len(tx.Tables) != 1 || len(tx.Read) < 5 || tx.Read[1].Key != k {
+						t.Fatal("AI write outside guarded side journal")
+					}
+				} else if strings.Contains(k, ":verified:") {
 					headKey = k
 				} else {
 					eventKey = k
@@ -266,6 +270,8 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
+		AIMatched  bool        `json:"ai_verified"`
+		AI         reviewEvent `json:"ai_decision"`
 		Advice     string
 		Advisor    string         `json:"advisor_model"`
 		Repair     *repairPreview `json:"repair_required"`
@@ -282,6 +288,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		Text      string
 		Decision  reviewEvent
 	}
+	activeCredential := token
 	request := func(path string, cmd *reviewCommand, code int) preview {
 		method := "GET"
 		if cmd != nil {
@@ -289,7 +296,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		}
 		raw, _ := json.Marshal(cmd)
 		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
-		req.Header.Set("X-Grepstein-Reviewer", token)
+		req.Header.Set("X-Grepstein-Reviewer", activeCredential)
 		w := httptest.NewRecorder()
 		h(w, req)
 		if w.Code != code {
@@ -428,6 +435,74 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		if p.Binding == nil || p.Verified || p.Binding.Reason != reason {
 			t.Fatal("advisory missing from review")
 		}
+		t.Run("AI decisions require separate credentials and explicit trust", func(t *testing.T) {
+			defer func() {
+				activeCredential = token
+				ledger = map[string]reviewEvent{}
+				commits = 0
+				headKey = ""
+				eventKey = ""
+			}()
+			const machine = "independent-identity-0123456789012345"
+			t.Setenv("GREPSTEIN_AI_REVIEWERS", `{"agent":"`+reviewHash([]byte(machine))+`"}`)
+			reason = "partial_review"
+			defer func() { reason = "footer_only" }()
+			page := request(route, nil, 200)
+			cmd := reviewCommand{Action: "verify_ai", Version: version, Row: "42", Verification: page.Binding}
+			request(route, &cmd, 403)
+			activeCredential = machine
+			for _, action := range []string{"verify", "revoke", "publish", "correct", "withdraw", "advise", "queue"} {
+				bad := cmd
+				bad.Action = action
+				request(route, &bad, 403)
+			}
+			request(route, &cmd, 200)
+			request(route, &cmd, 200)
+			result := request(route, nil, 200)
+			if commits != 1 || result.Verified || !result.AIMatched || result.Decision.Event != "" || result.AI.Reviewer != "agent" || result.AI.Action != "verify_ai" {
+				t.Fatal("AI and human decisions conflated")
+			}
+			historical := request(route+"&event="+result.AI.Event, nil, 200)
+			if historical.Decision.Event != result.AI.Event {
+				t.Fatal("missing AI history")
+			}
+			t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", "")
+			available("missing", 0, 0)
+			t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["another"]`)
+			available("missing", 0, 0)
+			t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", `["agent"]`)
+			q, err := inspectRecord(t.Context(), client, table, row, profile, artifact, nil, true, corpusUnits)
+			if err != nil || q.AIVerifiedPages != 1 || q.VerifiedPages != 0 || q.AdvisoryPages != 0 {
+				t.Fatalf("wrong AI qualification %+v: %v", q, err)
+			}
+			saved := ledger[eventKey]
+			delete(ledger, eventKey)
+			available("unverified journal event", 0, 0)
+			ledger[eventKey] = saved
+			current++
+			available("stale", 0, 0)
+			current--
+			activeCredential = token
+			cmd.Action = "revoke_ai"
+			request(route, &cmd, 409)
+			cmd.PreviousAI = result.AI.Event
+			request(route, &cmd, 200)
+			available("revoked", 0, 0)
+			activeCredential = machine
+			cmd.Action = "verify_ai"
+			cmd.PreviousAI = request(route, nil, 200).AI.Event
+			request(route, &cmd, 409)
+			activeCredential = token
+			cmd.Action, cmd.PreviousAI = "verify", ""
+			request(route, &cmd, 200)
+			available("", 0, 1)
+			cmd.Action, cmd.Previous = "revoke", ledger[headKey].Event
+			request(route, &cmd, 200)
+			activeCredential = machine
+			cmd.Action, cmd.Previous = "verify_ai", ledger[headKey].Event
+			request(route, &cmd, 409)
+			available("revoked", 0, 0)
+		})
 		cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
 		request(route, &cmd, 200)
 		available("", 0, 1)
@@ -936,5 +1011,45 @@ func TestUnknownLiteralHoldsCannotQualifyAsVisualOnly(t *testing.T) {
 		if got := incompleteLiteral(true, tc.task, "needs_review", tc.reasons); got != tc.want {
 			t.Errorf("task %s, reasons %v gave %q, want %q", tc.task, tc.reasons, got, tc.want)
 		}
+	}
+}
+
+func TestAIReviewPolicy(t *testing.T) {
+	for _, bad := range []string{`null`, `"agent"`, `[""]`, `[" agent"]`, `["agent","agent"]`} {
+		t.Setenv("GREPSTEIN_TRUSTED_AI_REVIEWERS", bad)
+		if _, err := trustedAIReviewers(); err == nil {
+			t.Fatal("accepted malformed trust list")
+		}
+	}
+	token := strings.Repeat("x", 32)
+	hash := reviewHash([]byte(token))
+	t.Setenv("GREPSTEIN_REVIEWERS", `{"alice":"`+hash+`"}`)
+	for _, bad := range []string{`{"agent":"` + hash + `"}`, `{"alice":"` + reviewHash([]byte("other")) + `"}`, `null`} {
+		t.Setenv("GREPSTEIN_AI_REVIEWERS", bad)
+		if name, _ := reviewPrincipal("Bearer " + token); name != "" {
+			t.Fatal("ambiguous credential")
+		}
+	}
+}
+
+func TestAIMatchesPublishedCorrection(t *testing.T) {
+	head := reviewEvent{reviewCommand: reviewCommand{Action: "correct"}, Event: strings.Repeat("e", 64)}
+	b := pageVerification{Artifact: correctedUnits, Correction: head.Event, PDF: strings.Repeat("a", 64), Comparison: strings.Repeat("b", 64), Change: "literal_regression"}
+	event := reviewEvent{reviewCommand: reviewCommand{Action: "verify_ai", Row: "1", Previous: head.Event, Verification: &b, Acknowledge: true}, At: "now", Reviewer: "agent"}
+	if !event.aiMatches(&b, head) || event.matches(&b) || event.aiMatches(&b, reviewEvent{}) {
+		t.Fatal("AI decision not bound to correction")
+	}
+	for _, change := range []func(*pageVerification){
+		func(v *pageVerification) { v.Manifest = "new" }, func(v *pageVerification) { v.Generation = "new" }, func(v *pageVerification) { v.Fragment = "new" }, func(v *pageVerification) { v.Text = "new" }, func(v *pageVerification) { v.Comparison = "new" }, func(v *pageVerification) { v.PDF = "new" }, func(v *pageVerification) { v.Reason = "failed_ocr" },
+	} {
+		updated := b
+		change(&updated)
+		if event.aiMatches(&updated, head) {
+			t.Fatal("accepted stale AI decision")
+		}
+	}
+	event.Acknowledge = false
+	if event.aiMatches(&b, head) {
+		t.Fatal("unacknowledged difference")
 	}
 }

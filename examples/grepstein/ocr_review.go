@@ -74,6 +74,7 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
+	PreviousAI           string            `json:"previous_ai,omitempty"`
 	AdvisorPage          string            `json:"advisor_page_sha256,omitempty"`
 	Disposition          string            `json:"disposition,omitempty"`
 	AcknowledgeDisplaced bool              `json:"acknowledge_displaced,omitempty"`
@@ -108,26 +109,42 @@ var reviewTableName = explorerTableName
 var reviewVersion = regexp.MustCompile("^[0-9a-f]{64}:[1-9][0-9]*$")
 var reviewDigest = regexp.MustCompile("^[0-9a-f]{64}$")
 
-func reviewPrincipal(auth string) string {
-	var reviewers map[string]string
-	if !strings.HasPrefix(auth, "Bearer ") || len(auth) < 39 || json.Unmarshal([]byte(os.Getenv("GREPSTEIN_REVIEWERS")), &reviewers) != nil {
-		return ""
+// An AI credential has a separate, much narrower set of journal actions.
+// Never let the request body select the principal or its authority.
+func reviewPrincipal(auth string) (name string, machine bool) {
+	if !strings.HasPrefix(auth, "Bearer ") || len(auth) < 39 {
+		return "", false
 	}
 	sum := sha256.Sum256([]byte(auth[7:]))
-	principal := ""
-	for name, digest := range reviewers {
-		d, err := hex.DecodeString(digest)
-		if err != nil || len(d) != 32 || strings.TrimSpace(name) == "" || len(name) > 256 {
-			return ""
+	seen := map[string]bool{}
+	for _, variable := range []string{"GREPSTEIN_REVIEWERS", "GREPSTEIN_AI_REVIEWERS"} {
+		raw := os.Getenv(variable)
+		if raw == "" {
+			continue
 		}
-		if subtle.ConstantTimeCompare(d, sum[:]) == 1 {
-			if principal != "" {
-				return ""
+		var reviewers map[string]string
+		if json.Unmarshal([]byte(raw), &reviewers) != nil || reviewers == nil {
+			return "", false
+		}
+		for label, digest := range reviewers {
+			d, err := hex.DecodeString(digest)
+			if err != nil || len(d) != 32 || !validReviewerName(label) || seen[label] {
+				return "", false
 			}
-			principal = name
+			seen[label] = true
+			if subtle.ConstantTimeCompare(d, sum[:]) == 1 {
+				if name != "" {
+					return "", false
+				}
+				name, machine = label, variable == "GREPSTEIN_AI_REVIEWERS"
+			}
 		}
 	}
-	return principal
+	return name, machine
+}
+
+func validReviewerName(s string) bool {
+	return s != "" && s == strings.TrimSpace(s) && len(s) <= 256 && strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
 func (event reviewEvent) projection(first int) (map[string]any, bool) {
@@ -162,7 +179,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
 	table, _ := url.PathUnescape(encoded)
 	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
-	if !ok || (os.Getenv("GREPSTEIN_REVIEWERS") == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "") || !reviewTableName.MatchString(journal) || journal == table || table == "" {
+	if !ok || (os.Getenv("GREPSTEIN_REVIEWERS") == "" && os.Getenv("GREPSTEIN_AI_REVIEWERS") == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "") || !reviewTableName.MatchString(journal) || journal == table || table == "" {
 		return nil
 	}
 	// Neither the reviewer key nor correction bodies may follow redirects.
@@ -185,9 +202,9 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		if token := r.Header.Get("X-Grepstein-Reviewer"); token != "" {
 			auth = "Bearer " + token
 		}
-		reviewer := iapActor(r.Context())
+		reviewer, machine := iapActor(r.Context()), false
 		if reviewer == "" && os.Getenv("GREPSTEIN_IAP_AUDIENCE") == "" {
-			reviewer = reviewPrincipal(auth)
+			reviewer, machine = reviewPrincipal(auth)
 		}
 		if reviewer == "" {
 			http.Error(w, "Review access required", 401)
@@ -291,13 +308,15 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			v, err := lookup(ledger, scope+"event:"+event, &historical)
 			if err != nil || v == "0" || !valid(historical) || historical.Event != event ||
 				(artifact == "") != (historical.Verification == nil) ||
-				artifact != "" && !historical.verificationFor(artifact) {
+				artifact != "" && !historical.verificationFor(artifact) && !(artifact == correctedUnits && historical.aiDecision()) {
 				http.NotFound(w, r)
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "row_version": version, "decision": historical})
 			return
 		}
+		var ai reviewEvent
+		var aiKey, aiVersion string
 		var comparison reviewComparison
 		fragments := head
 		var candidate *pageVerification
@@ -333,11 +352,19 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			}
 		}
 		pending, displaced := head.correctionState(candidate)
+		if artifact == correctedUnits && comparison.Repair == nil {
+			aiKey = aiVerificationKey(scope, key)
+			aiVersion, err = lookup(ledger, aiKey, &ai)
+			if err != nil || aiVersion != "0" && (!valid(ai) || !ai.aiDecision()) {
+				fail()
+				return
+			}
+		}
 		// A matching head alone cannot attest to a missing journal event.
 		// Read each referenced decision once and guard it in the same commit.
 		evidenceVersions := make(map[string]string, 2)
 		if candidate != nil {
-			for _, digest := range []string{head.Event, candidate.Correction} {
+			for _, digest := range []string{head.Event, candidate.Correction, ai.Event} {
 				if digest == "" {
 					continue
 				}
@@ -352,7 +379,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 					return
 				}
 				if v == "0" || !valid(decision) || decision.Event != digest ||
-					(digest == head.Event && decision.At != head.At) ||
+					(digest == head.Event && decision.At != head.At) || (digest == ai.Event && decision.At != ai.At) ||
 					(digest == candidate.Correction && !decision.explains(comparison.correction, candidate, transcript)) {
 					conflict()
 					return
@@ -376,6 +403,10 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				}
 				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
 				if artifact == correctedUnits {
+					if ai.Event != "" {
+						response["ai_decision"] = ai
+						response["ai_verified"] = ai.aiMatches(candidate, head) && !pending && !comparison.MissingFragment
+					}
 					response["comparison"] = comparison
 					response["differences"] = map[string]evidence.LiteralDifferences{
 						"v1": evidence.CompareLiteral(comparison.Primary, transcript),
@@ -394,6 +425,15 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		decoder.DisallowUnknownFields()
 		if err != nil || !utf8.Valid(body) || decoder.Decode(&cmd) != nil || decoder.Decode(new(any)) != io.EOF {
 			http.Error(w, "Invalid review or source version", 400)
+			return
+		}
+		aiAction := cmd.Action == "verify_ai" || cmd.Action == "revoke_ai"
+		if machine && !aiAction || cmd.Action == "verify_ai" && !machine {
+			http.Error(w, "Reviewer cannot perform this action", http.StatusForbidden)
+			return
+		}
+		if !aiAction && cmd.PreviousAI != "" {
+			http.Error(w, "Unexpected AI predecessor", 400)
 			return
 		}
 		if cmd.Action != "correct" && cmd.Disposition != "" || cmd.Action != "advise" && (cmd.Advisor != "" || cmd.AdvisorPage != "") {
@@ -428,9 +468,9 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			conflict()
 			return
 		}
-		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||
+		if (candidate != nil) != (aiAction || cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||
 			candidate != nil && len(cmd.Fragments) != 0 || (cmd.Action == "correct") != (cmd.Transcript != "") ||
-			cmd.Acknowledge != (cmd.Action == "verify" && candidate != nil && candidate.Change != "") {
+			cmd.Acknowledge != ((cmd.Action == "verify" || cmd.Action == "verify_ai") && candidate != nil && candidate.Change != "") {
 			http.Error(w, "Invalid verification command", 400)
 			return
 		}
@@ -441,6 +481,26 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		event := reviewEvent{reviewCommand: cmd, ID: id, Page: page, Reviewer: reviewer}
 		event.Event = event.identity(table)
 		event.At = time.Now().UTC().Format(time.RFC3339Nano)
+		if aiAction {
+			if artifact != correctedUnits || aiKey == "" || displaced || !aiEligible(head, candidate) || cmd.Row != version || cmd.Previous != head.Event || cmd.AcknowledgeDisplaced {
+				conflict()
+				return
+			}
+			if event.Event == ai.Event {
+				json.NewEncoder(w).Encode(ai)
+				return
+			}
+			// A revocation is final for this binding. Only human review
+			// or a newly published candidate can supersede it.
+			revoked := ai.Action == "revoke_ai" && *ai.Verification == *candidate
+			if revoked || cmd.PreviousAI != ai.Event || ai.aiMatches(candidate, head) != (cmd.Action == "revoke_ai") || machine && cmd.Action == "revoke_ai" && ai.Reviewer != reviewer {
+				conflict()
+				return
+			}
+			// Guard both heads. Never replace a human decision or the correction receipt.
+			evidenceVersions[headKey] = headVersion
+			headKey, headVersion = aiKey, aiVersion
+		}
 		if event.Event == head.Event && (candidate == nil || cmd.Row == version) {
 			json.NewEncoder(w).Encode(head)
 			return
@@ -461,6 +521,8 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			}
 			op := map[string]any{"op": "$set", "path": "_artifacts." + candidate.Artifact, "value": correction}
 			tables[table] = map[string]any{"transforms": []any{map[string]any{"key": id, "upsert": false, "operations": []any{op}}}}
+		case "verify_ai", "revoke_ai":
+		// The AI side journal has no document projection.
 		case "verify", "revoke":
 			if head.matches(candidate) != (cmd.Action == "revoke") {
 				conflict()
