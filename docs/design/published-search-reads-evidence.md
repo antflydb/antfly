@@ -74,6 +74,16 @@ when a new regression runs on a prior binary.
   the server build. The build host reached its free disk threshold before
   the separate handoff target started.
 
+* On the 36d8bcebc1 server, the guarded write on Raft failed with HTTP
+  500. Re-encoding the predicate-only PREPARE selected a legacy document
+  version even though the vote already carried the negotiated version.
+  QuePaxa accepted the fresh guard and rejected the stale one during HTTP
+  preflight. That response knows the key and versions but has no
+  participant. Check a participant ID only for a participant rejection.
+* 42f0f09729 passed 30 API execution budget checks, 169 ranked cohort
+  checks and 16 statement apply checks. These are component results.
+  They do not establish distributed public replay or guard outcomes.
+
 ## Main runs 2127m87 through 2127m92
 
 Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.

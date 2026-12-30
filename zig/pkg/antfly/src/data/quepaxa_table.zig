@@ -2904,7 +2904,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (answer == .rejection) {
                     // A failed preparation skips chooseAtPrefix, so check the
                     // current quorum cut here before returning a local error.
-                    return self.owner.requireMountedPrefix(self.read, self.prefix);
+                    return self.owner.requireMountedPrefix(self.quorum, self.random, self.prefix);
                 }
                 self.replay = try self.owner.admitStatement(self.alloc, self.read, &rows, self.target, .committed_receipt);
             }
@@ -3023,12 +3023,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else .anonymous;
             var request = write.rows;
             const attempt = try commands.MutationAttempt.prepare(expected.proof, probe, execution_key, &request, requirements, &port);
-            if (@import("builtin").is_test) if (identity != null and attempt.action == .submit) {
-                if (self.apply.test_faults.before_mounted_client_order) |hook| {
-                    self.apply.test_faults.before_mounted_client_order = null;
-                    try hook.run(hook.ptr);
-                }
-            };
+            if (@import("builtin").is_test and identity != null and attempt.action == .submit)
+                try self.beforeClientOrder();
             const admitted = if (attempt.action == .submit and attempt.action.submit == .rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
             return switch (try attempt.order(alloc, .{
                 .target = target,
@@ -3055,7 +3051,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // failed gate is released before checking the quorum cut.
                     if (client != null) switch (cause) {
                         error.MountedOwnerPending, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => {},
-                        else => try self.requireMountedPrefix(read, prefix),
+                        else => try self.requireMountedPrefix(quorum, random, prefix),
                     };
                     return cause;
                 };
@@ -3211,10 +3207,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return gate;
         }
 
-        fn requireMountedPrefix(self: *Self, read: *const TableHost.StatementRead, expected: Peer.AppliedPrefix) !void {
-            var current: Peer.AppliedPrefix = undefined;
-            _ = try captureMountedStatement(self, read, &current);
-            if (!std.meta.eql(expected, current)) return error.PrefixChanged;
+        fn beforeClientOrder(self: *Self) !void {
+            const hook = self.apply.test_faults.before_client_order orelse return;
+            self.apply.test_faults.before_client_order = null;
+            try hook.run(hook.ptr);
+        }
+
+        fn requireMountedPrefix(self: *Self, quorum: ConsensusWait, random: std.Random, expected: Peer.AppliedPrefix) !void {
+            // Compare the full ordered prefix before reopening any document
+            // reader. The original descriptor may no longer be installed.
+            var current: WorkObservation = .{ .mount = self, .prefix_only = true };
+            _ = try quorum.run(.admission, observeWork, .{ self, &current, random });
+            if (!self.publicServing() or !std.meta.eql(expected, current.prefix)) return error.PrefixChanged;
         }
 
         fn captureMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.StatementCut {
@@ -3651,12 +3655,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             pub fn open(capture: *WorkObservation, index: u64) !void {
                 const self = capture.mount;
-                const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 const group = self.peer.log.config.group;
                 capture.prefix = try self.peer.appliedPrefixLocked(index);
                 capture.assignment = null;
                 capture.decision = 0;
                 if (capture.prefix_only) return;
+                const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 defer {
                     const is_local = if (capture.assignment) |observed|
                         observed.claim.node == self.peer.log.config.node and observed.configuration == self.peer.log.config.epoch
@@ -4968,6 +4972,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // An identified retry may have committed on another voter. Repair
             // before deciding whether to execute its batch or return its result.
             var repair_prefix = work.identity != null;
+            var refused: ?struct { prefix: u64, cause: anyerror } = null;
             while (true) {
                 try checkActive(source, fence, cancellation, deadline);
                 const candidate = if (repair_prefix or work.work_token != null) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
@@ -4995,6 +5000,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     error.ConfigurationSealed => return error.TopologyChanged,
                     else => return rowPreDispatchError(replicaStorageAvailabilityError(err), work),
                 };
+                // A policy check against a local receipt miss cannot decide
+                // a remote winner. Confirm the absence after releasing the
+                // routing guard, using this same bounded quorum repair loop.
+                if (refused) |pending| {
+                    if (pending.prefix == prefix) return pending.cause;
+                    refused = null;
+                }
+                if (@import("builtin").is_test and work.identity != null) try self.beforeClientOrder();
                 var req = work.req;
                 var lock_arena = std.heap.ArenaAllocator.init(a);
                 defer lock_arena.deinit();
@@ -5046,9 +5059,21 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const online_merge = if (work.control) |private| private.* == .merge else false;
                     const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null or work.identity != null);
                     if (work.identity) |identity| {
-                        if (!self.binding.native_first)
-                            try @import("statement_entry.zig").MutationAttempt.validateFreshClient(a, identity.intent(), .routed(routing, req), record.schema_json, req);
-                        if (identity.intent() != .rows and prefix == 0) return error.GraphConstraintNotReady;
+                        const refusal: ?anyerror = policy: {
+                            if (!self.binding.native_first) {
+                                @import("statement_entry.zig").MutationAttempt.validateFreshClient(a, identity.intent(), .routed(routing, req), record.schema_json, req) catch |err| break :policy err;
+                            }
+                            // A peer can initialize the log and reserve this
+                            // identity after our empty-prefix observation.
+                            if (identity.intent() != .rows and prefix == 0) break :policy error.GraphConstraintNotReady;
+                            break :policy null;
+                        };
+                        if (refusal) |err| {
+                            if (err == error.OutOfMemory) return err;
+                            refused = .{ .prefix = prefix, .cause = err };
+                            repair_prefix = true;
+                            continue;
+                        }
                     }
                     const reserve = work.identity != null and work.identity.?.intent() != .rows;
                     if (req.resolver_review) |command| {

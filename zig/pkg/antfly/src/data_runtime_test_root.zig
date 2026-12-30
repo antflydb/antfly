@@ -6129,8 +6129,8 @@ const QuePaxaWorkHandoff = struct {
         const prepared = try identifiedAction(&racing, batch("{\"count\":4}", &row_after), &contender);
         const initial = try host.observeStatement(racing);
         var race = Race{ .mounted_host = host, .route = racing, .cut = initial, .rows = prepared.mutation.rows, .record = table };
-        voter.apply.test_faults.before_mounted_client_order = .{ .ptr = &race, .run = Race.win };
-        defer voter.apply.test_faults.before_mounted_client_order = null;
+        voter.apply.test_faults.before_client_order = .{ .ptr = &race, .run = Race.win };
+        defer voter.apply.test_faults.before_client_order = null;
         defer table.routing_has_dag = false;
         try std.testing.expectError(error.PrefixChanged, host.submitStatement(racing, initial, prepared));
         try std.testing.expect(contender.result == null);
@@ -6201,7 +6201,35 @@ const QuePaxaWorkHandoff = struct {
             var row = [_]app.db.types.BatchWrite{.{ .key = keys[i], .value = "{\"count\":1}" }};
             const seed = app.db.types.BatchRequest{ .writes = &row, .sync_level = .write, .source_producer = .ordinary };
             if (mode == .isolation and i == 0) {
+                // A peer commits the same request while the first voter's
+                // log is isolated. Its local miss and new DAG policy must
+                // not displace the original receipt at the quorum.
+                const BeforeMount = struct {
+                    hosts: *[3]Voter,
+                    winning_index: u64 = 0,
+                    network: *Network,
+                    table: *app.metadata.table_manager.TableRecord,
+                    route: @TypeOf(fence),
+                    rows: app.db.types.BatchRequest,
+
+                    fn win(ptr: *anyopaque) anyerror!void {
+                        const self: *@This() = @ptrCast(@alignCast(ptr));
+                        const prior = self.network.isolated.swap(members[0].node_id, .acq_rel);
+                        defer self.network.isolated.store(prior, .release);
+                        try self.hosts[1].table_host.batchIdentified(a, self.route, binding.table, self.rows, .none, before_mount_id);
+                        self.winning_index = try self.hosts[1].replica.appliedIndex();
+                        try std.testing.expect((try self.hosts[0].replica.appliedIndex()) < self.winning_index);
+                        self.table.routing_has_dag = true;
+                    }
+                };
+                var race = BeforeMount{ .hosts = &voters, .network = &network, .table = &tables[0], .route = fence, .rows = seed };
+                voters[0].apply.test_faults.before_client_order = .{ .ptr = &race, .run = BeforeMount.win };
+                defer voters[0].apply.test_faults.before_client_order = null;
+                defer tables[0].routing_has_dag = false;
                 try host.batchIdentified(a, fence, binding.table, seed, .none, before_mount_id);
+                try std.testing.expect(tables[0].routing_has_dag);
+                try std.testing.expectEqual(race.winning_index, try voters[0].replica.appliedIndex());
+                try std.testing.expectEqual(race.winning_index, try voters[1].replica.appliedIndex());
             } else {
                 try host.batchOwned(a, fence, binding.table, seed, .none, claim);
             }

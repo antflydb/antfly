@@ -20,7 +20,7 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const http = @import("http_server.zig");
 const txn = @import("distributed_txn.zig");
-const coordinator = @import("sql/session/prepared_coordinator.zig");
+const constraints = @import("mutation_constraints.zig");
 
 pub const Mode = enum { transaction, multi_batch };
 
@@ -62,10 +62,10 @@ pub fn execute(
     // them to durable transaction identities.
     const windowed = if (key) |id| id.windowed_incarnation != null else false;
     if (!windowed and tables.len != 0) {
-        var participants = try coordinator.planMutation(server, a, context, tables);
+        var participants = try constraints.planMutation(server, a, context, tables);
         defer participants.deinit(a);
         if (participants.needsAuthority() or key != null)
-            return coordinator.commitPlannedMutation(server, writer, a, user, context, tables, sync, &participants);
+            return constraints.commitPlannedMutation(server, writer, a, user, context, tables, sync, &participants);
     }
     return switch (mode) {
         .transaction => writer.commitTransactionWithContext(a, tables, sync, context),

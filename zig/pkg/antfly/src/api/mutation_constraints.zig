@@ -1,0 +1,497 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Constraint decisions for stateless mutations. This layer owns
+//! reservations, duplicate arbitration, and typed rejection receipts.
+//! Replication adapters and the prepared transaction executor never
+//! translate a failed proposal into an attempt at a different mutation.
+
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const registry = @import("../system_catalog/prepared_transactions.zig");
+const distributed = @import("distributed_txn.zig");
+const http = @import("http_server.zig");
+const coordinator = @import("sql/session/prepared_coordinator.zig");
+const Registry = coordinator.Registry;
+const ParticipantTransport = coordinator.ParticipantTransport;
+const A = std.mem.Allocator;
+
+fn identifiedGraphOutcome(decision: registry.Decision, participant_count: usize) !distributed.CommitOutcome {
+    if (decision.status == .committed) return .{ .committed = .{ .participant_count = participant_count } };
+    if (decision.graph_cycle) return error.GraphCycle;
+    return error.TransactionPrepareAbortedUnavailable;
+}
+
+fn graphReceiptOutcome(source: *const Registry, request: registry.GraphRequest, receipt: registry.GraphReceipt) !distributed.CommitOutcome {
+    receipt.requireRequest(request, source.actor.principal(), source.database_id) catch |err| return switch (err) {
+        error.ExternalTransactionDecisionChanged => error.RequestConflict,
+        else => err,
+    };
+    if (receipt.participant_count == 0) return error.IdentifiedGraphIndexRemoved;
+    return identifiedGraphOutcome(receipt.decision, receipt.participant_count);
+}
+
+fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest, cut: registry.Snapshot) !?distributed.CommitOutcome {
+    if (cut.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt);
+    if (cut.records.len == 0) return null;
+    if (cut.records.len != 1) return error.InvalidSqlBackendResponse;
+    const pending = cut.records[0];
+    if (!pending.identity.principal.eql(source.actor.principal()) or pending.identity.database_id != source.database_id) return error.Forbidden;
+    if (!std.meta.eql(pending.identity.graph_request orelse return error.InvalidSqlBackendResponse, request)) return error.RequestConflict;
+    var transport: ParticipantTransport = undefined;
+    try transport.init(source.server);
+    const deadline = try source.context.platformDeadline();
+    const recovered = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), request.operationId(), @import("antfly_platform").time.realtimeNs(), .{
+        .fanout_io = source.server.sharedApiIo(),
+        .external_deadline_ns = deadline.deadline_ns,
+    }) catch {
+        const refreshed = source.snapshot(a, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
+        if (refreshed.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt);
+        return error.CommitDecisionUnknown;
+    };
+    if (recovered.phase != .retired or recovered.decision == null) return error.CommitDecisionUnknown;
+    return try identifiedGraphOutcome(recovered.decision.?, recovered.participants.len);
+}
+
+fn rejectReservationAt(source: *Registry, a: A, routing: *const @import("table_catalog.zig").AuthoritativeTableRoutingSnapshot, request: registry.GraphRequest) !?distributed.CommitOutcome {
+    if (routing.has_dag) return null;
+    for (routing.ranges) |range| {
+        if (range.group_id == request.shard_group) break;
+    } else return error.TopologyChanged;
+
+    const lookup: registry.Read = .{ .graph_request = request.operationId() };
+    const cut = try source.snapshot(a, lookup);
+    if (cut.graph_receipt != null or cut.records.len != 0) return resumeIdentifiedGraph(source, a, request, cut);
+    if (!std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, std.fmt.bytesToHex(cut.incarnation, .lower)))) return error.CatalogGenerationChanged;
+    var nonce: [16]u8 = undefined;
+    try source.server.embedding_provider_runtime.io.randomSecure(&nonce);
+    return closeReservation(source, a, request, routing.table_id, cut, nonce);
+}
+
+fn closeReservation(source: *Registry, a: A, request: registry.GraphRequest, table: u64, cut: registry.Snapshot, nonce: [16]u8) !?distributed.CommitOutcome {
+    if (source.submit(a, .{
+        .admission = .{ .nonce = nonce, .head = cut.head },
+        .incarnation = cut.incarnation,
+        .actor = source.actor,
+        .database_id = source.database_id,
+        .operation = .{ .reject_unadmitted_graph = .{
+            .graph_request = request,
+            .table_id = table,
+            .decision_version = try distributed.commitVersion(@import("antfly_platform").time.realtimeNs()),
+        } },
+    })) |result| {
+        if (!result.no_op) return error.IdentifiedGraphIndexRemoved;
+    } else |err| switch (err) {
+        error.ExternalTransactionDecisionChanged, error.CatalogGenerationChanged, error.MetadataMutationOutcomeUnknown => {},
+        else => return err,
+    }
+    // A no-op means another caller already published a matching decision.
+    // It may be a commit or cycle rejection. The receipt alone tells us.
+    const winner = source.snapshot(a, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
+    if (!std.meta.eql(winner.incarnation, cut.incarnation)) return error.CommitDecisionUnknown;
+    return try resumeIdentifiedGraph(source, a, request, winner) orelse error.CommitDecisionUnknown;
+}
+
+const ParticipantPlan = local.api_local_table_writes.ParticipantPlan;
+
+pub fn planMutation(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    tables: []const distributed.TableCommitRequest,
+) !ParticipantPlan {
+    if (server.cfg.dag_preparation == null) return .{};
+    const catalog = server.catalogSource();
+    return catalog.planParticipants(a, tables, catalog.requestBudget(context)) catch |err| return distributed.preDispatchRoutingError(err, .{});
+}
+
+/// A historical receipt takes precedence over today's participant plan.
+/// An applied reservation binds both the original table and source group.
+/// The original authority resolves it even after a constraint drop.
+pub fn commitPlannedMutation(
+    server: *http.ApiHttpServer,
+    writer: local.api_local_table_writes.TableWriteSource,
+    a: A,
+    user: ?http.AuthenticatedIdentity,
+    context: local.api_operation.RequestContext,
+    tables: []const distributed.TableCommitRequest,
+    sync: local.storage_db_types.SyncLevel,
+    plan: *ParticipantPlan,
+) !?distributed.CommitOutcome {
+    const external = plan.needsAuthority();
+    const registry_available = server.cfg.dag_preparation != null and (external or server.cfg.deployment_mode != .standalone);
+    if (!external and context.batch_identity == null) return error.InvalidTxnRequest;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var authority: ?Registry = if (registry_available) .{
+        .server = server,
+        .context = context,
+        .database_id = 1,
+        .actor = try @import("sql/recovery/authorization_recovery.zig").actor(server, user),
+    } else null;
+    const reservation: ?Reservation = if (context.batch_identity) |key| ordered: {
+        const request: ?registry.GraphRequest = if (authority) |*source| lookup: {
+            const doc = try local.api_local_table_writes.identifyDocument(scratch, tables, sync, key);
+            const identity: registry.GraphRequest = .{ .shard_group = key.group, .request_id = key.id, .fingerprint = doc.receipt.digest };
+            const cut = source.snapshot(scratch, .{ .graph_request = identity.operationId() }) catch |err| return if (external) err else error.CommitDecisionUnknown;
+            if (try resumeIdentifiedGraph(source, scratch, identity, cut)) |outcome| return outcome;
+            break :lookup identity;
+        } else null;
+        const result = writer.orderIdentified(scratch, tables, context, plan.intent()) catch |err| {
+            if (external and err == error.RaftBatchWriteOutcomeUnknown) return error.CommitDecisionUnknown;
+            return err;
+        };
+        switch (result) {
+            .complete => |outcome| return outcome,
+            .reserved => |table_id| break :ordered .{
+                .request = request orelse return error.CommitDecisionUnknown,
+                .table_id = table_id,
+                .name = tables[0].table_name,
+            },
+        }
+    } else null;
+    const source = if (authority) |*value| value else return error.GraphConstraintNotReady;
+    if (!external) {
+        const held = reservation orelse return error.InvalidTxnRequest;
+        return try held.rejectIfRemoved(source, scratch) orelse error.CommitDecisionUnknown;
+    }
+    var id: [16]u8 = undefined;
+    if (reservation) |held| {
+        id = held.request.operationId();
+    } else try server.embedding_provider_runtime.io.randomSecure(&id);
+
+    const operation: Plan = .{ .dag = .{ .participants = plan, .reservation = reservation } };
+    var cohort = prepareParticipants(server, scratch, tables, id, &context) catch |err| {
+        const held = reservation orelse return distributed.preDispatchRoutingError(err, .{});
+        return try held.rejectIfRemoved(source, scratch) orelse err;
+    };
+    defer cohort.deinit(scratch);
+    return coordinator.commitStateless(source, scratch, tables, sync, id, &cohort, operation);
+}
+
+pub fn prepareParticipants(server: *http.ApiHttpServer, a: A, tables: []const distributed.TableCommitRequest, id: [16]u8, context: *const local.api_operation.RequestContext) !distributed.ExternalPreparation {
+    return distributed.ExternalPreparation.initWithDagDiscovery(a, server.catalogSource(), tables, .{
+        .port = if (server.cfg.dag_preparation) |preparation| preparation.discover else null,
+        .transaction = id,
+        .context = context,
+    });
+}
+
+/// Only the physical table that durably reserved this identity can reject
+/// it. A newer routing snapshot by itself is never a terminal outcome.
+const Reservation = struct {
+    request: registry.GraphRequest,
+    table_id: u64,
+    name: []const u8,
+
+    /// The catalog compares the exact shard and table under its writer and
+    /// arbitrates the rejection against any concurrently admitted coordinator.
+    fn rejectIfRemoved(self: Reservation, source: *Registry, a: A) !?distributed.CommitOutcome {
+        const catalog = source.server.catalogSource();
+        const deadline = catalog.deadlineFrom(.{ .deadline_ns = source.context.deadline_ns, .io = source.context.deadline_io });
+        var routing = (try @import("table_catalog.zig").authoritativeTableRoutingSnapshot(a, catalog, self.name, deadline)) orelse return null;
+        defer routing.deinit(a);
+        if (routing.table_id != self.table_id) return null;
+        return rejectReservationAt(source, a, &routing, self.request);
+    }
+};
+
+/// One stateless decision protocol. Each constraint supplies the key,
+/// admission evidence, and terminal interpretation. Participant execution,
+/// durability and recovery are common to every plan.
+pub const Plan = union(enum) {
+    activation,
+    dag: struct { participants: *ParticipantPlan, reservation: ?Reservation },
+
+    fn claim(self: Plan) ?Reservation {
+        return switch (self) {
+            .activation => null,
+            .dag => |graph| graph.reservation,
+        };
+    }
+
+    pub fn lookup(self: Plan, id: [16]u8) registry.Read {
+        if (self.claim()) |held| return .{ .graph_request = held.request.operationId() };
+        return .{ .operation = id };
+    }
+
+    pub fn bind(self: Plan, base: registry.Identity) registry.Identity {
+        var identity = base;
+        switch (self) {
+            .activation => identity.kind = .relational_activation,
+            .dag => |graph| {
+                identity.kind = .graph_commit;
+                if (graph.reservation) |held| identity.graph_request = held.request;
+            },
+        }
+        return identity;
+    }
+
+    pub fn retainsOutcome(self: Plan) bool {
+        return self.claim() != null;
+    }
+
+    /// Recheck the registry after reservation. A concurrent caller can
+    /// finish the request between the first lookup and participant discovery.
+    pub fn admit(self: Plan, source: *Registry, a: A, cut: registry.Snapshot, manifest: []const registry.Participant) !?distributed.CommitOutcome {
+        if (self.claim()) |held| if (try resumeIdentifiedGraph(source, a, held.request, cut)) |outcome| return outcome;
+        if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
+        switch (self) {
+            .activation => {},
+            .dag => |graph| {
+                const owner: ?ParticipantPlan.Claim = if (graph.reservation) |held| .{ .table = held.table_id, .group = held.request.shard_group } else null;
+                graph.participants.validate(manifest, owner) catch |err| {
+                    if (graph.reservation) |held| if (try held.rejectIfRemoved(source, a)) |outcome| return outcome;
+                    return err;
+                };
+            },
+        }
+        return null;
+    }
+
+    pub fn bindsHistory(self: Plan) bool {
+        return switch (self) {
+            .activation => false,
+            .dag => true,
+        };
+    }
+
+    /// On reply loss first try the terminal receipt, then resolve a competing
+    /// owner. Only the coordinator may abort its own undecided preparation.
+    pub fn reconcile(self: Plan, source: *Registry, a: A, observed: registry.Snapshot, preparation_error: ?anyerror) !?distributed.CommitOutcome {
+        const held = self.claim() orelse return null;
+        if (observed.graph_receipt) |receipt| return try graphReceiptOutcome(source, held.request, receipt);
+        const err = preparation_error orelse return null;
+        if (observed.records.len == 0) {
+            if (try held.rejectIfRemoved(source, a)) |outcome| return outcome;
+            if (err == error.MetadataMutationOutcomeUnknown) return error.CommitDecisionUnknown;
+            return err;
+        }
+        return resumeIdentifiedGraph(source, a, held.request, observed);
+    }
+
+    pub fn abortAction(self: Plan, cause: anyerror, version: u64) registry.Action {
+        if (self.retainsOutcome() and (cause == error.GraphCycle or cause == error.TransactionPrepareAbortedGraphCycle))
+            return .{ .reject_graph_cycle = version };
+        return .{ .abort = version };
+    }
+
+    pub fn afterAbort(self: Plan, decision: registry.Decision, participant_count: usize, cause: anyerror) !distributed.CommitOutcome {
+        if (self.retainsOutcome()) return identifiedGraphOutcome(decision, participant_count);
+        return switch (cause) {
+            error.IntentConflict => if (self == .dag) error.GraphConstraintBusy else cause,
+            // The participant may have prepared, but the authoritative
+            // catalog abort makes it impossible for it to commit.
+            error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown => error.TransactionPrepareAbortedUnavailable,
+            else => distributed.prepareFailureAfterAbort(cause),
+        };
+    }
+};
+
+/// These stateless formats have no publication-capture participant.
+pub fn validatePublication(manifest: []const registry.Participant) !void {
+    for (manifest) |part| if (part.publication_capture != null) return error.GraphConstraintNotReady;
+}
+
+/// Stable identities must always reconcile a competing reservation.
+pub fn mayReuseAdmission(identity: registry.Identity) bool {
+    return identity.kind == .graph_commit and identity.graph_request == null;
+}
+
+/// Only the scheduled source can wake delivery for an externally
+/// constrained write. The registry still fences every durable step.
+pub const Delivery = struct {
+    general: bool,
+    resolver: ?distributed.DagSourceResolver,
+
+    pub fn init(server: *http.ApiHttpServer, general: bool) ?Delivery {
+        const resolver = if (server.mutationBackgroundExecutionPermitted()) server.cfg.dag_source_resolver else null;
+        if (!general and resolver == null) return null;
+        return .{ .general = general, .resolver = resolver };
+    }
+
+    pub fn select(self: Delivery, record: registry.Record, context: *local.api_operation.RequestContext) !bool {
+        if (record.identity.kind != .graph_commit) return self.general;
+        const resolver = self.resolver orelse return false;
+        const source = for (record.participants) |member| {
+            if (member.dag) |dag| if (dag.capturesSource()) break member;
+        } else return error.InvalidCatalogRecord;
+        if (!try resolver.maySchedule(source.route.route.group_id)) return false;
+        context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+        return true;
+    }
+};
+
+test "mutation constraint plan replays the sealed receipt before admission and after a lost decision" {
+    const a = std.testing.allocator;
+    const server = try a.create(http.ApiHttpServer);
+    defer a.destroy(server);
+    var source: Registry = .{ .server = server, .context = .{}, .database_id = 1 };
+    var participants: ParticipantPlan = .{};
+    defer participants.deinit(a);
+    const request: registry.GraphRequest = .{ .shard_group = 9, .request_id = 45, .fingerprint = @splat(7) };
+    const plan: Plan = .{ .dag = .{ .participants = &participants, .reservation = .{ .request = request, .name = "docs", .table_id = 3 } } };
+    const id = request.operationId();
+    const realm: [16]u8 = @splat(4);
+    const hex = std.fmt.bytesToHex(realm, .lower);
+    const identity = plan.bind(.{
+        .gid = "",
+        .database_id = 1,
+        .principal = .bootstrap,
+        .txn_id = id,
+        .operation_id = id,
+        .metadata_incarnation = hex,
+        .begin_timestamp = 10,
+        .expires_at_unix_ns = 100,
+        .plan_digest = @splat(5),
+        .manifest_digest = @splat(6),
+    });
+    try std.testing.expect(identity.kind == .graph_commit);
+    try std.testing.expectEqualDeep(request, identity.graph_request.?);
+    try std.testing.expect(!mayReuseAdmission(identity));
+    var cut: registry.Snapshot = .{
+        .incarnation = realm,
+        .head = 2,
+        .active = 0,
+        .records = &.{},
+        .graph_receipt = .{
+            .owner = .{ .metadata_incarnation = hex, .operation_id = id, .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+            .principal = .bootstrap,
+            .database_id = 1,
+            .request = request,
+            .participant_count = 3,
+            .decision = .{ .status = .committed, .version = 11 },
+        },
+    };
+    try cut.validateRequestLookup(plan.lookup(id));
+    try std.testing.expectError(error.InvalidSqlBackendResponse, cut.validateRequestLookup(.{ .operation = id }));
+    // The source no longer has an authority in the current plan. Nothing
+    // should consult it or execute another mutation once the receipt wins.
+    const prior = (try plan.admit(&source, a, cut, &.{})).?;
+    try std.testing.expectEqual(3, prior.committed.participant_count);
+    for ([_]?anyerror{ error.MetadataMutationOutcomeUnknown, null }) |cause| {
+        try std.testing.expectEqualDeep(prior, (try plan.reconcile(&source, a, cut, cause)).?);
+    }
+    source.database_id = 2;
+    try std.testing.expectError(error.Forbidden, plan.admit(&source, a, cut, &.{}));
+    source.database_id = 1;
+    cut.graph_receipt.?.request.fingerprint = @splat(8);
+    try std.testing.expectError(error.RequestConflict, plan.reconcile(&source, a, cut, null));
+    cut.graph_receipt.?.request = request;
+    cut.graph_receipt.?.decision = .{ .status = .aborted, .version = 11, .graph_cycle = true };
+    try std.testing.expectError(error.GraphCycle, plan.admit(&source, a, cut, &.{}));
+    cut.graph_receipt.?.decision.graph_cycle = false;
+    cut.graph_receipt.?.participant_count = 0;
+    try std.testing.expectError(error.IdentifiedGraphIndexRemoved, plan.admit(&source, a, cut, &.{}));
+}
+
+test "mutation constraint plan only journals cycle rejection for a reserved identity" {
+    var participants: ParticipantPlan = .{};
+    defer participants.deinit(std.testing.allocator);
+    const pending: Plan = .{ .dag = .{ .participants = &participants, .reservation = null } };
+    const claim: Reservation = .{ .table_id = 2, .name = "docs", .request = .{ .shard_group = 9, .request_id = 45, .fingerprint = @splat(7) } };
+    const keyed: Plan = .{ .dag = .{ .participants = &participants, .reservation = claim } };
+    const activation: Plan = .activation;
+    const aborted: registry.Decision = .{ .status = .aborted, .version = 10 };
+    for ([_]anyerror{ error.GraphCycle, error.TransactionPrepareAbortedGraphCycle }) |err| {
+        try std.testing.expectEqual(10, keyed.abortAction(err, 10).reject_graph_cycle);
+        try std.testing.expectEqual(10, pending.abortAction(err, 10).abort);
+        try std.testing.expectEqual(10, activation.abortAction(err, 10).abort);
+    }
+    try std.testing.expectEqual(10, keyed.abortAction(error.IntentConflict, 10).abort);
+    try std.testing.expectError(error.GraphConstraintBusy, pending.afterAbort(aborted, 1, error.IntentConflict));
+    try std.testing.expectError(error.IntentConflict, activation.afterAbort(aborted, 1, error.IntentConflict));
+    try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, keyed.afterAbort(aborted, 1, error.GraphCycle));
+    try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, activation.afterAbort(aborted, 1, error.RaftBatchWriteOutcomeUnknown));
+}
+
+test "mutation constraint plan honors a receipt published while removing a reservation" {
+    const Probe = struct {
+        const request: registry.GraphRequest = .{ .shard_group = 7, .request_id = 42, .fingerprint = @splat(3) };
+        const realm: [16]u8 = @splat(4);
+        const absent: registry.Snapshot = .{ .incarnation = realm, .head = 5, .active = 0, .records = &.{} };
+        result: enum { removed, committed, cycle, unknown },
+        submissions: usize = 0,
+        reads: usize = 0,
+
+        fn status(_: *anyopaque) !@import("../metadata/api.zig").MetadataStatus {
+            return error.TestUnexpectedResult;
+        }
+
+        fn catalog(raw: *anyopaque, alloc: A, _: local.api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (call) {
+                .sql_prepared_mutate => |op| {
+                    self.submissions += 1;
+                    try std.testing.expectEqualDeep(request, op.operation.reject_unadmitted_graph.graph_request);
+                    try std.testing.expectEqual(5, op.admission.head);
+                    try std.testing.expectEqual(3, op.operation.reject_unadmitted_graph.table_id);
+                    const reply: registry.outcomes.Outcome = .{ .success = .{
+                        .revision = 7,
+                        .identity = null,
+                        .removed = 0,
+                        .no_op = self.result != .removed,
+                    } };
+                    return std.json.Stringify.valueAlloc(alloc, reply, .{});
+                },
+                .sql_prepared_read => |lookup| {
+                    self.reads += 1;
+                    try std.testing.expectEqualDeep(request.operationId(), lookup.graph_request);
+                    if (self.result == .unknown) return error.ReadUnavailable;
+                    var winner = absent;
+                    winner.graph_receipt = .{
+                        .owner = .{
+                            .metadata_incarnation = std.fmt.bytesToHex(realm, .lower),
+                            .operation_id = request.operationId(),
+                            .admission_digest = @splat(9),
+                            .expires_at_unix_ns = 100,
+                        },
+                        .principal = .bootstrap,
+                        .database_id = 1,
+                        .request = request,
+                        .participant_count = 2,
+                        .decision = .{
+                            .status = if (self.result == .cycle) .aborted else .committed,
+                            .version = 8,
+                            .graph_cycle = self.result == .cycle,
+                        },
+                    };
+                    return std.json.Stringify.valueAlloc(alloc, winner, .{});
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const server = try a.create(http.ApiHttpServer);
+    for (std.enums.values(@FieldType(Probe, "result"))) |result| {
+        var probe: Probe = .{ .result = result };
+        server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
+        var source: Registry = .{ .server = server, .context = .{}, .database_id = 1 };
+        const outcome = closeReservation(&source, a, Probe.request, 3, Probe.absent, @splat(2));
+        switch (result) {
+            .removed => try std.testing.expectError(error.IdentifiedGraphIndexRemoved, outcome),
+            .committed => try std.testing.expectEqual(2, (try outcome).?.committed.participant_count),
+            .cycle => try std.testing.expectError(error.GraphCycle, outcome),
+            .unknown => try std.testing.expectError(error.CommitDecisionUnknown, outcome),
+        }
+        try std.testing.expectEqual(1, probe.submissions);
+        try std.testing.expectEqual(@as(usize, @intFromBool(result != .removed)), probe.reads);
+    }
+}

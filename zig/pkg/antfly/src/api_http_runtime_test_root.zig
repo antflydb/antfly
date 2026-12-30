@@ -55,6 +55,9 @@ test {
     _ = @import("api/protected_future.zig");
     _ = @import("api/sql/testing/graph_overlay_test.zig");
     _ = @import("api/graph_execution.zig");
+    _ = @import("api/mutation_constraints.zig");
+    _ = @import("api/generated_graph_publication.zig");
+    _ = @import("api/sql/session/prepared_coordinator.zig");
     _ = @import("api/graph_statement_source.zig");
     _ = @import("api/retained_read_client.zig").consumer_tests;
     _ = @import("api/sql/session/connection_record.zig");

@@ -320,8 +320,18 @@ pub const Identity = struct {
         const decision_owner = try self.owner(a);
         return local.storage_pessimistic_lock_authority.preparedLease(.{ .home = .metadata, .group = group, .incarnation = incarnation }, self.database_id, self.session.?.owner_node_id, .{ .operation = decision_owner.operation_id, .admission = decision_owner.admission_digest });
     }
+    /// A reused operation ID does not prove ownership of its current
+    /// decision. Compare the complete sealed owners before any recovery CAS.
+    pub fn sameOwner(self: Identity, a: A, other: Identity) !bool {
+        return (try self.owner(a)).eql(try other.owner(a));
+    }
+
+    pub fn stateless(self: Identity) bool {
+        return self.kind == .graph_commit or self.kind == .relational_activation;
+    }
+
     pub fn autoCommit(self: Identity) bool {
-        return self.kind == .session_commit or self.kind == .graph_commit or self.kind == .relational_activation;
+        return self.kind == .session_commit or self.stateless();
     }
 
     pub fn requiresConnectionDecoder(self: Identity) bool {
@@ -374,7 +384,7 @@ pub const Identity = struct {
         if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
         if (self.kind == .relational_activation and (self.history_completion != null or self.principal.kind != .bootstrap or self.native_service != null or
             self.commit_sync_level != .write or !std.mem.eql(u8, &self.txn_id, &self.operation_id))) return error.InvalidCatalogMutation;
-        if ((self.kind == .graph_commit or self.kind == .relational_activation) and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
+        if (self.stateless() and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
             self.catalog_participant != null))
             return error.InvalidCatalogMutation;
         if (self.autoCommit() and self.commit_sync_level == .propose) return error.InvalidCatalogMutation;
@@ -2146,6 +2156,23 @@ pub const Snapshot = struct {
     graph_receipt: ?GraphReceipt = null,
     outstanding_receipts: u64 = 0,
     next_after: ?[16]u8 = null,
+
+    pub fn validateRequestLookup(cut: Snapshot, lookup: Read) !void {
+        if (cut.graph_receipt) |receipt| {
+            if (lookup != .graph_request or cut.records.len != 0 or cut.receipts.len != 0 or
+                !std.mem.eql(u8, &receipt.owner.operation_id, &lookup.graph_request)) return error.InvalidSqlBackendResponse;
+            try receipt.validate();
+            if (!std.mem.eql(u8, &receipt.owner.metadata_incarnation, &std.fmt.bytesToHex(cut.incarnation, .lower))) return error.CatalogGenerationChanged;
+        }
+        if (lookup == .graph_request) {
+            if (cut.records.len > 1 or cut.receipts.len != 0) return error.InvalidSqlBackendResponse;
+            if (cut.records.len == 1) {
+                const identity = cut.records[0].identity;
+                if (identity.graph_request == null or
+                    !std.mem.eql(u8, &identity.operation_id, &lookup.graph_request)) return error.InvalidSqlBackendResponse;
+            }
+        }
+    }
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();

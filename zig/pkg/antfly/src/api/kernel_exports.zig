@@ -361,7 +361,7 @@ fn attachAgentJobGroup(context: *const CallContext) callconv(.c) abi.Status {
 pub fn generatedDagPublication(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(abi.GeneratedDagPublicationInput, bool, context)) |failure| return failure;
     const in = input(abi.GeneratedDagPublicationInput, context);
-    output(bool, context).* = @import("sql/session/prepared_coordinator.zig").driveGeneratedGraphPublication(&serverState(context).server, in.*) catch |err| return fail(err);
+    output(bool, context).* = @import("generated_graph_publication.zig").driveGeneratedGraphPublication(&serverState(context).server, in.*) catch |err| return fail(err);
     return .ok;
 }
 

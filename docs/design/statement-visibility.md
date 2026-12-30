@@ -100,6 +100,22 @@ After reading any earlier decision, compare the measured
 cohort with that plan before BEGIN. An identified source can enlist remote
 voters, but every writer must still match both the reserved table and group.
 
+The constraint plan in `api/mutation_constraints.zig` owns reservation
+recovery, rejection and the meaning of a terminal receipt. A successful
+no-op when closing a reservation tells us only that a decision already
+exists. Read that decision in the same metadata incarnation and check the
+principal, database and request fingerprint. Report an unknown outcome if
+the receipt cannot be established. Only a new removal decision or its
+zero-participant receipt proves that the index was removed.
+
+The prepared coordinator validates publication eligibility for every
+stateless plan before sealing the roster. It uses one ownership check for
+failed preparation and decision delivery. Recovery compares the complete
+sealed identity, including the plan and participant digests. Generated
+graph publication applies the same check before rejecting a preparation.
+Only the original undecided preparation at its observed revision can
+accept the conditional abort.
+
 The storage owner provides a receipt at the applied prefix. For an
 imported history the signed cut already covers the result. For a live
 quorum log the reader checks scope, expiry, prefix coverage and the result
@@ -114,6 +130,13 @@ the observation. Raft installs a byte-specific permit under the existing
 driver guard and records the waiter in the same critical section. QuePaxa
 chooses conditionally at the sampled slot and releases the admission gate
 before applying. Both confirm the effect after application.
+
+A local policy refusal after a receipt miss is provisional. QuePaxa
+rechecks the applied prefix after releasing the routing guard. A mounted
+replica can do that without reopening a stale storage descriptor. A
+log-only replica uses its existing quorum repair barrier. If the prefix
+changed, reconsider the receipt before returning any policy error.
+Cancellation and the original deadline bound every attempt.
 
 1. Check current authorization, role and target scope. The credential and
    shard qualify a public key. Freeze the logical request fingerprint before
