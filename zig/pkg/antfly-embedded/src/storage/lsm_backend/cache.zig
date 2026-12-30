@@ -775,6 +775,12 @@ pub const Cache = struct {
         const manager = self.resource_manager orelse return false;
         const ledger = &manager.lifetimes;
         if (!ledger.adaptive_blocks and !ledger.ingest_cache_guard) return false;
+        if (ledger.ingest_cache_guard and resource_manager_mod.LinkedAllocationProbe.key_sweep) {
+            // Keep cache hits and pinned handles. Do not teach the
+            // admission filter that repeated seeks in a count are reuse.
+            ledger.observeEvent(.transient_scan);
+            return true;
+        }
         const scan = resource_manager_mod.LinkedAllocationProbe.one_pass;
         const level = if (ledger.adaptive_blocks) ledger.blockAdmissionLevel() else 0;
         // Before the host starts thrashing, keep room for serving reads. Only
@@ -2282,21 +2288,29 @@ test "lifetime pressure count scan restores demand admission after an error" {
     defer hot.release();
     const Sweep = struct {
         fn run(c: *Cache) !void {
-            const scan = Probe.enterOnePass();
+            const scan = Probe.enterKeySweep();
             defer scan.leave();
-            try std.testing.expect(Probe.current == .query);
+            try std.testing.expect(Probe.current == .query and !Probe.one_pass);
             const read = Probe.enter(.lsm_read);
             defer read.leave();
             var existing = c.retainRunTablePhysicalBlock("hot", 1, 1, 0, 2048) orelse return error.MissingBlock;
             defer existing.release();
-            var cold = try c.putRunTablePhysicalBlock("cold", 1, 1, 0, 1, try std.testing.allocator.dupe(u8, "x"));
-            defer cold.release();
-            try std.testing.expect(cold.cache == null);
+            for (0..2) |_| {
+                var cold = try c.putRunTablePhysicalBlock("cold", 1, 1, 0, 1, try std.testing.allocator.dupe(u8, "x"));
+                defer cold.release();
+                try std.testing.expect(cold.cache == null);
+            }
+            {
+                const nested = Probe.enter(.query);
+                defer nested.leave();
+                try std.testing.expect(!Probe.key_sweep);
+            }
+            try std.testing.expect(Probe.key_sweep);
             return error.Interrupted;
         }
     };
     try std.testing.expectError(error.Interrupted, Sweep.run(&cache));
-    try std.testing.expect(!Probe.one_pass and Probe.current == .query);
+    try std.testing.expect(!Probe.key_sweep and !Probe.one_pass and Probe.current == .query);
     var demand = try cache.putRunTablePhysicalBlock("new", 1, 1, 0, 1, try a.dupe(u8, "y"));
     defer demand.release();
     try std.testing.expect(demand.cache == &cache);

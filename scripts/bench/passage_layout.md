@@ -808,10 +808,10 @@ or changed hit digest fails the trial.
 
 * With `--prime`, use `no-scan` to move just that check back to the end.
   The `guard` arm keeps the sweep and enables
-  `ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD`. The LSM cache can serve first-use
-  data blocks transiently after half its budget is occupied. Existing
-  hits and pinned handles remain valid. The driver requires actual cache
-  bypasses by the idle sample. An inactive guard is inconclusive.
+  `ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD`. The cache serves new data blocks
+  transiently throughout that synchronous count. Existing hits and pinned
+  handles remain valid. The driver requires more bypasses within the
+  sweep than either control. An inactive guard is inconclusive.
 * The control uses the fixture's 64 MiB LSM cache. The `lsm32`, `lsm16`,
   `lsm8` and `lsm4` arms change only its capacity in MiB. Compare actual
   occupancy and charged memory at idle, after the first pass and after the

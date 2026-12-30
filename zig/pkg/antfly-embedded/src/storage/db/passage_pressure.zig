@@ -699,9 +699,11 @@ fn probeTree(comptime DB: type, a: std.mem.Allocator, rows: usize, answers: []Re
     // the latency sample unless deliberately simulating scan pollution.
     const prime = platform.env.getenvBool("ANTFLY_BENCH_FIXED_PRIME");
     const initial = cache.currentBytes();
+    const bypassed = bypassedBlocks(&cache);
     const count_start = now();
     if (prime) try std.testing.expectEqual(rows, try db.primaryDocCount(a));
-    emit("prime", .{ .enabled = prime, .initial = initial, .after = cache.currentBytes(), .elapsed_us = (now() - count_start) / std.time.ns_per_us });
+    const count_us = (now() - count_start) / std.time.ns_per_us;
+    emit("prime", .{ .enabled = prime, .initial = initial, .after = cache.currentBytes(), .elapsed_us = count_us, .bypassed = bypassedBlocks(&cache) - bypassed });
     const opened = try Snapshot.sample();
     try opened.report(before, "open", 0);
     const idle = now();
@@ -719,12 +721,16 @@ fn probeTree(comptime DB: type, a: std.mem.Allocator, rows: usize, answers: []Re
     if (!prime) try std.testing.expectEqual(rows, try db.primaryDocCount(a));
 }
 
+fn bypassedBlocks(cache: *const Cache) u64 {
+    const stats = cache.snapshotStats();
+    return stats.run_table_block.policy_bypasses + stats.run_table_physical_block.policy_bypasses;
+}
+
 // Sample outside the timed windows. These charges overlap anonymous RSS.
 fn reportCache(cache: *const Cache, manager: *Manager, phase: []const u8) void {
     const snapshot = manager.snapshot();
-    const stats = cache.snapshotStats();
     emit("cache", .{
-        .bypassed = stats.run_table_block.policy_bypasses + stats.run_table_physical_block.policy_bypasses,
+        .bypassed = bypassedBlocks(cache),
         .phase = phase,
         .capacity = cache.max_bytes,
         .used = cache.currentBytes(),

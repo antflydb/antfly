@@ -34,7 +34,7 @@ class FixedTree(unittest.TestCase):
             self.lines.append(f"passage_{name} {json.dumps(value)}")
 
         emit("config", **self.seed["config"])
-        emit("prime", enabled=False, initial=40, after=40, elapsed_us=0)
+        emit("prime", enabled=False, initial=40, after=40, elapsed_us=0, bypassed=0)
         emit("reopen", elapsed_us=4000)
         emit("quiet", elapsed_us=1_000_000)
         samples = [("start", 0, 100, 0)]
@@ -133,8 +133,11 @@ class FixedTree(unittest.TestCase):
         self.assertFalse(fixture.exercised(row))
         row["prime"]["enabled"] = True
         self.assertFalse(fixture.exercised(row))
-        row["cache"]["idle"]["bypassed"] = 1
-        self.assertTrue(fixture.exercised(row))
+        row["cache"]["idle"]["bypassed"] = 8
+        self.assertFalse(fixture.exercised(row))
+        row["prime"]["bypassed"] = 3
+        self.assertFalse(fixture.exercised(row, 3))
+        self.assertTrue(fixture.exercised(row, 2))
         row.update(arm="no-scan", flags={})
         self.assertFalse(fixture.exercised(row))
         row["prime"]["enabled"] = False
