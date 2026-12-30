@@ -10593,7 +10593,10 @@ pub const HBCIndex = struct {
         if (!self.nativeBackupUsesPostingFiles()) return null;
         if (self.experimentalPostingMutationCaptureActive() or self.write_session_depth != 0)
             return error.NativeBackupProjectionNotQuiescent;
-        var store = try self.openExperimentalPostingStore();
+        const location = try self.experimentalPostingStoreLocation();
+        const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
+        defer self.alloc.free(posting_root);
+        var store = try posting_segment_store_mod.Store.openScopedForBackup(self.alloc, location.storage, posting_root, self.posting_scope);
         defer store.deinit();
         if (self.leann == null and store.covered_source_sequence != expected_source_sequence)
             return error.NativeBackupProjectionNotQuiescent;

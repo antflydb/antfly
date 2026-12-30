@@ -58445,6 +58445,20 @@ pub const DB = struct {
 
     pub fn installRestoreStagingBootstrap(self: *DB, alloc: Allocator, descriptor: @import("restore_staging.zig").OwnerBootstrap) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("installRestoreStagingBootstrap", .{ self, alloc, descriptor });
+        const phase = try self.persistRestoreStagingBootstrap(alloc, descriptor);
+        // Empty private indexes may already have encrypted coverage frames.
+        // A stopped voter need never see a source page or an idle worker.
+        // Recheck an exact canceled descriptor on recovery, outside apply.
+        // Repeated page admission and published owners need no WAL sweep.
+        if (descriptor.scope.population != null or (phase != .reserved and phase != .canceled)) return;
+        if (!self.open_mode.allowsIndexWorkers() or self.core.discard_storage_writes) return error.ReadOnly;
+        self.core.index_manager.publishHiddenRestoreWalBoundaries(self.core.apply_mutex) catch |err| return switch (err) {
+            error.IndexApplyBusy => error.WriterLocked,
+            else => err,
+        };
+    }
+
+    fn persistRestoreStagingBootstrap(self: *DB, alloc: Allocator, descriptor: @import("restore_staging.zig").OwnerBootstrap) !@import("restore_staging.zig").Phase {
         const staging = @import("restore_staging.zig");
         try descriptor.validate();
         try @import("../../schema/restore_migration.zig").validate(alloc, descriptor.schema_json, descriptor.read_schema_json);
@@ -58467,7 +58481,7 @@ pub const DB = struct {
         };
         if (previous) |bytes| {
             if (!std.mem.eql(u8, bytes, encoded)) return error.RestoreStagingScopeChanged;
-            return;
+            return progress.value.phase;
         }
         if (progress.value.phase != .reserved) return error.RestoreStagingScopeChanged;
         const public_json = txn.get(public_schema_json_key) catch |err| switch (err) {
@@ -58480,6 +58494,7 @@ pub const DB = struct {
         try txn.commit();
         txn_open = false;
         try self.core.store.sync(true);
+        return .reserved;
     }
 
     pub fn readRestoreStagingBootstrap(self: *DB, alloc: Allocator) !?std.json.Parsed(@import("restore_staging.zig").OwnerBootstrap) {
@@ -122152,6 +122167,20 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
     defer scope.deinit();
     const marker = try std.fs.path.join(a, &.{ store.root_dir, posting.authority_name });
     defer a.free(marker);
+
+    if (authoritative) {
+        // The backup pins the complete extent without advancing the live
+        // writer's CURRENT. A second writer here would stale its close fence.
+        var captured = (try index.nativeBackupGeneration(a, 0)) orelse return error.TestUnexpectedResult;
+        defer captured.deinit();
+        defer std.crypto.secureZero(u8, captured.current_bytes);
+        const manifest = try frames.openControl(&scope, captured.current_bytes, frames.posting_manifest_magic);
+        try std.testing.expectEqualSlices(u8, &expected.encode(), manifest);
+        const live = try std.Io.Dir.cwd().readFileAlloc(io, current, a, .limited(expected.encode().len + frames.manifest_overhead + 1));
+        defer a.free(live);
+        defer std.crypto.secureZero(u8, live);
+        try std.testing.expectEqualSlices(u8, &store.checkpoint.?.encode(), try frames.openControl(&scope, live, frames.posting_manifest_magic));
+    }
 
     // A busy publication is a failed close, not permission to release the
     // writer. Retry on the same drained handle without another source write.

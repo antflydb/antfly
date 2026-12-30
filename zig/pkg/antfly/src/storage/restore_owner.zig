@@ -41,7 +41,21 @@ pub const Environment = struct {
     cache_path: []const u8,
     source_byte_budget: usize = @import("../api/restore_materialization.zig").chunk_bytes,
     proposer: Proposer,
+
+    fn sourceLocation(self: Environment) SourceLocation {
+        return .{ .io = self.io, .runtime = self.runtime, .cache_path = self.cache_path };
+    }
 };
+
+const SourceLocation = struct {
+    io: std.Io,
+    runtime: *db.background_runtime.BackendRuntime,
+    cache_path: []const u8,
+};
+
+pub fn sourceCachePath(alloc: std.mem.Allocator, target: *db.DB, scope: staging.Scope) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{s}.restore-source-{s}", .{ target.core.path, std.fmt.bytesToHex(scope.digest(), .lower) });
+}
 
 fn snapshotRecord(source: Source) backups.ShardSnapshot {
     return .{
@@ -163,6 +177,16 @@ fn requireDecoderEnrollment(io: std.Io, protection: DecoderProtection, path: []c
         return error.InvalidRestoreSourceCheckpoint;
 }
 
+/// A page can pass the initial status check before a different voter
+/// finishes this job. Recheck under the source generation lock before a
+/// delayed page can recreate a decoder or tail spool after retirement.
+fn requireActiveSource(alloc: std.mem.Allocator, target: *db.DB, scope: staging.Scope) !void {
+    var progress = (try target.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
+    defer progress.deinit();
+    if (progress.value.phase == .published or progress.value.phase == .canceled or
+        !std.mem.eql(u8, &progress.value.scope.digest(), &scope.digest())) return error.RestoreStagingScopeChanged;
+}
+
 /// Build a source decoder once per scope, using the existing generation
 /// staging/publish protocol. Replays open the same immutable decoder; they do
 /// not download or hash the corpus for each 128-row import page.
@@ -173,6 +197,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     defer alloc.free(marker);
     var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(env.cache_path, env.runtime, env.io);
     defer transition.deinit();
+    try requireActiveSource(alloc, target, input.scope);
     const existing = native_backup.readFileAlloc(alloc, env.io, marker, 64) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -503,18 +528,72 @@ fn publishSinglePassDecoder(alloc: std.mem.Allocator, env: Environment, transiti
     if (result != .durable) return error.RestoreSourceDurabilityUncertain;
 }
 
+/// Applying a finish is common to all voters. The node that prepared a
+/// decoder may no longer be the node receiving the final owner RPC. Retire
+/// that local copy only for the current, durably applied terminal receipt.
+pub fn releaseAppliedSource(alloc: std.mem.Allocator, target: *db.DB, finish: @FieldType(staging.Control, "finish"), entry: db.OrderedApplyReceipt) !void {
+    if (finish.phase != .published and finish.phase != .canceled) return;
+    // Observe both markers under one apply fence. Consensus must never
+    // wait for a foreground writer or hold that fence over an exchange.
+    var progress = observed: {
+        if (!target.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
+        defer target.core.unlockApplyShared();
+        const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
+        const current = (try receipts.readOrderedApplyReceipt(alloc, target.core.store)) orelse return;
+        if (entry.index != current.index or entry.term != current.term) return;
+        break :observed (try target.restoreStagingStatus(alloc)) orelse return;
+    };
+    defer progress.deinit();
+    const scope = progress.value.scope;
+    if (scope.population != null or progress.value.phase != finish.phase or !std.mem.eql(u8, &scope.digest(), &finish.scope)) return;
+    if (!scope.target_namespace.eql(target.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+    const path = try sourceCachePath(alloc, target, scope);
+    defer alloc.free(path);
+    const runtime = target.backend_runtime;
+    try releaseSource(alloc, target, .{
+        .runtime = runtime,
+        .io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable,
+        .cache_path = path,
+    }, &progress.value, .applied);
+}
+
+fn evictSourceCaches(target: *db.DB, io: std.Io) void {
+    target.restore_decoder_cache.retire(io);
+    target.rewrite_program_cache.evict(io);
+    target.rewrite_tail_cache.mutex.lockUncancelable(io);
+    target.rewrite_tail_cache.clear();
+    target.rewrite_tail_cache.mutex.unlock(io);
+}
+
 /// Reclaim corpus files through the existing durable retired-generation GC.
 /// Keep only an exact scope tombstone; a lost response makes this O(1) on retry.
-fn releaseSource(alloc: std.mem.Allocator, env: Environment, scope: staging.Scope) !void {
-    try releaseSourceAt(alloc, env, scope);
-    var work = env;
+fn releaseSource(alloc: std.mem.Allocator, target: *db.DB, env: SourceLocation, progress: *const staging.Progress, mode: enum { owner, replica, applied }) !void {
+    evictSourceCaches(target, env.io);
+    const scope = progress.scope;
+    if (scope.population != null) return;
+    // Cancellation does not run projection validation. Before retiring its
+    // source, fence the private target's authenticated WALs on every voter,
+    // including one with no decoder files or only a partial import.
+    if (progress.phase == .canceled) {
+        if (!target.open_mode.allowsIndexWorkers() or target.core.discard_storage_writes) return error.ReadOnly;
+        target.core.index_manager.publishHiddenRestoreWalBoundaries(target.core.apply_mutex) catch |err| return switch (err) {
+            error.IndexApplyBusy => if (mode == .applied) error.RaftApplyWriterUnavailable else error.RestoreValidationPending,
+            else => err,
+        };
+    }
     const work_path = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
     defer alloc.free(work_path);
+    // Untouched voters need no new directories. Either local tree may be
+    // the sole survivor of an interrupted transfer or terminal exchange.
+    if (mode != .owner and !try restoreFilePresent(alloc, env.io, env.cache_path, ".") and
+        !try restoreFilePresent(alloc, env.io, work_path, ".")) return;
+    try releaseSourceAt(alloc, env, scope);
+    var work = env;
     work.cache_path = work_path;
     try releaseSourceAt(alloc, work, scope);
 }
 
-fn releaseSourceAt(alloc: std.mem.Allocator, env: Environment, scope: staging.Scope) !void {
+fn releaseSourceAt(alloc: std.mem.Allocator, env: SourceLocation, scope: staging.Scope) !void {
     var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(env.cache_path, env.runtime, env.io);
     defer transition.deinit();
     const marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.released", .{env.cache_path});
@@ -532,6 +611,9 @@ fn releaseSourceAt(alloc: std.mem.Allocator, env: Environment, scope: staging.Sc
         };
         if (confirmed) return;
     }
+    // A partial materialization can lack the marker. A conflicting marker
+    // must never be overwritten, including after a prepared rollback.
+    _ = try @import("../api/restore_materialization.zig").hasScope(alloc, env.io, env.cache_path, scope);
     var candidate = try transition.beginStaging();
     defer candidate.deinit();
     try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(env.io, candidate.path());
@@ -561,8 +643,13 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
     var before = (try target.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
     defer before.deinit();
     if (!std.mem.eql(u8, &before.value.scope.digest(), &input.scope.digest())) return error.RestoreStagingScopeChanged;
+    if (input.published_receipt_only and before.value.phase != .published) return error.RestoreStagingInProgress;
+    // A cold owner may have committed the receipt before either local
+    // exchange completed. Reconcile both before acknowledging recovery.
+    if (input.action == .status and !input.native_empty_identity and
+        (before.value.phase == .published or before.value.phase == .canceled))
+        try releaseSource(alloc, target, env.sourceLocation(), &before.value, .replica);
     if (input.published_receipt_only) {
-        if (before.value.phase != .published) return error.RestoreStagingInProgress;
         return .{ .phase = .published, .rows = before.value.rows, .receipt = before.value.receipt() };
     }
     if (input.action == .capture_initial) {
@@ -627,15 +714,16 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
         else => null,
     };
     if (desired) |phase| if (before.value.phase == phase) {
-        target.restore_decoder_cache.retire(env.io);
-        target.rewrite_program_cache.evict(env.io);
-        target.rewrite_tail_cache.mutex.lockUncancelable(env.io);
-        target.rewrite_tail_cache.clear();
-        target.rewrite_tail_cache.mutex.unlock(env.io);
-        if (phase == .published or phase == .canceled) if (input.scope.population == null) try releaseSource(alloc, env, input.scope);
+        if (phase == .published or phase == .canceled)
+            try releaseSource(alloc, target, env.sourceLocation(), &before.value, .owner)
+        else
+            evictSourceCaches(target, env.io);
         return .{ .phase = phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .restored_document_version = before.value.restored_document_version, .population = before.value.population };
     };
     if (before.value.phase == .canceled or before.value.phase == .published) return error.RestoreStagingScopeChanged;
+    // A bounded validation turn can leave the owner imported. Do not put
+    // publication ahead of its validation receipt in the ordered log.
+    if (input.action == .publish and before.value.phase != .validated) return error.RestoreStagingInProgress;
     // Snapshot import is an idempotent advance operation, not a read followed
     // by a separate begin RPC. The compiled proposer captures at most ONE
     // batch: on a reserved owner this turn only admits the scope, and the
@@ -698,6 +786,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                 // No target apply lock is held during bounded chunk fsync.
                 var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(env.cache_path, env.runtime, env.io);
                 defer transition.deinit();
+                try requireActiveSource(alloc, target, input.scope);
                 const cache = &target.rewrite_tail_cache;
                 try cache.mutex.lock(env.io);
                 defer cache.mutex.unlock(env.io);
@@ -825,12 +914,8 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
     var after = (try target.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
     defer after.deinit();
     if (after.value.phase == .published or after.value.phase == .canceled) {
-        target.restore_decoder_cache.retire(env.io);
-        target.rewrite_program_cache.evict(env.io);
-        target.rewrite_tail_cache.mutex.lockUncancelable(env.io);
-        target.rewrite_tail_cache.clear();
-        target.rewrite_tail_cache.mutex.unlock(env.io);
-        if (input.scope.population == null) try releaseSource(alloc, env, input.scope);
+        if (!std.mem.eql(u8, &after.value.scope.digest(), &input.scope.digest())) return error.RestoreStagingScopeChanged;
+        try releaseSource(alloc, target, env.sourceLocation(), &after.value, .owner);
     }
     const admission_receipt = if (input.action == .install_generation_admissions) try target.restoreGenerationAdmissionReceipt() else null;
     const native_empty = if (input.action == .install_native_empty) try nativeEmptyReceipt(target, input.native_empty_install.?) else null;
@@ -1609,6 +1694,109 @@ fn requireRepositorySchema(alloc: std.mem.Allocator, decoder: *db.DB, artifact: 
     if (artifact.repository_schema_digest) |expected| try decoder.requireRestoreRepositorySchema(alloc, expected);
 }
 
+test "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys", alloc);
+    defer alloc.free(key_path);
+    const path = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(key_path).?, "target" });
+    defer alloc.free(path);
+    var runtime = try db.background_runtime.BackendRuntime.init(alloc, .{ .backend = .manual, .filesystem_io = io });
+    defer runtime.deinit();
+    var keys: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = io, .path = key_path };
+    var target = try db.DB.open(alloc, path, .{
+        .backend_runtime = &runtime,
+        .identity_namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 22 },
+        .primary_backend = .{ .lsm = .{ .directory_key = .{ .io = io, .provider = keys.provider(), .owner = "hidden-target", .index_format = .graph } } },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    });
+    defer target.close();
+    try target.setSchemaJson(alloc, "{}");
+    const schema = try @import("antfly_local_sources").storage_schema.serializeSchema(alloc, target.core.schema orelse .{});
+    defer alloc.free(schema);
+    const scope: staging.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(3),
+        .source_namespace = .{ .table_id = 11, .shard_id = 12, .range_id = 12 },
+        .target_namespace = target.core.identity_namespace,
+        .target_schema_digest = staging.digest(schema),
+    };
+    const bootstrap: staging.OwnerBootstrap = .{
+        .scope = scope,
+        .table_name = "hidden",
+        .schema_json = "{}",
+        .indexes_json = "{\"profiles\":{\"type\":\"embeddings\",\"field\":\"embedding\",\"dimension\":2,\"external\":true}}",
+        .byte_range = .{ .start = "", .end = "" },
+    };
+    try target.core.index_manager.addAllNoBackfill(target.core.store, &.{.{
+        .name = "profiles",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+    }});
+    const dense = target.core.index_manager.denseIndex("profiles").?;
+    const index = dense.index;
+    index.setExperimentalPostingAuthorityTransitionPermitted(false);
+    try index.finalizeExperimentalPostingGenerationAtAppliedSequence(0, .{ .flatten = false, .make_authoritative = false });
+    var projection = index.projectionCheckpointMetadata();
+    projection.generation += 1;
+    try index.saveProjectionCheckpointMetadata(projection);
+    projection.generation += 1;
+    try index.saveProjectionCheckpointMetadata(projection);
+    const store = &index.experimental_posting_write_store.?;
+    const floor = store.wal_committed_bytes;
+    try std.testing.expect(store.wal_protection != null and floor > store.checkpoint.?.wal_committed_bytes);
+    try target.reserveRestoreStagingScoped(alloc, scope);
+    try target.installRestoreStagingBootstrap(alloc, bootstrap);
+    try std.testing.expectEqual(floor, store.checkpoint.?.wal_committed_bytes);
+
+    projection.generation += 1;
+    try index.saveProjectionCheckpointMetadata(projection);
+    const committed = store.wal_committed_bytes;
+    try std.testing.expect(committed > floor);
+    const entry: db.OrderedApplyReceipt = .{ .term = 1, .index = 1 };
+    const finish: @FieldType(staging.Control, "finish") = .{ .scope = scope.digest(), .phase = .canceled };
+    try @import("server_db_adapter.zig").applyOrdered(&target, .{
+        .restore_staging_scope = scope.digest(),
+        .restore_staging = .{ .finish = finish },
+    }, entry);
+
+    try releaseAppliedSource(alloc, &target, finish, .{ .term = 2, .index = 1 });
+    var other = finish;
+    other.scope[0] ^= 1;
+    try releaseAppliedSource(alloc, &target, other, entry);
+    var changed = bootstrap;
+    changed.table_name = "another-target";
+    try std.testing.expectError(error.RestoreStagingScopeChanged, target.installRestoreStagingBootstrap(alloc, changed));
+    {
+        try std.testing.expect(dense.apply_mutex.tryLock());
+        defer dense.apply_mutex.unlock();
+        try std.testing.expectError(error.WriterLocked, target.installRestoreStagingBootstrap(alloc, bootstrap));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, releaseAppliedSource(alloc, &target, finish, entry));
+    }
+    {
+        store.poisoned = true;
+        defer store.poisoned = false;
+        try std.testing.expectError(error.PostingStoreRequiresReopen, releaseAppliedSource(alloc, &target, finish, entry));
+    }
+    try std.testing.expectEqual(floor, store.checkpoint.?.wal_committed_bytes);
+    try releaseAppliedSource(alloc, &target, finish, entry);
+    try releaseAppliedSource(alloc, &target, finish, entry);
+    try std.testing.expectEqual(committed, store.checkpoint.?.wal_committed_bytes);
+    try std.testing.expectEqual(committed, store.wal_committed_bytes);
+    try std.testing.expect(!index.experimentalPostingWalAuthoritative());
+    try std.testing.expectEqual(entry, (try target.orderedApplyReceipt()).?);
+    const cache = try sourceCachePath(alloc, &target, scope);
+    defer alloc.free(cache);
+    try std.testing.expect(!try restoreFilePresent(alloc, io, cache, "."));
+}
+
 test "restore owner verified decoder authenticates an encrypted native checkpoint across reopen" {
     try testVerifiedDecoderOrigin(false, false, true, .bounded);
 }
@@ -1617,12 +1805,67 @@ test "restore owner verified decoder protects portable staging across reopen" {
     try testVerifiedDecoderOrigin(true, false, true, .bounded);
 }
 
+fn testFollowerRelease(alloc: std.mem.Allocator, env: Environment, target: *db.DB, scope: staging.Scope) !void {
+    // Simulate the importing voter missing the final owner RPC. Its durable
+    // progress and ordered receipt are from the real encrypted restore.
+    const spool = @import("../api/restore_spool.zig");
+    var owner: [64]u8 = undefined;
+    const key = restoreSpoolKey(target, scope, &owner) orelse return error.TestUnexpectedResult;
+    const root = try sourceCachePath(alloc, target, scope);
+    defer alloc.free(root);
+    const work = try std.fmt.allocPrint(alloc, "{s}.materializing", .{root});
+    defer alloc.free(work);
+    for ([_][]const u8{ root, work }) |path| {
+        try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(env.io, path);
+        var source = try spool.Spool.open(alloc, env.io, path, 3, key);
+        defer source.deinit();
+        _ = try source.append(0, "row", &.{});
+        try source.file.sync(env.io);
+    }
+    const entry = (try target.orderedApplyReceipt()) orelse return error.TestUnexpectedResult;
+    const finish: @FieldType(staging.Control, "finish") = .{ .scope = scope.digest(), .phase = .published };
+    var stale = entry;
+    stale.index -= 1;
+    try releaseAppliedSource(alloc, target, finish, stale);
+    stale = entry;
+    stale.term += 1;
+    try releaseAppliedSource(alloc, target, finish, stale);
+    var other = finish;
+    other.scope[0] ^= 1;
+    try releaseAppliedSource(alloc, target, other, entry);
+    try releaseAppliedSource(alloc, target, .{ .scope = scope.digest(), .phase = .canceled }, entry);
+    try std.testing.expect(try restoreFilePresent(alloc, env.io, root, spool.key_name));
+    try std.testing.expect(try restoreFilePresent(alloc, env.io, work, spool.key_name));
+    {
+        // Interruption between exchanges must not discard the work tree.
+        var busy = try generation.beginProcessExclusiveWithRuntimeAndIo(work, env.runtime, env.io);
+        defer busy.deinit();
+        try std.testing.expectError(error.GenerationTransitionActive, releaseAppliedSource(alloc, target, finish, entry));
+        try std.testing.expect(try restoreFilePresent(alloc, env.io, root, "restore-source.released"));
+        try std.testing.expect(try restoreFilePresent(alloc, env.io, work, spool.key_name));
+    }
+    var follower = env;
+    follower.cache_path = root;
+    _ = try executeResident(alloc, target, follower, .{ .scope = scope, .action = .status, .published_receipt_only = true }, .{});
+    for ([_][]const u8{ root, work }) |path| {
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, path, spool.key_name));
+        const marker = try std.fs.path.join(alloc, &.{ path, "restore-source.released" });
+        defer alloc.free(marker);
+        const bytes = try native_backup.readFileAlloc(alloc, env.io, marker, 64);
+        defer alloc.free(bytes);
+        try std.testing.expectEqualSlices(u8, &scope.digest(), bytes);
+    }
+    try releaseAppliedSource(alloc, target, finish, entry);
+    try std.testing.expectEqual(entry, (try target.orderedApplyReceipt()).?);
+    try std.testing.expectError(error.RestoreStagingScopeChanged, requireActiveSource(alloc, target, scope));
+}
+
 fn testInterruptedRelease(alloc: std.mem.Allocator, env: Environment, target: *db.DB, scope: staging.Scope) !void {
     const spool = @import("../api/restore_spool.zig");
     var scoped_owner: [64]u8 = undefined;
     const key = restoreSpoolKey(target, scope, &scoped_owner) orelse return error.TestUnexpectedResult;
     for ([_]bool{ true, false }) |prepared| {
-        var work = env;
+        var work = env.sourceLocation();
         const root = try std.fmt.allocPrint(alloc, "{s}.release-{s}", .{ env.cache_path, if (prepared) "prepared" else "committed" });
         defer alloc.free(root);
         work.cache_path = root;
@@ -2490,10 +2733,22 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     }
     try std.testing.expectEqual(staging.Phase.imported, last.phase);
     try std.testing.expectEqual(@as(u64, 3), last.rows);
-    _ = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .validate }, .{});
-    // Publication advances a bounded replay window per call. Portable imports
-    // can require several windows; a slow host may also exhaust a turn's time
-    // slice. Resume the same durable scope until coverage is complete.
+    const import_index = apply.index;
+    try std.testing.expectError(error.RestoreStagingInProgress, executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{}));
+    try std.testing.expectEqual(import_index, apply.index);
+    // As in the hosted worker, repeat validation while local replay or
+    // exact-vector publication still owns a bounded turn. Only the final
+    // turn may propose a validated receipt for this imported generation.
+    for (0..128) |_| {
+        const result = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .validate }, .{});
+        try std.testing.expectEqual(last.rows, result.rows);
+        if (result.phase == .validated) break;
+        try std.testing.expectEqual(staging.Phase.imported, result.phase);
+        try std.testing.expectEqualSlices(u8, &last.receipt, &result.receipt);
+        try std.testing.expectEqual(import_index, apply.index);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(import_index + 1, apply.index);
+    // Publication independently rechecks the replica's local coverage.
     const published = publish: {
         for (0..128) |_| {
             break :publish executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{}) catch |err| switch (err) {
@@ -2506,7 +2761,10 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     try std.testing.expectEqual(staging.Phase.published, published.phase);
     try std.testing.expect(target.restore_decoder_cache.decoder == null);
     try std.testing.expect(!try generation.hasPublishedGenerationReadWithIo(cache_path, std.testing.io));
-    if (encrypted and portable and mode == .bounded) try testInterruptedRelease(alloc, env, &target, scope);
+    if (encrypted and portable and mode == .bounded) {
+        try testFollowerRelease(alloc, env, &target, scope);
+        try testInterruptedRelease(alloc, env, &target, scope);
+    }
     const repeated = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
     try std.testing.expectEqualSlices(u8, &published.receipt, &repeated.receipt);
     try std.testing.expectError(error.RestoreStagingScopeChanged, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{}));

@@ -11787,6 +11787,16 @@ pub fn replicatedBatchStorageKernelJsonAtRaftEntry(
         owned.req,
         raft_entry,
     ) catch |err| return storageOwnerStatusFromError(err);
+    if (owned.req.restore_staging) |command| if (command == .finish) {
+        antfly.capi_dependencies.storage_restore_owner.releaseAppliedSource(handle.alloc, &handle.db, command.finish, raft_entry) catch |err| {
+            // Replay the already committed receipt after local generation
+            // contention. Permanent errors must still stop this replica.
+            return storageOwnerStatusFromError(switch (err) {
+                error.GenerationTransitionActive, error.RestoreSourceDurabilityUncertain => error.RaftApplyWriterUnavailable,
+                else => err,
+            });
+        };
+    };
     if (native_import_complete)
         refreshNativeRestoreCheckpoint(handle, handle.storage_owner_native_restore_plan.?) catch |err| return nativePrimaryStatus(err);
     const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch |err|
@@ -13323,7 +13333,7 @@ pub fn storageOwnerRestoreControlJson(owner_ptr: ?*anyopaque, request: *const ke
     input.value.validate(handle.storage_owner_group_id) catch |err| return storageOwnerStatusFromError(err);
     const runtime = handle.db.backend_runtime;
     const io = runtime.filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
-    const cache_path = std.fmt.allocPrint(handle.alloc, "{s}.restore-source-{s}", .{ handle.db.core.path, std.fmt.bytesToHex(input.value.scope.digest(), .lower) }) catch |err| return storageOwnerStatusFromError(err);
+    const cache_path = restore.sourceCachePath(handle.alloc, &handle.db, input.value.scope) catch |err| return storageOwnerStatusFromError(err);
     defer handle.alloc.free(cache_path);
     const Capture = struct {
         alloc: Allocator,

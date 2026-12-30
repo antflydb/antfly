@@ -717,6 +717,12 @@ pub const Store = struct {
         return openInternal(alloc, storage, root_dir, null, if (read_only) .read_only else .writer, scope);
     }
 
+    /// Capture may fence a complete active WAL, but only the mounted writer
+    /// may repair a tail or advance CURRENT on the source directory.
+    pub fn openScopedForBackup(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, scope: ?DirectoryScope) !Store {
+        return openInternal(alloc, storage, root_dir, null, .authoritative_read_only, scope);
+    }
+
     pub fn openScopedWithSegments(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, authoritative: bool, scope: ?DirectoryScope) !OpenedWithSegment {
         const mode: OpenMode = if (authoritative) (if (read_only) .authoritative_read_only else .writer) else (if (read_only) .read_only else .read_serving);
         return openRetainingSegments(alloc, storage, root_dir, mode, scope);
@@ -979,12 +985,19 @@ pub const Store = struct {
         return self.captureWalBoundary(.idle);
     }
 
-    pub const WalBoundary = enum { idle, drained };
+    pub const WalBoundary = enum { idle, hidden_restore, drained };
 
-    /// Only a drained writer can omit the second observation. It must still
-    /// authenticate and fence the exact active extent before publication.
+    /// A private restore or drained writer can omit the idle interval.
+    /// Both must authenticate and fence the exact active writer extent.
     pub fn captureWalBoundary(self: *Store, boundary: WalBoundary) !?frames.IdleWal {
-        const tip = self.idleWalTip() orelse return null;
+        if (boundary == .hidden_restore and self.poisoned) return error.PostingStoreRequiresReopen;
+        const tip = self.idleWalTip() orelse {
+            if (boundary == .hidden_restore and self.wal_protection != null) {
+                const floor = if (self.checkpoint) |base| base.wal_committed_bytes else 0;
+                if (self.wal_committed_bytes > floor) return error.InvalidPostingWalBoundary;
+            }
+            return null;
+        };
         if (tip.committed > max_wal_bytes) return error.PostingWalTooLarge;
         if (boundary == .idle and self.idle_observed_bytes != tip.committed) {
             self.idle_observed_bytes = tip.committed;

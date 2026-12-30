@@ -13880,6 +13880,18 @@ pub const IndexManager = struct {
         return self.publishWalBoundaries(table_apply, .idle);
     }
 
+    /// A private reservation can be canceled before any source is opened.
+    /// Cover installed writer WALs without waiting for a finished projection,
+    /// promoting a sidecar, joining a live build or waiting for an idle tick.
+    /// The catalog lease protects inline entries while verification runs
+    /// outside the table, index and backup locks.
+    pub fn publishHiddenRestoreWalBoundaries(self: *IndexManager, table_apply: *apply_rw_lock_mod.ApplyRwLock) !void {
+        if (!self.protection.protectsIndexWals()) return;
+        if (!self.tryAcquireCatalogRead()) return error.IndexApplyBusy;
+        defer self.releaseCatalogRead();
+        try self.publishWalBoundaries(table_apply, .hidden_restore);
+    }
+
     /// Only the closing writer calls this after draining replay, maintenance
     /// and outstanding capture leases. A checkpoint can change the active WAL.
     /// Join it outside all publication locks, before observing the final tip.
@@ -13898,10 +13910,10 @@ pub const IndexManager = struct {
 
     const WalBoundary = posting_segment_store_mod.Store.WalBoundary;
 
-    // A live sweep has another turn. A fallible close must retain the
-    // quiesced owner until it can prove the cut or report a real I/O error.
+    // Only an idle sweep can rely on another turn. Close and hidden
+    // restore must retry a busy writer before releasing the owner.
     fn deferWalPublication(boundary: WalBoundary) error{IndexApplyBusy}!void {
-        if (boundary == .drained) return error.IndexApplyBusy;
+        if (boundary != .idle) return error.IndexApplyBusy;
     }
 
     fn publishWalBoundaries(self: *IndexManager, table_apply: *apply_rw_lock_mod.ApplyRwLock, boundary: WalBoundary) !void {
@@ -13914,12 +13926,12 @@ pub const IndexManager = struct {
         self.native_backup_pin_mu.unlock();
         try self.publishIdleVectorWal(boundary);
         const entries = self.dense_indexes.items;
-        const budget = if (boundary == .drained) entries.len else @min(entries.len, 8);
+        const budget = if (boundary != .idle) entries.len else @min(entries.len, 8);
         for (0..budget) |_| {
             const i = self.idle_posting_cursor % entries.len;
             self.idle_posting_cursor = i + 1;
             const entry = &entries[i];
-            if (self.repairUnavailable(entry.config.name)) continue;
+            if (boundary != .hidden_restore and self.repairUnavailable(entry.config.name)) continue;
             var incarnation: u64 = undefined;
             var pending = blk: {
                 const claim = (try idlePostingWriter(entry, table_apply, boundary)) orelse continue;
@@ -13928,6 +13940,7 @@ pub const IndexManager = struct {
                 break :blk (try claim.writer.captureWalBoundary(boundary)) orelse continue;
             };
             defer pending.deinit();
+            if (boundary == .hidden_restore and self.repairUnavailable(entry.config.name)) return error.PostingStoreRequiresReopen;
             const checked = pending.verify(wal_frames.posting_frame_magic);
             if (self.repairUnavailable(entry.config.name) or !self.native_backup_pin_mu.tryLock()) return deferWalPublication(boundary);
             defer self.native_backup_pin_mu.unlock();
@@ -13956,7 +13969,7 @@ pub const IndexManager = struct {
     };
 
     fn idlePostingWriter(entry: *DenseIndex, table_apply: *apply_rw_lock_mod.ApplyRwLock, boundary: WalBoundary) error{IndexApplyBusy}!?IdlePostingClaim {
-        const busy: error{IndexApplyBusy}!?IdlePostingClaim = if (boundary == .drained) error.IndexApplyBusy else null;
+        const busy: error{IndexApplyBusy}!?IdlePostingClaim = if (boundary != .idle) error.IndexApplyBusy else null;
         if (!table_apply.tryLockShared()) return busy;
         var claimed = false;
         defer if (!claimed) table_apply.unlockShared();
@@ -13995,6 +14008,7 @@ pub const IndexManager = struct {
             if (!self.vector_block_generation_mu.tryLock()) return deferWalPublication(boundary);
             defer self.vector_block_generation_mu.unlock();
             const live = self.vector_block_generation orelse return;
+            if (boundary == .hidden_restore and live.opened.store.poisoned) return error.VectorBlockStoreRequiresReopen;
             if (live.idle_wal == .published or !try live.opened.store.needsIdleWalPublication()) return;
             if (boundary == .idle and live.idle_wal == .fresh) {
                 live.idle_wal = .observed;
@@ -28723,8 +28737,15 @@ pub const IndexManager = struct {
                 index_open = false;
                 errdefer self.freeDenseIndexEntry(&entry);
 
-                const dense_empty = if (entry.index.leann != null) entry.index.stats().active_count == 0 else entry.index.metadata.active_count == 0;
-                if (allow_backfill and dense_empty) {
+                // A validated native generation with no vectors is still an
+                // applied checkpoint. Replay the primary tail through its WAL
+                // capture, including on a mid-restore restart. Direct backfill
+                // can only populate a bootstrap store or a LEANN graph.
+                const needs_backfill = if (entry.index.leann != null)
+                    entry.index.stats().active_count == 0
+                else
+                    entry.index.metadata.active_count == 0 and !entry.index.experimentalPostingWalAuthoritative();
+                if (allow_backfill and needs_backfill) {
                     const backfill_started_ns = nowNs();
                     _ = try self.backfillDenseIndex(store, &entry);
                     backfill_ns += elapsedSince(backfill_started_ns);
@@ -46609,6 +46630,19 @@ test "IndexManager encrypted vector WAL idle publication ignores busy and supers
     defer fresh.deinit();
     try std.testing.expect(fresh.store.wal_committed_bytes > committed);
     try std.testing.expectEqual(fresh.store.wal_committed_bytes, fresh.store.manifest.?.wal_committed_bytes);
+    try std.testing.expectEqual(committed, reader.store.manifest.?.wal_committed_bytes);
+    // A stopped private voter gets no idle interval or orderly shutdown.
+    try std.testing.expect(try manager.advanceVectorBlockCoverage(4));
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        try std.testing.expectError(error.IndexApplyBusy, manager.publishHiddenRestoreWalBoundaries(&table_apply));
+    }
+    try manager.publishHiddenRestoreWalBoundaries(&table_apply);
+    var hidden = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, binding, true, null);
+    defer hidden.deinit();
+    try std.testing.expect(hidden.store.wal_committed_bytes > fresh.store.wal_committed_bytes);
+    try std.testing.expectEqual(hidden.store.wal_committed_bytes, hidden.store.manifest.?.wal_committed_bytes);
     try std.testing.expectEqual(committed, reader.store.manifest.?.wal_committed_bytes);
 }
 
