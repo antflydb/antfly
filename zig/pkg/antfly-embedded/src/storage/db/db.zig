@@ -33863,6 +33863,19 @@ pub const DB = struct {
             try transactions_mod.remountNativeTimeline(restored.core.store, staged, path, mount, restored.statementBinding());
         }
         _ = try restored.rebuildDenseIndexesForTargetCoverage(alloc);
+        // A native donor may advance its posting WAL without updating the
+        // primary's progress mirror. A newly rebuilt LSM-backed sidecar,
+        // however, must match that mirror exactly on the first cold open.
+        // Advance only the local projection after the full rebuild, using
+        // its committed posting boundary. Never move the ordered receipt.
+        for (restored.core.index_manager.dense_indexes.items) |*entry| {
+            if (entry.index.leann != null or entry.index.experimentalPostingWalAuthoritative()) continue;
+            const covered = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
+            const name = entry.config.name;
+            const applied = try apply_state.loadAppliedSequence(alloc, restored.core.store, name);
+            if (applied > covered) return error.RestoreDenseCoverageProofIncomplete;
+            if (applied < covered) try restored.core.advanceAppliedSequence(name, covered);
+        }
         _ = try restored.rebuildSparseIndexesForTargetCoverage(alloc);
         try restored.rebuildGraphIndexesForTargetCoverage(alloc);
         try restored.core.index_manager.syncAll(true);

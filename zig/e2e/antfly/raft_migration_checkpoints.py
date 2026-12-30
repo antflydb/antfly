@@ -118,6 +118,59 @@ def _compaction_deferrals(target, offsets, missing):
     return counts
 
 
+def _placement_state(target, missing):
+    # Observe metadata only on failure. Do not log the records, bootstrap
+    # sources, identifiers outside this fixture, or a failed HTTP response.
+    modes = {
+        "empty",
+        "persisted",
+        "fetch_snapshot",
+        "quepaxa_genesis",
+        "native_raft_return",
+    }
+    states = {
+        "planned",
+        "bootstrapping",
+        "replaying",
+        "cutover_ready",
+        "serving",
+        "draining",
+        "retiring",
+    }
+    placements = {group: [] for group in sorted(missing)}
+    try:
+        response = target.metadata_snapshot_response(0, request_timeout_s=3)
+        if response.status_code != 200:
+            return "placement unavailable"
+        for item in response.json()["placement_intents"]:
+            record = item["record"]
+            group = record["group_id"]
+            if group not in missing:
+                continue
+            mode = record.get("bootstrap_mode")
+            state = item.get("serving_state")
+            node = record.get("local_node_id")
+            placements[group].append(
+                {
+                    "node": node if node in target.data_node_ids else None,
+                    "bootstrap": mode if mode in modes else "other",
+                    "backup": record.get("backup_restore_bootstrap") is not None,
+                    "snapshot": record.get("snapshot_bootstrap") is not None,
+                    "initial_fk": bool(record.get("initial_fk_root_generation")),
+                    "replica": bool(record.get("replica_id")),
+                    "state": state if state in states else "other",
+                    "learners": len(item.get("learner_node_ids") or []),
+                    "relocation": bool(item.get("relocation_generation")),
+                    "relocation_applied": bool(item.get("relocation_applied_sequence")),
+                    "source_node": bool(item.get("relocation_source_node_id")),
+                    "source_store": bool(item.get("relocation_source_store_id")),
+                }
+            )
+    except (backup.requests.RequestException, KeyError, TypeError, ValueError):
+        return "placement unavailable"
+    return placements
+
+
 def prime_raft_checkpoints(target, session, table, topology, rows, markers):
     """Cover each imported base with a fresh cut before the first drain."""
     assert target.backend == target.data_backend == "raft"
@@ -227,6 +280,7 @@ def prime_raft_checkpoints(target, session, table, topology, rows, markers):
             for group in sorted(missing)
         },
         _compaction_deferrals(target, offsets, missing),
+        _placement_state(target, missing),
     )
     backup._assert_group_local_rows(
         target, topology, expected, consistency="read_index"

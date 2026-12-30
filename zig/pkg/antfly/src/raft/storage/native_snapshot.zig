@@ -1425,12 +1425,15 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
     try source.addIndex(.{ .name = "profiles", .kind = .dense_vector, .config_json =
         \\{"field":"embedding","dims":4,"metric":"l2_squared","external":true,"embedding_name":"profiles","algorithm":"leann","leann":{"max_degree":8}}
     });
+    try source.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":4,"metric":"l2_squared","external":true,"embedding_name":"dense"}
+    });
     const count = 300;
     const writes = try scratch.alloc(local.storage_db_types.BatchWrite, count);
     for (writes, 0..) |*row, i| {
         row.* = .{
             .key = try std.fmt.allocPrint(scratch, "private-profile-{d:0>3}", .{i}),
-            .value = try std.fmt.allocPrint(scratch, "{{\"_embeddings\":{{\"profiles\":[1,2,3,{d}]}}}}", .{i}),
+            .value = try std.fmt.allocPrint(scratch, "{{\"_embeddings\":{{\"profiles\":[1,2,3,{d}],\"dense\":[3,2,1,{d}]}}}}", .{ i, i }),
         };
     }
     var position: u64 = 0;
@@ -1465,6 +1468,12 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
     position += 2;
     try source.applyOrderedTimelineClose(.{ .term = 1, .index = position }, installed.progress.owner, time.tick(19));
     const donor = (try source.probeMountedTimeline(installed.progress.owner.lineage, bounds)).?.progress;
+    // A donor with native posting authority can legitimately have an older
+    // generic progress mirror. Only its primary travels to the recipient.
+    const dense_tip = source.core.store.lastReplaySequence(0);
+    try std.testing.expect(dense_tip > 0);
+    try local.storage_db_derived_apply_state.saveAppliedSequence(source.core.store, "dense", 0);
+    try std.testing.expectEqual(@as(u64, 0), try local.storage_db_derived_apply_state.loadAppliedSequence(a, source.core.store, "dense"));
     var capture = try adapter.captureSnapshot(&source, 22, position);
     defer capture.deinit();
     capture.activated_protocol = transfer.activated_protocol;
@@ -1515,6 +1524,11 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
             try std.testing.expect(!std.meta.eql(donor.owner, mounted.owner));
             try std.testing.expectEqualDeep(mounted, (try voter.probeMountedTimeline(donor.owner.lineage, bounds)).?.progress);
             try std.testing.expect(try voter.orderedMutationAlreadyApplied(donor.position));
+            // Verify the published sidecar itself on both cold opens. A
+            // successful vector query could be served by its LSM fallback.
+            const dense = voter.core.index_manager.denseIndex("dense").?.index;
+            try std.testing.expectEqual(dense_tip, dense.experimentalPostingDurableAppliedSequence() orelse return error.MissingPostingCheckpoint);
+            try std.testing.expectEqual(@as(u64, count), dense.stats().active_count);
             const index = voter.core.index_manager.denseIndex("profiles").?.index;
             const graph = index.leann.?;
             try std.testing.expectEqual(replicated, graph.isReplicated());
