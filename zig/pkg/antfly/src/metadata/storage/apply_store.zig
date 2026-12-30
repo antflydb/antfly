@@ -44621,8 +44621,21 @@ pub const ApplyStore = struct {
     }
 
     pub fn resolveSystemCatalogIdentitiesWithContext(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !system_catalog.ResolvedMany {
-        var read = try self.captureCatalogIdentities(group_id, request, context);
+        return self.resolveSystemCatalogIdentitiesWithCapture(alloc, group_id, request, context, .{});
+    }
+
+    pub fn resolveSystemCatalogIdentitiesWithCapture(
+        self: *ApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        request: system_catalog.ResolveMany,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        captured: @import("antfly_local_sources").api_operation.CatalogCapture,
+    ) !system_catalog.ResolvedMany {
+        var read = try self.captureCatalogIdentities(group_id, request, captured.beforePin(context));
         defer read.deinit();
+        if (captured.notify) |notify| notify(captured.ctx);
+        read.context.cancellation = context.cancellation;
         return read.resolve(alloc);
     }
 
@@ -63467,7 +63480,7 @@ pub const ApplyStore = struct {
         group_id: u64,
         input: @import("../resolver_catalog_read.zig").Request,
         budget: ProjectionBudget,
-        captured: @import("../resolver_catalog_read.zig").Capture,
+        captured: @import("antfly_local_sources").api_operation.CatalogCapture,
     ) ![]u8 {
         var read = try self.captureResolverCatalog(group_id, input);
         defer read.deinit();
@@ -102536,7 +102549,7 @@ test "resolver curation namespace propagation owns Lite query descriptors across
             }
         };
         var probe: Probe = .{};
-        const capture: wire.Capture = .{ .ctx = &probe, .notify = Probe.captured };
+        const capture: @import("antfly_local_sources").api_operation.CatalogCapture = .{ .ctx = &probe, .notify = Probe.captured };
         try t.expectError(error.InvalidResolverCurationRequest, store.resolverCatalogReadWithBudget(t.allocator, group, .{ .table_name = "" }, .{}, capture));
         try t.expectEqual(@as(u32, 0), probe.captures);
         try t.expectError(error.Canceled, store.resolverCatalogReadWithBudget(t.allocator, group, request, .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.poll } }, capture));

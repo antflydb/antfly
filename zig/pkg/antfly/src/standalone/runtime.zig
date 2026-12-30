@@ -4725,14 +4725,14 @@ const LocalStandaloneMetadata = struct {
                         defer projection.stop();
                         // The durability fence and native read must overlap.
                         // The captured transaction owns all later lookups.
-                        var read = try store.captureCatalogIdentities(group_ids.main_metadata_group_id, request, context);
-                        self.mutex.unlock();
-                        locked = false;
-                        defer read.deinit();
-                        // Re-entry is safe only after releasing the barrier.
-                        read.context.cancellation = receiving_context.cancellation;
-                        read.context.cancellation.check_fn = null;
-                        break :blk try read.resolve(alloc);
+                        var guard: CatalogGuard = .{ .mutex = &self.mutex, .locked = &locked };
+                        var admitted = context;
+                        admitted.cancellation = receiving_context.cancellation;
+                        admitted.cancellation.check_fn = null;
+                        break :blk try store.resolveSystemCatalogIdentitiesWithCapture(alloc, group_ids.main_metadata_group_id, request, admitted, .{
+                            .ctx = &guard,
+                            .notify = CatalogGuard.release,
+                        });
                     };
                     defer resolved.deinit(alloc);
                     try receiving_context.ensureActive();

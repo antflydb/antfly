@@ -159,6 +159,22 @@ pub const BatchFailure = struct {
 
 pub const CatalogTiming = @import("catalog_timing.zig");
 
+/// The owner calls notify once on the calling thread after pinning its
+/// transaction. If admission fails before the pin the caller keeps its fence.
+/// This capability is process-local and cannot be supplied in catalog JSON.
+pub const CatalogCapture = struct {
+    ctx: ?*anyopaque = null,
+    notify: ?*const fn (?*anyopaque) callconv(.c) void = null,
+
+    pub fn beforePin(self: CatalogCapture, context: RequestContext) RequestContext {
+        var admitted = context;
+        // An active callback can re-enter the metadata service. Only deadlines
+        // are safe until the caller releases its fence.
+        if (self.notify != null) admitted.cancellation = .none;
+        return admitted;
+    }
+};
+
 pub const RequestContext = struct {
     pub fn noteBatchFailure(self: RequestContext, err: anyerror) void {
         if (self.batch_failure) |failure| failure.error_name = @errorName(err);

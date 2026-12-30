@@ -3149,7 +3149,10 @@ pub fn metadataApplyStoreProjection(
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
-                    const value = handle.store.resolveSystemCatalogIdentitiesWithContext(a, group_id, input, context) catch |err| break :blk storageOwnerStatusFromError(err);
+                    const value = handle.store.resolveSystemCatalogIdentitiesWithCapture(a, group_id, input, context, .{
+                        .ctx = request.captured_ctx,
+                        .notify = request.captured_fn,
+                    }) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .catalog_write_validation => |name| {

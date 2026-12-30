@@ -16,13 +16,6 @@
 //! Private, bounded resolver catalog reads. No public request supplies authority.
 const std = @import("std");
 const metadata = @import("table_manager.zig");
-/// Synchronous handoff from a caller's durability fence to the native read
-/// transaction. On admission failure the caller still owns the fence.
-pub const Capture = struct {
-    ctx: ?*anyopaque = null,
-    notify: ?*const fn (?*anyopaque) callconv(.c) void = null,
-};
-
 pub const QueryHead = struct { table_id: u64, key_template: []const u8, stamp: @import("../metadata/resolver_authority.zig").records.Stamp };
 pub const QueryProfile = struct { name: []const u8, target: []const u8, id: []const u8 };
 

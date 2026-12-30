@@ -1128,26 +1128,28 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn resolveSystemCatalogIdentitiesWithContext(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !system_catalog.ResolvedMany {
-        const selected = try resolveManyProjection(request, context);
-        const deadline = (@import("antfly_local_sources").api_routing_budget.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-        const Callback = struct {
-            fn cancelled(ptr: ?*anyopaque) callconv(.c) u8 {
-                const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
-                return @intFromBool(token.isCancelled());
-            }
-        };
+        return self.resolveSystemCatalogIdentitiesWithCapture(alloc, group_id, request, context, .{});
+    }
+
+    pub fn resolveSystemCatalogIdentitiesWithCapture(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        request: system_catalog.ResolveMany,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        captured: @import("antfly_local_sources").api_operation.CatalogCapture,
+    ) !system_catalog.ResolvedMany {
+        const selected = try resolveManyProjection(request, captured.beforePin(context));
+        const budget: ProjectionBudget = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io, .cancellation = context.cancellation };
         const bytes = try std.json.Stringify.valueAlloc(alloc, selected, .{});
         defer alloc.free(bytes);
         const result = try self.projectionWithAllocator(system_catalog.ResolvedMany, alloc, .{
             .kind = .system_catalog,
             .group_id = group_id,
             .key = .fromSlice(bytes),
-            .control = .{
-                .execution_deadline_ns = deadline orelse 0,
-                .has_execution_deadline = @intFromBool(deadline != null),
-                .cancellation_ctx = @ptrCast(@constCast(&context.cancellation)),
-                .cancellation_fn = Callback.cancelled,
-            },
+            .control = projectionControl(&budget),
+            .captured_ctx = captured.ctx,
+            .captured_fn = captured.notify,
         });
         errdefer result.deinit(alloc);
         try context.ensureActive();
@@ -2188,7 +2190,7 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         input: @import("../metadata/resolver_catalog_read.zig").Request,
         budget: ProjectionBudget,
-        captured: @import("../metadata/resolver_catalog_read.zig").Capture,
+        captured: @import("antfly_local_sources").api_operation.CatalogCapture,
     ) ![]u8 {
         const bytes = try std.json.Stringify.valueAlloc(alloc, input, .{});
         defer alloc.free(bytes);
