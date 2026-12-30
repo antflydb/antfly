@@ -3605,7 +3605,7 @@ test "db graph ttl HA retirement preserves different replay progress" {
         // standby has completed source replay when the primary expires source A.
         const next_source = if (case.changed_revision) "{\"type\":\"links\",\"weight\":17,\"target\":{\"document_id\":\"doc:b\"}}" else if (case.shared_edge) "{\"type\":\"links\",\"target\":{\"document_id\":\"doc:b\"}}" else "{\"type\":\"links\",\"target\":{\"document_id\":\"doc:c\"}}";
         for ([_]*DB{ &primary, &replica }) |db| try db.core.store.put(b, next_source);
-        _ = try appendDerivedBatchRecord(&primary, .{ .changed_artifact_keys = &.{b} });
+        const source_sequence = try appendDerivedBatchRecord(&primary, .{ .changed_artifact_keys = &.{b} });
         var source_record = (try stream.log.entryAt(alloc, last_lsn.load(.acquire))) orelse return error.TestUnexpectedResult;
         defer source_record.deinit(alloc);
         _ = try replication_ingress.applyDerivedRecord(&replica, source_record.record);
@@ -3625,21 +3625,30 @@ test "db graph ttl HA retirement preserves different replay progress" {
         if (case.owner_expiration) {
             try std.testing.expectEqual(@as(u32, 1), try executeDeleteBatchContext(&ttl.batch, &.{"doc:a"}, .full_index, null));
         } else {
-            // Earlier source replay must finish before retirement is certified.
+            // A workerless owner drains the earlier source and revalidates
+            // the candidate in the same call. Only a superseded revision
+            // must wait for a fresh candidate before it can emit a record.
+            try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") < source_sequence);
             const before_lsn = last_lsn.load(.acquire);
-            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
-            try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
-            try primary.runUntilIdle();
+            try std.testing.expectEqual(!case.changed_revision, try expireGraphTtlCandidateContext(&ttl, candidate));
+            try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") >= source_sequence);
+            const after_lsn = last_lsn.load(.acquire);
             if (case.changed_revision) {
-                try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+                try std.testing.expectEqual(before_lsn, after_lsn);
+            } else {
+                try std.testing.expect(after_lsn > before_lsn);
+            }
+            try primary.runUntilIdle();
+            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+            try std.testing.expectEqual(after_lsn, last_lsn.load(.acquire));
+            if (case.changed_revision) {
                 const refreshed = try primary.core.store.scanPrefix(alloc, &internal_keys.graph_edge_expiration_index_prefix);
                 defer docstore_mod.DocStore.freeResults(alloc, refreshed);
                 try std.testing.expectEqual(@as(usize, 1), refreshed.len);
                 const current = (try graph_edge_ttl_expiration.decodeDue(refreshed[0].value)).source;
                 try std.testing.expectEqual(candidate.deadline_ns, current.deadline_ns);
                 try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, current));
-            } else {
-                try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, candidate));
+                try std.testing.expect(last_lsn.load(.acquire) > after_lsn);
             }
         }
         var expiration_record = (try stream.log.entryAt(alloc, last_lsn.load(.acquire))) orelse return error.TestUnexpectedResult;

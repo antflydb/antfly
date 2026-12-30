@@ -216,6 +216,15 @@ pub const Admission = struct {
     replay_backoff_ns: u64 = 0,
     pin_backoff_ns: u64 = 0,
     alignment_backoff_ns: u64 = 0,
+    // Requested is the offered delay, overrun sums positive overruns per
+    // attempt. Paced and watch timings are subsets of backoff, not extra
+    // phases to add to admission. A fallback may sleep without a watch.
+    alignment_requested_ns: u64 = 0,
+    alignment_overrun_ns: u64 = 0,
+    alignment_paced_ns: u64 = 0,
+    alignment_register_ns: u64 = 0,
+    alignment_park_ns: u64 = 0,
+    alignment_release_ns: u64 = 0,
     alignment_repins: usize = 0,
     alignment_rounds: usize = 0,
     alignment_unchanged: usize = 0,
@@ -266,6 +275,12 @@ pub const TemporalCoverage = struct {
     pending_cells: u64 = 0,
 };
 
+/// Detailed RPC attribution is opt-in with full slow-operation recording.
+/// Ordinary bindings still report their aggregate catalog duration.
+pub fn measureCatalogReads() bool {
+    return @import("builtin").is_test or threshold() == 0;
+}
+
 /// Coordinator-local durations before statement acquisition. The sums
 /// describe the selected routing attempt, including policy at ingress.
 /// A missing stage was not measured. No absolute clocks cross an RPC.
@@ -276,6 +291,7 @@ pub const Preparation = struct {
     before_dispatch_ns: ?u64 = null,
     public_binding_ns: ?u64 = null,
     catalog_resolve_ns: ?u64 = null,
+    catalog: ?@import("../../api/catalog_timing.zig") = null,
     authorization_ns: ?u64 = null,
     ingress_policy_ns: ?u64 = null,
     routing_session_ns: ?u64 = null,
@@ -292,6 +308,7 @@ pub const Preparation = struct {
             .before_dispatch_ns = self.before_dispatch_ns,
             .public_binding_ns = self.public_binding_ns,
             .catalog_resolve_ns = self.catalog_resolve_ns,
+            .catalog = self.catalog,
             .authorization_ns = self.authorization_ns,
             .ingress_policy_ns = ns,
         };
@@ -806,13 +823,14 @@ pub const Repair = struct {
 };
 
 test "execution separates queue and coordinator policy from worker and fold time" {
-    const dispatch = Preparation{ .before_dispatch_ns = 30, .public_binding_ns = 21, .catalog_resolve_ns = 15, .authorization_ns = 6 };
+    const dispatch = Preparation{ .before_dispatch_ns = 30, .public_binding_ns = 21, .catalog_resolve_ns = 15, .catalog = .{ .attempts = 2, .rpc_ns = 10 }, .authorization_ns = 6 };
     var stages = dispatch.withIngress(11);
     stages.routing_session_ns = 13;
     stages.routed_span_ns = 17;
     stages.preflight_ns = 19;
     stages.identity_ns = 7;
     try std.testing.expectEqual(90, stages.elapsed());
+    try std.testing.expectEqualDeep(dispatch.catalog, stages.catalog);
     try std.testing.expectEqualDeep(Preparation{ .ingress_policy_ns = 0 }, stages.withIngress(0));
     const stats = Execution{ .preparation = stages, .admission = .{ .elapsed_ns = 41 }, .before_execution_ns = 131, .execution_ns = 29, .merge_ns = 5 };
     var finished = stats;

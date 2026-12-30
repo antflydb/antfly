@@ -23133,6 +23133,16 @@ pub const HBCIndex = struct {
     /// Injects an index-only vector while preserving the native mutation
     /// transaction invariant. Repair tests use this to model stale derived
     /// state that deliberately has no matching primary artifact.
+    /// Remove only the physical posting. Keep the primary artifact and
+    /// certified generation intact for missing-coverage recovery tests.
+    pub fn deleteVectorForTest(self: *HBCIndex, vector_id: u64) !void {
+        if (!builtin.is_test) return error.Unsupported;
+        const capture_started = try self.beginFormatAgnosticTestMutation();
+        errdefer if (capture_started) self.cancelExperimentalPostingMutationCapture();
+        try self.delete(vector_id);
+        try self.finishFormatAgnosticTestMutation(capture_started);
+    }
+
     pub fn insertVectorForTest(self: *HBCIndex, vector_id: u64, vector_data: []const f32) !void {
         if (!builtin.is_test) return error.Unsupported;
 

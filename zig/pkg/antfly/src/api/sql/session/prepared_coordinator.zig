@@ -1557,6 +1557,63 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         }
         try std.testing.expectEqual(0, probe.mutations);
     }
+    // A competing recovery pass can complete the ACK before the foreground
+    // CAS and then remove the operation between that CAS and our readback.
+    for ([_]local.storage_db_types.SyncLevel{ .write, .full_index }) |level| {
+        var command = identity;
+        command.commit_sync_level = level;
+        const owner = try command.owner(a);
+        const first = registry.Record{ .identity = command, .participants = &parts };
+        const prepared = try registry.advance(a, first, first.revision, owner, .prepare);
+        try std.testing.expectError(error.InvalidPreparedTransactionPhase, registry.advance(a, prepared, prepared.revision, owner, .{ .abort = 12 }));
+        const decided = try registry.advance(a, prepared, prepared.revision, owner, .{ .commit = .{ .version = 13, .sync_level = level } });
+        const active = try registry.advance(a, decided, decided.revision, owner, .{ .activate = 1 });
+        const resolved = try registry.advance(a, active, active.revision, owner, .{ .resolve = 1 });
+        try std.testing.expectError(error.CatalogGenerationChanged, registry.advance(a, resolved, active.revision, owner, .{ .resolve = 1 }));
+
+        var probe: Probe = .{ .retained = false, .records = &.{active} };
+        server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
+        var source: Registry = .{ .server = server, .context = .{}, .database_id = 1 };
+        var participants: local.api_local_table_writes.ParticipantPlan = .{};
+        const plan: constraints.Plan = .{ .dag = .{ .participants = &participants, .reservation = null } };
+        try std.testing.expectError(error.CommitPropagationIncomplete, reconcileDelivery(&source, a, plan, owner, prepared));
+        var completed = resolved;
+        if (level == .full_index) {
+            probe.reads = 0;
+            probe.records = &.{resolved};
+            try std.testing.expectError(error.CommitPropagationIncomplete, reconcileDelivery(&source, a, plan, owner, prepared));
+            completed = try registry.advance(a, resolved, resolved.revision, owner, .{ .visibility = .{ .complete = 1, .repair = 1 } });
+        }
+        probe.reads = 0;
+        probe.records = &.{completed};
+        const winner = (try reconcileDelivery(&source, a, plan, owner, prepared)).committed;
+        try std.testing.expectEqual(level == .full_index, winner.visibility_repair_required);
+        try std.testing.expectEqual(1, winner.participant_count);
+        probe.reads = 0;
+        const lost_prepare = try observeFailure(&source, a, plan, owner, error.MetadataMutationOutcomeUnknown);
+        try std.testing.expectEqualDeep(winner, lost_prepare.resolved.committed);
+
+        _ = try registry.advance(a, completed, completed.revision, owner, .handoff);
+        probe.records = &.{};
+        probe.reads = 0;
+        // Without a confirmed PREPARE, absence cannot prove handoff.
+        try std.testing.expect(try observeFailure(&source, a, plan, owner, error.MetadataMutationOutcomeUnknown) == .absent);
+        probe.reads = 0;
+        try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, first));
+        // A failed read and a stale prepared owner both lack a handoff proof.
+        try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, prepared));
+        probe.reads = 0;
+        var stale = prepared;
+        stale.identity.plan_digest = @splat(5);
+        try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, stale));
+        probe.reads = 0;
+        if (level == .write) {
+            try std.testing.expectEqualDeep(winner, (try reconcileDelivery(&source, a, plan, owner, prepared)).committed);
+        } else {
+            try std.testing.expectError(error.CommitPropagationIncomplete, reconcileDelivery(&source, a, plan, owner, prepared));
+        }
+        try std.testing.expectEqual(0, probe.mutations);
+    }
     // Neither stateless format can admit a publication capture. An
     // activation page bypasses history binding but must still be checked
     // before any catalog mutation, participant transport or seal.
@@ -1630,15 +1687,38 @@ const RecoveryObservation = union(enum) {
 fn observeFailure(source: *Registry, a: A, plan: constraints.Plan, owner: registry.Owner, preparation_error: ?anyerror) !RecoveryObservation {
     const cut = source.snapshot(a, plan.lookup(owner.operation_id)) catch return error.CommitDecisionUnknown;
     if (!std.mem.eql(u8, &owner.metadata_incarnation, &std.fmt.bytesToHex(cut.incarnation, .lower))) return error.CommitDecisionUnknown;
-    if (cut.records.len > 1) return error.CommitDecisionUnknown;
+    if (cut.records.len > 1 or cut.receipts.len != 0) return error.CommitDecisionUnknown;
     if (cut.records.len == 1) {
         const record = cut.records[0];
-        if (record.identity.matchesOwner(a, owner) catch return error.CommitDecisionUnknown)
+        if (record.identity.matchesOwner(a, owner) catch return error.CommitDecisionUnknown) {
+            // A recovery worker can finish before either PREPARE or delivery
+            // returns. Their lost replies have the same completion proof.
+            if (distributed.statelessCommitOutcome(record)) |outcome| return .{ .resolved = outcome };
             return .{ .owned = record };
+        }
     }
     if (try plan.reconcile(source, a, cut, owner, preparation_error)) |prior| return .{ .resolved = prior };
     if (cut.records.len != 0) return error.CommitDecisionUnknown;
     return .absent;
+}
+
+fn reconcileDelivery(source: *Registry, scratch: A, plan: constraints.Plan, owner: registry.Owner, prepared: registry.Record) !distributed.CommitOutcome {
+    switch (try observeFailure(source, scratch, plan, owner, null)) {
+        .resolved => |prior| return prior,
+        .absent => {
+            // PREPARED binds a stateless operation to commit. Only completed
+            // handoff can remove it from a later operation read in this realm.
+            // A filtered claim lookup cannot prove removal, and removal alone
+            // cannot recover the repair bit for an index visibility barrier.
+            if (prepared.phase != .prepared or !prepared.identity.stateless()) return error.CommitDecisionUnknown;
+            prepared.validateOwned(scratch, owner) catch return error.CommitDecisionUnknown;
+            if (prepared.identity.graph_request == null and !plan.retainsOutcome() and prepared.identity.commit_sync_level == .write)
+                return .{ .committed = .{ .participant_count = prepared.participants.len } };
+        },
+        .owned => |pending| if (pending.decision == null or pending.decision.?.status != .committed)
+            return error.CommitDecisionUnknown,
+    }
+    return error.CommitPropagationIncomplete;
 }
 
 /// The constraint plan owns reservation and terminal policy. The
@@ -1716,17 +1796,7 @@ pub fn commitStateless(
     };
     const record = distributed.recoverExternalTransaction(scratch, worker, authority, owner, now, options) catch |err| {
         std.log.debug("Stateless transaction delivery failed err={s}", .{@errorName(err)});
-        switch (try observeFailure(source, scratch, plan, owner, null)) {
-            .resolved => |prior| return prior,
-            .absent => {
-                // Only the committed handoff can remove a prepared auto-commit
-                // record. The retired visibility repair state remains unknown.
-                if (prepared.phase != .prepared or !prepared.identity.autoCommit()) return error.CommitDecisionUnknown;
-            },
-            .owned => |pending| if (pending.decision == null or pending.decision.?.status != .committed)
-                return error.CommitDecisionUnknown,
-        }
-        return error.CommitPropagationIncomplete;
+        return try reconcileDelivery(source, scratch, plan, owner, prepared);
     };
     return distributed.statelessCommitOutcome(record) orelse error.CommitDecisionUnknown;
 }

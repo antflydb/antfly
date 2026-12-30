@@ -22,7 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-build=(python3 tools/run_bounded_zig_build.py -- build)
+build=(python3 tools/run_bounded_zig_build.py -- build -Dlocal-inference=false)
 # Keep developer benchmark controls and fault markers out of the
 # component executables as well as the later server processes. Only
 # individual cases below opt into delays or alternate diagnostics.
@@ -46,6 +46,8 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
+        graph-runtime-test antfly-common-test antfly-system-catalog-standalone-test
+        antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
@@ -58,8 +60,19 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
         "-Dstorage-owner-source-test-filter=source owner graph replay"
-        "-Dstorage-owner-source-test-filter=committed owner apply")
+        "-Dstorage-owner-source-test-filter=committed owner apply"
+        "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
     release_checks+=(
+        "selected owner readiness compiled catalog reads hand off before polling cancellation"
+        "health server metrics waits are interruptible and restart with a fresh deadline"
+        "resolver curation namespace propagation owns Lite query descriptors across cursor movement"
+        "system catalog relation namespace transaction bulk resolution requires a live root and follows schema ownership"
+        "retained graph adjacency owns immutable stores across index close and mutation"
+        "retained graph metric columns survive publication and owner retirement"
+        "retained graph policy producers use actual paired member rows across mutation index close and allocation failure"
+        "db storage kernel graph edges retain typed filters and physical scan budgets"
+        "graph edge reads distinguish direct and contributor indexes when the producer changes between named queries"
+        "provisioned batch lookup scan and query share one opaque live storage owner"
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
         "db dense stored symbolic filter candidate window covers offset pagination"
         "db dense algebraic doc facts feed native dense and sparse symbolic filters"
@@ -156,6 +169,7 @@ if [[ "$stage" == release ]]; then
         "distributed txn rewrite admission closes current and historical dependencies before any pin"
         "SQL TRUNCATE derives fresh document timelines and preserves predecessor identities in a mixed cohort"
         "httpx inference gateway native delivery never drops a projection after rejection"
+        "system catalog direct read carries identity and deadline without a discovery RPC"
         "metadata http client preserves unrecognized server outcomes for forwarded table mutations"
         "graph expand remote rejects downgrade in one RPC"
         "graph hydrate and edges remote reject downgrade in one RPC"
@@ -243,6 +257,18 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline DAG activation records stale plans and resumes without changing row visibility"
         "db graph transaction effects atomically recover source rows edges and endpoint guards across cold commit abort and lost reply"
         "db graph schema NONE protected prepare pins actual absence through cold atomic resolution"
+        "distributed txn external coordinator freezes authority and resumes every lost phase reply"
+        "db DAG catalog activation accepts only the promoted receiver and physical graph generation"
+        "db DAG catalog activation promotes an adopted graph generation without losing its physical identity"
+        "db DAG catalog activation retains the lagging canonical graph during successor cleanup"
+        "repair shadow cleanup revalidates a pointer published after inventory"
+        "repair shadow cleanup rechecks the rollback inventory before collecting an orphan"
+        "repair shadow cleanup isolates malformed pointer ownership"
+        "db replay truncation waits for repair pins through borrowed VoprIo"
+        "db repair replay pin applies hard-pressure write backpressure"
+        "WS5 DocStore serviceRetirement keeps the first unapplied entry for every consumer"
+        "WS5 serviceRetirement clamps to durably-applied consumer progress, never the raw requested ceiling"
+        "WS5 serviceRetirement also clamps to a registered extra-consumer (enrichment/resolution) watermark"
         "db DAG catalog activation admits a fresh graph while a read-only vote holds its schema"
         "db DAG catalog activation on a fresh root enforces field edges after reopen"
         "db ordered timeline DAG catalog races persist only the source fence and withdrawal decisions"
@@ -361,6 +387,8 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee "$reports/component.log"
 "${build[@]}" lsm-backend-test "${flags[@]}" \
     -Dtest-filter="lsm ordered count threshold" \
+    -Dtest-filter="lsm backend reclaims a retired immutable when its exact reader exits" \
+    -Dtest-filter="lsm immutable pin indexes survive out of order reader release and flush" \
     -Dtest-filter="lsm ordered admission sends a full mutable" \
     -Dtest-filter="lsm ordered pressure cycles" \
     2>&1 | tee -a "$reports/component.log"
@@ -372,6 +400,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
     -Dtest-filter="data server registered data raft uses wal state backend by default" \
+    -Dtest-filter="system catalog remote reads survive elections without skipping peers or extending budgets" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
@@ -460,6 +489,8 @@ for required in \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
     "lsm ordered count threshold delegates rotation without a deferred window" \
+    "lsm backend reclaims a retired immutable when its exact reader exits" \
+    "lsm immutable pin indexes survive out of order reader release and flush" \
     "raft DAG registry vote reports every durable rejection without stopping the apply prefix" \
     "Raft logical publication rejects a marked or displaced owner before proposal" \
     "lsm monotone adjacent seeks preserve tombstones, skipped suffixes and namespace bounds" \
@@ -660,6 +691,9 @@ for required in \
     "data raft read safety barrier parks a published reader only until its own applied epoch changes" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
     "retained read client search cohort closes rejected remote replacements once and orders mixed refresh failures" \
+    "catalog timings admit only complete nested durations and combine multiple reads" \
+    "system catalog remote reads survive elections without skipping peers or extending budgets" \
+    "retained read client search cohort wakes a watchable owner tied with a remote minimum" \
     "retained read client search cohort treats a limiting applied wake as a hint only" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
     "retained read client search cohort bounds recovery fanout independently of hint hash" \
@@ -968,7 +1002,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate truncate-rejoined test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_cross_shard_dag_survives_authority_loss graph-reparent test_graph 2
-        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_source_rejects_stale_activation_fences graph-fences test_graph 2
         ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1 ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_generated_dag_publication graph-publish test_graph 4
         # One public contract. Do not allow backend selection or a skip to
