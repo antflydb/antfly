@@ -93,7 +93,8 @@ pub const DeviceHead = struct {
         self.* = undefined;
     }
 
-    pub fn forward(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
+    /// Final normalized states, including the null row. Caller owns the tensor.
+    pub fn states(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !CT {
         const cb = self.cb;
         var rows: usize = 0;
         for (counts) |n| rows = try std.math.add(usize, rows, n);
@@ -154,7 +155,14 @@ pub const DeviceHead = struct {
             cb.free(x);
             x = next;
         }
-        const norm = try self.norm.norm(cb, x, h);
+        return self.norm.norm(cb, x, h);
+    }
+
+    pub fn forward(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
+        const cb = self.cb;
+        const norm = try self.states(a, head, features, counts);
+        const h = head.hidden;
+        const n = features.len / head.width + 1;
         defer cb.free(norm);
         const logits = try self.logits.linear(cb, norm, n, h, 2);
         defer cb.free(logits);

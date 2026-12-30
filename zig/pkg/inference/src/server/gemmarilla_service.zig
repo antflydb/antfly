@@ -342,6 +342,22 @@ pub const Service = struct {
     qa: ?struct { weights: *Weights, tok: tokenizer.Tokenizer, prompt: Prompt, dec: Backend } = null,
 
     pub fn create(io: std.Io, config: Config) !*Service {
+        if (config.generation == null and (config.head == null or config.policy != .verified)) return error.MissingSpanHead;
+        return init(io, config);
+    }
+
+    /// Dev-only extraction without a decoder or a previously fitted verifier.
+    pub fn createSpanTrainer(io: std.Io, encoder: []const u8, head: []const u8) !*Service {
+        return init(io, .{ .encoder = encoder, .cuda = true, .head = head });
+    }
+
+    pub fn trainingVectors(self: *Service, tmp: std.mem.Allocator, texts: []const []const u8) ![]f32 {
+        const vectors = try encode(&self.sp, &self.enc, texts, .{}, .{ .native_call_policy = .in_process }, null);
+        defer a.free(vectors);
+        return tmp.dupe(f32, vectors);
+    }
+
+    fn init(io: std.Io, config: Config) !*Service {
         const self = try a.create(Service);
         errdefer a.destroy(self);
         self.arena = std.heap.ArenaAllocator.init(a);
@@ -365,7 +381,7 @@ pub const Service = struct {
             const tok = hf.tokenizer();
             errdefer tok.deinitTokenizer();
             self.qa = .{ .weights = weights, .tok = tok, .prompt = prompt, .dec = try Backend.init(opts.decoder, config.cuda) };
-        } else if (config.head == null or config.policy != .verified) return error.MissingSpanHead;
+        }
         errdefer self.releaseDecoder();
         const sp_path = try std.fs.path.join(a, &.{ config.encoder, "tokenizer.model" });
         defer a.free(sp_path);

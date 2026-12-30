@@ -52,6 +52,79 @@ For pooled generation use `--ask` and omit the head. For literal extraction with
 
 The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, verification and greedy token choice run on the host. Token-state readbacks bypass pooled graph replay.
 
+### Fine-tune span extraction and fit an evidence verifier
+
+Use a local span bundle as `HEAD` and its matching EmbeddingGemma 2
+snapshot as `ENCODER`. Build the CUDA dev CLI with
+`-Ddev-architectures=gpt,embedding_gemma2`. This workflow runs without
+Gemma 4 or a pooled reader. The output is a new directory suitable for
+`--ask-copy` and `--extract-verified`.
+
+Supply separate JSONL files for training, verifier calibration and
+evaluation. A positive label identifies one exact occurrence using a
+zero-based document index and a half-open **UTF-8 byte** range in that
+document. A negative requires explicit `"gold":null`. For example, the
+following three rows illustrate an answer, missing evidence and a conflict.
+Keep variants of one question together in a single split.
+
+```jsonl
+{"question":"Who cataloged Yara?","documents":["Yara was cataloged by Kei.","Mira was cataloged by Ana."],"gold":{"document":0,"start":22,"end":25}}
+{"question":"Who cataloged Yara?","documents":["Mira was cataloged by Ana."],"gold":null}
+{"question":"Who cataloged Yara?","documents":["Yara was cataloged by Kei.","Yara was cataloged by Ana."],"gold":null,"conflict":true}
+```
+
+Use conflicts only for evaluation. Include plausible distractors,
+wrong relations and missing facts in training and calibration. The
+trainer rejects a positive outside the top two retrieved documents,
+one that cannot be decoded exactly from token boundaries, or one
+longer than 30 tokens. Ensure the label excludes surrounding whitespace.
+The commands trim questions and reject ASCII case-insensitive repeats
+between splits. Reserve entire question families and source records
+separately to catch paraphrases and related examples.
+
+```sh
+"$DEV" gpt train-gemmarilla-span --model "$HEAD" train.jsonl cal.jsonl tuned-head \
+  --encoder "$ENCODER" --epochs 1 --lr 0.0005
+"$DEV" gpt train-gemmarilla-span --model "$HEAD" train.jsonl cal.jsonl frozen-head \
+  --encoder "$ENCODER" --epochs 0
+
+for head in frozen-head tuned-head; do
+  "$DEV" gpt eval-gemmarilla-span --model "$head" train.jsonl cal.jsonl test.jsonl \
+    --encoder "$ENCODER" > "$head-copy.jsonl"
+  "$DEV" gpt eval-gemmarilla-span --model "$head" train.jsonl cal.jsonl test.jsonl \
+    --encoder "$ENCODER" --verified > "$head-verified.jsonl"
+done
+```
+
+One epoch visits rows in file order. Each step minimizes mean start and
+end cross-entropy over document tokens plus the learned null position.
+CUDA computes contextual features, readout logits, weight gradients
+and clipped Adam updates. Zig computes the softmax loss and its logit
+gradient on the host. Only `out.weight` changes. Each boundary's bias
+cancels in its softmax. The encoder, span transformer, null embedding
+and copy threshold stay frozen. Zero epochs fits just the verifier.
+
+After tuning, each of the top two documents supplies a candidate using
+the serving span search. Valid whole phrases are positive only at the
+labeled source occurrence. The verifier fits L2-regularized logistic
+regression on the nine serving features, including the null margin,
+retrieval similarity and sentence-level question overlap. Calibration
+must yield both positive and negative candidates. The decision threshold
+is zero log odds. The bundle includes the SafeTensors head, `span.json`
+and a `verifier.json` tied to the new head digest. Use a fresh output
+path. To use the fitted verifier, pass the directory to
+`--extract-verified` as shown above.
+
+The default evaluation measures the raw span and learned copy gate.
+`--verified` ranks the two proposals by support and rejects low scores,
+fragments, multiple sentences or competing supported answers. Each
+summary separates proposed and accepted exact matches, wrong accepted
+answers and openings on missing or conflicting evidence. Exact matches
+require the correct document, byte offset and literal text. The
+verified extractor returns `UNKNOWN` when closed. The copy gate simply
+decides whether to show an excerpt to Gemma. These metrics measure
+extraction and abstention, independently of generated answer quality.
+
 ## Precomputed vectors
 
 For the Gemmarilla reader, store the question vector followed by the document
@@ -513,3 +586,50 @@ Output lengths varied. For example, on the fresh set the released
 reader averaged 4.44 generated tokens pooled and 3.94 with excerpts.
 Shorter answers can offset span selection costs. The small samples
 make tail latency particularly noisy.
+
+### Span readout and verifier pilot on GB10
+
+We used the same dual-layer head and native CUDA encoder with the
+semantic study's seed 9417. Groups 12–35 provided 192 training rows,
+60–75 provided 128 verifier calibration rows and 76–99 supplied 216
+held-out rows. Each group contributed four positives and four negatives
+covering missing entities, mismatched roles and crossed facts. Each
+held-out group also included a contradiction. We kept both questions
+in each entity/swap pair in the same passage order. No test passage
+appeared in either fitting split, although 32 of 96 positive test labels
+recurred. The test templates are familiar.
+
+The tuned head used one pass of 192 updates at 0.0005. For each head
+we fitted a separate verifier on 224 valid candidates. The original
+gate kept its threshold of -5.67578125. Verification can change the
+proposed span because it scores the best span from each passage.
+
+| Head and policy | Exact proposal / 96 | Accepted exact / 96 | Accepted wrong / 96 | Missing opened / 96 | Conflict opened / 24 |
+|---|---:|---:|---:|---:|---:|
+| Frozen copy | 63 | 61 | 30 | 89 | 24 |
+| Tuned copy | 67 | 58 | 17 | 69 | 21 |
+| Frozen verified | 79 | 79 | 0 | 0 | 0 |
+| Tuned verified | 78 | 78 | 0 | 0 | 0 |
+
+With the original gate, tuning improved raw span selection while
+rejecting more correct spans. Verification produced the largest gain
+on these short examples. Both verified configurations abstained on all
+120 missing and conflicting cases. This small synthetic test does not
+establish a zero error rate on other questions.
+
+Transfer to longer passages was weak. On the earlier 48 answerable
+SQuAD questions, the frozen head proposed 9 exact occurrences and the
+tuned head proposed 7. Each verified configuration accepted one exact
+answer and two incorrect spans, abstaining on 45. Here we scored the
+first labeled occurrence in the supporting document with literal byte
+matching. The earlier hybrid evaluation used normalized text matches.
+
+In a separate check we held the tuned weights fixed and added 128
+answerable SQuAD examples to verifier calibration. On 44 additional
+SQuAD questions with disjoint passages, both verifiers proposed 8 exact
+spans and accepted just one. Incorrect acceptances rose from 3 to 4.
+The mixed verifier still accepted 78 correct synthetic answers and
+rejected all synthetic negatives and conflicts. Keep the original
+serving defaults. Before deploying a fitted verifier, check exact
+proposal recall, coverage and false acceptances on the target corpus.
+A verifier cannot recover a fact absent from its candidates.

@@ -206,7 +206,7 @@ test "Gemmarilla projection CUDA backward and Adam match sparse analytic update"
     try std.testing.expectApproxEqAbs(0.001, biases[7], 1e-6);
 }
 
-fn zeroParam(cb: *const CB, count: usize, shape: []const i32) !Param {
+pub fn zeroParam(cb: *const CB, count: usize, shape: []const i32) !Param {
     const value = try cb.trainingZeroF32(count, shape);
     errdefer cb.free(value);
     const m = try cb.trainingZeroF32(count, shape);

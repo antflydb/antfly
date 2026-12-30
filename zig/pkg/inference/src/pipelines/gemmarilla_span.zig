@@ -152,7 +152,7 @@ fn checkToken(id: i32) !void {
     if (id < 107 or id == 255999 or id == 256000 or (id >= 258880 and id <= 258884)) return error.InvalidEvidenceToken;
 }
 
-const Verifier = struct {
+pub const Verifier = struct {
     schema: []const u8,
     head_sha256: []const u8,
     weights: [9]f64,
@@ -166,7 +166,7 @@ const Verifier = struct {
         return v;
     }
 
-    fn score(self: Verifier, x: [9]f64) !f64 {
+    pub fn score(self: Verifier, x: [9]f64) !f64 {
         var z = self.intercept;
         for (x, self.weights) |feature, w| z += feature * w;
         if (!std.math.isFinite(z)) return error.InvalidSpanVerifier;
@@ -258,19 +258,34 @@ const Ranked = struct {
     valid: bool,
 };
 
+pub const Candidate = struct {
+    best: span.Span,
+    answer: []const u8,
+    valid: bool,
+    offset: usize,
+    features: [9]f64,
+};
+
+/// Verification training uses the very same per-document proposals as serving.
+pub fn candidate(a: A, sp: *Processor, texts: []const []const u8, vectors: []const f32, ranking: [2]usize, ids: []const i32, bounds: []const span.Bound, start: []const f32, end: []const f32, i: usize) !Candidate {
+    const bound = bounds[i];
+    const best = try span.bestSpan(start, end, bounds[i..][0..1], 30);
+    const before = try sp.decode(a, ids[bound.lo..best.start]);
+    const literal = try sp.decode(a, ids[best.start .. best.end + 1]);
+    const source = texts[ranking[i] + 1];
+    if (!std.mem.startsWith(u8, source, before) or !std.mem.startsWith(u8, source[before.len..], literal)) return error.NonLiteralSpan;
+    const value = std.mem.trim(u8, literal, " \t\r\n");
+    const at = before.len + literal.len - std.mem.trimStart(u8, literal, " \t\r\n").len;
+    const valid = value.len > 0 and whole(source, at, at + value.len);
+    return .{ .best = best, .answer = value, .valid = valid, .offset = at, .features = supportFeatures(texts[0], source, at, value, best.score - best.null_score, dot(vectors, ranking[i])) };
+}
+
 fn verify(a: A, sp: *Processor, v: Verifier, texts: []const []const u8, vectors: []const f32, ranking: [2]usize, ids: []const i32, bounds: []const span.Bound, start: []const f32, end: []const f32) !Ranked {
     var options: [2]Ranked = undefined;
-    for (bounds, 0..) |bound, i| {
-        const best = try span.bestSpan(start, end, bounds[i..][0..1], 30);
-        const before = try sp.decode(a, ids[bound.lo..best.start]);
-        const literal = try sp.decode(a, ids[best.start .. best.end + 1]);
-        const source = texts[ranking[i] + 1];
-        if (!std.mem.startsWith(u8, source, before) or !std.mem.startsWith(u8, source[before.len..], literal)) return error.NonLiteralSpan;
-        const value = std.mem.trim(u8, literal, " \t\r\n");
-        const at = before.len + literal.len - std.mem.trimStart(u8, literal, " \t\r\n").len;
-        const valid = value.len > 0 and whole(source, at, at + value.len);
-        const score = try v.score(supportFeatures(texts[0], source, at, value, best.score - best.null_score, dot(vectors, ranking[i])));
-        options[i] = .{ .best = best, .answer = value, .valid = valid, .check = .{ .score = score, .threshold = v.threshold, .decision = if (!valid) .fragment else if (score < v.threshold) .insufficient else .supported } };
+    for (0..bounds.len) |i| {
+        const c = try candidate(a, sp, texts, vectors, ranking, ids, bounds, start, end, i);
+        const score = try v.score(c.features);
+        options[i] = .{ .best = c.best, .answer = c.answer, .valid = c.valid, .check = .{ .score = score, .threshold = v.threshold, .decision = if (!c.valid) .fragment else if (score < v.threshold) .insufficient else .supported } };
     }
     if (bounds.len == 2) {
         if (options[1].valid and (!options[0].valid or options[1].check.score > options[0].check.score)) std.mem.swap(Ranked, &options[0], &options[1]);
@@ -316,9 +331,16 @@ pub const Loaded = struct {
     }
 };
 
-pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Evidence {
+pub const Prepared = struct {
+    ranking: [2]usize,
+    counts: []const usize,
+    ids: []const i32,
+    continues: []const bool,
+    features: []const f32,
+};
+
+pub fn prepareInputs(a: A, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Prepared {
     if (texts.len < 2 or vectors.len != texts.len * 768) return error.InvalidMemorillaInput;
-    const policy = loaded.policy;
     const spec = loaded.spec;
     const question = try std.mem.concat(a, u8, &.{ "Question: ", texts[0], "\nPassage:\n" });
     const prefix = try sp.encode(a, question);
@@ -348,13 +370,25 @@ pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *cons
         try tokenFeatures(a, cb, cfg, ids, prefix.len + 1, features[total * spec.width ..][0 .. doc.len * spec.width], spec.width);
         total += doc.len;
     }
-    var logits = if (loaded.device) |*dev| try dev.forward(a, &loaded.head, features[0 .. total * spec.width], counts) else try span.forward(a, io, &loaded.head, features[0 .. total * spec.width], counts);
+    return .{ .ranking = ranking, .counts = counts, .ids = doc_ids[0..total], .continues = continues[0..total], .features = features[0 .. total * spec.width] };
+}
+
+pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Evidence {
+    const policy = loaded.policy;
+    const spec = loaded.spec;
+    const input = try prepareInputs(a, loaded, sp, cb, cfg, texts, vectors);
+    const ranking = input.ranking;
+    const counts = input.counts;
+    const doc_ids = input.ids;
+    const continues = input.continues;
+    const features = input.features;
+    var logits = if (loaded.device) |*dev| try dev.forward(a, &loaded.head, features, counts) else try span.forward(a, io, &loaded.head, features, counts);
     defer logits.deinit();
     for (logits.start, logits.end) |s, e| if (!std.math.isFinite(s) or !std.math.isFinite(e)) return error.InvalidMemorillaStates;
     const bounds = try span.docBounds(a, counts);
-    const ranked = if (loaded.verifier) |v| try verify(a, sp, v, texts, vectors, ranking, doc_ids[0..total], bounds, logits.start, logits.end) else null;
+    const ranked = if (loaded.verifier) |v| try verify(a, sp, v, texts, vectors, ranking, doc_ids, bounds, logits.start, logits.end) else null;
     const best = if (ranked) |r| r.best else try span.bestSpan(logits.start, logits.end, bounds, spec.max_span_tokens);
-    const window = try span.evidenceWindow(continues[0..total], best.start, best.end, bounds, spec.window_tokens, spec.left_fraction);
+    const window = try span.evidenceWindow(continues, best.start, best.end, bounds, spec.window_tokens, spec.left_fraction);
     const which = @as(usize, @intFromBool(best.start >= counts[0]));
     const origin = bounds[which].lo;
     const document = ranking[which];
