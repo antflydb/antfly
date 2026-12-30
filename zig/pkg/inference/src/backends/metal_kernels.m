@@ -49314,7 +49314,10 @@ int antfly_metal_dispatch_dense_bf16_projection(
         !antfly_metal_size_mul(p->output_width, weight_row_bytes, &required[1]) ||
         !antfly_metal_size_mul(p->rows, (size_t)p->output_width * output_size, &required[2])) return -1;
     const size_t alignment[4] = {2, 2, output_size, 2};
-    if (p->reduction_chunk == 1u || (p->q8_0 && (p->rows < 8u || views[0].offset % 8u))) {
+    // Q8_0 weights keep the per-row SIMD dot through eight rows, a
+    // speculative verifier's widest step, so each of its rows equals the
+    // one-row step bit for bit.
+    if (p->reduction_chunk == 1u || (p->q8_0 && (p->rows <= 8u || views[0].offset % 8u))) {
         return antfly_metal_encode_typed_stage(runtime, @"antfly_dense_bf16_projection_simd4",
             &runtime->dense_bf16_projection_pipeline, views, required, alignment, 4, 1u << 2,
             p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 3u) / 4u, p->rows, 1), MTLSizeMake(128, 1, 1));
