@@ -35,30 +35,29 @@ pub fn metalKvOnlyDonorLayers(config: gpt_mod.Config) ?usize {
     return config.metalE2bSharedKvPrefillDonorLayers() orelse config.sharedKvPrefillDonorLayers();
 }
 
-/// Chunk size for prepared-embedding prefill on the whole-model Metal
-/// runtime; qualifies the same E4B and E2B dense donor-layer shapes as
-/// `supportsPreparedMediaRuntime`.
+/// Metal's default prompt chunk for E4B's and E2B's dense donor-layer shapes.
 pub fn metalPreparedEmbeddingChunkRows(config: gpt_mod.Config, admitted_rows: usize) ?usize {
     if (metalKvOnlyDonorLayers(config) == null) return null;
     return @min(@as(usize, 512), if (admitted_rows == 0) 512 else admitted_rows);
 }
 
-/// Qualifies f16-KV requests with E4B's or E2B's dense donor-layer shape, or
-/// A4B's qualified MoE decoder, to use the prepared/whole-model Metal runtime.
+/// Qualifies f16-KV requests with A4B's qualified MoE decoder to use the
+/// prepared/whole-model Metal runtime. Gemma 4 E2B and E4B media prompts take
+/// the pipeline's planned prefill and decode instead.
 pub fn supportsPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
-    return dtype == .f16 and (config.sharedKvPrefillDonorLayers() != null or
-        config.metalE2bSharedKvPrefillDonorLayers() != null or
-        (config.ple_hidden_size == 0 and gemma4_runtime.hasQualifiedA4bDecoder(config)));
+    return dtype == .f16 and config.ple_hidden_size == 0 and gemma4_runtime.hasQualifiedA4bDecoder(config);
 }
 
 /// Profitability/promotion is separate from the provider's legal input forms.
-/// Gemma 4 E2B and E4B media prompts take the pipeline's planned prefill and
-/// decode; `ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME=1` keeps them on the
-/// prepared runtime for comparison until it is deleted.
 pub fn prefersPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
-    if (!supportsPreparedMediaRuntime(config, dtype)) return false;
-    if (metalKvOnlyDonorLayers(config) != null) return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", false);
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", true);
+    return supportsPreparedMediaRuntime(config, dtype) and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", true);
+}
+
+/// Whether a Metal pool keeps its KV on the device only: a route that owns
+/// the device KV (planned steps of the dense shared-KV layouts, or the
+/// prepared runtime) never reads a host mirror.
+pub fn metalDeviceOnlyKv(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
+    return dtype == .f16 and (metalKvOnlyDonorLayers(config) != null or supportsPreparedMediaRuntime(config, dtype));
 }
 
 pub fn retainsPreparedPromptInputs(backend: runtime.kv.pool.BackendKind, config: gpt_mod.Config) bool {
@@ -506,12 +505,14 @@ test "Metal E2B dense layout qualifies for the prepared media runtime" {
     try std.testing.expect(e2b_config.isGemma4E2bDenseLayout());
     try std.testing.expect(e2b_config.sharedKvPrefillDonorLayers() == null);
     try std.testing.expect(e2b_config.metalE2bSharedKvPrefillDonorLayers() != null);
-    try std.testing.expect(supportsPreparedMediaRuntime(e2b_config, .f16));
+    // E2B media takes planned prefill; its KV stays on the device only.
+    try std.testing.expect(!supportsPreparedMediaRuntime(e2b_config, .f16));
     try std.testing.expect(!prefersPreparedMediaRuntime(e2b_config, .f16));
-    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!supportsPreparedMediaRuntime(e2b_config, dtype));
+    try std.testing.expect(metalDeviceOnlyKv(e2b_config, .f16));
+    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!metalDeviceOnlyKv(e2b_config, dtype));
     var e2b_unsupported = e2b_config;
     e2b_unsupported.hidden_size = 1537;
-    try std.testing.expect(!supportsPreparedMediaRuntime(e2b_unsupported, .f16));
+    try std.testing.expect(!metalDeviceOnlyKv(e2b_unsupported, .f16));
 
     // The prepared-embedding prefill chunks E2B at the same 512 rows as E4B.
     try std.testing.expectEqual(@as(?usize, 512), metalPreparedEmbeddingChunkRows(e2b_config, 0));
@@ -534,11 +535,12 @@ test "Metal shared KV prefill keeps admitted chunks and isolates unsupported ada
     try std.testing.expect(retainsPreparedPromptInputs(.metal, config));
     try std.testing.expect(retainsPreparedPromptInputs(.cuda, config));
     try std.testing.expect(!retainsPreparedPromptInputs(.native, config));
-    try std.testing.expect(supportsPreparedMediaRuntime(config, .f16));
-    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!supportsPreparedMediaRuntime(config, dtype));
+    try std.testing.expect(!supportsPreparedMediaRuntime(config, .f16));
+    try std.testing.expect(metalDeviceOnlyKv(config, .f16));
+    for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!metalDeviceOnlyKv(config, dtype));
     var unsupported = config;
     unsupported.position_encoding = .absolute;
-    try std.testing.expect(!supportsPreparedMediaRuntime(unsupported, .f16));
+    try std.testing.expect(!metalDeviceOnlyKv(unsupported, .f16));
     unsupported = config;
     unsupported.gemma4_mtp_assistant = true;
     try std.testing.expect(metalPreparedEmbeddingChunkRows(unsupported, 512) == null);

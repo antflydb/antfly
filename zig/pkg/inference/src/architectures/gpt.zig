@@ -4321,7 +4321,8 @@ pub fn trySharedKvPrefill(
     const want_last_row = intent != .kv_only;
     const enabled = switch (cb.kind()) {
         .native => nativeSharedKvPrefillEnabled(config),
-        .metal => platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true),
+        // Metal prompt chunks prune the shared suffix on the planned route
+        // (`plainKvPrefill`).
         .cuda => if (comptime build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute.gemma4SharedKvPrefillEnabled(cb) else false,
         else => false,
     };
@@ -4336,34 +4337,7 @@ pub fn trySharedKvPrefill(
             (config.boi_token_index >= 0 and token == config.boi_token_index)) return null;
     }
     if (input_ids.len != dc.query_sequence_len or seq_len != dc.total_sequence_len) return null;
-    if (cb.kind() == .metal and config.isGemma4E2bDenseLayout()) {
-        const decoder = @import("../backends/decoder_gated_runtime.zig");
-        if (!decoder.metalSharedKvLastRowEligible(cb, config, input_ids, seq_len, dc)) return null;
-        // The eager decoder hands off through paged storage. A gathered
-        // runtime view cannot outlive this attempt or a chunk-size retry.
-        try cb.decoderRuntimeResetState();
-        errdefer cb.decoderRuntimeResetState() catch {};
-        const layers = config.num_hidden_layers;
-        const prepared = try cb.decoderRuntimePrepareOrReuseFamily(allocator, config, dc.kv_sequence_len, layers);
-        const result = if (prepared.prepared)
-            try decoder.tryMetalSharedKvPrefill(cb, allocator, config, layers, input_ids, seq_len, dc, intent)
-        else
-            null;
-        errdefer if (result) |value| {
-            if (value.last_logits) |logits| allocator.free(logits);
-        };
-        try cb.decoderRuntimeResetState();
-        return result;
-    }
     _ = sharedKvPrefillBoundaryForBackend(cb, config, dc.*) orelse return null;
-    if (cb.kind() == .metal) {
-        if (want_last_row) return null;
-        const prepared = cb.decoderRuntimePrepareOrReuseFamily(allocator, config, seq_len, config.num_hidden_layers) catch return null;
-        if (!prepared.prepared) return null;
-        var rows = (try @import("../backends/decoder_gated_runtime.zig").forwardFinalHiddenRowsKvOnly(cb, allocator, config, config.num_hidden_layers, input_ids, seq_len, dc)) orelse return null;
-        rows.deinit(cb);
-        return .{};
-    }
     const embed_w = try getEmbeddingWeight(cb, config);
     defer cb.free(embed_w);
     const hidden = try lookupScaledTokenEmbeddings(cb, allocator, config, embed_w, input_ids, input_ids.len, config.hidden_size);

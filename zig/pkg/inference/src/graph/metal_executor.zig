@@ -2272,6 +2272,10 @@ fn disableDeviceKvReserveRequested() bool {
 pub fn supportsSession(session: backends.Session) bool {
     const gpt_config = session_factory.getGptConfig(session) orelse return false;
     if (!session.backend().usesGpuHostedSession()) return false;
+    // Gemma 4 E2B and E4B (the dense shared-KV layouts) take the pipeline's
+    // planned prefill and decode for text and media, which match or beat
+    // this executor with the same tokens and less memory.
+    if (@import("../execution/decoder_routes.zig").metalKvOnlyDonorLayers(gpt_config) != null) return false;
     return metal_runtime.supportsDecoderRuntimeConfig(gpt_config);
 }
 
@@ -2282,14 +2286,10 @@ pub fn supportsSession(session: backends.Session) bool {
 /// through the pipeline, with the same tokens.
 /// Qwen 3.5 (LightOnOCR-3-0.8B) decodes at 124 tok/s here and 144 through
 /// the pipeline (153 on its planned step), with the same 256 tokens.
-/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
-/// `=0` for none.
-/// Gemma 4 E2B and E4B (the dense shared-KV layouts) are not among them:
-/// the pipeline's planned prefill and decode match or beat the executor
-/// there with the same tokens and less memory.
+/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all
+/// it supports, `=0` for none.
 pub fn servesConfig(config: gpt_mod.Config) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
-    if (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null) return false;
     return switch (config.family) {
         // DeepSeek V4 never reaches here: `supportsSession` declines it.
         .gemma, .qwen3_vl => true,
@@ -2625,15 +2625,7 @@ fn runtimePrefill(
     // A one-token continuation already has a resident donor prefix. Appending
     // it as another multi-row prefill invalidates that span before attention
     // reads it. Advance the same paged state as a normal cached decode.
-    const config_for_prefill = runtime_ctx.definition.configuration.value;
-    const cached_singleton = request.query_seq_len == 1 and request.seq_len > 1 and
-        request.attention_mode == .paged_prefill and request.prepared_rows == null and !request.kv_only and
-        !request.force_host_logits and runtime_ctx.currentTokenCount() != 0 and
-        (config_for_prefill.isGemma4E2bDenseLayout() or config_for_prefill.sharedKvPrefillDonorLayers() != null);
-    const decode_context = if (cached_singleton)
-        (try runtime_ctx.beginDecodeStep(request.seq_len - 1, .paged_decode)).decode_context
-    else
-        try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
+    const decode_context = try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     const decoder_config = runtime_ctx.definition.configuration.value;
@@ -2714,43 +2706,8 @@ fn runtimePrefill(
         const timing_before = runtime_ctx.cb.directFamilyTimingSnapshot();
         const direct_started_at = monotonicNowNs();
         const config = runtime_ctx.definition.configuration.value;
-        if (request.prepared_rows == null and request.kv_only) {
-            if (try decoder_gated_runtime.tryMetalSharedKvPrefill(
-                &runtime_ctx.cb,
-                allocator,
-                config,
-                configured_layer_count,
-                request.input_ids,
-                request.seq_len,
-                &decode_context,
-                .kv_only,
-            ) != null) {
-                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
-                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
-                return .{};
-            }
-        }
-        if (request.prepared_rows) |rows| {
-            if (request.kv_only) {
-                var hidden_rows = (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(&runtime_ctx.cb, allocator, config, configured_layer_count, rows.tensor, request.input_ids, request.seq_len, &decode_context, if (request.query_seq_len > 1 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true)) .kv_only else .all)) orelse return error.PreparedRowsExecutionUnavailable;
-                hidden_rows.deinit(&runtime_ctx.cb);
-                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
-                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
-                return .{};
-            }
-        }
-        if (request.prepared_rows == null and request.kv_only and !request.force_host_logits and !request.prefer_greedy_token and
-            request.query_seq_len > 1 and config.sharedKvPrefillDonorLayers() != null and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true))
-        {
-            if (try decoder_gated_runtime.forwardFinalHiddenRowsKvOnly(&runtime_ctx.cb, allocator, config, configured_layer_count, request.input_ids, request.seq_len, &decode_context)) |owned| {
-                var rows = owned;
-                rows.deinit(&runtime_ctx.cb);
-                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
-                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
-                return .{};
-            }
-        }
+        // Prepared rows reach only the routed-expert Gemma forward above.
+        if (request.prepared_rows != null) return error.UnsupportedPreparedRows;
         const prepared_tail = try metal_runtime.forwardPrefillLastPreparedTailFamily(
             &runtime_ctx.cb,
             allocator,
@@ -2761,8 +2718,6 @@ fn runtimePrefill(
             &decode_context,
             .{
                 .prefer_greedy_token = request.prefer_greedy_token,
-                .prefer_shared_kv_last_row = !request.kv_only,
-                .input_embeddings = if (request.prepared_rows) |rows| rows.tensor else null,
             },
         );
         if (prepared_tail) |tail| {

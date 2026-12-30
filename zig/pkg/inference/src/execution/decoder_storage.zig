@@ -205,7 +205,7 @@ pub const Request = struct {
 /// past the host's block table). The CLI and the dev CLI both take it.
 pub fn generationPoolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const Config) pool.KvPoolConfig {
     var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = slidingTrimForced() });
-    if (backend == .metal and @import("decoder_routes.zig").supportsPreparedMediaRuntime(config.*, dtype)) plan.store_cpu_bytes = false;
+    if (backend == .metal and @import("decoder_routes.zig").metalDeviceOnlyKv(config.*, dtype)) plan.store_cpu_bytes = false;
     return plan;
 }
 
