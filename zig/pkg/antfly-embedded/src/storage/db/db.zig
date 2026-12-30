@@ -60789,6 +60789,10 @@ pub const DB = struct {
         };
 
         var state = CountState{ .doc_count = &doc_count };
+        // A cardinality sweep consumes each block once. Let the opt-in
+        // cache admission policies distinguish it from demand reads.
+        const count_scope = resource_manager_mod.LinkedAllocationProbe.enterOnePass();
+        defer count_scope.leave();
         try self.core.store.scanWithContext(lower, if (upper) |buf| buf else "", .{ .keys_only = true }, &state, CountState.scanEntry);
         return doc_count;
     }
