@@ -126,6 +126,34 @@ timeouts when rerunning. Keep the catalog durability fence until the
 native read is pinned. Subsequent expansion can then run independently
 of catalog writers.
 
+Commit b87066f487 made the resolver retain the descriptor before the
+cursor moves. Commit 867fd8cd92 keeps graph contributor selection inside
+the statement and shares the expansion limit. On 15547fd5bf the four
+previously failing knowledge cases passed. The same eight-client
+stripped Debug test completed 125 cold and 250 hot reads. Hot p99 fell
+from 3,061 ms on a662233db8 to 53 ms and internal catalog timeouts fell
+from eight to zero. These loopback timings include client overhead.
+
+Local storage passed all 597 Sources cases and two more after restart.
+Two full Lite runs on 15547fd5bf passed 596 and 595 of the 597 cases
+respectively. Both passed the two restart probes with no catalog
+timeouts. Both saw HTTP 500 during PDF search with `FileBusy` at
+snapshot capture. The second also failed the multimodal test. The
+PDF test passed alone. Keep the full-suite failure open until a causal
+test covers the retained image and the full run passes.
+
+### Restore and standby boundaries
+
+On 95f26f2909 the Lite reclamation suite passed 79 cases. Targeted redo
+tests passed 132 with one skip. On 40dc38721b the opaque storage owner
+finished the restore that previously stalled in generated projection
+replay. The graph runtime target passed 220 checks including hot standby
+retirement. The new standalone missing-projection fixture failed on
+reopen with `InvalidIndexRootPointer`. Fault injection must remove only
+postings from the physical generation and preserve its manifest, primary
+artifacts and ID mappings. Require both vectors and the expected generated
+manifest after a cold reopen.
+
 ### Recovery and graph integrity
 
 With local inference disabled on 711cd51df3, tests passed for ranked

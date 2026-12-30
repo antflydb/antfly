@@ -104502,7 +104502,7 @@ test "statement repair restore drains generated records before repairing missing
         // The artifacts and count survive a restore without the native graph.
         // A manifest write and a retirement both reach the producer callback.
         {
-            const manager = &db.core.index_manager;
+            const manager = db.core.index_manager;
             var guard = try manager.lockManagedIndexApply(.{ .name = "dense_idx", .kind = .dense_vector });
             defer guard.unlock();
             const entry = manager.denseIndex("dense_idx") orelse return error.IndexNotFound;
