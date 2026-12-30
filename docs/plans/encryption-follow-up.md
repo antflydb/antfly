@@ -292,6 +292,89 @@ repeats the full stopped-file audit before rewrap. The isolated case passed
 in 209.14 seconds. Eight deterministic tests exercised the pending-journal
 paths. This isolated rerun does not establish a complete release report.
 
+Both isolated [GCS](../../zig/e2e/antfly/test_local_gcs_transport.py)
+and [S3](../../zig/e2e/antfly/test_local_s3_transport.py) backup and restore
+cases passed with the second executable, in 51.54 and 54.42 seconds
+respectively. Each recorded 53 requests from Antfly to the loopback proxy.
+The sessions used TLS 1.3, `SecP384r1MLKEM1024` and
+`TLS_AES_128_GCM_SHA256` with an ML-DSA-87 fixture leaf. The proxy SHA-256
+was `444fa098d770c6d1b51a5bad61bb84825b27a931d46a252bdee9e02c26be3e6f`.
+These results cover the local proxy leg only. The backends were fake-gcs-server
+and MinIO. Neither run used a cloud account.
+
+#### Managed access, ranking and private work
+
+The [embedded planner and benchmark](../../scripts/bench/managed_sql_encryption.py)
+in `1c2ec28d52` passed all 145 stripped Debug build steps and 62 test
+executions, including repeated component tests. The macOS arm64 library
+SHA-256 was `d52e5f299727fc52adf38300e2abd14c50b0a4fc7728aea022cefce07b754801`.
+The 7,296-file input manifest SHA-256 was
+`417f56be6353e5f047f58a55c89f5ff910db902e0379345664497c786500f45c`.
+All 78 Python protected table and optional export checks passed.
+
+The following counts came from the same 4,096-row directory and a
+1,024-byte protected value on each row. Every ordinary SELECT matched
+the independent reference. The separate EXPLAIN ANALYZE measured work.
+The 32 MiB SQL budget applied to all cases. The private equality join
+wrote 8,730,446 bytes of encrypted spill and left no scratch files.
+These are correctness results. They do not measure production latency.
+
+| Query | Record visits | Private cells opened | Result rows |
+| --- | ---: | ---: | ---: |
+| Public equality, no index grant | 4,096 | 32 | 32 |
+| Same predicate and projection, index grant | 32 | 32 | 32 |
+| Public miss | 4,096 | 0 | 0 |
+| Public top 12 | 4,108 | 12 | 12 |
+| Public join with repeated keys | 4,124 | 64 | 96 |
+| Private equality join with count | 8,235 | 8,192 | 1 |
+| Group by private value length | 4,119 | 4,096 | 1 |
+
+A page can examine a row twice when the projection exceeds the remaining
+byte target. The owner charges both visits. Repeated build keys can
+produce several matches from one open cell. The same seven checks also
+passed at 256 rows with 32 KiB protected values.
+
+#### Controller retries and completion evidence
+
+With the same library, 423 local managed, restore, fleet and archive tests
+passed. Separate offline runs passed 1,682 adapter tests, 11 process output
+tests and 451 controller and voter checks. These runs overlap. They cover
+preflight before journal creation, combined stdout and stderr limits on
+verification, and authenticated cancellation receipts after detachment.
+
+The [controller](../../scripts/recovery/operations.py) at `539633123a`
+passed 922 offline tests. The retry cases cover migration and restore
+in each of Raft, QuePaxa and hot standby. A lost submission reply after
+paging through older jobs now restarts discovery at the newest page.
+A failed observation without a dispatch retries the same page. Tests
+also check the deadline and complete encoded size of callback and
+mailbox observations before the controller admits a new turn.
+
+At `acb0d63dc9`, the signal and retry tests exercised a stop while waiting
+for plan input, interruption just after claiming a turn and interruption
+after a member write. A subsequent attempt reconciled the dispatched
+member. An interrupted attempt before checkpoint replacement left the
+previous claim unchanged. The [operator runbook](../operations/encryption-lifecycle.md#advance-and-inspect)
+describes when to retry and how to request a durable pause. The
+controller suite passed 330 tests and the JSON plan schema passed 11.
+
+The focused managed Raft recovery build at `34d63f384e` passed 76 of
+76 steps and 220 tests, including a check that a pre-commit ReadIndex
+cannot serve a later applied write. The source manifest SHA-256 was
+`e4aafb834a464c8388b973cb1d1fce72859a77823ed0fada279883cc9117506e`.
+
+The shared native reader and writer changes in `efbade6280` passed 302
+archive, recovery and report tests. A stale read stops while waiting
+for input, output or process exit. An admitted archive writer retains its
+lease to the turn boundary. The reply must fit both the controller's
+memory allowance and the archive's 1 MiB maximum.
+
+The [release gate](../../scripts/recovery/encryption_release.py) requires
+a successful Zig build summary for each group of component test results.
+It accepted all 11 required cases from the second build above and rejected
+a log containing 504 passing tests and one failed build step. Do not
+combine partial logs from failed builds to qualify an executable.
+
 #### Local ReleaseFast restore
 
 The [archive benchmark](../../scripts/bench/embedded_archive_restore.py)
