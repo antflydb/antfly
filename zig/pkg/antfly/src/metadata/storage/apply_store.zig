@@ -19866,7 +19866,19 @@ fn qualifyPagedActivation(count: usize) !void {
     const intent = migration.Intent{ .incarnation = incarnation, .table = 9, .metadata_group = group, .generation = base.generation, .definition = base.definition, .ranges = owners, .baseline = 6 };
     const prepare = try std.json.Stringify.valueAlloc(a, intent, .{});
     defer a.free(prepare);
-    try leader.applyStandaloneCommand(group, .{ .prepare_statement_timeline = prepare });
+    // Bound the complete transition frame, including the command tag and
+    // length, and exercise the same decoded input a voter applies.
+    const max_wire_bytes = 4 * 1024 * 1024;
+    const prepare_wire_len = blk: {
+        const frame = try encodeTransitionCommand(a, .{ .prepare_statement_timeline = prepare });
+        defer a.free(frame);
+        try t.expect(frame.len <= max_wire_bytes);
+        var proposal = (try decodeTransitionCommand(a, frame)).?;
+        defer proposal.deinit(a);
+        try t.expectEqualSlices(u8, prepare, proposal.prepare_statement_timeline);
+        try leader.applyStandaloneCommand(group, proposal);
+        break :blk frame.len;
+    };
     const confirmation = apply_contract.StatementPreparationCheck{ .name = "rows", .table = 9, .incarnation = incarnation, .digest = try intent.digest(a) };
     try t.expect(try leader.statementPreparationMatches(group, confirmation, .{}));
     var changed_check = confirmation;
@@ -19907,7 +19919,12 @@ fn qualifyPagedActivation(count: usize) !void {
     defer a.free(replies);
     const encoded = try (migration.Activation{ .intent = intent, .acknowledgments = replies }).encode(a);
     defer a.free(encoded);
-    try t.expect(encoded.len <= 4 * 1024 * 1024);
+    const activation_wire = try encodeTransitionCommand(a, .{ .activate_statement_timeline = encoded });
+    defer a.free(activation_wire);
+    try t.expect(activation_wire.len <= max_wire_bytes);
+    var activate = (try decodeTransitionCommand(a, activation_wire)).?;
+    defer activate.deinit(a);
+    try t.expectEqualSlices(u8, encoded, activate.activate_statement_timeline);
     const descriptor = try statement_evidence.Vector.init(.activation, group, 9, count, encoded);
     const first = try descriptor.encodePage(a, 0, replies);
     defer a.free(first);
@@ -19917,7 +19934,7 @@ fn qualifyPagedActivation(count: usize) !void {
     try t.expect(first.len == statement_evidence.max_page_len and last.len <= first.len);
     const wire = try encodeTransitionCommand(a, .{ .stage_statement_page = first });
     defer a.free(wire);
-    try t.expect(wire.len <= 4 * 1024 * 1024);
+    try t.expect(wire.len <= max_wire_bytes);
     var decoded = (try decodeTransitionCommand(a, wire)).?;
     defer decoded.deinit(a);
     try leader.applyStandaloneCommand(group, decoded);
@@ -19935,9 +19952,18 @@ fn qualifyPagedActivation(count: usize) !void {
     defer replica.deinit();
     try t.expect(try replica.snapshotBuilder().installSnapshot(a, group, 7, snapshot));
     if (count == statement_evidence.max_ranges) {
-        std.debug.print("paged activation ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d}\n", .{ count, statement_evidence.max_pages, first.len, encoded.len, snapshot.len, issuers.len });
+        std.debug.print("paged activation ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d} prepare_wire_bytes={d} page_wire_bytes={d} activation_wire_bytes={d}\n", .{
+            count,
+            statement_evidence.max_pages,
+            first.len,
+            encoded.len,
+            snapshot.len,
+            issuers.len,
+            prepare_wire_len,
+            wire.len,
+            activation_wire.len,
+        });
     }
-    const activate = TransitionCommand{ .activate_statement_timeline = encoded };
     const receipt = StatementActivationReceipt.from(intent).encode();
     // Incomplete, mixed and damaged pages leave PREPARE recoverable.
     try t.expect(try replica.statementPageMatches(group, first, .{}));
