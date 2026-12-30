@@ -157,6 +157,7 @@ fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identit
         if (!duplicate) try tables.append(scratch, .{ .name = table.physical_name, .table_id = table.id, .schema_version = table.schema_version, .principal_proof = (try sql.rowPolicyProof(scratch, table)) orelse "", .database = target.database, .filter_query_json = (try server_mod.resolveEffectiveRowFilterJson(scratch, identity.*, table.physical_name)) orelse "" });
     }
     try cypher.binder.validate(scratch, graph, compiled.query);
+    if (writes) compiled.query = try cypher.dependencies.bindFixedEndpoints(scratch, compiled.query, graph);
     var metadata: Metadata = .{ .context = context };
     var provider = metadata.backend();
     var read: ?port.GraphRead = null;
