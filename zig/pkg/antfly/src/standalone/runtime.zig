@@ -2581,8 +2581,7 @@ const LocalStandaloneMetadata = struct {
                 locked = false;
                 const bytes = blk: {
                     defer read.deinit();
-                    try budget.checkpoint();
-                    break :blk try read.encode(self.alloc);
+                    break :blk try read.encode(self.alloc, budget);
                 };
                 defer self.alloc.free(bytes);
                 const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesFromPageAlloc(self.alloc, bytes);
@@ -4221,8 +4220,11 @@ const LocalStandaloneMetadata = struct {
                 self.mutex.unlock();
                 locked = false;
                 defer captured.deinit();
-                try receiving_context.ensureActive();
-                return captured.encode(alloc);
+                return captured.encode(alloc, .{
+                    .cancellation = receiving_context.cancellation,
+                    .deadline_ns = receiving_context.deadline_ns,
+                    .io = receiving_context.deadline_io,
+                });
             },
             .fk_initial_retirement_page,
             .fk_initial_retirement_signed_page,
@@ -4721,7 +4723,9 @@ const LocalStandaloneMetadata = struct {
                         self.mutex.unlock();
                         locked = false;
                         defer read.deinit();
-                        try receiving_context.ensureActive();
+                        // Re-entry is safe only after releasing the barrier.
+                        read.context.cancellation = receiving_context.cancellation;
+                        read.context.cancellation.check_fn = null;
                         break :blk try read.resolve(alloc);
                     };
                     defer resolved.deinit(alloc);
@@ -20478,6 +20482,35 @@ test "system catalog standalone pinned query identity survives rename before exp
         .create_table_json = "{}",
     } }));
     const request = system_catalog.ResolveMany{ .targets = &.{.{ .table = "original" }}, .include_query_definitions = true };
+    // Interrupt the second target. A partially expanded first identity and
+    // the native transaction must both be released before the next request.
+    const Probe = struct {
+        metadata: *LocalStandaloneMetadata,
+        clock: antfly.public_api.operation.CatalogTiming = .{},
+        polls: u32 = 0,
+        contended: bool = false,
+        fn cancel(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            if (self.clock.wait_samples == 0) return false;
+            if (!self.metadata.mutex.tryLock()) {
+                self.contended = true;
+                return true;
+            }
+            self.metadata.mutex.unlock();
+            self.polls += 1;
+            return self.polls >= 3;
+        }
+    };
+    var probe: Probe = .{ .metadata = &metadata };
+    var multi = request;
+    multi.targets = &.{ .{ .table = "original" }, .{ .table = "missing" } };
+    try t.expectError(error.Canceled, source.systemCatalog(a, .{
+        .catalog_timing = &probe.clock,
+        .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.cancel },
+    }, .{ .resolve_many = multi }));
+    try t.expect(!probe.contended);
+    try t.expectEqual(@as(u32, 3), probe.polls);
+    try t.expectEqual(@as(u64, 0), probe.clock.encode_ns);
     var read = blk: {
         try lockAtomicForRequest(&metadata.mutex, antfly.public_api.operation.RequestContext{});
         defer metadata.mutex.unlock();

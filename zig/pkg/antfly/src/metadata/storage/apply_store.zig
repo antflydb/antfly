@@ -44720,6 +44720,7 @@ pub const ApplyStore = struct {
             alloc.free(tables);
         }
         for (request.targets, tables) |target, *table| {
+            try context.ensureActive();
             table.* = try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, target);
             initialized += 1;
             if (std.mem.eql(u8, target.table, "tenant_grants") and std.mem.eql(u8, target.database, "default") and
@@ -44769,6 +44770,7 @@ pub const ApplyStore = struct {
             alloc.free(relations);
         }
         for (request.relations, relations) |target, *slot| {
+            try context.ensureActive();
             const namespace_id = (try resolveSystemCatalogNamespaceTxn(alloc, txn, group_id, target.database, target.namespace)) orelse continue;
             const owner = (try live.?.getClaim(.{ .namespace_id = namespace_id, .name = target.name })) orelse continue;
             var key_buf: [160]u8 = undefined;
@@ -63320,11 +63322,12 @@ pub const ApplyStore = struct {
         return std.json.parseFromSliceLeaky(QueryConfig, a, row, .{ .allocate = .alloc_always });
     }
 
-    fn resolverQueryDescriptorsTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, source: u64, input: @import("../resolver_catalog_read.zig").Request, compact: bool) !QueryDescriptors {
+    fn resolverQueryDescriptorsTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, source: u64, input: @import("../resolver_catalog_read.zig").Request, compact: bool, budget: ProjectionBudget) !QueryDescriptors {
         var compacted: std.StringHashMapUnmanaged(?[]const u8) = .empty;
         var selected: std.StringArrayHashMapUnmanaged(QueryConfig) = .empty;
         if (input.projection_names) |names| {
             for (names) |name| {
+                try budget.checkpoint();
                 const hash = try NamespaceRoutes.digest(a, name);
                 const raw = (try stagingGet(txn, try resolverQueryKey(a, group, source, try std.fmt.allocPrint(a, "header/{s}", .{hash})))) orelse continue;
                 const header = try std.json.parseFromSliceLeaky(QueryConfig, a, raw, .{});
@@ -63341,6 +63344,7 @@ pub const ApplyStore = struct {
                     defer cursor.close();
                     var row = try cursor.seekAtOrAfter(prefix);
                     while (row) |entry| {
+                        try budget.checkpoint();
                         if (!std.mem.startsWith(u8, entry.key, prefix)) break;
                         const sibling = try resolverCursorConfig(a, entry.value);
                         const eligible = for (originals) |original| {
@@ -63352,6 +63356,7 @@ pub const ApplyStore = struct {
                 };
             }
             if (input.expected_query_fingerprint == null) for (selected.values()) |*cfg| {
+                try budget.checkpoint();
                 const requested = for (names) |name| {
                     if (std.mem.eql(u8, name, cfg.name)) break true;
                 } else false;
@@ -63374,6 +63379,7 @@ pub const ApplyStore = struct {
             defer cursor.close();
             var row = try cursor.seekAtOrAfter(prefix);
             while (row) |entry| {
+                try budget.checkpoint();
                 if (!std.mem.startsWith(u8, entry.key, prefix)) break;
                 const cfg = try resolverCursorConfig(a, entry.value);
                 try selected.put(a, cfg.name, cfg);
@@ -63416,7 +63422,7 @@ pub const ApplyStore = struct {
     pub fn resolverCatalogRead(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../resolver_catalog_read.zig").Request) ![]u8 {
         var read = try self.captureResolverCatalog(group_id, input);
         defer read.deinit();
-        return read.encode(alloc);
+        return read.encode(alloc, .{});
     }
 
     /// The request borrows its names and options for the lifetime of the read.
@@ -63430,8 +63436,14 @@ pub const ApplyStore = struct {
             read.txn.abort();
         }
 
-        pub fn encode(read: *@This(), alloc: std.mem.Allocator) ![]u8 {
-            return read.store.resolverCatalogReadTxn(alloc, read.group_id, read.request, &read.txn);
+        pub fn encode(read: *@This(), alloc: std.mem.Allocator, input: ProjectionBudget) ![]u8 {
+            // Like captureCatalogProjectionWithBudget, validate the full lease
+            // outside the read. Poll only the deadline and nonblocking signal
+            // while traversing native cursors.
+            var budget = input;
+            budget.cancellation.check_fn = null;
+            try budget.checkpoint();
+            return read.store.resolverCatalogReadTxn(alloc, read.group_id, read.request, &read.txn, budget);
         }
     };
 
@@ -63448,7 +63460,7 @@ pub const ApplyStore = struct {
         };
     }
 
-    fn resolverCatalogReadTxn(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../resolver_catalog_read.zig").Request, txn: *docstore.DocStore.Txn) ![]u8 {
+    fn resolverCatalogReadTxn(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../resolver_catalog_read.zig").Request, txn: *docstore.DocStore.Txn, budget: ProjectionBudget) ![]u8 {
         const wire = @import("../resolver_catalog_read.zig");
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -63469,6 +63481,7 @@ pub const ApplyStore = struct {
             const ids = try self.indexedTableRangeIdsTxn(a, txn, group_id, identity.table_id);
             const ranges = try a.alloc(metadata.RangeRecord, ids.len);
             for (ids, ranges) |id, *range| {
+                try budget.checkpoint();
                 var buf: [160]u8 = undefined;
                 range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&buf, group_id, id)));
             }
@@ -63512,6 +63525,7 @@ pub const ApplyStore = struct {
             const ids: []const u64 = if (input.authority_admission and admission != null) &.{} else try self.indexedTableRangeIdsTxn(a, txn, group_id, table.table_id);
             const ranges = try a.alloc(metadata.RangeRecord, ids.len);
             for (ids, ranges) |id, *range| {
+                try budget.checkpoint();
                 var buf: [160]u8 = undefined;
                 range.* = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&buf, group_id, id)));
             }
@@ -63523,7 +63537,7 @@ pub const ApplyStore = struct {
                 const Descriptor = @import("antfly_local_sources").storage_db_catalog_resolver_catalog.ResolverConfig;
                 const compact_query = input.compact_query and result.indexed and if (query_source) |source| source.version == 3 else false;
                 const selected = if (query_source != null)
-                    try resolverQueryDescriptorsTxn(a, txn, group_id, table.table_id, input, compact_query)
+                    try resolverQueryDescriptorsTxn(a, txn, group_id, table.table_id, input, compact_query, budget)
                 else legacy: {
                     const bindings = try resolverBindingIndexesTxn(a, txn, group_id, table.table_id, table.indexes_json);
                     break :legacy QueryDescriptors{ .configs = try a.dupe(Descriptor, try resolverConfigs(a, try std.json.parseFromSliceLeaky(std.json.Value, a, bindings, .{}))) };
@@ -63554,6 +63568,7 @@ pub const ApplyStore = struct {
                 var destinations: std.StringHashMapUnmanaged(?u64) = .empty;
                 var heads: std.StringHashMapUnmanaged(?@import("../resolver_authority.zig").records.Head) = .empty;
                 for (descriptors) |*cfg| {
+                    try budget.checkpoint();
                     if (cfg.retired) continue;
                     if (input.projection_names != null and !selected_names.contains(cfg.name) and !(input.query_execution and selected_groups.contains(try std.fmt.allocPrint(a, "{s}\x00{s}", .{ cfg.replacement_index, cfg.source_artifact })))) continue;
                     query_hash.update(&try @import("antfly_resolver").fingerprint(a, .{ cfg.name, cfg.table, cfg.key_template }));
@@ -63647,6 +63662,7 @@ pub const ApplyStore = struct {
                 try @import("antfly_local_sources").metadata_local_index_reconcile.collectDesiredResolvers(a, try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{}), &desired);
                 var names: std.StringHashMapUnmanaged(void) = .empty;
                 for (selected_names.?) |name| {
+                    try budget.checkpoint();
                     try names.put(a, name, {});
                     for (desired.items) |cfg| if (std.mem.eql(u8, cfg.name, name)) {
                         for (desired.items) |sibling| if (cfg.sharesRoutingDomain(sibling) and std.mem.eql(u8, cfg.source_artifact, sibling.source_artifact) and sibling.source_artifact_kind.matches(.asset)) try names.put(a, sibling.name, {});
@@ -63686,6 +63702,7 @@ pub const ApplyStore = struct {
         var bytes: usize = 0;
         var last: ?[]const u8 = null;
         while (row) |entry| {
+            try budget.checkpoint();
             if (!std.mem.startsWith(u8, entry.key, prefix) or result.visited == 16 or bytes >= 1024 * 1024) break;
             result.visited += 1;
             last = try a.dupe(u8, entry.key);
@@ -102444,11 +102461,27 @@ test "resolver curation namespace propagation owns Lite query descriptors across
     // Pause between the routing barrier and descriptor expansion. A newer
     // publish must neither block nor change the previously admitted read.
     const request = wire.Request{ .table_name = "source", .standalone = true, .policy_descriptors = true, .expected_revision = expected_revision };
+    {
+        var stopped = try store.captureResolverCatalog(group, request);
+        defer stopped.deinit();
+        const Probe = struct {
+            calls: u32 = 0,
+            fn poll(raw: *const anyopaque) bool {
+                const state: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                state.calls += 1;
+                return state.calls >= 3;
+            }
+        };
+        var probe: Probe = .{};
+        try t.expectError(error.Canceled, stopped.encode(t.allocator, .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.poll } }));
+        try t.expectEqual(@as(u32, 3), probe.calls);
+        try t.expectError(error.CatalogRoutingSnapshotTimeout, stopped.encode(t.allocator, .{ .deadline_ns = 0 }));
+    }
     var read = try store.captureResolverCatalog(group, request);
     defer read.deinit();
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 3, .name = "changed" } });
     try t.expectError(error.CatalogGenerationChanged, store.resolverCatalogRead(a, group, request));
-    const pinned = try std.json.parseFromSliceLeaky(wire.Page, a, try read.encode(a), .{});
+    const pinned = try std.json.parseFromSliceLeaky(wire.Page, a, try read.encode(a, .{}), .{});
     try t.expectEqual(expected_revision, pinned.revision);
     try t.expectEqualStrings("people-out", pinned.configs.?[1].resolution_artifact);
 }
