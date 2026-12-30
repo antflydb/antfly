@@ -3065,7 +3065,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const attempt = try commands.MutationAttempt.prepare(expected.proof, probe, execution_key, &request, requirements, &port);
             if (@import("builtin").is_test and identity != null and attempt.action == .submit)
                 try self.beforeClientOrder();
-            const admitted = if (attempt.action == .submit and attempt.action.submit == .rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
+            const admitted = if (attempt.action == .submit and attempt.action.submit == .rows) try runtime.DataServer.statementBatchRequest(request, active, write.clock.physical) else request;
             return switch (try attempt.order(alloc, .{
                 .target = target,
                 .current = now,
@@ -4621,7 +4621,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const req = input.maintenance.req;
                 const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
                 try forwarding.validateExternalVoteAdmission(req, physical);
-                const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
+                const request = try runtime.DataServer.statementBatchRequest(req, protocol.statement_version, physical);
                 const bytes = try commands.proposeMutation(a, proposal, cut.proof, cut.observed.progress, now, prefix.cut.index, .{
                     .lineage = timeline.lineage,
                     .physical = physical,

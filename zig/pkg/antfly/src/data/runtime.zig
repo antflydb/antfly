@@ -36707,6 +36707,15 @@ pub const DataServer = struct {
         return data_raft_batch.encode(alloc, table_name, proposal_req);
     }
 
+    /// The statement clock orders isolated control effects on both engines.
+    /// Do not turn them into row writes or erase an injected timestamp that
+    /// the effect validator needs to reject.
+    pub fn statementBatchRequest(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
+        var proposal = try raftBatchRequestForActiveProtocol(req, active_protocol_version, realtime_ns);
+        if (req.relational_topology != null or req.graph_endpoint_cleanup) proposal.timestamp_ns = req.timestamp_ns;
+        return proposal;
+    }
+
     pub fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
         const protocol = @import("../common/data_raft_protocol.zig");
         if (protocol.dagHistoryCompletion(req) and active_protocol_version < protocol.batch_dag_history_completion_protocol_version)
@@ -40220,7 +40229,7 @@ pub const DataServer = struct {
                 const physical = self.dataRaftRealtimeNs();
                 // Staging transforms the request before the per-peer
                 // protocol check. Use the actual pinned packet's floor here.
-                const rows = try raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
+                const rows = try statementBatchRequest(req, protocol.statement_version, physical);
                 const target: statement_commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
                 break :prepare try statement_commands.StagedPrepare.init(alloc, target, input.before, input.probe, .{ .physical = physical, .lineage = fence.statement_timeline.?.lineage }, rows, input.participant orelse return error.ReadUnavailable);
             };
@@ -40368,18 +40377,10 @@ pub const DataServer = struct {
                         }
                         const proposal_time = self.dataRaftRealtimeNs();
                         try @import("../api/internal_batch_forwarding.zig").validateExternalVoteAdmission(req, proposal_time);
-                        proposal_req = try raftBatchRequestForActiveProtocol(
-                            req,
-                            active_protocol_version,
-                            proposal_time,
-                        );
-                        // Topology controls carry no row time. Preserve the
-                        // submitted command if this attempt loses leadership
-                        // after sampling the local clock and has to forward.
-                        // These are isolated effects. The statement clock orders
-                        // them, so the row timestamp must stay at admission's zero.
-                        if (stamped != null and (req.relational_topology != null or req.graph_endpoint_cleanup))
-                            proposal_req.timestamp_ns = req.timestamp_ns;
+                        proposal_req = if (stamped != null)
+                            try statementBatchRequest(req, active_protocol_version, proposal_time)
+                        else
+                            try raftBatchRequestForActiveProtocol(req, active_protocol_version, proposal_time);
                         if (dag_source_admission) |admission| {
                             proposal_req.dag_source_fence = admission.command;
                         }
@@ -83217,6 +83218,13 @@ fn consumerTests() type {
             try std.testing.expectEqualSlices(usize, &.{ 2, 2, 1 }, &fake.probes);
             const proposal = try DataServer.raftBatchRequestForActiveProtocol(request, upgraded.activatable_version, 999);
             try antfly.db.types.validateGraphEndpointCleanupCommand(proposal);
+            var plan_request = request;
+            plan_request.graph_endpoint_cleanup_planned = true;
+            const stamped = try DataServer.statementBatchRequest(plan_request, upgraded.activatable_version, 999);
+            try std.testing.expectEqual(0, stamped.timestamp_ns);
+            try antfly.db.types.validateGraphEndpointCleanupCommand(stamped);
+            plan_request.timestamp_ns = 7;
+            try std.testing.expectEqual(7, (try DataServer.statementBatchRequest(plan_request, upgraded.activatable_version, 999)).timestamp_ns);
             // An unavailable route, even after successful probes, cannot
             // activate a command for an incompletely known applying set.
             var incomplete = plan;
