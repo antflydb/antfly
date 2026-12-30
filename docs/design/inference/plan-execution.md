@@ -2812,6 +2812,66 @@ GB10). Every winner matches vLLM's. With the spread added, every image is
 inside its bound. The wide arm is closer to vLLM than the 8-row arm on
 invoice and 1280×960, and further on 2048×1536.
 
+### Inkling 2 ops session as the serving session, 2026-12-30
+
+Goal: the ops session (`inkling2_ops_session.zig`) serves Inkling 2 on CUDA
+and Metal, and the resident sessions and decoders are deleted. Not done yet:
+it is still opt-in (`ANTFLY_INKLING2_OPS_SESSION=1`). What the ops session
+gained this round (code; measured on the GB10 where noted, correctness
+runs in the shared GPU lane, so none of their times are timings):
+
+- **DSpark.** The session loads `mtp.safetensors` (`inkling2_dspark_ops`).
+  Wide appends capture the drafter's target features for every row
+  (`appendCapturing`), and the prompt prefill stages each append as the
+  drafter's context. Each round proposes `speculative_k` tokens
+  (`proposeOn`, planned), verifies them in one several-row planned step that
+  captures features, keeps the prefix greedy chooses and stages it
+  (`stageContextOn`). The drafter holds one request's context at a time: a
+  forced request waits for it, an automatic one decodes plainly
+  (`mtp_disabled_reason = inkling_draft_busy`). Served check
+  (`session_check.py`, measured): k = 4 forced and k = 7 automatic give
+  greedy's exact text on a code prompt, a list prompt and a 640×480 image
+  prompt.
+- **Admission.** Each request admits its sequence (`Sequence.deviceBytes`:
+  KV planes, histories, stack and windows), the drafter's request state,
+  the widest append's temporaries (2 MiB a row, from the 2048×1536 peak)
+  and, for images, the tower's workspace (and weights until the first image
+  request loads them). It narrows to 256-row appends when the wide one does
+  not fit. The session publishes `measured_resident_weights`.
+- **Concurrency.** Up to four greedy requests share batched steps
+  (`stepBatch`). On this base each lane gives its one-row step's logits bit
+  for bit (release test, max difference 0 at every lane and step; on the
+  7f3f023d67 base they were 0.07 to 0.8 apart). Four concurrent requests
+  give the single request's text. A cohort leader now waits up to 200 µs
+  for greedy requests between steps.
+- **Greedy head.** A new backend op, `greedyHead`, takes the argmax of a
+  prepared BF16 head without writing logits. On CUDA it goes through the
+  dense matvec's coarse shortlist and exact BF16 refinement, the resident
+  decoder's head. Greedy decode, DSpark verification and prompt lookup
+  verification stop the step at the normalized rows (`Head.hidden`).
+  `inkling2 generate --logits-head` is the off arm.
+- **LoRA adapters.** `inkling2_lora_merge.zig` merges a PEFT adapter's
+  q/k/v/o and `lm_head` factors into the BF16 weights at load
+  (`bf16(w + alpha/r · B A)`), so the planned forward is unchanged. The
+  resident CUDA session never served adapters; the Metal one applies them
+  unmerged. `scripts/inkling2/random_adapter.py` writes a seeded adapter for
+  the comparison against the Metal resident path, which has not been run yet
+  (see Metal below).
+- The chat and generate CLIs serve from the ops session when it is loaded.
+
+Metal: the ops dev CLI builds. On the M4 Max laptop the invoice image prompt
+through the plan gives the invoice transcription (30 of 34 forwards guided).
+Its times are not usable: the laptop had 23 GB of swap in use by another
+session (TTFT 373 s, decode 0.12 tok/s), and the text DSpark run did not
+finish in 25 minutes. The session itself has not run on Metal.
+
+Still blocking the deletion of the resident sessions (read in code):
+the Metal resident session serves the GGUF checkpoint and the ops path has
+no GGUF loader. Training and fine-tuning (`inkling2_train*.zig`,
+`finetune/inkling2_lora_*.zig`) are built on the resident decoders. The
+resident attention matching (`ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH`) is
+opt-in only.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
