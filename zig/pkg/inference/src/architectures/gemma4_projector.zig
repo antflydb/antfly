@@ -14712,41 +14712,47 @@ fn unitNormWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, dim: 
 }
 
 /// The Gemma 4 tower's weights as the shared block's RMS sandwich layers,
-/// loaded on the store's backend.
+/// loaded on the store's backend: every layer up front for a plan, or one
+/// at a time (`layers` empty) where each layer's converted weights are a
+/// request-owned copy (native), which `ProjectorWeights` releases after it.
 const SandwichTowerWeights = struct {
     layers: []vision_encoder.SandwichLayer,
     unit_norm: CT,
     projection: CT,
 
-    fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config) !SandwichTowerWeights {
+    fn layer(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, unit_norm: CT, index: usize) !vision_encoder.SandwichLayer {
         const cb = store.cb;
-        const head_dim = cfg.vision_hidden / cfg.head_count;
-        const unit_norm = try unitNormWeight(cb, allocator, head_dim);
-        errdefer cb.free(unit_norm);
-        const layers = try allocator.alloc(vision_encoder.SandwichLayer, cfg.block_count);
-        errdefer allocator.free(layers);
         const w = cfg.vision_hidden;
         const inner = cfg.intermediate_size;
-        for (layers, 0..) |*l, layer| {
+        return .{
+            .attention_norm = try towerNorm(store, index, "ln1"),
+            .q = try towerProjection(cb, allocator, store, index, "attn_q", w, w),
+            .q_norm = try towerNorm(store, index, "attn_q_norm"),
+            .k = try towerProjection(cb, allocator, store, index, "attn_k", w, w),
+            .k_norm = try towerNorm(store, index, "attn_k_norm"),
+            .v = try towerProjection(cb, allocator, store, index, "attn_v", w, w),
+            .v_norm = unit_norm,
+            .out = try towerProjection(cb, allocator, store, index, "attn_out", w, w),
+            .attention_post_norm = try towerNorm(store, index, "attn_post_norm"),
+            .mlp_norm = try towerNorm(store, index, "ln2"),
+            .gate = try towerProjection(cb, allocator, store, index, "ffn_gate", w, inner),
+            .up = try towerProjection(cb, allocator, store, index, "ffn_up", w, inner),
+            .down = try towerProjection(cb, allocator, store, index, "ffn_down", inner, w),
+            .mlp_post_norm = try towerNorm(store, index, "ffn_post_norm"),
+        };
+    }
+
+    fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, all_layers: bool) !SandwichTowerWeights {
+        const cb = store.cb;
+        const unit_norm = try unitNormWeight(cb, allocator, cfg.vision_hidden / cfg.head_count);
+        errdefer cb.free(unit_norm);
+        const layers = try allocator.alloc(vision_encoder.SandwichLayer, if (all_layers) cfg.block_count else 0);
+        errdefer allocator.free(layers);
+        for (layers, 0..) |*l, index| {
             try cb.checkExecutionControl();
-            l.* = .{
-                .attention_norm = try towerNorm(store, layer, "ln1"),
-                .q = try towerProjection(cb, allocator, store, layer, "attn_q", w, w),
-                .q_norm = try towerNorm(store, layer, "attn_q_norm"),
-                .k = try towerProjection(cb, allocator, store, layer, "attn_k", w, w),
-                .k_norm = try towerNorm(store, layer, "attn_k_norm"),
-                .v = try towerProjection(cb, allocator, store, layer, "attn_v", w, w),
-                .v_norm = unit_norm,
-                .out = try towerProjection(cb, allocator, store, layer, "attn_out", w, w),
-                .attention_post_norm = try towerNorm(store, layer, "attn_post_norm"),
-                .mlp_norm = try towerNorm(store, layer, "ln2"),
-                .gate = try towerProjection(cb, allocator, store, layer, "ffn_gate", w, inner),
-                .up = try towerProjection(cb, allocator, store, layer, "ffn_up", w, inner),
-                .down = try towerProjection(cb, allocator, store, layer, "ffn_down", inner, w),
-                .mlp_post_norm = try towerNorm(store, layer, "ffn_post_norm"),
-            };
+            l.* = try layer(store, allocator, cfg, unit_norm, index);
         }
-        const projection = try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
+        const projection = if (all_layers) try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden) else undefined;
         return .{ .layers = layers, .unit_norm = unit_norm, .projection = projection };
     }
 
@@ -14784,7 +14790,19 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
         },
         .shape = .{ .rows = @intCast(rows), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .images = @intCast(batch) },
     };
-    const encoded = try e.sandwichLayers(input.positioned, weights.layers);
+    const encoded = if (weights.layers.len != 0) try e.sandwichLayers(input.positioned, weights.layers) else encoded: {
+        var h = input.positioned;
+        errdefer if (h != input.positioned) cb.free(h);
+        for (0..cfg.block_count) |index| {
+            try cb.checkExecutionControl();
+            const l = try SandwichTowerWeights.layer(store, allocator, cfg, weights.unit_norm, index);
+            const next = try e.sandwichLayer(h, &l);
+            if (h != input.positioned) cb.free(h);
+            h = next;
+            store.releaseCompletedNativeLayer();
+        }
+        break :encoded h;
+    };
     const standardized = blk: {
         defer if (encoded != input.positioned) cb.free(encoded);
         break :blk try prepareSpatialProjector(cb, allocator, store, encoded, cfg, geometry, batch, false, null);
@@ -14793,7 +14811,8 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
     const tokens = batch * geometry.tokenCount();
     const normed = try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normed);
-    return cb.linearNoBias(normed, weights.projection, tokens, cfg.vision_hidden, cfg.text_hidden);
+    const projection = if (weights.layers.len != 0) weights.projection else try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
+    return cb.linearNoBias(normed, projection, tokens, cfg.vision_hidden, cfg.text_hidden);
 }
 
 /// Plans of the sandwich tower, one per image shape, kept between requests.
@@ -14811,9 +14830,11 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 /// (consumed), projected tokens `[batch * tokens, text_hidden]` out.
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
-    var weights = try SandwichTowerWeights.load(store, allocator, cfg);
-    defer weights.deinit(cb, allocator);
     const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch };
+    // Native runs the ops eagerly, one layer's converted weights at a time.
+    const planned = plan_mod.requested() and cb.kind() != .native;
+    var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
+    defer weights.deinit(cb, allocator);
     const Forward = struct {
         store: *ProjectorWeights,
         weights: *const SandwichTowerWeights,
@@ -14830,7 +14851,7 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     options.adopt_foreign = true;
     var hasher = std.hash.Wyhash.init(0x67347674);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
-    const projected = if (plan_mod.requested())
+    const projected = if (planned)
         (try plan_mod.runDetachedWith(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
     else
         try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
