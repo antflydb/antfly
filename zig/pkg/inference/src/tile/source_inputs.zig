@@ -23,6 +23,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/bf16_activation.zig",
     "../../lib/tile/src/bf16_mirror_epilogues.zig",
     "../../lib/tile/src/bf16_rows_projection.zig",
+    "../../lib/tile/src/bf16_weight_rows_mma.zig",
     "../../lib/tile/src/block_decoder_bf16.zig",
     "../../lib/tile/src/block_scaled.zig",
     "../../lib/tile/src/block_scaled_weight_decode.zig",

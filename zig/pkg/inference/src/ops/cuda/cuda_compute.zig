@@ -2874,7 +2874,7 @@ pub const CudaCompute = struct {
         // vendor projections disabled, the ordinary CUDA GEMV reads F32 inputs.
         if (self.lighton.head.programForRows(rows, hidden) == null) return false;
         if (hidden == 2560 and (self.cublaslt == null or !cudaCublasLtEnabled() or weight.gemma4_projector_weight)) return false;
-        return !self.lighton.fused_head_disabled and fused.supported(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, hidden, vocab) and
+        return !self.lighton.fused_head_disabled and fused.supported(self.ctx.info.compute_major, rows, hidden, vocab) and
             weight.shape.len == 2 and weight.shape[0] == @as(i64, @intCast(vocab)) and weight.shape[1] == @as(i64, @intCast(hidden)) and
             weight.dtype == .bf16 and weight.quant_type == null and !weight.strict_resident_training and
             !self.resident_training_cache and self.lazy_host_store == null;
@@ -7210,7 +7210,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton.decode_graph_enabled), @intFromBool(self.lighton.state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_runtime_k_calls={d} cuda_projection_top1_k2560_calls={d}\n", .{ self.lighton.head.calls, self.lighton.head.runtime_k_calls, self.lighton.head.k2560_calls });
+            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_k2560_calls={d}\n", .{ self.lighton.head.calls, self.lighton.head.k2560_calls });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_vision_down_gemm_calls={d}\n", .{self.lighton.vision_down.calls + self.lighton.vision_bf16.down.calls});
         self.clearCapturedGraphWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
@@ -47208,7 +47208,6 @@ fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.m
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
     try std.testing.expectEqual(@as(usize, if (hidden == 1024) 2 * row_counts.len else 2), compute.lighton.head.calls);
-    try std.testing.expectEqual(@as(usize, if (hidden == 1024) 2 * (row_counts.len - 1) else 2), compute.lighton.head.runtime_k_calls);
     try std.testing.expectEqual(@as(usize, if (hidden == 2560) 2 else 0), compute.lighton.head.k2560_calls);
 }
 

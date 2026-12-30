@@ -50,6 +50,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/encoder_block_phases_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").encoder_block_bf16.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/vision_projection_programs.cu", .data = gpu.license_header ++ @import("antfly_tile").vision_projection_bf16.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/paged_attention_bf16_programs.cu", .data = gpu.license_header ++ @import("antfly_tile").paged_attention_bf16.cuda_source },
+    .{ .path = "src/ops/cuda/prototypes/bf16_weight_rows_mma.cu", .data = gpu.license_header ++ @import("antfly_tile").bf16_weight_rows_mma.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/gated_delta_recurrent.cu", .data = gpu.license_header ++ @import("antfly_tile").gated_delta_recurrence.cuda_source },
     .{ .path = "src/ops/cuda/kernels/block_scaled_weight_decode_bf16.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled_weight_decode.cuda_header },
     .{ .path = "src/ops/cuda/prototypes/block_scaled_weight_decode_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_scaled_weight_decode.cuda_source },

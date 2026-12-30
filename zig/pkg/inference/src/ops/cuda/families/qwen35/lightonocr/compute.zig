@@ -454,7 +454,7 @@ pub const LightOnTokenBurst = struct {
         const scratch = try layout.bind(backing);
         const bytes = burst.rows * @sizeOf(u32);
         const output = try tensorFromCt(burst.bank).buffer.borrowRange(step * bytes, bytes);
-        const request = fused.Request{ .input = input.buffer, .weight = weight.buffer, .partial = scratch.partial, .indices = scratch.indices, .suppress = burst.suppress, .output = output, .rows = burst.rows, .hidden = burst.hidden, .suppress_count = burst.suppress_count };
+        const request = fused.Request{ .input = input.buffer, .weight = weight.buffer, .partial = scratch.partial, .indices = scratch.indices, .suppress = burst.suppress, .output = output, .rounded = scratch.rounded, .rows = burst.rows, .hidden = burst.hidden, .suppress_count = burst.suppress_count };
         burst.drained = false;
         try self.lighton.head.run(&self.ctx, request);
         self.stats.launch_argmax += 1;

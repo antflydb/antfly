@@ -68,12 +68,6 @@ pub const paged_causal_prefill: Profile = .{
     .threads = 128,
     .shared = 73728,
 };
-pub const top1 = [_]Profile{
-    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_k1024_n248320_partial.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 1024, .wide = 248320, .threads = 256, .shared = 32768 },
-    .{ .family = "projection_top1_finish", .file = "projection_top1_bf16_k1024_n248320_finish.ptx", .entry = "lighton_head_top1_finish", .producer = "projection_top1_bf16.py", .threads = 128, .shared = 16 },
-    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_runtime_k_rows128.ptx", .entry = "projection_top1_bf16_partial_runtime_k", .producer = "projection_top1_bf16.py", .wide = 248320, .threads = 256, .shared = 32768 },
-};
-
 // Historical image filenames and entry symbols preserve the qualification ABI.
 // New owners, producer paths and policy names describe reusable operations.
 fn nativeProfile(comptime family: []const u8, comptime file: []const u8, comptime producer: []const u8, comptime target: u16, comptime entries: anytype, comptime flags: []const []const u8) Profile {
@@ -420,6 +414,17 @@ pub const bf16_rows_projection_entries = .{
     .q8_restore_bf16 = "antfly_q8_rows_restore_bf16",
 };
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
+/// Entries of the `lib/tile` BF16-weight row top-1 head (`bf16_weight_rows_mma`);
+/// launch geometry is that module's `schedule`.
+pub const bf16_weight_rows_entries = .{
+    .top1_n16 = "antfly_bf16_weight_rows_top1_partial_f32_m256n16",
+    .top1_n32 = "antfly_bf16_weight_rows_top1_partial_f32_m256n32",
+    .top1_n64 = "antfly_bf16_weight_rows_top1_partial_bf16_m256n64",
+    .top1_n128 = "antfly_bf16_weight_rows_top1_partial_bf16_m256n128",
+    .top1_round_inputs = "antfly_bf16_weight_rows_round_inputs_f32_bf16",
+    .top1_finish = "antfly_top1_partials_finish",
+};
+pub const bf16_weight_rows = nativeProfile("bf16_weight_rows_mma", "bf16_weight_rows_mma.ptx", "bf16_weight_rows_mma.cu", 80, bf16_weight_rows_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 
 /// Two-row Q6_K x Q8_1 vocabulary head (`lib/tile` `q6_k_q8_1_pair_head`),
@@ -557,7 +562,7 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ [_]Profile{ paged_causal_prefill, bf16_weight_rows, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };
 
 /// Standalone images, families and exports are named for their operation,
 /// never a model or a device. The legacy exports that remain are listed here
@@ -568,11 +573,11 @@ const legacy_exports = [_][]const u8{
     "antfly_tile_whisper_logits_partials_combine",
 };
 
-/// The Triton SM121 vision projection images (`gelu`, `residual`, `top1`)
+/// The Triton SM121 vision projection images (`gelu`, `residual`)
 /// keep their device-named files and `lighton_*` entries until the lib/tile
 /// `bf16_weight_rows_mma` replacement matches them in every row band
 /// (branch `plan-2106-standalonemove`); then they go, with this list.
-const legacy_producers = [_][]const u8{ "projection_gelu_bf16.py", "projection_residual_bf16.py", "projection_top1_bf16.py" };
+const legacy_producers = [_][]const u8{ "projection_gelu_bf16.py", "projection_residual_bf16.py" };
 
 fn legacyProducer(producer: []const u8) bool {
     for (legacy_producers) |name| if (std.mem.eql(u8, name, producer)) return true;
