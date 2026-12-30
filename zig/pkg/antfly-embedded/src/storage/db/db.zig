@@ -39726,13 +39726,13 @@ pub const DB = struct {
         locked.initial_predicates = predicates.items;
         try locked.finalizeLocked();
         const index_spans = locked.index_spans;
-        if (packet) |value| {
+        if (packet) |value| if (value.value.needsOutputReservation()) {
             var reservation_plan = self.core.relational_indexes.acquire();
             defer if (reservation_plan) |*plan| plan.deinit();
             const indexes = if (reservation_plan) |plan| plan.plan.boundIndexes().len else 0;
             const retirement = try self.directRetirementReservation(preparation_alloc, locked.final_intents, indexes);
             try @import("commit_requirements.zig").validateTransactionReservation(value.value, locked.final_intents, locked.final_predicates, indexes, retirement);
-        }
+        };
         if (ordered_receipt) |identity| {
             switch (try orderedApplyDisposition(try readOrderedApplyReceipt(preparation_alloc, self.core.store), identity)) {
                 .already_applied => return backend_erased_mod.Ticket.alreadyDurable(),
@@ -163790,6 +163790,34 @@ test "storage.db snapshot admission retries a selected extraction field during a
         }
     }
     try std.testing.expect(seen[0] and seen[1]);
+}
+
+test "storage.db snapshot admission separates guard-only votes from generated output reservations" {
+    var packet: execution_resources.PreparedEnrichments = .{
+        .request_digest = @splat(1),
+        .catalog_digest = @splat(2),
+        .writes = &.{.{ .key = "row", .value = "{}" }},
+        .deletes = &.{},
+        .guards = &.{},
+        .artifact_writes = &.{},
+        .artifact_deletes = &.{},
+        .pending = &.{},
+        .coverage = &.{},
+        .producers = &.{},
+        .mode = .seeds,
+    };
+    try std.testing.expect(!packet.needsOutputReservation());
+    packet.mode = .direct;
+    try std.testing.expect(packet.needsOutputReservation());
+    packet.mode = .seeds;
+    packet.artifact_writes = packet.writes;
+    try std.testing.expect(packet.needsOutputReservation());
+    packet.artifact_writes = &.{};
+    packet.pending_children = true;
+    try std.testing.expect(packet.needsOutputReservation());
+    packet.pending_children = false;
+    packet.seed_only_documents = &.{"row"};
+    try std.testing.expect(packet.needsOutputReservation());
 }
 
 test "storage.db snapshot admission checks pending enrichment at the pinned checkpoint" {
