@@ -8101,8 +8101,11 @@ pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
 pub fn primaryStatementRows(req: db_mod.types.SearchRequest) bool {
     if (req.order_by.len != 0 and (req.order_by.len != 1 or req.order_by[0].desc or
         !std.mem.eql(u8, req.order_by[0].field, "_id"))) return false;
+    if (req.search_after.len != 0 and
+        (req.order_by.len != 1 or req.offset != 0 or req.limit == 0 or req.count_only or req.include_stored or
+            req.search_after.len != 1 or req.search_after[0] != .string)) return false;
     return req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
-        req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
+        req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
         (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
         req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and
         (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
@@ -8133,6 +8136,20 @@ test "local query contract recognizes an ID ordered graph-only statement across 
     try std.testing.expect(primaryMembershipPage(remote.req));
     try std.testing.expect(!remote.req.include_stored);
     try std.testing.expectEqualStrings("_id", remote.req.order_by[0].field);
+    var next = remote.req;
+    next.search_after = &.{.{ .string = "row-4096" }};
+    try std.testing.expect(primaryMembershipPage(next));
+    const after = try encodeQueryRequest(a, next);
+    defer a.free(after);
+    var page = try query_contract.parseQueryRequest(a, null, "docs", after);
+    defer page.deinit(a);
+    try std.testing.expect(primaryMembershipPage(page.req));
+    try std.testing.expectEqualStrings("row-4096", page.req.search_after[0].string);
+    next.search_after = &.{.{ .integer = 1 }};
+    try std.testing.expect(!primaryMembershipPage(next));
+    next.search_after = page.req.search_after;
+    next.order_by = &.{};
+    try std.testing.expect(!primaryMembershipPage(next));
     reservation.order_by = &.{.{ .field = "_id", .desc = true }};
     try std.testing.expect(!primaryMembershipPage(reservation));
     reservation.order_by = &.{};

@@ -70801,7 +70801,9 @@ pub const DB = struct {
             if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
                 !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
-            const membership = reader.ordinal_sink != null or @import("../../api/query_execution_contract.zig").primaryStatementRows(req);
+            const primary_rows = @import("../../api/query_execution_contract.zig").primaryStatementRows(req);
+            if (req.search_after.len != 0 and !primary_rows) return error.UnsupportedQueryRequest;
+            const membership = reader.ordinal_sink != null or primary_rows;
             if (!membership and (req.order_by.len != 0 or !req.include_stored or !req.include_all_fields or req.fields.len != 0))
                 return error.RetainedReadSequenceMismatch;
             const contract = @import("../../api/query_contract.zig");
@@ -70814,7 +70816,7 @@ pub const DB = struct {
             // as the rows. Mixed row predicates still use the stored matcher.
             const ordinal_scope: ?doc_set.ResolvedDocFilter = if (reader.ordinal_sink == null and membership and req.filter_text == null and req.exclusion_text == null)
                 resolveFilter(arena, reader.db, reader.txn, req, reader.generation, reader.needs_visibility, null, reader.owner_range, true, &BindingMap.empty) catch |err| switch (err) {
-                    error.UnsupportedQueryRequest => null,
+                    error.UnsupportedQueryRequest => if (req.require_algebraic_filter_resolution) return err else null,
                     else => return err,
                 }
             else
@@ -70870,7 +70872,12 @@ pub const DB = struct {
                 }
 
                 fn accept(collector: *@This(), id: []const u8, ordinal: doc_identity.DocOrdinal, doc: ?[]const u8) !void {
+                    if (collector.membership and !std.mem.startsWith(u8, id, collector.page.filter_prefix)) return;
                     try collector.countRow();
+                    // Count the complete visible population, but emit only
+                    // the strict successor page in ascending document order.
+                    if (collector.membership and collector.page.search_after.len != 0 and
+                        std.mem.order(u8, id, collector.page.search_after[0].string) != .gt) return;
                     if (collector.pin.ordinal_sink) |sink| return sink.add(ordinal);
                     if (collector.fold) |reduction| {
                         return reduction.collect(collector.scratch.allocator(), id, doc orelse return error.CatalogGenerationChanged);
@@ -72013,6 +72020,12 @@ pub const DB = struct {
         // Normalize the capability probe only. The retained text request
         // must sort its matching population before trimming the prefix.
         if (membership or ordered) shape.order_by = &.{};
+        if (membership) {
+            shape.search_after = &.{};
+            shape.filter_prefix = "";
+            if (req.filter_text == null and req.exclusion_text == null)
+                shape.require_algebraic_filter_resolution = false;
+        }
         if (constraints != null) {
             // This capability probe describes hits. A temporal-only statement
             // delivers buckets and has no per-hit projection to admit.
