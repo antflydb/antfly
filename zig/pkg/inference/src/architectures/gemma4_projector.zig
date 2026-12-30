@@ -4627,6 +4627,8 @@ const TowerLead = struct {
 
     fn begin(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, geometry: Geometry, batch: usize) !TowerLead {
         var lead = TowerLead{ .frame = .{ .backend = cb } };
+        // The sandwich tower's plan owns its frames.
+        if (sandwichTowerSelected(store, cfg)) return lead;
         if (!try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) or
             cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
             !cb.decoderRuntimeSetPipelinedFrames(true)) return lead;
@@ -14842,11 +14844,12 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     // DIAGNOSTIC: the source tower's Metal schedule toggles.
     const Metal = @import("../ops/metal_compute.zig").MetalCompute;
     const diag_toggles = comptime @import("build_options").enable_metal;
-    const row_norm = if (diag_toggles) platform.env.getenvBool("ANTFLY_G4V_DIAG_TOGGLES") and Metal.setVisionRowNorm(cb, true) else false;
+    const toggles = platform.env.getenvSlice("ANTFLY_G4V_DIAG_TOGGLES") orelse "";
+    const row_norm = if (diag_toggles) std.mem.indexOf(u8, toggles, "row") != null and Metal.setVisionRowNorm(cb, true) else false;
     defer if (diag_toggles) if (row_norm) {
         _ = Metal.setVisionRowNorm(cb, false);
     };
-    const mpp = if (diag_toggles) row_norm and Metal.setVisionMppProjections(cb, true) else false;
+    const mpp = if (diag_toggles) std.mem.indexOf(u8, toggles, "mpp") != null and Metal.setVisionMppProjections(cb, true) else false;
     defer if (diag_toggles) if (mpp) {
         _ = Metal.setVisionMppProjections(cb, false);
     };
@@ -14871,10 +14874,13 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     if (platform.env.getenvBool("ANTFLY_G4V_DIAG_NO_REWRITES")) options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67347674);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
+    var diag_frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and platform.env.getenvBool("ANTFLY_G4V_DIAG_FRAME"));
+    defer diag_frame.deinit();
     const projected = if (planned)
         (try plan_mod.runDetachedWith(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
     else
         try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
+    if (diag_frame.owns) try diag_frame.finish();
     return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
 }
 

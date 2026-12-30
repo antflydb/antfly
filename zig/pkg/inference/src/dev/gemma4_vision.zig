@@ -93,6 +93,9 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         const ms = direct.elapsedMs(io, started);
         const digest = qwen3vl.sha256F32LeHex(rows);
         const first = qwen3vl.sha256F32LeHex(rows[0 .. rows.len / batch]);
+        var abs_sum: f64 = 0;
+        for (rows) |value| abs_sum += @abs(value);
+        std.debug.print("gpt gemma4-vision: pass={d} abs_mean={d:.6} first={d:.6}\n", .{ pass, abs_sum / @as(f64, @floatFromInt(rows.len)), rows[0] });
         std.debug.print("gpt gemma4-vision: pass={d} encode_ms={d:.3} tokens={d} rows_sha256={s} first_image_sha256={s} batches={d}\n", .{ pass, ms, projected.tokens_per_image[0], &digest, &first, projected.batches_executed });
     };
     const usage = std.posix.getrusage(std.posix.rusage.SELF);
