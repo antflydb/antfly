@@ -19290,6 +19290,8 @@ Timing: GB10, exclusive priority lane, quiet GPU before each run, no gate window
 | Mapped banks | 0.777 / 0.782 / 0.786 | 0.772 / 0.778 / 0.780 | 3 / 3 |
 | Unqualified | 13.15 / 13.66 / 14.51 | 1.627 / 1.633 / 1.635 | 3 / 4 |
 
+A second default-only round in the same lane (base, new, base, new; runs 1–6 each) gives a pooled median of 0.7365 s for base and 0.739 s for new, a difference of 0.3%, inside run-to-run noise. New's spread was 0.737–0.759 s and base's 0.732–0.757 s.
+
 Unqualified passes drop from about 4.3 s to about 0.33 s (inferred: loop minus about 0.3 s of prefill and encode, divided by passes). The unconditioned unqualified pass is 0.305 s. The first, recording run of a new process is slower than base: 1.66 s against 1.33 s on default, because the conditioned refinement now records with the projection inside it.
 
 Tests (pruned CUDA Debug test binary, GB10): "DiffusionGemma soft-signal projection records in a CUDA plan and matches its eager call bit for bit" (with and without BF16 source arithmetic; recording and guided replay), the CUDA categorical-entropy test, the three host-sampler tests and the request-size test pass. The captured-logits sampler test skips without its fixture. `scripts/check_pruned_builds.sh --families diffusion_gemma` passes all four builds.
