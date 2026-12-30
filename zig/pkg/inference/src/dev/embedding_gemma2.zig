@@ -25,7 +25,9 @@
 //! their largest difference and lowest cosine. Prints each pass's time and
 //! a hash of the first pass's vectors. `--dump <prefix>` writes the cohort's
 //! ids, mask and each arm's first-pass vectors to `<prefix>.<arm>.json`, for
-//! a reference implementation to run the same tokens.
+//! a reference implementation to run the same tokens. `--image PATH` embeds
+//! one image through the model's media pipeline instead and prints the
+//! vector's hash.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -43,6 +45,7 @@ pub fn embed(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerr
     var eager = false;
     var compare = false;
     var dump: ?[]const u8 = null;
+    var image_path: ?[]const u8 = null;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
     var i: usize = 0;
@@ -54,6 +57,10 @@ pub fn embed(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerr
             eager = true;
         } else if (std.mem.eql(u8, arg, "--compare")) {
             compare = true;
+        } else if (std.mem.eql(u8, arg, "--image")) {
+            i += 1;
+            if (i >= args.rest.len) return error.MissingArgument;
+            image_path = args.rest[i];
         } else if (std.mem.eql(u8, arg, "--dump")) {
             i += 1;
             if (i >= args.rest.len) return error.MissingArgument;
@@ -94,6 +101,22 @@ pub fn embed(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerr
         std.debug.print("embedding_gemma2 embed needs an EmbeddingGemma 2 model\n", .{});
         return error.InvalidArguments;
     };
+
+    if (image_path) |path| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(bytes);
+        for (0..common.repeat) |pass| {
+            const started = std.Io.Clock.awake.now(io);
+            const result = try pipeline.embed(allocator, model.session, model.tokenizer(), .{ .content = &.{.{ .image = bytes }} }, .{}, null, .{ .native_call_policy = .in_process, .io = io });
+            defer allocator.free(result.vector);
+            const ms = direct.elapsedMs(io, started);
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(std.mem.sliceAsBytes(result.vector));
+            std.debug.print("embedding_gemma2: pass={d} image_ms={d:.3} hash={x:0>16} first={d:.6}\n", .{ pass, ms, hasher.final(), result.vector[0] });
+        }
+        printPeakMemory();
+        return;
+    }
 
     var encoded = try model.tokenizer().encodeForModel(allocator, text, 8193);
     defer encoded.deinit();

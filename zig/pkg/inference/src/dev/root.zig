@@ -87,7 +87,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "extract", .summary = "<text> <label>... | --request <file.json> [--unqualified] [--backend native|metal|cuda] [--repeat N]: span extraction, or one extraction v2 request on a GLiNER2.5 boundary model", .run = @import("gliner.zig").extract },
         },
         .embedding_gemma2 => &.{
-            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident)", .run = @import("embedding_gemma2.zig").embed },
+            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--image PATH] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident), or one image's", .run = @import("embedding_gemma2.zig").embed },
         },
         .whisper => &.{
             .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
