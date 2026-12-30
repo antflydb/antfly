@@ -147,6 +147,10 @@ const Log = struct {
     key: u64,
     planner_state: u64,
     inputs: []u64 = &.{},
+    /// The inputs' element counts, lengths and types (`inputShapes`): a
+    /// relaunch reads inputs of the sizes recorded, as a kernel planned
+    /// from an input's size (a page table's length) launched with it.
+    input_shapes: u64 = 0,
     dying: []bool = &.{},
     events: std.ArrayList(Event) = .empty,
     outputs: []Output = &.{},
@@ -189,7 +193,7 @@ const Log = struct {
             diagLog("planner_state/events/outputs ({d}!={d} or {d}!={d} or {d}!={d})", .{ self.planner_state, other.planner_state, self.events.items.len, other.events.items.len, self.outputs.len, other.outputs.len });
             return false;
         }
-        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying)) {
+        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying) or self.input_shapes != other.input_shapes) {
             diagLog("inputs/dying differ (lens {d}/{d}, {d}/{d})", .{ self.inputs.len, other.inputs.len, self.dying.len, other.dying.len });
             return false;
         }
@@ -399,7 +403,7 @@ fn startLog(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFram
     errdefer self.allocator.free(inputs);
     for (frame.inputs, inputs) |tensor, *address| address.* = cuda_compute.tensorFromCt(tensor).buffer.ptr;
     const dying = try self.allocator.dupe(bool, frame.dying);
-    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .dying = dying, .step = step, .settled = settled, .first_layer = self.plan_frame.settled_first };
+    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .input_shapes = inputShapes(frame), .dying = dying, .step = step, .settled = settled, .first_layer = self.plan_frame.settled_first };
 }
 
 /// The step a decode step's frame records, or an unframed segment
@@ -860,6 +864,12 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     const log = &entry.log;
     if (frame.inputs.len != log.inputs.len or outputs.len != log.outputs.len or !std.mem.eql(bool, frame.dying, log.dying)) return false;
     for (frame.inputs, log.inputs) |tensor, address| if (cuda_compute.tensorFromCt(tensor).buffer.ptr != address) return false;
+    if (inputShapes(frame) != log.input_shapes) {
+        // A kernel planned from an input's size (a page table that grew a
+        // page) would launch as recorded: record again.
+        refuse(self, entry);
+        return false;
+    }
     if ((plan_arena.plannerState(self) orelse return false) != log.planner_state) return false;
     if (try self.ctx.streamCaptureActive()) return false;
     if ((frame.step != null) != log.step) return false;
@@ -1003,6 +1013,17 @@ fn noteRefusal(self: *CudaCompute, log: *const Log, settled: ?u64, step: ops.Com
         named = true;
     };
     if (!named) std.log.info("cuda plan step {d}: refused, a later layer changed", .{step.length});
+}
+
+/// A hash of the frame's inputs' element counts, lengths and types.
+fn inputShapes(frame: *const ops.ComputeBackend.PlanSegmentFrame) u64 {
+    var hasher = std.hash.Wyhash.init(frame.inputs.len);
+    for (frame.inputs) |ct| {
+        const tensor = cuda_compute.tensorFromCt(ct);
+        const facts = [_]u64{ tensor.elem_count, tensor.buffer.len, @backingInt(tensor.dtype) };
+        hasher.update(std.mem.sliceAsBytes(&facts));
+    }
+    return hasher.final();
 }
 
 fn refuse(self: *CudaCompute, entry: *Relaunchable) void {
