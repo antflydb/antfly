@@ -361,6 +361,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return;
     }
     var tower: ?vision_ops.Vision = if (prompt.media.len != 0) try vision_ops.Vision.load(cb, &source) else null;
+    // Repeats of one image replay its tower plan, as a served session does.
+    var tower_plans: vision_ops.TowerPlans = .{};
     defer if (tower) |*t| t.deinit(cb);
     const S = struct {
         /// Time spent choosing the token after its step, which is a second
@@ -390,7 +392,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         defer seq.deinit(cb);
         var timing: prompt_ops.Timing = .{};
         const started = now();
-        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &seq, prompt, rows_cap, &timing, null);
+        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &tower_plans, &seq, prompt, rows_cap, &timing, null);
         var next = try S.choose(cb, allocator, &model, logits);
         const first_token = now();
         // The stage profile covers the prompt only.

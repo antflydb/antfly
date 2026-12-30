@@ -383,6 +383,54 @@ pub fn planKey(x: u32, y: u32) u64 {
     return vision_encoder.planKey("inkling2", &.{ geometry.grid_x, geometry.grid_y, x, y });
 }
 
+/// The tower plans a plan keeps: the `capacity` image shapes used last, so
+/// a repeated shape replays its recording while device memory stays at two
+/// shapes' activations (a 4096x4096 tower's are about a gigabyte). The
+/// least recently used shape is forgotten.
+pub const TowerPlans = struct {
+    pub const capacity = 2;
+    keys: [capacity]u64 = undefined,
+    count: usize = 0,
+
+    /// `key` was just used on `plan`.
+    pub fn touch(self: *TowerPlans, plan: anytype, key: u64) void {
+        var index: usize = 0;
+        while (index < self.count and self.keys[index] != key) : (index += 1) {}
+        if (index == self.count) {
+            if (self.count == capacity) {
+                plan.forget(self.keys[capacity - 1]);
+                index = capacity - 1;
+            } else self.count += 1;
+        }
+        // Move to the front.
+        while (index > 0) : (index -= 1) self.keys[index] = self.keys[index - 1];
+        self.keys[0] = key;
+    }
+
+    pub fn forgetAll(self: *TowerPlans, plan: anytype) void {
+        for (self.keys[0..self.count]) |key| plan.forget(key);
+        self.count = 0;
+    }
+};
+
+test "Inkling tower plans keep the two shapes used last" {
+    try built_architectures.skipUnless(.inkling2);
+    const Recorder = struct {
+        forgotten: [8]u64 = undefined,
+        count: usize = 0,
+        fn forget(self: *@This(), key: u64) void {
+            self.forgotten[self.count] = key;
+            self.count += 1;
+        }
+    };
+    var recorder: Recorder = .{};
+    var plans: TowerPlans = .{};
+    for ([_]u64{ 1, 2, 1, 3, 3, 4 }) |key| plans.touch(&recorder, key);
+    // 1 was used again before 3 arrived, so 2 goes, then 1.
+    try std.testing.expectEqualSlices(u64, &.{ 2, 1 }, recorder.forgotten[0..recorder.count]);
+    try std.testing.expectEqualSlices(u64, &.{ 4, 3 }, plans.keys[0..plans.count]);
+}
+
 /// `encode` through a recorded plan, one recording per image shape. The
 /// rows come back detached to `cb`; the caller frees them on `cb`.
 pub fn encodePlanned(cb: *const ops.ComputeBackend, plan: anytype, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !ops.CT {

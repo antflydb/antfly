@@ -85,6 +85,9 @@ pub const Runtime = struct {
     model: inkling2.Model,
     /// Loaded by the first request with an image and kept until close.
     tower: ?vision_ops.Vision = null,
+    /// The tower plans `plan` keeps for the image shapes used last. Under
+    /// the gate.
+    tower_plans: vision_ops.TowerPlans = .{},
     plan: ?*plan_mod.PlanCompute = null,
     /// Where the tower's weights are read on first use.
     tower_source: TowerSource,
@@ -615,7 +618,7 @@ pub const Pipeline = struct {
         }
         try lookup.start(self.allocator, self.prompt.suffix, @intCast(config.max_tokens));
         var timing: prompt_ops.Timing = .{};
-        const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &seq, self.prompt, admitted.append_rows, &timing, draft);
+        const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &model.tower_plans, &seq, self.prompt, admitted.append_rows, &timing, draft);
         var last = try self.choose(config, &history, prefill_logits);
         model.gate.unlock();
         gated = false;
