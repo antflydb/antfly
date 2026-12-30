@@ -896,6 +896,8 @@ run_case test_activation_requires_a_complete_statement activation-proof
 run_case test_split_faults_recognize_tagged_statement_install_actions install-gates test_hourly_split
 run_case test_owner_link_resolution_evidence_correlates_producer_prepare prepare-trace test_online_merge_recovery
 run_case test_owner_link_resolution_evidence_distinguishes_status_and_participant probe-trace test_online_merge_recovery
+run_case test_dag_activation_probe_does_not_probe_its_own_forwarded_requests activation-forward test_online_merge_recovery
+run_case test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff assignment-handoff test_graph
 for retry in False True; do
     run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
 done
@@ -956,6 +958,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_cross_shard_dag_survives_authority_loss graph-reparent test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_source_rejects_stale_activation_fences graph-fences test_graph 2
+        ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1 ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_generated_dag_publication graph-publish test_graph 4
         # One public contract. Do not allow backend selection or a skip to
         # turn a partial matrix into passing release evidence.
         unset ANTFLY_STATEFUL_URL
@@ -972,6 +976,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_reservation_rejects_after_index_removal graph-reservation-recovery test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_batch_replays_across_dag_index_activation graph-idempotent test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_receipt_survives_source_shard_split graph-receipt-split test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_receipt_survives_online_merge graph-receipt-merge test_graph 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_document_mutations_survive_cold_catalog_and_data_quorums receipt-cold test_replication_recovery 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
         (
             export ANTFLY_E2E_QUEPAXA=1
