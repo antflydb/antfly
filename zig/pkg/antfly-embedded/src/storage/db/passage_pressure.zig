@@ -657,6 +657,11 @@ pub fn checkAdaptiveRouting(comptime DB: type, path: []const u8) !void {
             try std.testing.expectEqualSlices(f32, &first.scores, &result.scores);
         }
         if (i != 0) {
+            // Reopening has no guarantee of a cached text owner. Make the
+            // first filtered request exercise acquisition from durable state.
+            db.core.lockApplyExclusive();
+            db.core.index_manager.releaseTextCuts();
+            db.core.unlockApplyExclusive();
             var narrow = Sample{ .mode = "auto", .interleaved = true };
             const auto = try searchSample(db, active_rows, 3, &work, &narrow);
             try std.testing.expect(narrow.exact);

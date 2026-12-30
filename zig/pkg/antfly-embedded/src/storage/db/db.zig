@@ -73147,6 +73147,22 @@ pub const DB = struct {
                             predicate_reader = try self.captureTextReaderLocked(alloc, &privacy_arena, req, partner.config.name, .match_all, .{ .hybrid = cut });
                     }
                 }
+                // After reopen or owner eviction the current ANN can have no
+                // cached text partner. A primary row scan cannot evaluate match.
+                // Pin an explicitly named index only at the same revision and
+                // identity, and leave the existing residual path for other cases.
+                if (predicate_reader == null and req.primary_text_index_name != null and captured.ann.sourceSequence() == target) {
+                    var fresh: ?TextStatement = self.captureTextReaderLocked(alloc, &privacy_arena, snapshot_req, partner.config.name, .match_all, .primary) catch |err| switch (err) {
+                        error.IndexRebuilding, error.UnsupportedQueryRequest => null,
+                        else => return err,
+                    };
+                    if (fresh) |*reader| {
+                        if (reader.revision == target and reader.generation == snapshot_req.identity_read_generation.?)
+                            predicate_reader = reader.*
+                        else
+                            reader.release();
+                    }
+                }
             }
         };
         // Resolve indexed policy/field predicates against this catalog and
@@ -165499,7 +165515,16 @@ fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool, ring: 
         try std.testing.expectEqual(@as(u64, 2), reader_pin.ann.sourceSequence());
     }
     try scoped.check(&db, scoped.aggregateRequest(false), "new", 2, 2);
-    manager.expireTextCuts(index_manager_mod.IndexManager.max_text_cut_lag + 70);
+    // A maintenance turn can skip its sweep while the catalog is busy.
+    // Assert retirement on the first completed sweep, including the old pin.
+    const sweep = index_manager_mod.IndexManager.max_text_cut_lag + 70;
+    const sweep_deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+    while (true) {
+        manager.expireTextCuts(sweep);
+        if (manager.text_cut_sweep.load(.acquire) == sweep) break;
+        if (platform_time.monotonicNs() >= sweep_deadline) return error.CatalogSweepBusy;
+        sleepNs(std.time.ns_per_ms);
+    }
     if (entry.acquireStatement(null)) |unexpected| {
         var pin = unexpected;
         pin.release(entry);
