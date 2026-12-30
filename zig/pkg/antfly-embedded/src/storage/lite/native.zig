@@ -9481,7 +9481,7 @@ pub const NativeFile = struct {
             // Without a slot a fold cannot see this scan; never read the
             // log unprotected. Wait briefly for one, then report busy.
             scan_slot = r.claimReaderSlotWait(pid, cold_replay_slot_wait_ms) catch |err| switch (err) {
-                error.ReadersExhausted => return error.FileBusy,
+                error.ReadersExhausted => return readerBusy(@src()),
             };
             if (scan_slot) |s| r.pinReader(s, @max(folded_through, 1));
         }
@@ -9714,16 +9714,16 @@ pub const NativeFile = struct {
                         use_persisted_frontier = protected;
                     },
                     .absent => use_persisted_frontier = protected,
-                    .own => if (torn_protected_watermark) return error.FileBusy,
+                    .own => if (torn_protected_watermark) return readerBusy(@src()),
                     .busy => {
                         publish_waits += 1;
-                        if (publish_waits >= cold_publish_wait_polls) return error.FileBusy;
+                        if (publish_waits >= cold_publish_wait_polls) return readerBusy(@src());
                         try io.sleep(.fromMilliseconds(cold_publish_wait_poll_ms), .awake);
                         continue :cold_scan;
                     },
                 }
             }
-            if (segment_mismatch and !use_persisted_frontier and replay_ceiling != null) return error.FileBusy;
+            if (segment_mismatch and !use_persisted_frontier and replay_ceiling != null) return readerBusy(@src());
             if (torn_protected_watermark or use_persisted_frontier) {
                 // A writer can die after changing the active extent and
                 // before the first field of its new watermark is stored.
@@ -9740,7 +9740,7 @@ pub const NativeFile = struct {
                 const seal = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
                 if (seal.frontier.sequence > @max(folded_through, replay_ceiling.?)) {
                     publish_waits += 1;
-                    if (publish_waits >= cold_publish_wait_polls) return error.FileBusy;
+                    if (publish_waits >= cold_publish_wait_polls) return readerBusy(@src());
                     try io.sleep(.fromMilliseconds(cold_publish_wait_poll_ms), .awake);
                     continue :cold_scan;
                 }
@@ -9756,7 +9756,7 @@ pub const NativeFile = struct {
                     const durable = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
                     break :frontier durable.frontier;
                 };
-                if (synced_without_region != null and checkpoint.commit_sequence > frontier.sequence) return error.FileBusy;
+                if (synced_without_region != null and checkpoint.commit_sequence > frontier.sequence) return readerBusy(@src());
                 replay_ceiling = @max(frontier.sequence, checkpoint.commit_sequence);
                 if ((promised_durable orelse 0) > replay_ceiling.?) return error.NativeRedoLogCorrupt;
                 promised_durable = frontier.sequence;
@@ -9807,7 +9807,7 @@ pub const NativeFile = struct {
                 // checkpoint ahead of both the last seal and the region tuple.
                 const seal = (try readDurableFrontier(self.page_cipher, allocator, self.file, io, self.header)) orelse return error.InvalidEncryptedRedoFrontier;
                 if (seal.frontier.sequence > folded_through or (replay_ceiling orelse return error.FileBusy) > checkpoint.commit_sequence or
-                    (promised_durable orelse 0) > checkpoint.commit_sequence) return error.FileBusy;
+                    (promised_durable orelse 0) > checkpoint.commit_sequence) return readerBusy(@src());
                 skip_scan = true;
                 // No WAL record corresponds to the physical commit. The
                 // checkpoint also covers the shared overlay through this cut.
@@ -9876,7 +9876,7 @@ pub const NativeFile = struct {
                 error.ColdScanRetry => {
                     cold_attempts += 1;
                     if (cold_attempts < 3) continue :cold_scan;
-                    return error.FileBusy;
+                    return readerBusy(@src());
                 },
                 else => return err,
             };
@@ -9999,7 +9999,7 @@ pub const NativeFile = struct {
                 error.ColdScanRetry => {
                     cold_attempts += 1;
                     if (cold_attempts < 3) continue :cold_scan;
-                    return error.FileBusy;
+                    return readerBusy(@src());
                 },
                 else => return err,
             };
@@ -11531,7 +11531,7 @@ pub const NativeFile = struct {
 
             if (self.activeCheckpoint().redo_rotation) |rotation| {
                 if (rotation.active != published.segment and published.durable_sequence > redo.checkpoint_sequence)
-                    return error.FileBusy;
+                    return readerBusy(@src());
             }
 
             // Everything the writer has made durable is already folded into the
@@ -11590,12 +11590,12 @@ pub const NativeFile = struct {
                 if ((outcome.stop_reason == .corrupt_record and outcome.valid_bytes < end) or
                     @max(outcome.last_sequence orelse 0, covered) < published.durable_sequence)
                 {
-                    const again = mapped.readLogStateChecked() orelse return error.FileBusy;
+                    const again = mapped.readLogStateChecked() orelse return readerBusy(@src());
                     if (again.checkpoint_sequence > published.checkpoint_sequence or
                         again.reset_generation != published.reset_generation or again.segment != published.segment)
                     {
                         attempts += 1;
-                        if (attempts >= 3) return error.FileBusy;
+                        if (attempts >= 3) return readerBusy(@src());
                         published = again;
                         continue :catch_up;
                     }
@@ -13036,7 +13036,7 @@ pub const NativeFile = struct {
                 const start_offset: u64 = if (resume_at) |cursor| cursor.tail else 0;
                 const resume_floor = if (resume_at) |cursor| @max(floor, cursor.last_sequence) else floor;
                 var outcome = if (self.page_cipher) |cipher| protected: {
-                    const cut = (try redoFrontierSlots(cipher, header).readSequence(self.file, io, latest) orelse return error.FileBusy).frontier;
+                    const cut = (try redoFrontierSlots(cipher, header).readSequence(self.file, io, latest) orelse return readerBusy(@src())).frontier;
                     break :protected try self.replaySealedSuffix(self.allocator, io, cut, start_offset, cut.end_offset, resume_floor, header.checkpoints[header.active_checkpoint].commit_sequence, Noop.onRecord, null);
                 } else try redo_log.replayBounded(self.allocator, self.file, io, header.redoOffset() + start_offset, header.redo_log_capacity - start_offset, resume_floor, null, header.checkpoints[header.active_checkpoint].commit_sequence, Noop.onRecord, null);
                 outcome.valid_bytes += start_offset;
@@ -21058,7 +21058,7 @@ pub const NativeFile = struct {
         const io = self.runtimeIo();
         var view = try ReadView.open(self, io);
         defer view.release(io);
-        if (view.mark != sequence) return error.FileBusy;
+        if (view.mark != sequence) return readerBusy(@src());
         const previous_limit = self.vacuum_workspace_limit;
         defer self.vacuum_workspace_limit = previous_limit;
         if (limit != std.math.maxInt(u64)) self.vacuum_workspace_limit = @min(previous_limit orelse limit, limit);
@@ -26528,7 +26528,7 @@ pub fn fairWriterLockWithCredential(allocator: Allocator, io: std.Io, wait_io: s
     // region's separate setup budget.
     var region = shared_lock_region.Region.openUntil(std.heap.page_allocator, io, path, .{ .nanoseconds = deadline_ns }) catch |err| {
         if (inode_lock.isRegionUnusable(err)) return plainWriterLockUntil(allocator, io, wait_io, path, deadline_ns);
-        if (err == error.Timeout) return error.FileBusy;
+        if (err == error.Timeout) return readerBusy(@src());
         return err;
     };
     errdefer region.close();
@@ -26543,7 +26543,7 @@ pub fn fairWriterLockWithCredential(allocator: Allocator, io: std.Io, wait_io: s
     var recovery_ctx = FairLockRecoveryCtx{ .credential = credential, .allocator = allocator, .io = io, .wait_io = wait_io, .path = path, .deadline_ns = deadline_ns, .region = &region };
     errdefer if (recovery_ctx.lease) |*held| held.close();
     const contended = region.acquireWriterFairBounded(wait_io, pid, .{ .nanoseconds = deadline_ns }, .{ .ctx = &recovery_ctx, .run = fairLockRecoverDeadWriter }) catch |err| switch (err) {
-        error.Timeout => return error.FileBusy,
+        error.Timeout => return readerBusy(@src()),
         error.Canceled => return error.Canceled,
         else => |e| return e,
     };
@@ -26638,7 +26638,7 @@ fn plainWriterLockUntil(allocator: Allocator, io: std.Io, wait_io: std.Io, path:
             const registration = registerOwnSidecarLock(io, held.file);
             return .{ .io_impl = undefined, .borrowed_io = io, .file = held.file, .sidecar_registration = registration };
         } else |err| if (err != error.WouldBlock and err != error.FileBusy) return err;
-        if (deadline_ns - std.Io.Clock.awake.now(io).nanoseconds <= 0) return error.FileBusy;
+        if (deadline_ns - std.Io.Clock.awake.now(io).nanoseconds <= 0) return readerBusy(@src());
         if (waitPathLockWithIo(allocator, wait_io, path, true, deadline_ns)) |held| {
             var lease = held;
             lease.borrowed_io = io;
@@ -26649,7 +26649,7 @@ fn plainWriterLockUntil(allocator: Allocator, io: std.Io, wait_io: std.Io, path:
             else => return err,
         }
         const remaining = deadline_ns - std.Io.Clock.awake.now(io).nanoseconds;
-        if (remaining <= 0) return error.FileBusy;
+        if (remaining <= 0) return readerBusy(@src());
         try io.sleep(.fromNanoseconds(@min(backoff_ns, remaining)), .awake);
         backoff_ns = @min(backoff_ns * 2, 4 * std.time.ns_per_ms);
     }
@@ -43358,6 +43358,11 @@ test "lite redo log mixed solo-and-bulk commit reads back when the log has room"
 /// Reports which check found the redo log corrupt: the error alone does
 /// not say, and a corrupt log is never routine.
 /// Reports which allocator check failed (diagnostics for multi-process runs).
+fn readerBusy(comptime src: std.builtin.SourceLocation) error{FileBusy} {
+    std.log.debug("lite reader busy operation={s} line={d}", .{ src.fn_name, src.line });
+    return error.FileBusy;
+}
+
 fn nativeAllocatorInvalid(src: std.builtin.SourceLocation) error{InvalidNativeAllocator} {
     std.log.warn("native allocator invalid: {s}:{d} in {s}", .{ src.file, src.line, src.fn_name });
     return error.InvalidNativeAllocator;

@@ -5756,6 +5756,8 @@ pub const Store = struct {
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
         // Pin the committed checkpoint and redo frontier under writer admission.
         // The potentially large export runs on its own reader after admission releases.
+        var phase: enum { admission, sync, pin, export_image } = .admission;
+        errdefer std.log.debug("lite retained snapshot failed phase={s}", .{@tagName(phase)});
         var reader = blk: {
             _ = self.exclusive_waiting.fetchAdd(1, .monotonic);
             defer _ = self.exclusive_waiting.fetchSub(1, .monotonic);
@@ -5766,7 +5768,9 @@ pub const Store = struct {
             defer self.mutex.unlock();
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
+            phase = .sync;
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
+            phase = .pin;
             break :blk try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{
                 .read_only = true,
                 .pin_read_checkpoint = true,
@@ -5777,6 +5781,7 @@ pub const Store = struct {
         };
         defer reader.close();
         const cancel: maintenance.CancelToken = .{ .parent = token };
+        phase = .export_image;
         return reader.copyQuerySnapshot(dest_path, replace, limit, &cancel);
     }
 
