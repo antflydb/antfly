@@ -1550,6 +1550,39 @@ pub const TransducerAdvanceRequest = struct {
     batch: usize = 1,
 };
 
+/// The greedy walk with dictionary biasing (`transducer_step.biasedAdvance`):
+/// the fields of `TransducerAdvanceRequest`, plus each sequence's phrase
+/// table (`phrases`, `[batch, phrase_capacity * Dictionary.stride]`) and
+/// dictionary block (`block`, `[batch, Dictionary.blockLen(phrase_capacity)]`,
+/// written in place). Sets `State.checkpoint` for `transducerCheckpointRows`.
+/// An ordered write.
+pub const TransducerBiasedAdvanceRequest = struct {
+    logits: CT,
+    table: CT,
+    state: CT,
+    log: CT,
+    input: CT,
+    phrases: CT,
+    block: CT,
+    window: usize,
+    vocab: usize,
+    outputs: usize,
+    blank: usize,
+    max_symbols: usize,
+    width: usize,
+    log_capacity: usize,
+    duration_count: usize,
+    durations: [8]u32,
+    phrase_capacity: usize,
+    batch: usize = 1,
+};
+
+/// One LSTM layer's rows around a dictionary edit
+/// (`transducer_step.checkpointRows`): where `state` marks a save, `hidden`
+/// and `cell` (`[batch, width]`) go to `saved` (`[batch, 2 * width]`); where
+/// it marks a restore they come back. An ordered write.
+pub const TransducerCheckpointRowsRequest = struct { hidden: CT, cell: CT, saved: CT, state: CT, width: usize, batch: usize = 1 };
+
 /// One LSTM layer step (PyTorch gate order: input, forget, cell, output):
 /// the gate products of `input` (`[1, input_width]`, through
 /// `input_weight` `[4 * width, input_width]`) and `hidden_in` (through
@@ -4565,6 +4598,10 @@ pub const ComputeBackend = struct {
         transducerJointInput: ?*const fn (ctx: *anyopaque, request: *const TransducerJointInputRequest) anyerror!?CT = null,
         /// Greedy transducer walk (`TransducerAdvanceRequest`); false when declined.
         transducerGreedyAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerAdvanceRequest) anyerror!bool = null,
+        /// Biased transducer walk (`TransducerBiasedAdvanceRequest`); false when declined.
+        transducerBiasedAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerBiasedAdvanceRequest) anyerror!bool = null,
+        /// Checkpoint copy of LSTM rows (`TransducerCheckpointRowsRequest`); false when declined.
+        transducerCheckpointRows: ?*const fn (ctx: *anyopaque, request: *const TransducerCheckpointRowsRequest) anyerror!bool = null,
         /// Masked LSTM layer step (`LstmStepMaskedRequest`); false when declined.
         lstmStepMasked: ?*const fn (ctx: *anyopaque, request: *const LstmStepMaskedRequest) anyerror!bool = null,
         /// Transducer joint head over F16 weights (`TransducerJointHeadRequest`).
@@ -9149,6 +9186,16 @@ pub const ComputeBackend = struct {
 
     pub fn transducerGreedyAdvance(self: *const ComputeBackend, request: *const TransducerAdvanceRequest) !bool {
         const op = self.vtable.transducerGreedyAdvance orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerBiasedAdvance(self: *const ComputeBackend, request: *const TransducerBiasedAdvanceRequest) !bool {
+        const op = self.vtable.transducerBiasedAdvance orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerCheckpointRows(self: *const ComputeBackend, request: *const TransducerCheckpointRowsRequest) !bool {
+        const op = self.vtable.transducerCheckpointRows orelse return false;
         return op(self.ptr, request);
     }
 
