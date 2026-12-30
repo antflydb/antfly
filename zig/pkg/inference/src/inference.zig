@@ -31,6 +31,7 @@ pub const platform = @import("antfly_platform");
 pub const execution = @import("execution/root.zig");
 test {
     _ = @import("pipelines/preprocessing_memory.zig");
+    _ = @import("dev/root.zig");
 }
 
 pub const execution_control = @import("execution_control.zig");

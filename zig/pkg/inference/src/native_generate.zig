@@ -321,8 +321,8 @@ fn validateCacheCompactionOption(ratio: ?f32) !void {
 
 /// How `antfly inference generate` runs a decoder request on a loaded
 /// session: the prepared Metal runtime, an explicit compiled partition, or
-/// the eager route. The dev CLI's `gpt generate` takes the same selection,
-/// prewarm and KV pool, so both decode through one route.
+/// the eager route. The dev CLI's `gpt generate` runs `main` itself, so both
+/// decode through one route.
 pub const GenerationRoute = struct {
     automatic_prepared_runtime: bool,
     explicit_partition_backend: ?ops.BackendKind,
