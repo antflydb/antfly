@@ -13432,6 +13432,14 @@ fn feedForwardWithCleanup(
                     .activation = decoderRuntimeActivationKind(config.activation),
                 })) |fused| return fused;
             }
+            // CUDA's single row: the gate and up projections and their
+            // product as the one pair kernel the eager decode takes.
+            if (total == 1 and cb.kind() == .cuda) {
+                if (try cb.linearNoBiasPairActivation(input, gate_w, up_w, total, hidden_size, inter_size, decoderRuntimeActivationKind(config.activation))) |gated| {
+                    defer freeTensorWithCleanup(cb, gated, cleanup);
+                    return try cb.linearNoBias(gated, down_w, total, inter_size, hidden_size);
+                }
+            }
             debug_timing_stats.ffn_project_pair_calls += 1;
             const gate_up = try cb.linearNoBiasPair(input, gate_w, up_w, total, hidden_size, inter_size);
             const gate_proj = gate_up.first;

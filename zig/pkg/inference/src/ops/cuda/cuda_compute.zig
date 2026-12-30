@@ -37045,6 +37045,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .gatedFfnNoBias = &lightOnGatedFfnNoBias,
+    .linearNoBiasPairActivation = &linearNoBiasPairActivationQ4_0,
     .loraUpAdd = &loraUpAdd,
     .sliceLastDim = &sliceLastDimOp,
     .cloneTensorShape = &cloneTensorShapeOp,

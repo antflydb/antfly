@@ -9240,9 +9240,13 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a greedy planned step takes the backend's fused head and
     /// argmax (`gpt.forwardGreedyTokenTensor`): where the model's eager
     /// decode takes the same kernel, so the step's tokens are the eager
-    /// decode's. Gemma 4 A4B on CUDA (its fused Q6_K head).
+    /// decode's. Gemma 4 on CUDA: A4B, and the dense E2B and E4B, whose Q6_K
+    /// head and argmax over the same q8_1 activation are one fused stage, so
+    /// the step's token stays on the device and planned steps pipeline.
     fn plannedStepFusedHead(self: *const NativeGenerationPipeline) bool {
-        return self.cb.kind() == .cuda and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config);
+        if (self.cb.kind() != .cuda) return false;
+        return gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config) or
+            (self.gpt_config.family == .gemma and !self.gpt_config.usesMoe() and gpt_arch.plainKvServes(&self.gpt_config));
     }
 
     /// A CUDA Qwen 3.5 step (LightOnOCR-3) chooses its greedy token on the

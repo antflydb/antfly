@@ -4280,6 +4280,12 @@ pub const ComputeBackend = struct {
         /// Backends may fuse Gemma4 QAT PLE gate projection with its activation/slice multiply.
         linearNoBiasActivationSliceLastDim: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 
+        /// Y = activation(input @ gate_weight^T) * (input @ up_weight^T): a
+        /// gated FFN's gate and up projections and their product as one
+        /// stage (CUDA's one-row Q4_0 pair kernel the eager decode takes).
+        /// Null declines.
+        linearNoBiasPairActivation: ?*const fn (ctx: *anyopaque, input: CT, gate_weight: CT, up_weight: CT, rows: usize, in_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+
         /// Y = (activation(input @ gate_weight^T) * rhs) @ proj_weight^T:
         /// a gated branch projected back (the plan's `gated-rhs-projection`
         /// rewrite of linearNoBias -> activationMultiply -> linearNoBias).
@@ -7808,6 +7814,11 @@ pub const ComputeBackend = struct {
     pub fn linearNoBiasActivationSliceLastDim(self: *const ComputeBackend, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.linearNoBiasActivationSliceLastDim orelse return null;
         return op(self.ptr, input, weight, source, rows, in_dim, out_dim, start, activation);
+    }
+
+    pub fn linearNoBiasPairActivation(self: *const ComputeBackend, input: CT, gate_weight: CT, up_weight: CT, rows: usize, in_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
+        const op = self.vtable.linearNoBiasPairActivation orelse return null;
+        return op(self.ptr, input, gate_weight, up_weight, rows, in_dim, out_dim, activation);
     }
 
     pub fn linearNoBiasActivationRhsProjection(self: *const ComputeBackend, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
