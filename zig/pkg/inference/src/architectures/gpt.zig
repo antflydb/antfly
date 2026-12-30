@@ -848,8 +848,13 @@ pub const PlainKvCache = struct {
     /// prefill's shared layers take only the last row).
     /// With `output_rows` below `q_rows`, a writing layer writes all its
     /// rows and only the last `output_rows` queries attend.
-    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, length: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool, window: usize, output_rows: ?usize) !CT {
+    /// `spans` (`AttentionContext.visible_spans`, sliding layers only) let a
+    /// prompt chunk's rows inside a span see the span's later rows; only a
+    /// layer that writes every row it queries applies them.
+    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, length: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool, window: usize, output_rows: ?usize, spans: ?[]const [2]u32) !CT {
         if (layer >= self.k.len or self.positions + q_rows > self.capacity or length > self.capacity or length < q_rows) return error.SequenceTooLong;
+        const spans_apply = if (spans) |runs| runs.len != 0 and window != 0 and q_rows > 1 else false;
+        if (spans_apply and (skip_write or (output_rows != null and @max(output_rows.?, 1) < q_rows))) return error.UnsupportedOperation;
         if (!skip_write) {
             if (length != self.positions + q_rows) return error.InvalidPlainKvLength;
             // Zero rows (no attention wanted) that still reach here attend
@@ -861,7 +866,7 @@ pub const PlainKvCache = struct {
                 defer cb.free(last);
                 return cb.cacheAttention(self.allocator, last, self.k[layer], self.v[layer], length, rows, heads, kv_heads, head_dim, true, window);
             };
-            return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
+            return cb.cacheAppendAttentionVisible(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window, if (spans_apply) spans else null);
         }
         const read = if (self.read_rows) |rows| @max(@min(length, rows), q_rows) else length;
         return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], read, q_rows, heads, kv_heads, head_dim, true, window);
@@ -1212,7 +1217,7 @@ fn checkPlainKvPrefill(cb: ComputeBackend, reference: ComputeBackend) !void {
         const intent: PrefillOutputIntent = if (end < ids.len) .kv_only else .last_logits;
         const ctx = DecodeContext{ .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .plain_kv = &cache };
         plan.beginStep(plan_mod.key("gpt-plain-prefill", &.{ rows, @backingInt(intent) }), position, end);
-        const out = try plainKvPrefill(&forward_cb, a, cfg, ids[position..end], &ctx, intent);
+        const out = try plainKvPrefill(&forward_cb, a, cfg, .{ .tokens = ids[position..end] }, &ctx, intent);
         try plan.end();
         if (intent == .last_logits) {
             const got = out.last_logits.?;
@@ -1222,7 +1227,7 @@ fn checkPlainKvPrefill(cb: ComputeBackend, reference: ComputeBackend) !void {
             for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
             // The same last chunk again, for its greedy token.
             plan.beginStep(plan_mod.key("gpt-plain-prefill", &.{ rows, @backingInt(PrefillOutputIntent.greedy_token) }), position, end);
-            const greedy = try plainKvPrefill(&forward_cb, a, cfg, ids[position..end], &ctx, .greedy_token);
+            const greedy = try plainKvPrefill(&forward_cb, a, cfg, .{ .tokens = ids[position..end] }, &ctx, .greedy_token);
             try plan.end();
             try std.testing.expectEqual(activations.argmaxSuppressedInPlace(want, cfg.suppressTokenIds()), greedy.greedy_token.?);
         } else try std.testing.expect(out.last_logits == null and out.greedy_token == null);
@@ -4236,23 +4241,58 @@ pub fn projectPrefillHead(cb: *const ComputeBackend, allocator: std.mem.Allocato
     };
 }
 
+/// What a planned prompt chunk reads: token ids, or rows a prompt assembled
+/// outside the model (text embeddings mixed with projected image, video or
+/// audio rows).
+pub const PlainKvPrefillInput = union(enum) {
+    tokens: []const i64,
+    /// `hidden` is `[rows, hidden_size]` scaled embeddings and is consumed,
+    /// as the token arm's lookup would be. `ple_ids` are the rows' per-layer
+    /// embedding ids (a media row's is its placeholder's); a model without
+    /// per-layer embeddings ignores them.
+    embeddings: struct { hidden: CT, rows: usize, ple_ids: []const i64 },
+
+    pub fn rows(self: PlainKvPrefillInput) usize {
+        return switch (self) {
+            .tokens => |ids| ids.len,
+            .embeddings => |prepared| prepared.rows,
+        };
+    }
+};
+
 /// A prompt chunk over a plain cache (`dc.plain_kv`), as a planned prefill
 /// runs it: the chunk's rows through every layer that writes KV, and a
 /// model's shared layers (which read a donor's rows) for the last row only,
 /// or not at all when the chunk's output is the KV. Generic over decoders;
 /// the plan the caller runs it under chooses the backend's fused entries.
+/// Visible spans (`dc.visible_spans`) reach the sliding layers' attention.
 pub fn plainKvPrefill(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     config: Config,
-    input_ids: []const i64,
+    input: PlainKvPrefillInput,
     dc: *const DecodeContext,
     intent: PrefillOutputIntent,
 ) !PrefillHeadResult {
-    if (dc.plain_kv == null or intent.capturesHidden() or input_ids.len == 0 or input_ids.len != dc.query_sequence_len) return error.UnsupportedShape;
-    const embed_w = try getEmbeddingWeight(cb, config);
-    defer cb.free(embed_w);
-    const hidden = try lookupScaledTokenEmbeddings(cb, allocator, config, embed_w, input_ids, input_ids.len, config.hidden_size);
+    const row_count = input.rows();
+    const bad_shape = dc.plain_kv == null or intent.capturesHidden() or row_count == 0 or row_count != dc.query_sequence_len or
+        (input == .embeddings and input.embeddings.ple_ids.len != row_count);
+    if (bad_shape) {
+        if (input == .embeddings) cb.free(input.embeddings.hidden);
+        return error.UnsupportedShape;
+    }
+    const input_ids = switch (input) {
+        .tokens => |ids| ids,
+        .embeddings => |prepared| prepared.ple_ids,
+    };
+    const hidden = switch (input) {
+        .tokens => |ids| blk: {
+            const embed_w = try getEmbeddingWeight(cb, config);
+            defer cb.free(embed_w);
+            break :blk try lookupScaledTokenEmbeddings(cb, allocator, config, embed_w, ids, ids.len, config.hidden_size);
+        },
+        .embeddings => |prepared| prepared.hidden,
+    };
     var owns_hidden = true;
     errdefer if (owns_hidden) cb.free(hidden);
     const ple = try computePleVectors(cb, allocator, config, input_ids, hidden, input_ids.len);
@@ -12294,7 +12334,7 @@ pub fn applyPreparedAttention(
     if (decode_context) |dc| if (dc.plain_kv) |plain| {
         // Heads already normalized and rotated (Gemma's fused head norm).
         if (batch == 1 and attention.attn_or_mask == null)
-            return plain.attend(cb, kv_layer_index, Q, K, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows);
+            return plain.attend(cb, kv_layer_index, Q, K, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows, attention.visible_spans);
         return error.UnsupportedPlainKvAttention;
     };
     if (config.hasQwen35VisionArchitectureContract() and attention.sliding_window == 0) {
@@ -12788,7 +12828,7 @@ fn applyAttentionWithSinkWithCleanup(
             try captureSelectionQueries(cb, decode_context, Q_rope, kv_layer_index, layer, num_heads, head_dim);
         if (decode_context) |dc| if (dc.plain_kv) |plain| {
             if (batch == 1 and !sink_metadata.hasMetadata() and attention.attn_or_mask == null)
-                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows);
+                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows, attention.visible_spans);
             return error.UnsupportedPlainKvAttention;
         };
         if (attention.forward_kv_reuse == null and !sink_metadata.hasMetadata() and attention.mode == .dense_causal and attention.sliding_window == 0 and attention.attn_or_mask == null) {

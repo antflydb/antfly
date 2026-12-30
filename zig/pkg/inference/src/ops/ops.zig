@@ -250,6 +250,8 @@ pub const BackendTraits = struct {
     /// Paged attention takes visible spans with each call
     /// (`AttentionContext.visible_spans`).
     attention_visible_spans: bool = false,
+    /// `cacheAppendAttentionSpans` applies visible spans over paged KV views.
+    cache_attention_visible_spans: bool = false,
     planned_decode: bool = false,
     /// A planned decode reserves paged KV ahead of the live length, to the
     /// next multiple of this many tokens: device KV then grows once per
@@ -274,7 +276,7 @@ pub const BackendTraits = struct {
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true },
-            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
+            .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
             .cuda => .{ .attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
@@ -4537,6 +4539,11 @@ pub const ComputeBackend = struct {
         /// declines; `ComputeBackend.cacheAppendAttention` then writes and
         /// attends in two calls.
         cacheAppendAttention: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT = null,
+        /// `cacheAppendAttention` on a sliding-window layer whose query
+        /// rows inside a visible span (`[first, end)` cache positions, in
+        /// order) also see every later row of that span. Null, or a null
+        /// result, declines; there is no fallback that applies the spans.
+        cacheAppendAttentionSpans: ?*const fn (ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: []const [2]u32) anyerror!?CT = null,
         /// A tensor standing for one layer's keys or values of one sequence
         /// in the backend's paged KV storage. `kvCacheWrite` and
         /// `cacheAttention` read and write its pages through the sequence's
@@ -6382,6 +6389,16 @@ pub const ComputeBackend = struct {
         }
         try self.kvCacheWrite(k_cache, v_cache, k, v, row, rows, kv_heads * head_dim);
         return self.cacheAttention(allocator, q, k_cache, v_cache, row + rows, rows, heads, kv_heads, head_dim, true, window);
+    }
+
+    /// `cacheAppendAttention` with visible spans (`VTable.cacheAppendAttentionSpans`).
+    /// Without spans, or on a layer without a window or for one row, the
+    /// spans change nothing and the plain entry runs.
+    pub fn cacheAppendAttentionVisible(self: *const ComputeBackend, allocator: std.mem.Allocator, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: ?[]const [2]u32) !CT {
+        const runs = spans orelse return self.cacheAppendAttention(allocator, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window);
+        if (runs.len == 0 or window == 0 or rows <= 1) return self.cacheAppendAttention(allocator, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window);
+        const attend = self.vtable.cacheAppendAttentionSpans orelse return error.UnsupportedOperation;
+        return (try attend(self.ptr, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window, runs)) orelse error.UnsupportedOperation;
     }
 
     pub fn pagedKvView(self: *const ComputeBackend, request: *const PagedKvViewRequest) !?CT {

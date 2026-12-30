@@ -29512,6 +29512,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try gqaPagedAttentionIntoOp(ctx, q, k, v, null, attention, 1, heads, kv_heads, head_dim, null, false, true);
     }
 
+    /// `cacheAppendAttentionOp` whose sliding-window prefill applies the
+    /// visible spans: the paged slot encoder reads the runtime's span table
+    /// when it encodes, so the table holds the spans for this call only.
+    fn cacheAppendAttentionSpansOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: []const [2]u32) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (toBuf(k_cache).paged_kv == null) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (!metal_runtime.setPrefillVisibleSpans(runtime, spans)) return error.InvalidVisibleSpans;
+        defer _ = metal_runtime.setPrefillVisibleSpans(runtime, &.{});
+        return cacheAppendAttentionOp(ctx, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window);
+    }
+
     fn gqaPagedAttentionOp(
         ctx: *anyopaque,
         Q: CT,
@@ -42798,6 +42810,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.pagedKvView = pagedKvViewOp;
         vt.cacheAttention = cacheAttentionOp;
         vt.cacheAppendAttention = cacheAppendAttentionOp;
+        vt.cacheAppendAttentionSpans = cacheAppendAttentionSpansOp;
         vt.kvCacheWrite = kvCacheWriteOp;
         vt.cacheAppendAttentionRows = cacheAppendAttentionRowsOp;
         vt.cacheAttentionRows = cacheAttentionRowsOp;

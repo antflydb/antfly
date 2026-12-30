@@ -232,6 +232,7 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .cacheWrite => &.{"#3"},
         .kvCacheWrite => &.{"#5"},
         .cacheAppendAttention => &.{"#6"},
+        .cacheAppendAttentionSpans => &.{"#6"},
         // The decode row a fused Q/K/V projection writes its K and V to.
         .qkvIntoCache => &.{"#2"},
         // The table row a decode step reads.
