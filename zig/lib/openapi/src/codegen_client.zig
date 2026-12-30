@@ -173,9 +173,6 @@ pub const ClientGenerator = struct {
         try self.w.line("defer resp.deinit();", .{});
         try self.w.line("const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {{", .{});
         self.w.indent();
-        if (!std.mem.eql(u8, self.response_json, "std.json")) {
-            try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) return .{{ .status_code = resp.status.code, .allocator = allocator }};", .{});
-        }
         try self.w.line("const other = try openApiBody(allocator, resp);", .{});
         try self.w.line("break :blk other.json orelse return .{{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator }};", .{});
         self.w.dedent();

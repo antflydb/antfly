@@ -91,7 +91,6 @@ pub fn ApiResponse(comptime T: type) type {
             }
             defer resp.deinit();
             const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {
-                if (resp.status.code == 204 or resp.status.code == 205) return .{ .status_code = resp.status.code, .allocator = allocator };
                 const other = try openApiBody(allocator, resp);
                 break :blk other.json orelse return .{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator };
             };
