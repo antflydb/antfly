@@ -569,6 +569,22 @@ binding or report an unknown outcome if the observation is unavailable.
 Neither case allows resubmission. Both recover the original table ID on a
 cold quorum without the responding metadata process.
 
+The recovery matrix also runs the distributed cases from the
+[shared conformance suite](test_replication_conformance.py). These check
+concurrent reads during a batch, duplicate increments across cold restart
+and replay of the original receipt after schema or graph changes. The
+[graph tests](test_graph.py) also remove a DAG index while a request is
+reserved. Retrying that request must leave the counter unchanged. Run the
+conformance file directly to include standalone restart, hot standby
+promotion and the QuePaxa windowed receipt case.
+
+The [sorted query tests](test_distributed_query_finalization.py) check
+page boundaries and recheck access after a reader loses its grant.
+The [statement merge tests](test_statement_merge.py) recover a cold
+quorum with the donor on either side. After a lost acknowledgment the
+test observes the merge without resubmitting it. The report requires
+successful batch and query requests on a data gateway for each engine.
+
 The [partition tests](test_relational_integrity_recovery.py) create an
 UNLOGGED child under either an UNLOGGED or a replicated parent. The fault
 case blocks the new child's provisioning receipt after DDL admission and
