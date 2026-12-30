@@ -2884,6 +2884,8 @@ pub const BoundTableReadSource = struct {
         fn openCaptured(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan, join_budget: table_router.RouteBudget) !table_read_source.RelationalStatementSnapshot.GuardedRead {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!std.mem.eql(u8, input.table, self.table)) return error.SqlStatementSnapshotRequired;
+            if (input.table_id) |id| if (id != self.prepared.table_id) return error.CatalogGenerationChanged;
+            try checkScanOptionsActive(input.opts);
             const row_query = input.opts.relational_query orelse return error.SqlStatementSnapshotRequired;
             if (row_query.schema_version != self.schema_version or row_query.index != null or row_query.auto_index) return error.SqlStatementSnapshotRequired;
             var selection: [256]usize = undefined;
@@ -2947,31 +2949,27 @@ pub const BoundTableReadSource = struct {
         snapshot: db_mod.DB.RelationalStatementSnapshot,
         schema_version: u32,
         consistency: raft_mod.ReadConsistency,
-        cancellation: ?@import("antfly_cancellation").CancellationToken,
-        deadline_ns: ?u64,
         opened: usize = 0,
-
-        fn check(self: *@This()) !void {
-            if (self.cancellation) |token| try token.check();
-            if (self.deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-        }
 
         fn open(raw: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan) !@import("antfly_local_sources").api_table_read_source.RelationalReadView {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.check();
+            try checkScanOptionsActive(input.opts);
             if (!std.mem.eql(u8, input.table, self.table_name)) return error.TableNotFound;
+            if (input.table_id) |id| if (id != self.source.db.core.identity_namespace.table_id) return error.CatalogGenerationChanged;
             if (self.opened >= 64) return error.SqlProgramLimitExceeded;
             if (!input.opts.include_range_proofs) return error.SqlRangeTrackingRequired;
             // This first implementation is primary-only. A secondary-index
             // plan created after capture cannot certify its old membership.
             const row_query = input.opts.relational_query orelse return error.SqlStatementSnapshotRequired;
             if (row_query.schema_version != self.schema_version or row_query.index != null or row_query.auto_index) return error.SqlStatementSnapshotRequired;
-            var opts = input.opts;
-            opts.cancellation = self.cancellation;
-            opts.execution_deadline_ns = if (self.deadline_ns) |deadline| if (opts.execution_deadline_ns) |requested| @min(deadline, requested) else deadline else opts.execution_deadline_ns;
+            // A snapshot can outlive the request that opened it. Only the
+            // current execution's controls may be borrowed by a child.
+            const opts = input.opts;
             try self.source.reads.reads.prepareScanWithConsistency(self.source.reads.group_id, input.from, input.to, opts, self.consistency);
-            try self.check();
+            try checkScanOptionsActive(opts);
             const session = try self.source.db.openRelationalReadSessionAtSnapshot(alloc, input.from, input.to, opts, &self.snapshot);
+            errdefer session.deinit();
+            try checkScanOptionsActive(opts);
             self.opened += 1;
             return .{ .ptr = session, .vtable = &.{ .next = nextRelationalPage, .close = closeRelationalRead, .normalize = normalizeRelationalRows, .range_proofs = relationalRangeProofs } };
         }
@@ -3007,7 +3005,9 @@ pub const BoundTableReadSource = struct {
         const retained = try alloc.create(DynamicStatementSnapshot);
         errdefer alloc.destroy(retained);
         const owned_name = try alloc.dupe(u8, table);
-        retained.* = .{ .alloc = alloc, .source = self, .table_name = owned_name, .snapshot = snapshot, .schema_version = schema_version, .consistency = consistency, .cancellation = cancellation, .deadline_ns = deadline_ns };
+        errdefer alloc.free(owned_name);
+        try checkScanOptionsActive(opts);
+        retained.* = .{ .alloc = alloc, .source = self, .table_name = owned_name, .snapshot = snapshot, .schema_version = schema_version, .consistency = consistency };
         return .{ .ptr = retained, .vtable = &.{ .open = DynamicStatementSnapshot.open, .close = DynamicStatementSnapshot.close } };
     }
 
@@ -3018,6 +3018,7 @@ pub const BoundTableReadSource = struct {
         // Raft apply may need that fence to make progress.
         for (scans) |input| {
             if (!std.mem.eql(u8, self.table_name, input.table)) return error.TableNotFound;
+            if (input.table_id) |id| if (id != self.db.core.identity_namespace.table_id) return error.CatalogGenerationChanged;
             if (input.opts.include_range_proofs) return error.SqlRangeTrackingRequired;
             if (input.opts.cancellation) |token| try token.check();
             try self.reads.reads.prepareScanWithConsistency(self.reads.group_id, input.from, input.to, input.opts, consistency);
@@ -3054,6 +3055,7 @@ pub const BoundTableReadSource = struct {
         // never publish a snapshot pinned during a lost-leadership interval.
         const first = scans[0];
         try self.reads.reads.prepareScanWithConsistency(self.reads.group_id, first.from, first.to, first.opts, consistency);
+        for (scans) |input| try checkScanOptionsActive(input.opts);
         return .{ .ptr = owner, .views = views, .vtable = &.{ .close = RetainedStatementRead.close } };
     }
 
@@ -5614,6 +5616,7 @@ pub const ProvisionedTableReadSource = struct {
             retained.prepared[scan_index] = try self.prepareRoutedSpanRead(alloc, input.table, input.from, input.to, .{ .scan = .{ .from_key = input.from, .to_key = input.to, .opts = input.opts } }, .stale, .general);
             retained.prepared_count += 1;
             const prepared = &retained.prepared[scan_index];
+            if (input.table_id) |id| if (id != prepared.table_id) return error.CatalogGenerationChanged;
             // The routed owner admission below may wait for Raft apply, which
             // needs exclusive preparation access. No read activity may span
             // that wait; native capture subsequently validates the route.
@@ -5626,7 +5629,10 @@ pub const ProvisionedTableReadSource = struct {
                 for (participants.items, 0..) |participant, index| {
                     const prior = &retained.prepared[participant.scan_index];
                     if (prior.group_ids[participant.group_index] != group or !std.mem.eql(u8, scans[participant.scan_index].table, input.table)) continue;
-                    if (prior.table_id != prepared.table_id or prior.topology_epoch != prepared.topology_epoch or !std.meta.eql(prior.routes[participant.group_index], prepared.routes[group_index])) return error.CatalogGenerationChanged;
+                    if (prior.table_id != prepared.table_id or prior.topology_epoch != prepared.topology_epoch or
+                        prior.metadata_group_id != prepared.metadata_group_id or !std.meta.eql(prior.metadata_incarnation, prepared.metadata_incarnation) or
+                        !std.meta.eql(prior.statement_timeline, prepared.statement_timeline) or
+                        !std.meta.eql(prior.routes[participant.group_index], prepared.routes[group_index])) return error.CatalogGenerationChanged;
                     existing = index;
                     break;
                 }
@@ -37269,8 +37275,10 @@ fn implementationTests() type {
             try db.batch(.{ .timestamp_ns = 1, .writes = &.{.{ .key = "a", .value = "{\"name\":\"before\"}" }} });
             var source = BoundTableReadSource.init("rows", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
             const iface = source.source();
-            var pinned = try iface.openRelationalStatementSnapshot(alloc, "rows", 1, .read_index, null, null);
+            var opening = std.atomic.Value(bool).init(false);
+            var pinned = try iface.openRelationalStatementSnapshot(alloc, "rows", 1, .read_index, .fromAtomic(&opening), null);
             defer pinned.deinit();
+            opening.store(true, .release);
             try db.batch(.{ .timestamp_ns = 2, .writes = &.{
                 .{ .key = "a", .value = "{\"name\":\"after\"}" },
                 .{ .key = "b", .value = "{\"name\":\"new\"}" },
@@ -37284,7 +37292,18 @@ fn implementationTests() type {
             // commit proof. The SQL mutation path must fail closed here.
             try std.testing.expectError(error.SqlRangeTrackingRequired, pinned.openGuarded(alloc, input));
             try std.testing.expectError(error.TableNotFound, pinned.open(alloc, .{ .table = "other", .opts = input.opts }));
-            var first = try pinned.open(alloc, input);
+            var stale = input;
+            stale.table_id = db.core.identity_namespace.table_id +% 1;
+            try std.testing.expectError(error.CatalogGenerationChanged, pinned.open(alloc, stale));
+            stale.opts.include_range_proofs = false;
+            try std.testing.expectError(error.CatalogGenerationChanged, iface.openRelationalStatement(alloc, &.{stale}, .read_index));
+            var current = input;
+            current.table_id = db.core.identity_namespace.table_id;
+            var cancel = std.atomic.Value(bool).init(true);
+            current.opts.cancellation = .fromAtomic(&cancel);
+            try std.testing.expectError(error.Canceled, pinned.open(alloc, current));
+            cancel.store(false, .release);
+            var first = try pinned.open(alloc, current);
             defer first.deinit();
             var second = try pinned.open(alloc, input);
             defer second.deinit();
