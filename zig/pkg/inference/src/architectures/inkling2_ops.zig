@@ -2497,15 +2497,15 @@ test "Inkling ops schedule leaves the stack full" {
 pub const max_check_rows = 64;
 
 /// One `bf16Linear` over `rows` rows against the same call per row.
-fn checkProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, reader: anytype, comptime Compare: type, narrow_values: *[max_check_rows][]f32, narrow_count: *usize, name: []const u8, input: CT, input_rows: *const [max_check_rows]CT, rows: u32, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32) !void {
-    const out = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
+fn checkProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, reader: anytype, comptime Compare: type, narrow_values: *[max_check_rows][]f32, narrow_count: *usize, name: []const u8, input: CT, input_rows: *const [max_check_rows]CT, rows: u32, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32, format: ops.DenseWeightFormat) !void {
+    const out = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = format, .rows = rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
     defer cb.free(out);
     const wide_values = try reader.read(out, rows, out_width, f32_out);
     defer allocator.free(wide_values);
     for (narrow_values[0..narrow_count.*]) |v| allocator.free(v);
     narrow_count.* = 0;
     for (0..rows) |r| {
-        const single = (try cb.bf16Linear(&.{ .input = input_rows[r], .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
+        const single = (try cb.bf16Linear(&.{ .input = input_rows[r], .weight = weight, .weight_format = format, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
         defer cb.free(single);
         narrow_values[r] = try reader.read(single, 1, out_width, f32_out);
         narrow_count.* += 1;
@@ -2629,12 +2629,12 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
 
     // Projections.
-    const projections = [_]struct { name: []const u8, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32 = 0 }{
-        .{ .name = "bf16Linear k", .weight = layer.key, .in_width = hidden, .out_width = kv_width, .f32_out = false },
+    const projections = [_]struct { name: []const u8, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32 = 0, format: ops.DenseWeightFormat = .bf16 }{
+        .{ .name = "bf16Linear k", .weight = layer.key, .in_width = hidden, .out_width = kv_width, .f32_out = false, .format = model.attention_format },
         .{ .name = "bf16Linear router", .weight = layer.router, .in_width = hidden, .out_width = text.n_routed_experts, .f32_out = true },
-        .{ .name = "bf16Linear head", .weight = model.unembed, .in_width = hidden, .out_width = text.unpadded_vocab_size, .f32_out = true, .softcap = text.final_logit_softcapping },
+        .{ .name = "bf16Linear head", .weight = model.unembed, .in_width = hidden, .out_width = text.unpadded_vocab_size, .f32_out = true, .softcap = text.final_logit_softcapping, .format = model.unembed_format },
     };
-    for (projections) |p| try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, p.name, x, &x_rows, rows, p.weight, p.in_width, p.out_width, p.f32_out, p.softcap);
+    for (projections) |p| try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, p.name, x, &x_rows, rows, p.weight, p.in_width, p.out_width, p.f32_out, p.softcap, p.format);
     {
         // The fused attention projection of a local layer (its three
         // inputs coincide; no dynamic taps), and the output projection.
@@ -2642,7 +2642,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
             if (candidate.local) break candidate;
         } else return error.InvalidInkling2Layer;
         const fused_width = 2 * q_width + @as(u32, text.num_attention_heads) * text.d_rel + text.num_attention_heads + 2 * kv_width;
-        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear fused attention", x, &x_rows, rows, local_layer.projections, hidden, fused_width, false, 0);
+        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear fused attention", x, &x_rows, rows, local_layer.projections, hidden, fused_width, false, 0, model.attention_format);
         const heads_in = try seeded(cb, allocator, rows, q_width, 7, 2);
         defer cb.free(heads_in);
         var head_rows: [max_check_rows]CT = undefined;
@@ -2652,7 +2652,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
             t.* = (try cb.elementView(&.{ .tensor = heads_in, .first = r * q_width, .rows = 1, .cols = q_width })) orelse return error.UnsupportedOperation;
             head_made += 1;
         }
-        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear out", heads_in, &head_rows, rows, layer.out, q_width, hidden, false, 0);
+        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear out", heads_in, &head_rows, rows, layer.out, q_width, hidden, false, 0, model.attention_format);
     }
 
     // Head norm with the length scale.
