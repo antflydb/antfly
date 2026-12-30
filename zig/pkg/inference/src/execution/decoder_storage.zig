@@ -590,19 +590,50 @@ fn prefixReusable(backend: *const ComputeBackend, binding: ?*const NativePrefixB
 
 /// Cache hits become state-owned only after seeding succeeds. The temporary hit
 /// is rolled back on cancellation or seed refusal, preserving the reusable entry.
+/// `ANTFLY_GEN_STAGE_DEBUG=1`: why a prompt-cache lookup or store did not happen.
+fn tracePrefix(comptime what: []const u8, args: anytype) void {
+    if (!@import("antfly_platform").env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
+    std.debug.print("prompt_prefix " ++ what ++ "\n", args);
+}
+
+fn traceReusable(comptime op: []const u8, backend: *const ComputeBackend, binding: ?*const NativePrefixBinding, state: *const DecodeState, owner: *PrefixCache, request: PrefixRequest) void {
+    tracePrefix(op ++ " declined enabled={} keyed={} media={} speculation={} compaction={} compiled={} paged={} same_manager={} same_pool={} shared_storage={} storage_matches={} binding={}", .{
+        request.enabled,            request.namespace != null,                            request.has_media,
+        request.speculation,        request.compaction,                                   request.compiled,
+        state.isPaged(),            state.kv_manager == owner.managerPtr(),               state.pool_id == owner.pool_id,
+        owner.storagePtr() != null, prefixStorageMatches(backend, binding, state, owner), binding != null,
+    });
+}
+
 pub fn attachPromptPrefix(backend: *const ComputeBackend, binding: ?*NativePrefixBinding, state: *DecodeState, model: *const Config, cache: ?*PrefixCache, request: PrefixRequest, tokens: []const i64, control: ?Control) !usize {
     const owner = cache orelse return 0;
-    if (!prefixReusable(backend, binding, state, model, owner, request) or state.sequence_id != null) return 0;
+    if (!prefixReusable(backend, binding, state, model, owner, request)) {
+        traceReusable("attach", backend, binding, state, owner, request);
+        return 0;
+    }
+    if (state.sequence_id != null) {
+        tracePrefix("attach declined: the state already has a sequence", .{});
+        return 0;
+    }
     const page_size = owner.pageSize() orelse return 0;
-    if (page_size == 0 or tokens.len <= page_size) return 0;
+    if (page_size == 0 or tokens.len <= page_size) {
+        tracePrefix("attach declined: prompt {d} tokens, page {d}", .{ tokens.len, page_size });
+        return 0;
+    }
     if (binding) |native| if (owner.storagePtr() == null) {
-        if (native.phase != .fresh or state.total_tokens != 0 or !emptyNativeMetadata(native.metadata, owner)) return 0;
+        if (native.phase != .fresh or state.total_tokens != 0 or !emptyNativeMetadata(native.metadata, owner)) {
+            tracePrefix("attach declined: native binding phase={s} total={d}", .{ @tagName(native.phase), state.total_tokens });
+            return 0;
+        }
     };
     if (control) |active| try active.check();
     const hit = (owner.attachLongestPrefix(request.namespace.?, tokens, tokens.len - page_size) catch |err| {
         std.log.warn("prompt cache lookup failed; continuing without reuse: {s}", .{@errorName(err)});
         return 0;
-    }) orelse return 0;
+    }) orelse {
+        tracePrefix("attach miss: no stored prefix over {d} tokens", .{tokens.len});
+        return 0;
+    };
     var seeded = false;
     defer if (!seeded) owner.releaseAttachedPrefix(hit);
     if (control) |active| try active.check();
@@ -629,8 +660,15 @@ pub fn attachPromptPrefix(backend: *const ComputeBackend, binding: ?*NativePrefi
 /// semantics may prohibit sharing even when the storage would otherwise match.
 pub fn storePromptPrefix(backend: *const ComputeBackend, binding: ?*const NativePrefixBinding, state: *const DecodeState, cache: ?*PrefixCache, request: PrefixRequest, tokens: []const i64) void {
     const owner = cache orelse return;
-    if (!request.enabled or request.namespace == null or request.has_media or !prefixStorageMatches(backend, binding, state, owner)) return;
-    const sequence = state.sequence_id orelse return;
+    if (!request.enabled or request.namespace == null or request.has_media or !prefixStorageMatches(backend, binding, state, owner)) {
+        traceReusable("store", backend, binding, state, owner, request);
+        return;
+    }
+    const sequence = state.sequence_id orelse {
+        tracePrefix("store declined: no sequence", .{});
+        return;
+    };
+    tracePrefix("store {d} tokens", .{tokens.len});
     owner.storeFromSequence(request.namespace.?, tokens, sequence) catch |err| {
         std.log.warn("prompt cache store failed; continuing without insertion: {s}", .{@errorName(err)});
     };
