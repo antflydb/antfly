@@ -647,12 +647,15 @@ pub const index_command_fence_version: u16 = 393;
 /// A superseding native boot can record lost native work before its old
 /// owner is retired. Every metadata voter must understand the loss record.
 pub const lost_native_settlement_version: u16 = 394;
+/// Earlier pre-release decoders lack the complete two-parent cut or
+/// the prepared registry's indivisible visibility decision.
+pub const statement_version: u16 = 399;
 /// New native returns require every voter to understand the protected cut
 /// and its retained receipt. Historical clear entries keep their decoder.
-pub const native_return_cutover_version: u16 = 395;
+pub const native_return_cutover_version: u16 = 400;
 /// Private UNLOGGED foreign keys register the child's initial binding in
 /// the boot lifetime directory before acquiring parent generations.
-pub const native_fk_lifetime_version: u16 = 396;
+pub const native_fk_lifetime_version: u16 = 401;
 pub const current_version: u16 = native_fk_lifetime_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
@@ -906,12 +909,84 @@ pub const Activation = struct {
     member_count: u32,
     membership_fingerprint: @import("reallocation_request.zig").MembershipFingerprint,
 
+    // The complete statement decoder requires an all-member observation.
+    // Raft checks the versioned header and QuePaxa its own enrollment.
+    statement_decoder_v1: bool = false,
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "version", "incarnation", "member_count", "membership_fingerprint" }) |key| {
+            try writer.objectField(key);
+            try writer.write(@field(self, key));
+        }
+        if (self.statement_decoder_v1) {
+            try writer.objectField("statement_decoder_v1");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
+
+    pub fn validStatementVotes(self: @This()) bool {
+        return !self.statement_decoder_v1 or self.version >= statement_version;
+    }
+
     pub fn satisfies(self: @This(), required: @This()) bool {
-        return self.version >= required.version and self.member_count == required.member_count and
+        if (!self.validStatementVotes() or !required.validStatementVotes()) return false;
+        return (!required.statement_decoder_v1 or self.statement_decoder_v1) and
+            self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
     }
 };
+
+test "metadata raft apply store statement frontier mounted split requires statement decoder proof for the exact roster" {
+    const a = std.testing.allocator;
+    const statement = Activation{
+        .version = statement_version,
+        .incarnation = "0123456789abcdef0123456789abcdef".*,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+        .statement_decoder_v1 = true,
+    };
+    const old = try std.json.Stringify.valueAlloc(a, .{
+        .version = statement.version,
+        .incarnation = statement.incarnation,
+        .member_count = statement.member_count,
+        .membership_fingerprint = statement.membership_fingerprint,
+        .statement_split_v5 = true,
+    }, .{});
+    defer a.free(old);
+    try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, old));
+    var obsolete = statement;
+    obsolete.version = statement_version - 1;
+    try std.testing.expect(!obsolete.satisfies(obsolete));
+    try std.testing.expect(!obsolete.satisfies(statement));
+    try std.testing.expect(!statement.satisfies(obsolete));
+    const stale = try std.json.Stringify.valueAlloc(a, obsolete, .{});
+    defer a.free(stale);
+    try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, stale));
+    {
+        const activation = statement;
+        const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "statement_decoder_v1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "mounted_split_v1") == null);
+        const parsed = try std.json.parseFromSlice(Activation, a, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.satisfies(statement));
+    }
+    var other = statement;
+    other.membership_fingerprint[0] ^= 1;
+    try std.testing.expect(!other.satisfies(statement));
+    other = statement;
+    other.incarnation[0] = 'a';
+    try std.testing.expect(!other.satisfies(statement));
+    other = statement;
+    other.statement_decoder_v1 = false;
+    try std.testing.expect(!other.satisfies(statement));
+    other = statement;
+    other.version = statement_version - 1;
+    try std.testing.expect(!other.satisfies(statement));
+}
 
 pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     if (raw.len > max_activation_bytes) return error.InvalidProofActivation;
@@ -921,7 +996,7 @@ pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     };
     defer parsed.deinit();
     const value = parsed.value;
-    if (value.version == 0 or value.version > current_version or value.member_count == 0 or
+    if (!value.validStatementVotes() or value.version == 0 or value.version > current_version or value.member_count == 0 or
         (value.version >= entry_catalog_revision_version and std.mem.allEqual(u8, &value.membership_fingerprint, 0)) or
         !@import("antfly_local_sources").metadata_incarnation.isValid(value.incarnation))
         return error.InvalidProofActivation;

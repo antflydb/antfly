@@ -484,10 +484,13 @@ def test_all_kind_voters_keep_independent_auth_across_rotation(monkeypatch):
     monkeypatch.setattr(drill, "create", create)
     monkeypatch.setattr(drill, "connect", lambda _: None)
     monkeypatch.setattr(drill, "check", lambda: None)
-    monkeypatch.setattr(drill, "wait_for_registration", lambda: None)
+    enrolled = []
+    monkeypatch.setattr(drill, "wait_for_registration", lambda: data.DATA)
+    monkeypatch.setattr(drill, "enroll_store_roots", enrolled.append)
     for module in (voters, data):
         monkeypatch.setattr(module, "run", lambda _: "127.0.0.1")
     drill.start()
+    assert enrolled == [data.DATA]
     password = "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"
     assert password not in secrets["peers"]
     assert secrets["bootstrap"][password] == drill.api.credentials[password]
@@ -961,11 +964,26 @@ def test_settled_checkpoint_requires_completed_snapshot(tag, base):
             applied_checkpoint(raw, 12)
 
 
+def kind_data_stores(nodes):
+    return {
+        node: dict(
+            store_id=node,
+            node_id=node,
+            live=True,
+            status_generation=1,
+            reporter_incarnation=1,
+            replica_root_incarnation=2**100 + node,
+            replica_root_public_key=[node] * 32,
+        )
+        for node in nodes
+    }
+
+
 def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
     import kind_encrypted_data as data
 
     drill = data.DataDrill("unused", "fixture", "fixture")
-    stores = [dict(store_id=node, live=True, status_generation=1) for node in data.DATA]
+    stores = list(kind_data_stores(data.DATA).values())
     seen = []
 
     def snapshot(api, node, method, path, body):
@@ -987,21 +1005,296 @@ def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
             rows[0]["live"] = False
         if len(seen) == 5:
             rows[0]["status_generation"] = 0
-        if len(seen) >= 7:
-            rows[0]["status_generation"] = 2
+        if len(seen) == 6:
+            rows[0]["replica_root_incarnation"] = 0
         if len(seen) >= 8:
-            rows[1]["status_generation"] = 2
+            rows[0]["status_generation"] = 2
         if len(seen) >= 9:
+            rows[1]["status_generation"] = 2
+        if len(seen) >= 10:
             rows[2]["status_generation"] = 2
-        return 200, json.dumps({"stores": rows})
+        return 200, json.dumps(
+            dict(status=dict(metadata_incarnation=drill.incarnation), stores=rows)
+        )
 
     monkeypatch.setattr(data, "request", snapshot)
     monkeypatch.setattr(data.time, "sleep", lambda seconds: None)
-    drill.wait_for_registration()
-    assert len(seen) == 9
+    assert set(drill.wait_for_registration()) == set(data.DATA)
+    assert len(seen) == 10
     monkeypatch.setattr(data, "request", lambda *args: (403, b""))
     with pytest.raises(RuntimeError, match="HTTP 403"):
         drill.wait_for_registration()
+
+
+@pytest.mark.parametrize("fault", ["catalog", "owner", "duplicate"])
+def test_kind_data_rejects_unrelated_registration(monkeypatch, fault):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    stores = list(kind_data_stores(data.DATA).values())
+    status = dict(metadata_incarnation=drill.incarnation)
+    if fault == "catalog":
+        status["metadata_incarnation"] = "foreign"
+    elif fault == "owner":
+        stores[0]["node_id"] = data.DATA[1]
+    else:
+        stores.append(stores[0])
+    raw = json.dumps(dict(status=status, stores=stores))
+    monkeypatch.setattr(data, "request", lambda *args: (200, raw))
+    with pytest.raises(RuntimeError, match="unexpected"):
+        drill.wait_for_registration()
+
+
+@pytest.fixture
+def kind_data_proofs(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    stores = kind_data_stores(data.DATA)
+    proofs = {
+        node: dict(
+            identity=dict(
+                metadata_incarnation=drill.incarnation,
+                node_id=node,
+                store_id=node,
+                root_incarnation=str(store["replica_root_incarnation"]),
+                public_key=bytes(store["replica_root_public_key"]).hex(),
+                pq_key_id="ab" * 32,
+            ),
+            signature="ac" * 64,
+            mldsa87={"signature": "private"},
+        )
+        for node, store in stores.items()
+    }
+    stores[4]["replica_root_public_key"] = chr(4) * 32
+    signed = []
+
+    def sign(args):
+        node = int(args[-1])
+        assert args == drill.kube + [
+            "exec",
+            f"voter-{node}",
+            "--",
+            data.CLI,
+            "internal",
+            "store-root",
+            "proof",
+            "--replica-root-dir",
+            "/disk/replicas",
+            "--metadata-incarnation",
+            drill.incarnation,
+            "--node-id",
+            str(node),
+            "--store-id",
+            str(node),
+        ]
+        signed.append(node)
+        return json.dumps(proofs[node])
+
+    monkeypatch.setattr(data, "run", sign)
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        data, "request", lambda *args, **kwargs: pytest.fail("unexpected enrollment")
+    )
+    return drill, stores, proofs, signed
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "metadata_incarnation",
+        "store_id",
+        "node_id",
+        "root_incarnation",
+        "public_key",
+        "replaces_root",
+        "mldsa87",
+    ],
+)
+def test_kind_data_rejects_unowned_proof(kind_data_proofs, fault):
+    drill, stores, proofs, _ = kind_data_proofs
+    if fault == "replaces_root":
+        proofs[6][fault] = "123"
+    elif fault == "mldsa87":
+        del proofs[6][fault]
+    else:
+        proofs[6]["identity"][fault] = "foreign"
+    with pytest.raises(RuntimeError, match="proof"):
+        drill.enroll_store_roots(stores)
+
+
+def test_kind_data_rejects_duplicate_roots_before_enrollment(kind_data_proofs):
+    drill, stores, proofs, _ = kind_data_proofs
+    stores[6]["replica_root_incarnation"] = stores[4]["replica_root_incarnation"]
+    proofs[6]["identity"]["root_incarnation"] = proofs[4]["identity"][
+        "root_incarnation"
+    ]
+    with pytest.raises(RuntimeError, match="duplicate voter root"):
+        drill.enroll_store_roots(stores)
+
+
+def test_kind_data_confirms_each_root_without_replaying(monkeypatch, kind_data_proofs):
+    import kind_encrypted_data as data
+
+    drill, stores, proofs, signed = kind_data_proofs
+    enrolled = {}
+    observations = []
+
+    def request(api, node, method, path, body, *, signed, headers, request_deadline):
+        assert api is drill.api and node in data.DATA and method == "POST"
+        assert signed is False and headers["Authorization"].startswith("Basic ")
+        assert request_deadline > 0
+        if path == "/db/v1/store-roots/enroll":
+            owner = body["identity"]["node_id"]
+            assert owner not in enrolled and body == proofs[owner]
+            enrolled[owner] = node
+            if owner == 4:
+                raise TimeoutError
+            if owner == 5:
+                return 503, b"MetadataMutationOutcomeUnknown"
+            return 200, json.dumps(body["identity"])
+        assert path == "/db/v1/store-roots/enrollment-status"
+        owner = body["node_id"]
+        assert body == proofs[owner]["identity"]
+        assert node != enrolled[owner]
+        observations.append(owner)
+        if len(observations) == 1:
+            return 404, b""
+        return 200, json.dumps(body)
+
+    monkeypatch.setattr(data, "request", request)
+    drill.enroll_store_roots(stores)
+    assert signed == list(enrolled) == list(data.DATA)
+    assert observations == [4, 4, 5, 6]
+    assert drill.data_roots == {
+        node: (2**100 + node).to_bytes(16, "little").hex() for node in data.DATA
+    }
+
+
+@pytest.mark.parametrize("action", ["enroll", "enrollment-status"])
+@pytest.mark.parametrize("status", [200, 403, 409])
+def test_kind_data_rejects_conflicting_enrollment(
+    monkeypatch, kind_data_proofs, action, status
+):
+    drill, stores, proofs, _ = kind_data_proofs
+    identity = proofs[4]["identity"]
+    calls = []
+
+    def respond(node, path, body, **kwargs):
+        calls.append(path)
+        if path == "store-roots/" + action:
+            return status, json.dumps(dict(identity, metadata_incarnation="private"))
+        return 200, json.dumps(identity)
+
+    monkeypatch.setattr(drill, "public", respond)
+    with pytest.raises(RuntimeError, match="identity mismatch|HTTP") as error:
+        drill.enroll_store_roots(stores)
+    assert "private" not in str(error.value)
+    assert len(calls) == (1 if action == "enroll" else 2)
+
+
+@pytest.mark.parametrize(
+    "accepted",
+    [
+        dict(status="committed_visibility_pending"),
+        dict(status="committed_repair_required", table_id="41"),
+    ],
+)
+def test_kind_data_observes_committed_create_once(monkeypatch, accepted):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.table = "fixture"
+    drill.shards = 3
+    observed = dict(table_id=41, name=drill.table)
+    replies = iter(
+        [
+            (202, accepted),
+            (404, {}),
+            (503, {}),
+            (200, observed),
+            (200, dict(observed, statement_ready=False)),
+            (200, dict(observed, statement_ready=True)),
+        ]
+    )
+    methods = []
+
+    def request(api, node, method, path, body, **kwargs):
+        assert path == "/db/v1/tables/fixture"
+        assert body == (None if methods else {"num_shards": 3})
+        methods.append(method)
+        status, raw = next(replies)
+        return status, json.dumps(raw)
+
+    monkeypatch.setattr(data, "request", request)
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+    assert drill.create_table() == 41
+    assert methods == ["POST"] + ["GET"] * 5
+
+
+@pytest.mark.parametrize(
+    "accepted",
+    [
+        (201, dict(table_id=41, name="fixture", statement_ready=False)),
+        (202, dict(status="committed_visibility_pending", table_id=41)),
+        (202, dict(status="committed_repair_required")),
+    ],
+)
+def test_kind_data_rejects_changed_table(monkeypatch, accepted):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.table = "fixture"
+    replies = iter(
+        [
+            accepted,
+            (200, dict(table_id=41, name="fixture", statement_ready=False)),
+            (200, dict(table_id=42, name="fixture", statement_ready=True)),
+        ]
+    )
+
+    def respond(*args, **kwargs):
+        status, raw = next(replies)
+        return status, json.dumps(raw)
+
+    monkeypatch.setattr(drill, "call", respond)
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="table identity"):
+        drill.create_table()
+
+
+@pytest.mark.parametrize("phase,limit", [("enrollment", 30), ("create", 90)])
+def test_kind_data_pending_has_one_deadline(
+    monkeypatch, kind_data_proofs, phase, limit
+):
+    import kind_encrypted_data as data
+
+    drill, stores, _, _ = kind_data_proofs
+    drill.table = "fixture"
+    now = [0]
+    attempts = []
+    monkeypatch.setattr(data.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        data.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+
+    def pending(node, path, body, *, request_deadline):
+        if path == "store-roots/enroll":
+            attempts.append(path)
+            raise TimeoutError
+        if path == "tables/fixture" and body is not None:
+            attempts.append(path)
+            return 202, b'{"status":"committed_visibility_pending"}'
+        assert now[0] < request_deadline <= limit
+        return 503, b""
+
+    monkeypatch.setattr(drill, "public", pending)
+    with pytest.raises(TimeoutError, match="confirmation|statement-ready"):
+        if phase == "enrollment":
+            drill.enroll_store_roots(stores)
+        else:
+            drill.create_table()
+    assert len(attempts) == 1 and now[0] == limit
 
 
 def test_isolated_read_requires_shard_local_result(monkeypatch):
@@ -3101,7 +3394,14 @@ def test_kind_waits_for_complete_placements_before_first_write(monkeypatch):
     drill = data.DataDrill("unused", "fixture", "fixture")
     drill.physical = "docs"
     monkeypatch.setattr(drill, "start", lambda: None)
-    monkeypatch.setattr(drill, "call", lambda *args: (201, b'{"table_id":41}'))
+    monkeypatch.setattr(
+        drill,
+        "call",
+        lambda *args: (
+            201,
+            json.dumps(dict(table_id=41, name=drill.table, statement_ready=True)),
+        ),
+    )
     monkeypatch.setattr(drill, "placement", lambda: (17,))
     monkeypatch.setattr(drill, "pvc_uid", str)
     monkeypatch.setattr(drill, "snapshot", lambda _: {"docs": 41})

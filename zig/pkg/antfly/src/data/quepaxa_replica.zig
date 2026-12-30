@@ -235,6 +235,7 @@ pub fn Replica(comptime voters: usize) type {
         journal: wal.WAL,
         log: Log,
         results: TableApply.QuePaxaResults,
+        application_binding: TableApply.CheckpointBinding,
         machine: state_machine.DataStateMachine,
         checkpoint: Checkpoint,
         peer: Peer,
@@ -291,7 +292,7 @@ pub fn Replica(comptime voters: usize) type {
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 .snapshot_builder = @import("../raft/managed_host.zig").dataApplySnapshotBuilderWithHistory(projection, .quepaxa),
-                .delegate = apply.stateMachine(),
+                .delegate = apply.quepaxaStateMachine(),
             };
             var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), observer, input);
             defer checkpoint.deinit();
@@ -526,7 +527,7 @@ pub fn Replica(comptime voters: usize) type {
                 // A protected checkpoint must be portable before the log can
                 // shed its payloads. Probe all peers only on first activation.
                 if (projection.snapshot_transfer_configured and
-                    try projection.raftBatchProtocolVersionForRequest(self.log.config.group) < table.protected_snapshot_decoder_version)
+                    !@import("../common/data_raft_protocol.zig").supportsPortableSnapshotFloor(try projection.raftBatchProtocolVersionForRequest(self.log.config.group)))
                     _ = try self.prepareProtectedCompaction(.{});
             }
             // Local compaction preserves the committed and unresolved WAL
@@ -581,7 +582,7 @@ pub fn Replica(comptime voters: usize) type {
             if (std.mem.allEqual(u64, &learners, 0)) return error.WrongReplicaPlacement;
             try context.ensureActive();
             const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            if (projection.snapshot_transfer_configured and try projection.raftBatchProtocolVersionForRequest(cfg.group) < table.protected_snapshot_decoder_version)
+            if (projection.snapshot_transfer_configured and !@import("../common/data_raft_protocol.zig").supportsPortableSnapshotFloor(try projection.raftBatchProtocolVersionForRequest(cfg.group)))
                 _ = try self.prepareProtectedCompaction(context);
             const entropy: std.Random.IoSource = .{ .io = io };
             const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
@@ -1069,8 +1070,10 @@ pub fn Replica(comptime voters: usize) type {
                 } else if (split_owner == null) return error.WrongReplicaPlacement;
             }
             if (split_owner) |split| {
+                // A private split always starts at an interior key. Once
+                // published, a later merge may extend it to the first key.
                 if (binding.split_binding == null or (successor != null and split.publication == null) or
-                    !std.mem.eql(u8, split.table_name, binding.table) or split.start_key.len == 0 or
+                    !std.mem.eql(u8, split.table_name, binding.table) or (split.publication == null and split.start_key.len == 0) or
                     (split.end_key.len != 0 and std.mem.order(u8, split.start_key, split.end_key) != .lt))
                     return error.WrongReplicaPlacement;
                 try split.identity.validate();
@@ -1269,13 +1272,27 @@ pub fn Replica(comptime voters: usize) type {
                 .table_name = binding.table,
             } else null };
             errdefer self.results.deinit();
+            // Capture by value before opening or replaying a checkpoint.
+            // The admission's borrowed catalog buffers expire after open.
+            const local = authority.local_root;
+            const record = authority.assignment.intent.record;
+            self.application_binding = .{
+                .owner = options.apply,
+                .group = config.group,
+                .table = binding.table_id,
+                .metadata_group = binding.metadata_group,
+                .incarnation = binding.metadata_incarnation,
+                .configuration = config.epoch,
+                .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(config.epoch, config.application, &config.members),
+                .member = .{ .node = local.node_id, .store = local.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = local.root_incarnation },
+            };
             self.machine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 // Recovery checks the latest projection against the QuePaxa
                 // WAL even when a snapshot was prepared on the source.
                 .snapshot_builder = @import("../raft/managed_host.zig").dataApplySnapshotBuilderWithHistory(options.projection, .quepaxa),
-                .delegate = options.apply.stateMachine(),
+                .delegate = self.application_binding.stateMachine(),
             };
             if (generation == null and !admitted) if (successor) |input| {
                 try self.seedColdRetainedApplication(input, options.root, authority.local_root, compacted);
@@ -1338,6 +1355,13 @@ pub fn Replica(comptime voters: usize) type {
                     try native.verifyPublishedRestoreOwner(a, config.group, value.table_name, value.scope);
                 };
             }
+            // Check the restored projection before exposing a peer or
+            // publishing the local admission marker, including successors.
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const active = try options.projection.raftBatchProtocolVersionForRequest(config.group);
+            if (active >= protocol.statement_version and
+                active > protocol.mountedStatementDecoder(peer_config.decoder_version, peer_config.statement_decoder))
+                return error.ApplicationDecoderUnavailable;
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             if (promote_staged_snapshot) {
                 // The retained projection already has its own verified cursor.
@@ -1380,7 +1404,7 @@ pub fn Replica(comptime voters: usize) type {
                 .handoff_application = if (linked_storage) &self.checkpoint else null,
                 .voter_snapshot_dir = generation_dir,
             };
-            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .replicated_transaction_authorizer = options.replicated_transaction_authorizer, .split_authority = options.split_authority };
+            self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .checkpoint_binding = &self.application_binding, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .replicated_transaction_authorizer = options.replicated_transaction_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
             self.host = host;
             self.placement_version = authority.assignment.intent.record.metadata_version;

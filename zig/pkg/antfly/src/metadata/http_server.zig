@@ -315,6 +315,11 @@ pub const AdminSource = struct {
         ensure_graph_publication_journal_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.GraphPublicationJournalReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
+        statement_barrier: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementBarrierGrant = null,
+        statement_source: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSourceGrant = null,
+        statement_parent: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementParentReply = null,
+        statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
+        statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!@import("storage/statement_activation.zig").Intent = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
         runtime_topology: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataRuntimeTopology = null,
         status: *const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataStatus,
@@ -775,6 +780,11 @@ pub const AdminSource = struct {
                 .compact_snapshot = metadataHttpServiceCompactSnapshot,
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
                 .provisioning_snapshot = metadataHttpServiceProvisioningSnapshot,
+                .statement_preparation = metadataHttpServiceStatementPreparation,
+                .statement_barrier = metadataHttpServiceStatementBarrier,
+                .statement_source = metadataHttpServiceStatementSource,
+                .statement_parent = metadataHttpServiceStatementParent,
+                .statement_split_delivery = metadataHttpServiceStatementSplitDelivery,
                 .restore_staging_authority = metadataHttpServiceRestoreStagingAuthority,
                 .routing_snapshot = metadataHttpServiceRoutingSnapshot,
                 .table_routing_snapshot = metadataHttpServiceTableRoutingSnapshot,
@@ -980,6 +990,95 @@ pub const AdminSource = struct {
         return captureRestoreStagingAuthority(service.MetadataService, svc, alloc, request, input);
     }
 
+    fn metadataHttpServiceStatementBarrier(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementBarrierGrant {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return readStatementBarrier(svc, alloc, request, input);
+    }
+
+    fn metadataHttpServiceStatementSource(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSourceGrant {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return readStatementSource(svc, alloc, request, input);
+    }
+
+    fn metadataHttpServiceStatementParent(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementParentReply {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return readStatementParent(svc, alloc, request, input);
+    }
+
+    fn metadataHttpServiceStatementSplitDelivery(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return readStatementSplitDelivery(svc, alloc, request, input);
+    }
+
+    // The caller supplies one authority for the entire request. A term or
+    // work-generation change must invalidate its grant before it is served.
+    pub fn readStatementBarrier(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementBarrierGrant {
+        return service.MetadataHttpService.statementBarrierGrant(svc, alloc, try svc.statementLeaderTerm(request), input, request);
+    }
+
+    pub fn readStatementSource(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSourceGrant {
+        return service.MetadataHttpService.statementSourceGrant(svc, alloc, try svc.statementLeaderTerm(request), input, request);
+    }
+
+    pub fn readStatementParent(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementParentReply {
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        const action = input.parent orelse return error.InvalidTableTransitionFence;
+        const term = try svc.statementLeaderTerm(request);
+        const grant = try service.MetadataHttpService.statementParentGrant(svc, alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
+        var reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
+        reply.donor = grant.donor;
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return reply;
+    }
+
+    pub fn readStatementSplitDelivery(svc: anytype, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        try request.ensureActive();
+        const term = try svc.statementLeaderTerm(request);
+        const delivery = try service.MetadataHttpService.loadStatementSplitDelivery(svc, alloc, term, input.table, receiver, input.digest, request);
+        defer alloc.free(delivery.decision);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const record = try store.getTable(alloc, svc.metadata_group_id, input.table) orelse return error.InvalidTableTransitionFence;
+        if (record.table_id != input.table or record.statement_timeline == null or !std.mem.eql(u8, record.name, input.name))
+            return error.InvalidTableTransitionFence;
+        var reply = try routes.StatementSplitReply.encode(alloc, receiver, delivery.decision, delivery.parent_key);
+        reply.other_parent_key = delivery.other_parent_key;
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return reply;
+    }
+
+    fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        try request.ensureActive();
+        const term = try svc.statementLeaderTerm(request);
+        try svc.ensureLinearizableReadWithContext(request);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const plan = try readStatementPreparation(store, svc.metadata_group_id, alloc, request, input);
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return plan;
+    }
+
+    pub fn readStatementPreparation(store: anytype, group: u64, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        const activation = @import("storage/statement_activation.zig");
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{
+            .deadline_ns = request.deadline_ns orelse return error.InvalidArgument,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
+        };
+        const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
+        const plan = try activation.decode(alloc, activation.Intent, bytes);
+        if (plan.metadata_group != group or plan.table != input.table or !std.meta.eql(try plan.digest(alloc), input.digest))
+            return error.InvalidTableTransitionFence;
+        const record = try store.getTable(alloc, group, input.table) orelse return error.MissingStatementPreparation;
+        if (record.table_id != input.table or record.statement_timeline != null or !std.mem.eql(u8, record.name, input.name))
+            return error.InvalidTableTransitionFence;
+        try request.ensureActive();
+        return plan;
+    }
+
     fn metadataHttpServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         return captureRestoreStagingAuthority(service.MetadataHttpService, svc, alloc, request, input);
@@ -1019,8 +1118,7 @@ pub const AdminSource = struct {
         try svc.ensureLinearizableReadWithContext(request);
         try request.ensureActive();
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        const deadline = (api_table_catalog.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
-        const point = store.captureCatalogTableProjection(svc.alloc, svc.metadata_group_id, table_name, deadline) catch |err| switch (err) {
+        const point = store.captureCatalogTablePoint(svc.alloc, svc.metadata_group_id, table_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation }, false) catch |err| switch (err) {
             error.InvalidDerivedCatalogIndex => return error.MetadataSnapshotUnavailable,
             else => return err,
         };
@@ -1047,7 +1145,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         try request.ensureActive();
-        return try svc.catalogTableRoutingSnapshot(table_name, request.deadline_ns);
+        return try svc.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation });
     }
 
     fn metadataServiceRoutingToken(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.CatalogRoutingChangeToken {
@@ -1087,7 +1185,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         const native = try request.platformDeadline();
-        return svc.privacyPolicyBinding(table_name, native.deadline_ns);
+        return svc.privacyPolicyBindingWithBudget(table_name, .{ .deadline_ns = native.deadline_ns, .cancellation = native.cancellation });
     }
 
     fn metadataServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -1181,7 +1279,7 @@ pub const AdminSource = struct {
         return requestTableMergeOnService(svc, alloc, table_name, req);
     }
 
-    // Split admission acknowledges the durable proposal. Status reads observe apply.
+    // A split is accepted once metadata records the attempt. Copy and cutover run asynchronously.
     fn requestTableSplitOnService(
         svc: anytype,
         alloc: std.mem.Allocator,
@@ -1190,11 +1288,14 @@ pub const AdminSource = struct {
     ) !void {
         var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
-        const intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
-
-        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
-        defer workflow.deinit();
-        _ = try workflow.requestSplit(svc, intent);
+        var intent = (try prepareSplitIntent(&snapshot, table_name, req)) orelse return;
+        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+        const source = for (snapshot.ranges) |range| {
+            if (range.table_id == intent.table_id and range.group_id == intent.source_group_id) break range;
+        } else return error.RangeNotFound;
+        intent.attempt_epoch = std.math.add(u64, source.split_attempt_epoch, 1) catch return error.SplitAttemptEpochExhausted;
+        const reservation = RequestedSplit{ .basis = .{ .table = table.*, .source = source }, .intent = intent };
+        try reservation.submit(svc, alloc, RequestedSplit.propose);
     }
 
     fn requestTableMergeOnService(
@@ -1203,23 +1304,20 @@ pub const AdminSource = struct {
         table_name: []const u8,
         req: MergeRequest,
     ) !void {
+        svc.ensureLinearizableReadWithContext(.{}) catch |err| return metadata_authority.beforeTopologyIntent(err);
         var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        try group_ids.requireDataGroupId(req.donor_group_id);
-        try group_ids.requireDataGroupId(req.receiver_group_id);
-        try validateMergeDocIdentityCompatibility(&snapshot, req.donor_group_id, req.receiver_group_id, req.allow_doc_identity_reassignment);
-
-        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
-        defer workflow.deinit();
-        try workflow.bootstrapDesiredFromCommitted(svc);
-        _ = try workflow.requestMerge(svc, .{
-            .transition_id = req.transition_id orelse defaultMergeTransitionId(table_name),
-            .table_id = table.table_id,
-            .donor_group_id = req.donor_group_id,
-            .receiver_group_id = req.receiver_group_id,
-            .allow_doc_identity_reassignment = req.allow_doc_identity_reassignment,
-        });
+        const merge = try RequestedMerge.init(table, req);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        if (!try merge.observed(&snapshot)) {
+            if (table.statement_timeline != null and
+                (try store.getTableTransitionFence(svc.metadata_group_id, table.table_id)).active()) return error.TableTransitionActive;
+            var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
+            defer workflow.deinit();
+            _ = try workflow.requestMergeWithBasis(svc, merge.intent, table.*);
+        }
+        try merge.confirm(alloc, store, svc.metadata_group_id);
     }
 
     fn metadataServiceReseedReplicationSourceExactCutover(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, source_ordinal: u32) !ReseedExactCutoverResult {
@@ -1303,7 +1401,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         try request.ensureActive();
-        return try svc.catalogTableRoutingSnapshot(table_name, request.deadline_ns);
+        return try svc.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation });
     }
 
     fn metadataHttpServiceRoutingToken(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.CatalogRoutingChangeToken {
@@ -1343,7 +1441,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         const native = try request.platformDeadline();
-        return svc.privacyPolicyBinding(table_name, native.deadline_ns);
+        return svc.privacyPolicyBindingWithBudget(table_name, .{ .deadline_ns = native.deadline_ns, .cancellation = native.cancellation });
     }
 
     fn metadataHttpServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -1493,31 +1591,17 @@ fn cloneRoutePlanForWireUntil(
     plan: api_table_catalog.CatalogRoutePlan,
     deadline_ns: u64,
 ) !metadata_api.CatalogRoutePlan {
-    const budget = api_table_catalog.RoutingBudget.init(deadline_ns);
-    try budget.checkpoint();
-    const groups = try alloc.alloc(metadata_api.CatalogGroupRoute, plan.groups.len);
-    errdefer alloc.free(groups);
-    for (plan.groups, groups, 0..) |source_group, *target_group, index| {
-        try budget.checkpointIndex(index);
-        target_group.* = .{
-            .group_id = source_group.group_id,
-            .range_id = source_group.range_id,
-            .identity_namespace = .{
-                .table_id = source_group.identity_namespace.table_id,
-                .shard_id = source_group.identity_namespace.shard_id,
-                .range_id = source_group.identity_namespace.range_id,
-            },
-        };
-    }
-    try budget.checkpoint();
-    return .{
+    const wire = metadata_api.CatalogRoutePlan{
         .metadata_group_id = plan.metadata_group_id,
         .metadata_incarnation = plan.metadata_incarnation,
         .catalog_revision = plan.catalog_revision,
         .table_id = plan.table_id,
         .topology_epoch = plan.topology_epoch,
-        .groups = groups,
+        .requires_statement_timeline = plan.requires_statement_timeline,
+        .statement_timeline = plan.statement_timeline,
+        .groups = plan.groups,
     };
+    return wire.cloneForServing(alloc, api_table_catalog.RoutingBudget.init(deadline_ns));
 }
 
 pub const MetadataHttpServer = struct {
@@ -1799,7 +1883,7 @@ pub const MetadataHttpServer = struct {
                 return error.WriteFailed;
             }
             if (self.ctx.application_deadline_ns) |deadline_ns| {
-                if (platform_time.monotonicNs() >= deadline_ns) {
+                if (api_table_catalog.RoutingBudget.initIo(null, self.ctx.application_deadline_io).nowNs() >= deadline_ns) {
                     self.failure.* = .timed_out;
                     return error.WriteFailed;
                 }
@@ -1884,7 +1968,7 @@ pub const MetadataHttpServer = struct {
             return metadataReadError(ctx, error.Canceled);
         }
         if (ctx.application_deadline_ns) |deadline_ns| {
-            if (platform_time.monotonicNs() >= deadline_ns) {
+            if (api_table_catalog.RoutingBudget.initIo(null, ctx.application_deadline_io).nowNs() >= deadline_ns) {
                 response.deinit();
                 return metadataReadError(ctx, error.CatalogRoutingSnapshotTimeout);
             }
@@ -2023,7 +2107,7 @@ pub const MetadataHttpServer = struct {
         var parsed = std.json.parseFromSlice(@import("restore_staging.zig").ProvisioningRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid provisioning owner");
         defer parsed.deinit();
         if (parsed.value.node_id == 0) return ctx.status(400).text("invalid provisioning owner");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var result = callback(self.source.ptr, ctx.allocator, requestContext(ctx), parsed.value.node_id) catch |err| return metadataReadError(ctx, err);
         defer result.catalog.deinit(ctx.allocator);
         return self.trackedJson(ctx, result);
@@ -2036,7 +2120,7 @@ pub const MetadataHttpServer = struct {
         var parsed = std.json.parseFromSlice(@import("restore_staging.zig").AuthorityRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid staging owner");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid staging owner");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var result = callback(self.source.ptr, ctx.allocator, requestContext(ctx), parsed.value) catch |err| switch (err) {
             error.RestoreStagingScopeChanged => return ctx.status(403).text("restore staging scope changed"),
             else => return metadataReadError(ctx, err),
@@ -2052,7 +2136,9 @@ pub const MetadataHttpServer = struct {
         return @min(remaining_ms, max_routing_request_budget_ms);
     }
 
-    fn applyRoutingBudget(ctx: *httpx.Context) !void {
+    // Only callbacks with a bare platform-clock timestamp need a conversion.
+    // Typed operations preserve their executor clock through response encoding.
+    fn applyPlatformRoutingBudget(ctx: *httpx.Context) !void {
         const now_ns = platform_time.monotonicNs();
         const routed_deadline = now_ns +| (try routingTimeoutMs(ctx)) * std.time.ns_per_ms;
         const deadline_ns = @min(routed_deadline, @import("../request_deadline.zig").platformDeadline(ctx) orelse routed_deadline);
@@ -2061,7 +2147,7 @@ pub const MetadataHttpServer = struct {
         ctx.application_deadline_io = null;
     }
 
-    fn privacyPolicyRequestContext(ctx: *httpx.Context) !operation.RequestContext {
+    fn routingRequestContext(ctx: *httpx.Context) !operation.RequestContext {
         @import("../request_deadline.zig").tighten(ctx, try routingTimeoutMs(ctx));
         const request = requestContext(ctx);
         try request.ensureActive();
@@ -2069,9 +2155,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataLinearizableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
-        const request = requestContext(ctx);
-        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var result = self.source.linearizableRoutingSnapshot(request) catch |err| return metadataReadError(ctx, err);
         defer self.source.freeRoutingSnapshot(&result);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
@@ -2176,6 +2260,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_linearizable_routing_snapshot, httpx.Handler.bind(self, metadataLinearizableRoutingSnapshot));
         try server.post(routes.Routes.internal_linearizable_table_routing_snapshot, httpx.Handler.bind(self, metadataLinearizableTableRoutingSnapshot));
         try server.post(routes.Routes.internal_routing_token, httpx.Handler.bind(self, metadataRoutingToken));
+        try server.post(routes.Routes.internal_statement_preparation, httpx.Handler.bind(self, metadataStatementPreparation));
         try server.post(routes.Routes.internal_owner_readiness, httpx.Handler.bind(self, metadataOwnerReadiness));
         try server.post(routes.Routes.internal_decision_admission, httpx.Handler.bind(self, metadataDecisionAdmission));
         try server.post(routes.Routes.internal_transaction_admission, httpx.Handler.bind(self, metadataDecisionAdmission));
@@ -2192,7 +2277,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataTableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid table routing snapshot request");
         defer parsed.deinit();
         const request = requestContext(ctx);
@@ -2204,22 +2289,85 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRoutingToken(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
-        const request = requestContext(ctx);
-        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.linearizable_routing_token orelse return ctx.status(404).text("routing token unsupported");
         const token = capture(self.source.ptr, request) catch |err| return metadataReadError(ctx, err);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         return ctx.json(token);
     }
 
+    fn metadataStatementPreparation(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        // Host middleware validates the service signature. Never accept its
+        // unsigned migration allowance for an installation authority read.
+        const token = ctx.header(@import("../api/internal_service_auth.zig").header_name) orelse return ctx.status(403).text("authenticated service required");
+        if (token.len == 0 or self.internal_service_auth_capability == null) return ctx.status(403).text("authenticated service required");
+        if (ctx.header(routes.routing_remaining_ms_header) == null or ctx.application_deadline_invalid)
+            return ctx.status(400).text("shared budget required");
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
+        const body = (try ctx.body()) orelse "";
+        if (body.len == 0 or body.len > 8192) return ctx.status(400).text("invalid preparation request");
+        var parsed = std.json.parseFromSlice(routes.StatementPreparationRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid preparation request");
+        defer parsed.deinit();
+        parsed.value.validate() catch return ctx.status(400).text("invalid preparation request");
+        var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer scratch.deinit();
+        if (parsed.value.barrier_round != null) {
+            const lookup = self.source.vtable.statement_barrier orelse return ctx.status(503).text("split barrier unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split barrier changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        if (parsed.value.source_step != null) {
+            const lookup = self.source.vtable.statement_source orelse return ctx.status(503).text("split source unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split source changed"),
+                error.TransitionOperationBusy => return ctx.status(503).text(@errorName(err)),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        if (parsed.value.parent != null) {
+            const lookup = self.source.vtable.statement_parent orelse return ctx.status(503).text("split parent unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split phase changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        if (parsed.value.split_receiver != null) {
+            const lookup = self.source.vtable.statement_split_delivery orelse return ctx.status(503).text("split delivery unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split decision changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        const capture = self.source.vtable.statement_preparation orelse return ctx.status(503).text("statement preparation unavailable");
+        const plan = capture(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+            error.InvalidTableTransitionFence, error.MissingStatementPreparation => return ctx.status(409).text("statement preparation changed"),
+            else => return metadataReadError(ctx, err),
+        };
+        try ctx.setHeader("Cache-Control", "no-store");
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        return ctx.json(plan);
+    }
+
     fn metadataOwnerReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         var parsed = std.json.parseFromSlice(metadata_api.OwnerReadinessRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid owner readiness request");
         defer parsed.deinit();
         if (parsed.value.table_id == 0 or parsed.value.owners.len == 0 or parsed.value.owners.len > 1024) return ctx.status(400).text("invalid owner readiness request");
-        const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.owner_readiness orelse return ctx.status(503).text("owner readiness unavailable");
         const result = capture(self.source.ptr, parsed.value, request) catch |err| return metadataReadError(ctx, err);
@@ -2231,7 +2379,7 @@ pub const MetadataHttpServer = struct {
         const scopes = @import("../api/source_scope_metadata.zig");
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null) return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null) return ctx.status(400).text("shared budget required");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const input = scopes.wire.decodeRequest(ctx.allocator, (try ctx.body()) orelse "") catch |err| return if (err == error.OutOfMemory) err else ctx.status(400).text("invalid source scope request");
         const identity_fn = self.source.vtable.catalog_identity orelse return ctx.status(503).text("metadata identity unavailable");
         const identity = identity_fn(self.source.ptr) catch |err| return metadataReadError(ctx, err);
@@ -2268,7 +2416,7 @@ pub const MetadataHttpServer = struct {
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null) return ctx.status(400).text("shared budget required");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const bytes = (try ctx.body()) orelse return ctx.status(400).text("missing publication operation");
         if (bytes.len > publication.max_transport_bytes) return ctx.status(400).text("publication operation too large");
         var parsed = std.json.parseFromSlice(publication.Request, ctx.allocator, bytes, .{}) catch
@@ -2317,7 +2465,7 @@ pub const MetadataHttpServer = struct {
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null) return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null) return ctx.status(400).text("shared budget required");
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = feeds.parseRequest(ctx.allocator, (try ctx.body()) orelse "") catch return ctx.status(400).text("invalid changefeed state request");
         defer parsed.deinit();
         const identity_fn = self.source.vtable.catalog_identity orelse return ctx.status(503).text("metadata identity unavailable");
@@ -2360,7 +2508,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataDecisionAdmission(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         var parsed = std.json.parseFromSlice(metadata_api.DecisionAdmissionRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid decision admission request");
         defer parsed.deinit();
@@ -2374,7 +2522,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRaftSnapshotPolicy(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         var parsed = std.json.parseFromSlice(struct { group_id: u64 }, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid snapshot group");
         defer parsed.deinit();
@@ -2388,7 +2536,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataPrivacyPolicyBinding(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        const request = privacyPolicyRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid privacy binding request");
         defer parsed.deinit();
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
@@ -2399,10 +2547,9 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataLinearizableTableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid table routing snapshot request");
         defer parsed.deinit();
-        const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         var result = self.source.linearizableTableRoutingSnapshot(parsed.value.table_name, request) catch |err| return metadataReadError(ctx, err);
         defer self.source.freeRoutingSnapshot(&result);
@@ -2411,7 +2558,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRoutingChange(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         const parsed = std.json.parseFromSlice(metadata_api.CatalogRoutingChangeRequest, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid routing change request");
@@ -2448,7 +2595,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataAwaitRoute(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         const parsed = std.json.parseFromSlice(metadata_api.CatalogRouteResolveRequest, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid catalog route request");
@@ -2511,6 +2658,7 @@ pub const MetadataHttpServer = struct {
 
     pub fn metadataStatus(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const result = self.readOperations().status(requestContext(ctx)) catch |err| return metadataReadError(ctx, err);
+        try ctx.setHeader(metadata_api.statement_decoder_header, metadata_api.statement_decoder_version);
         if (self.internal_service_auth_capability) |capability| {
             try ctx.setHeader("X-Antfly-Internal-Service-Auth", capability);
         }
@@ -2589,6 +2737,9 @@ pub const MetadataHttpServer = struct {
             try requestContext(ctx).ensureActive();
             try transfer.publish(bytes, request.token, platform_time.monotonicNs());
         }
+        // The capture is now owned by the cache. If copying the first page or
+        // constructing its response fails, the caller has no token to release.
+        errdefer if (parsed.value.token == 0) transfer.discardUnannounced(self.alloc, request.token);
         const page = transfer.read(self.alloc, ctx.allocator, request, platform_time.monotonicNs()) catch |err| {
             if (request.release and err == error.CatalogGenerationChanged) return ctx.status(204).text("");
             if (err == error.CatalogGenerationChanged) return ctx.status(409).text("snapshot transfer expired");
@@ -2610,7 +2761,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         var result = self.source.routingSnapshot(request.deadline_ns) catch |err| return metadataReadError(ctx, err);
@@ -3791,6 +3942,8 @@ pub const MetadataHttpServer = struct {
             return ctx.status(400).text("invalid merge request");
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         self.tableOperations().requestMerge(ctx.allocator, requestContext(ctx), table_name, merge_request) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+                std.log.warn("metadata merge admission deferred err={s}", .{@errorName(err)});
             if (metadata_authority.isRetryableError(err) or err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or err == error.MetadataProposalApplyTimeout)
                 return metadataMutationError(ctx, err);
             return switch (err) {
@@ -4926,10 +5079,6 @@ fn findActiveSplitForSource(
     return null;
 }
 
-pub fn prepareSplitIntent(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, req: SplitRequest) !?metadata_table_manager.SplitIntent {
-    return prepareSplitIntentWithPolicy(snapshot, table_name, req, .stable);
-}
-
 fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u64, source: u64, active: ?metadata_transition_state.SplitTransitionRecord) !u64 {
     // Admission increments the source epoch. A retry during an active
     // attempt must derive the same destination even after that increment.
@@ -4937,7 +5086,7 @@ fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u
         if (range.group_id == source and range.table_id == table_id)
             break std.math.add(u64, range.split_attempt_epoch, 1) catch return error.SplitAttemptEpochExhausted;
     } else return error.RangeNotFound;
-    // A revoked genesis permanently reserves its group ID. Bind the
+    // Both a revoked genesis and a retired merge donor reserve their IDs. Bind the
     // allocation to the table and source as well as the attempt so that
     // dropping and recreating a table cannot resurrect its destination.
     var identity: [24]u8 = undefined;
@@ -4947,21 +5096,22 @@ fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u
     return std.hash.Wyhash.hash(0x53504c47, &identity);
 }
 
-pub fn prepareSplitIntentWithPolicy(
+pub fn prepareSplitIntent(
     snapshot: *const metadata_api.AdminSnapshot,
     table_name: []const u8,
     req: SplitRequest,
-    policy: enum { stable, per_attempt },
 ) !?metadata_table_manager.SplitIntent {
     const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
     try group_ids.requireDataGroupId(source_group_id);
     try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
     const active_split = findActiveSplitForSource(snapshot.split_transitions, source_group_id);
-    const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, switch (policy) {
-        .stable => 0x53504c47,
-        .per_attempt => try splitDestinationSeed(snapshot, table.table_id, source_group_id, active_split),
-    }, source_group_id);
+    const destination_group_id = req.destination_group_id orelse deriveGroupId(
+        table_name,
+        req.split_key,
+        try splitDestinationSeed(snapshot, table.table_id, source_group_id, active_split),
+        source_group_id,
+    );
     try group_ids.requireDataGroupId(destination_group_id);
     const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
     if (active_split) |active| {
@@ -4977,6 +5127,57 @@ pub fn prepareSplitIntentWithPolicy(
     };
 }
 
+const RequestedSplit = struct {
+    basis: metadata_table_workflow.TableWorkflow.SplitBasis,
+    intent: metadata_table_manager.SplitIntent,
+
+    fn propose(self: RequestedSplit, svc: anytype, alloc: std.mem.Allocator) !void {
+        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
+        defer workflow.deinit();
+        _ = try workflow.requestSplitWithBasis(svc, self.intent, self.basis);
+    }
+
+    // A stale CAS can apply successfully without reserving a split. Only
+    // recapture after a completed receipt and an unchanged durable source.
+    // A missing plan also leaves the source unchanged. Never replay a lost
+    // response, an unavailable observation, or a consumed attempt.
+    fn submit(self: RequestedSplit, svc: anytype, alloc: std.mem.Allocator, comptime apply: anytype) !void {
+        for (0..2) |_| {
+            try apply(self, svc, alloc);
+            const installed = self.confirm(svc, alloc) catch return error.MetadataMutationOutcomeUnknown;
+            if (installed) return;
+        }
+        return error.MetadataMutationNotApplied;
+    }
+
+    fn confirm(self: RequestedSplit, svc: anytype, alloc: std.mem.Allocator) !bool {
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const group = svc.metadata_group_id;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const requested = self.intent;
+        const source = try store.getRange(a, group, requested.source_group_id) orelse return error.RangeNotFound;
+        if (metadata_table_manager.rangeRecordsEqual(source, self.basis.source)) {
+            const table = try store.getTable(a, group, requested.table_id) orelse return error.TableNotFound;
+            if (!metadata_table_manager.tableDefinitionsEqual(table, self.basis.table) or
+                try store.getRange(a, group, requested.destination_group_id) != null)
+                return error.ConflictingSplitTransition;
+            return false;
+        }
+        // Admission writes the transition and increments the epoch in one
+        // transaction. The phase may already be past prepare on observation.
+        if (source.table_id != requested.table_id or source.split_attempt_epoch != requested.attempt_epoch)
+            return error.ConflictingSplitTransition;
+        const records = try store.listSplitTransitions(a, group);
+        const row = findSplitById(records, requested.transition_id) orelse return error.MissingSplitTransition;
+        if (row.table_contract.table_id != requested.table_id or row.attempt_epoch != requested.attempt_epoch or
+            !splitRequestMatches(row, requested.transition_id, requested.source_group_id, requested.destination_group_id, requested.split_key))
+            return error.ConflictingSplitTransition;
+        return true;
+    }
+};
+
 fn splitRequestMatches(
     record: metadata_transition_state.SplitTransitionRecord,
     transition_id: u64,
@@ -4984,12 +5185,70 @@ fn splitRequestMatches(
     destination_group_id: u64,
     split_key: []const u8,
 ) bool {
-    return record.transition_id == transition_id and
+    // A latched abort cannot satisfy a duplicate request, even while the
+    // controller still reports a forward phase. Apply the same rule when
+    // confirming the receipt and when observing an existing transition.
+    return record.phase != .rolling_back and record.phase != .rolled_back and
+        record.rollback_reason == null and
+        record.transition_id == transition_id and
         record.source_group_id == source_group_id and
         record.destination_group_id == destination_group_id and
         record.split_key != null and
         std.mem.eql(u8, record.split_key.?, split_key);
 }
+
+// A receipt proves that apply ran. It may have rejected a stale topology
+// without writing a row. Both backends confirm the same immutable nomination.
+pub const RequestedMerge = struct {
+    table: *const metadata_table_manager.TableRecord,
+    intent: metadata_table_manager.MergeIntent,
+
+    pub fn init(table: *const metadata_table_manager.TableRecord, req: MergeRequest) !RequestedMerge {
+        try group_ids.requireDataGroupId(req.donor_group_id);
+        try group_ids.requireDataGroupId(req.receiver_group_id);
+        const id = req.transition_id orelse defaultMergeTransitionId(table.name);
+        if (id == 0 or req.donor_group_id == req.receiver_group_id) return error.InvalidMergeRequest;
+        if (table.awaitingStatementTimeline()) return error.TableTransitionActive;
+        return .{ .table = table, .intent = .{
+            .transition_id = id,
+            .table_id = table.table_id,
+            .donor_group_id = req.donor_group_id,
+            .receiver_group_id = req.receiver_group_id,
+            .allow_doc_identity_reassignment = req.allow_doc_identity_reassignment,
+        } };
+    }
+
+    fn requireMatch(self: RequestedMerge, record: metadata_transition_state.MergeTransitionRecord) !void {
+        const contract = record.table_contract;
+        // normalizeMergeIntentDocIdentity also records reassignment when
+        // committed identities differ but runtime populations permit it.
+        const reassign = self.intent.allow_doc_identity_reassignment or !contract.source_identity.eql(contract.target_identity);
+        if (record.transition_id != self.intent.transition_id or
+            contract.table_id != self.intent.table_id or !std.mem.eql(u8, contract.table_name, self.table.name) or
+            record.donor_group_id != self.intent.donor_group_id or record.receiver_group_id != self.intent.receiver_group_id or
+            record.allow_doc_identity_reassignment != reassign or record.rollback_reason != null or
+            record.phase == .rolling_back or record.phase == .rolled_back) return error.ConflictingMergeTransition;
+        if (self.table.statement_timeline != null and (record.online != null or
+            (record.phase != .prepare and record.phase != .cutover_pending and record.phase != .finalized)))
+            return error.ConflictingMergeTransition;
+    }
+
+    pub fn observed(self: RequestedMerge, snapshot: *const metadata_api.AdminSnapshot) !bool {
+        for (snapshot.merge_transitions) |record| {
+            if (record.transition_id != self.intent.transition_id) continue;
+            try self.requireMatch(record);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn confirm(self: RequestedMerge, alloc: std.mem.Allocator, store: anytype, group: u64) !void {
+        const row = (store.getMergeTransition(alloc, group, self.intent.transition_id) catch
+            return error.MetadataMutationOutcomeUnknown) orelse return error.MetadataMutationOutcomeUnknown;
+        defer metadata_table_manager.freeMergeTransitionRecord(alloc, row);
+        try self.requireMatch(row);
+    }
+};
 
 fn validateMergeDocIdentityCompatibility(
     snapshot: *const metadata_api.AdminSnapshot,
@@ -5008,10 +5267,24 @@ fn validateMergeDocIdentityCompatibility(
     if (!runtimeDocIdentitySameNamespace(donor.doc_identity, receiver.doc_identity)) return error.DocIdentityNamespaceMismatch;
 }
 
+// This read runs before the first call to the mutation backend. Losing
+// authority here proves non-submission. The same failure after dispatch
+// carries no such guarantee, including while confirming a durable intent.
+fn topologyValidationSnapshot(source: AdminSource) !metadata_api.AdminSnapshot {
+    return source.adminSnapshot() catch |err| {
+        if (metadata_authority.isRetryableError(err)) return error.MetadataTopologyNotSubmitted;
+        return err;
+    };
+}
+
 fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, req: MergeRequest) !void {
-    var snapshot = try source.adminSnapshot();
+    var snapshot = try topologyValidationSnapshot(source);
     defer source.freeAdminSnapshot(&snapshot);
-    _ = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+    const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+    // An accepted retry can arrive after the donor has stopped reporting.
+    // The backend still verifies the durable row before returning success.
+    const merge = try RequestedMerge.init(table, req);
+    if (try merge.observed(&snapshot)) return;
     try validateMergeDocIdentityCompatibility(&snapshot, req.donor_group_id, req.receiver_group_id, req.allow_doc_identity_reassignment);
 }
 
@@ -5027,7 +5300,7 @@ fn validateSplitDocIdentityCompatibility(
 }
 
 fn validateSplitRequestDocIdentity(source: AdminSource, table_name: []const u8, req: SplitRequest) !void {
-    var snapshot = try source.adminSnapshot();
+    var snapshot = try topologyValidationSnapshot(source);
     defer source.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
@@ -5084,6 +5357,47 @@ fn deriveGroupId(table_name: []const u8, key: []const u8, seed: u64, reserved: u
 
 fn jsonBodyOrEmptyObject(body: []const u8) []const u8 {
     return if (body.len == 0) "{}" else body;
+}
+
+test "metadata route wire conversion preserves activation and native execution" {
+    const a = std.testing.allocator;
+    const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    var groups = [_]api_table_catalog.CatalogGroupRoute{.{
+        .group_id = 7001,
+        .range_id = 71,
+        .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 71 },
+    }};
+    var plan = api_table_catalog.CatalogRoutePlan{
+        .metadata_group_id = 91,
+        .metadata_incarnation = @as([32]u8, @splat('a')),
+        .catalog_revision = 12,
+        .table_id = 7,
+        .topology_epoch = 8,
+        .groups = &groups,
+    };
+    var legacy = try cloneRoutePlanForWireUntil(a, plan, deadline);
+    defer legacy.deinit(a);
+    const bytes = try std.json.Stringify.valueAlloc(a, legacy, .{});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "statement_timeline") == null);
+    plan.requires_statement_timeline = true;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, cloneRoutePlanForWireUntil(a, plan, deadline));
+    const Timeline = @typeInfo(@FieldType(metadata_api.CatalogRouteFence, "statement_timeline")).optional.child;
+    plan.statement_timeline = try Timeline.derive(plan.metadata_incarnation.?, plan.table_id, 4);
+    var active = try cloneRoutePlanForWireUntil(a, plan, deadline);
+    defer active.deinit(a);
+    const encoded = try std.json.Stringify.valueAlloc(a, active, .{});
+    defer a.free(encoded);
+    const decoded = try std.json.parseFromSlice(metadata_api.CatalogRoutePlan, a, encoded, .{});
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value.requires_statement_timeline);
+    try std.testing.expectEqualDeep(plan.statement_timeline, decoded.value.statement_timeline);
+    plan.statement_timeline = null;
+    plan.requires_statement_timeline = false;
+    groups[0].execution = .{ .native_local = .{ .kind = .unlogged, .owner_node_id = 7, .owner_store_id = 8, .generation_instance = @splat(9), .data_generation = 10 } };
+    var native = try cloneRoutePlanForWireUntil(a, plan, deadline);
+    defer native.deinit(a);
+    try std.testing.expectEqualDeep(groups[0].execution, native.groups[0].execution);
 }
 
 test "metadata route wire conversion preserves its absolute deadline" {
@@ -6023,6 +6337,7 @@ test "metadata routing server converts relative budget to local deadline" {
         }
 
         fn linearizableRoutingSnapshot(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+            try std.testing.expect(request.deadline_io != null);
             return routingSnapshot(ptr, request.deadline_ns);
         }
 
@@ -6082,7 +6397,7 @@ test "metadata routing server converts relative budget to local deadline" {
     var default_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &default_request);
     defer default_ctx.deinit();
     const default_before_ns = platform_time.monotonicNs();
-    try MetadataHttpServer.applyRoutingBudget(&default_ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&default_ctx);
     const default_deadline_ns = default_ctx.application_deadline_ns orelse return error.TestExpectedDeadline;
     try std.testing.expect(default_deadline_ns >= default_before_ns + (MetadataHttpServer.max_routing_request_budget_ms - 100) * std.time.ns_per_ms);
     try std.testing.expect(default_deadline_ns <= platform_time.monotonicNs() + MetadataHttpServer.max_routing_request_budget_ms * std.time.ns_per_ms);
@@ -6093,7 +6408,7 @@ test "metadata routing server converts relative budget to local deadline" {
     var capped_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &capped_request);
     defer capped_ctx.deinit();
     const capped_before_ns = platform_time.monotonicNs();
-    try MetadataHttpServer.applyRoutingBudget(&capped_ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&capped_ctx);
     const capped_deadline_ns = capped_ctx.application_deadline_ns orelse return error.TestExpectedDeadline;
     try std.testing.expect(capped_deadline_ns >= capped_before_ns + (MetadataHttpServer.max_routing_request_budget_ms - 100) * std.time.ns_per_ms);
     try std.testing.expect(capped_deadline_ns <= platform_time.monotonicNs() + MetadataHttpServer.max_routing_request_budget_ms * std.time.ns_per_ms);
@@ -6105,7 +6420,7 @@ test "metadata routing server converts relative budget to local deadline" {
     defer ingress_ctx.deinit();
     const ingress_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s;
     ingress_ctx.application_deadline_ns = ingress_deadline_ns;
-    try MetadataHttpServer.applyRoutingBudget(&ingress_ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&ingress_ctx);
     try std.testing.expectEqual(ingress_deadline_ns, ingress_ctx.application_deadline_ns.?);
 
     source.observed_deadline_ns = null;
@@ -6128,15 +6443,19 @@ test "metadata routing server converts relative budget to local deadline" {
     );
     defer linearizable_request.deinit();
     try linearizable_request.headers.append(routes.routing_remaining_ms_header, "125");
-    var linearizable_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &linearizable_request);
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
+    defer clock.deinit();
+    var linearizable_ctx = httpx.Context.init(std.testing.allocator, clock.io(), &linearizable_request);
     defer linearizable_ctx.deinit();
-    const linearizable_before_ns = platform_time.monotonicNs();
     var linearizable_response = try server.metadataLinearizableRoutingSnapshot(&linearizable_ctx);
     defer linearizable_response.deinit();
     try std.testing.expectEqual(@as(u16, 200), linearizable_response.status.code);
     const linearizable_observed = source.observed_deadline_ns orelse return error.TestExpectedDeadline;
-    try std.testing.expect(linearizable_observed >= linearizable_before_ns + 125 * std.time.ns_per_ms);
-    try std.testing.expect(linearizable_observed <= platform_time.monotonicNs() + 125 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 7125 * std.time.ns_per_ms), linearizable_observed);
+    try clock.advance(125 * std.time.ns_per_ms);
+    var expired = try server.trackedRoutingSnapshotJsonUntil(&linearizable_ctx, try @TypeOf(source).routingSnapshot(&source, null));
+    defer expired.deinit();
+    try std.testing.expectEqual(@as(u16, 504), expired.status.code);
 
     source.observed_deadline_ns = null;
     var table_request = try httpx.Request.init(
@@ -7408,6 +7727,7 @@ test "metadata status uses the typed httpx handler" {
     defer resp.deinit();
 
     try std.testing.expectEqual(@as(u16, 200), resp.status.code);
+    try std.testing.expectEqualStrings(metadata_api.statement_decoder_version, resp.headers.get(metadata_api.statement_decoder_header).?);
     try std.testing.expect(std.mem.indexOf(u8, resp.body.?, "\"metadata_group_id\":1900") != null);
 }
 
@@ -7438,6 +7758,20 @@ test "restore staging authority HTTP rejects unscoped requests and preserves lea
     };
     var fake: Fake = .{};
     var server = MetadataHttpServer.init(std.testing.allocator, .{}, fake.source());
+    // Even a legacy-permissive host must not expose pending activation
+    // receipts to an unsigned caller, regardless of the request body.
+    {
+        server.internal_service_auth_capability = "v1; mode=migration";
+        defer server.internal_service_auth_capability = null;
+        const lookup = try std.json.Stringify.valueAlloc(std.testing.allocator, routes.StatementPreparationRequest{ .table = 7, .name = "docs", .digest = @splat(1), .split_receiver = 11 }, .{});
+        defer std.testing.allocator.free(lookup);
+        var denied = try server.executeTypedHandlerWithBodyForTest(.POST, routes.Routes.internal_statement_preparation, &.{}, lookup, MetadataHttpServer.metadataStatementPreparation);
+        defer denied.deinit();
+        try std.testing.expectEqual(@as(u16, 403), denied.status.code);
+        var response = try server.executeTypedHandlerWithBodyForTest(.POST, routes.Routes.internal_statement_preparation, &.{}, "{}", MetadataHttpServer.metadataStatementPreparation);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
     const valid: staging.AuthorityRequest = .{ .node_id = 4, .plan_id = @splat(255) };
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, valid, .{});
     defer std.testing.allocator.free(encoded);
@@ -7818,6 +8152,87 @@ test "metadata linearizable head uses the fenced source operation" {
         resp.body.?,
     );
     try std.testing.expectEqual(@as(usize, 1), source.calls);
+}
+
+test "metadata snapshot first page allocation failure releases both transfer lanes" {
+    const Source = struct {
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.TestUnexpectedResult;
+        }
+
+        fn capture(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 77, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &.{},
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+        }
+
+        fn release(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
+            snapshot.* = undefined;
+            // The handler frees the source after publishing the frozen bytes.
+            // Fail the next request allocation, exactly at the first page copy.
+            const output: *std.testing.FailingAllocator = @ptrCast(@alignCast(ptr));
+            output.fail_index = output.alloc_index;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |control| {
+        var output = std.testing.FailingAllocator.init(alloc, .{});
+        var server = MetadataHttpServer.init(alloc, .{}, .{
+            .ptr = &output,
+            .vtable = &.{
+                .status = Source.status,
+                .control_snapshot = Source.capture,
+                .admin_snapshot = Source.capture,
+                .free_admin_snapshot = Source.release,
+            },
+        });
+        defer server.deinit();
+        const cache = server.transfers.lane(.{ .control = control });
+        const before = cache.next_token;
+        var request = try httpx.Request.init(alloc, .POST, snapshot_transfer.path);
+        defer request.deinit();
+        try request.setBody(if (control) "{}" else "{\"control\":false}");
+        var ctx = httpx.Context.init(output.allocator(), std.testing.io, &request);
+        defer ctx.deinit();
+        try std.testing.expectError(error.OutOfMemory, server.metadataSnapshotPageImpl(&ctx));
+        try std.testing.expect(cache.next_token != before);
+        try std.testing.expectEqual(@as(usize, 0), cache.reserved);
+        try std.testing.expectEqual(@as(usize, 0), cache.retained);
+        for (&cache.entries) |*entry| try std.testing.expect(entry.* == null);
+
+        // A malformed continuation belongs to an existing reader. Keep the
+        // same token usable, including when a diagnostic request omits control.
+        const token = try cache.install(alloc, try alloc.dupe(u8, "page"), platform_time.monotonicNs());
+        var buffer: [96]u8 = undefined;
+        const bad = try std.fmt.bufPrint(&buffer, "{{\"token\":{d},\"offset\":5}}", .{token});
+        try std.testing.expectError(error.InvalidRequest, server.executeTypedHandlerWithBodyForTest(
+            .POST,
+            snapshot_transfer.path,
+            &.{},
+            bad,
+            MetadataHttpServer.metadataSnapshotPageImpl,
+        ));
+        const next = try std.fmt.bufPrint(&buffer, "{{\"token\":{d},\"offset\":2}}", .{token});
+        var response = try server.executeTypedHandlerWithBodyForTest(
+            .POST,
+            snapshot_transfer.path,
+            &.{},
+            next,
+            MetadataHttpServer.metadataSnapshotPageImpl,
+        );
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("ge", response.body.?);
+        try std.testing.expectError(error.CatalogGenerationChanged, cache.read(alloc, alloc, .{ .token = token, .release = true }, platform_time.monotonicNs()));
+        try std.testing.expectEqual(@as(usize, 0), cache.retained);
+    }
 }
 
 test "metadata linearizable snapshot fences and frees one owned response" {
@@ -8386,6 +8801,7 @@ test "metadata http server rejects split and merge during active doc identity re
 test "metadata http server maps source split merge doc identity conflicts" {
     const FakeSource = struct {
         split_count: usize = 0,
+        snapshot_failure: ?anyerror = null,
         failure: anyerror = error.DocIdentityNamespaceMismatch,
         merge_count: usize = 0,
 
@@ -8412,7 +8828,9 @@ test "metadata http server maps source split merge doc identity conflicts" {
             return .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} };
         }
 
-        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const source: *@This() = @ptrCast(@alignCast(ptr));
+            if (source.snapshot_failure) |failure| return failure;
             return .{
                 .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
                 .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{
@@ -8490,8 +8908,25 @@ test "metadata http server maps source split merge doc identity conflicts" {
 
     try std.testing.expectEqual(@as(usize, 1), source.split_count);
     try std.testing.expectEqual(@as(usize, 1), source.merge_count);
+    for ([_]anyerror{ error.MetadataLinearizableReadTimeout, error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch }) |failure| {
+        source.snapshot_failure = failure;
+        var unsubmitted_split = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/split", &table_params, "{\"split_key\":\"doc:m\"}", MetadataHttpServer.metadataRequestTableSplit);
+        defer unsubmitted_split.deinit();
+        var unsubmitted_merge = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &table_params, "{\"donor_group_id\":10,\"receiver_group_id\":9}", MetadataHttpServer.metadataRequestTableMerge);
+        defer unsubmitted_merge.deinit();
+        for ([_]*httpx.Response{ &unsubmitted_split, &unsubmitted_merge }) |response| {
+            try std.testing.expectEqual(@as(u16, 503), response.status.code);
+            try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+            try std.testing.expectEqualStrings("true", response.headers.get(http_common.metadata_mutation_not_admitted_header).?);
+        }
+        try std.testing.expectEqual(1, source.split_count);
+        try std.testing.expectEqual(1, source.merge_count);
+    }
+    source.snapshot_failure = null;
     for ([_]anyerror{
         error.NotLeader,
+        error.MetadataSnapshotUnavailable,
+        error.MetadataSnapshotHeadMismatch,
         error.MetadataLinearizableReadTimeout,
         error.MetadataMutationOutcomeUnknown,
         error.MetadataProposalApplyTimeout,
@@ -8648,6 +9083,223 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
         validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false),
     );
     try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true);
+}
+
+test "metadata merge admission acknowledges only the exact durable nomination after donor retirement" {
+    const Fake = struct {
+        tables: [1]metadata_table_manager.TableRecord = .{.{
+            .table_id = 10,
+            .name = "docs",
+            .requires_statement_timeline = true,
+            .statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(1) },
+        }},
+        projected: [1]metadata_transition_state.MergeTransitionRecord = .{.{
+            .transition_id = 77,
+            .donor_group_id = 101,
+            .receiver_group_id = 102,
+            .phase = .finalized,
+            .allow_doc_identity_reassignment = true,
+            .table_contract = .{
+                .table_id = 10,
+                .table_name = "docs",
+                .indexes_json = "{}",
+                .source_identity = .{ .shard_id = 101, .range_id = 101 },
+                .target_identity = .{ .shard_id = 102, .range_id = 102 },
+            },
+        }},
+        durable: ?metadata_transition_state.MergeTransitionRecord = null,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} };
+        }
+        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{
+                .status = try status(ptr),
+                .tables = &self.tables,
+                .ranges = &.{},
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &self.projected,
+                .merged_group_statuses = &.{},
+            };
+        }
+        fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn request(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, req: MergeRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const merge = try RequestedMerge.init(&self.tables[0], req);
+            return merge.confirm(a, self, 1);
+        }
+        fn getMergeTransition(self: *@This(), a: std.mem.Allocator, _: u64, _: u64) !?metadata_transition_state.MergeTransitionRecord {
+            return try metadata_table_manager.cloneMergeTransitionRecord(a, self.durable orelse return null);
+        }
+        fn post(self: *@This(), code: u16) !void {
+            var server = MetadataHttpServer.init(std.testing.allocator, .{}, .{
+                .ptr = self,
+                .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = release, .request_merge = request },
+            });
+            const params = [_]httpx.RouteParam{.{ .name = "table_name", .value = "docs" }};
+            var response = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &params,
+                \\{"transition_id":77,"donor_group_id":101,"receiver_group_id":102}
+            , MetadataHttpServer.metadataRequestTableMerge);
+            defer response.deinit();
+            try std.testing.expectEqual(code, response.status.code);
+        }
+    };
+    var fake = Fake{};
+    try fake.post(503);
+    fake.durable = fake.projected[0];
+    for ([_]metadata_transition_state.TransitionPhase{ .prepare, .cutover_pending, .finalized }) |phase| {
+        fake.durable.?.phase = phase;
+        try fake.post(202);
+    }
+    fake.durable.?.phase = .rolling_back;
+    try fake.post(409);
+    fake.durable.?.phase = .prepare;
+    fake.durable.?.rollback_reason = "retiring";
+    try fake.post(409);
+    fake.durable = fake.projected[0];
+    std.mem.swap(u64, &fake.durable.?.donor_group_id, &fake.durable.?.receiver_group_id);
+    try fake.post(409);
+    fake.durable = fake.projected[0];
+    fake.durable.?.table_contract.table_id += 1;
+    try fake.post(409);
+    fake.durable = fake.projected[0];
+    fake.projected[0].phase = .rolled_back;
+    try fake.post(409);
+    fake.tables[0].statement_timeline = null;
+    try fake.post(409);
+}
+
+test "metadata split admission keeps an active retry and rotates the destination after a merge" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .name = "docs", .table_id = 10 }};
+    var statuses = [_]metadata_reconciler.MergedGroupStatus{.{ .group_id = 101 }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 10, .group_id = 101, .start_key = "" }};
+    var snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &ranges,
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+        .merged_group_statuses = &statuses,
+    };
+    const request = SplitRequest{ .source_group_id = 101, .split_key = "m" };
+    const child = (try prepareSplitIntent(&snapshot, "docs", request)).?;
+    var active = [_]metadata_transition_state.SplitTransitionRecord{.{
+        .transition_id = child.transition_id,
+        .attempt_epoch = 1,
+        .source_group_id = 101,
+        .destination_group_id = child.destination_group_id,
+        .split_key = "m",
+        .phase = .bootstrap_peer,
+        .table_contract = .{ .table_id = 10, .table_name = "docs" },
+    }};
+    ranges[0].split_attempt_epoch = 1;
+    snapshot.split_transitions = &active;
+    try std.testing.expect(try prepareSplitIntent(&snapshot, "docs", request) == null);
+    snapshot.split_transitions = &.{};
+    const next = (try prepareSplitIntent(&snapshot, "docs", request)).?;
+    try std.testing.expect(child.destination_group_id != next.destination_group_id);
+    try std.testing.expectEqualDeep(next, (try prepareSplitIntent(&snapshot, "docs", request)).?);
+    ranges[0].split_attempt_epoch = std.math.maxInt(u64);
+    try std.testing.expectError(error.SplitAttemptEpochExhausted, prepareSplitIntent(&snapshot, "docs", request));
+}
+
+test "metadata split admission rejects a duplicate after rollback is latched" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .name = "docs", .table_id = 10 }};
+    var statuses = [_]metadata_reconciler.MergedGroupStatus{.{ .group_id = 101 }};
+    var transitions = [_]metadata_transition_state.SplitTransitionRecord{.{
+        .transition_id = 77,
+        .attempt_epoch = 9,
+        .source_group_id = 101,
+        .destination_group_id = 102,
+        .split_key = "m",
+        .phase = .bootstrap_peer,
+        .table_contract = .{ .table_id = 10, .table_name = "docs" },
+    }};
+    const snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &.{},
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &transitions,
+        .merge_transitions = &.{},
+        .merged_group_statuses = &statuses,
+    };
+    const request = SplitRequest{ .transition_id = 77, .source_group_id = 101, .destination_group_id = 102, .split_key = "m" };
+    try std.testing.expect(try prepareSplitIntent(&snapshot, "docs", request) == null);
+    transitions[0].rollback_reason = "copy superseded";
+    try std.testing.expectError(error.SplitInProgress, prepareSplitIntent(&snapshot, "docs", request));
+    transitions[0].rollback_reason = null;
+    transitions[0].phase = .rolling_back;
+    try std.testing.expectError(error.SplitInProgress, prepareSplitIntent(&snapshot, "docs", request));
+    transitions[0].phase = .rolled_back;
+    try std.testing.expect(try prepareSplitIntent(&snapshot, "docs", request) != null);
+}
+
+test "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" {
+    const requested = RequestedSplit{
+        .basis = .{
+            .table = .{ .name = "docs", .table_id = 10 },
+            .source = .{ .group_id = 101, .table_id = 10, .start_key = "", .split_attempt_epoch = 8 },
+        },
+        .intent = .{ .transition_id = 77, .table_id = 10, .source_group_id = 101, .destination_group_id = 102, .attempt_epoch = 9, .split_key = "m" },
+    };
+    const Fake = struct {
+        metadata_group_id: u64 = 1,
+        mode: enum { lost_once, always_lost, ambiguous, missing_receipt, conflicting, replaced },
+        calls: usize = 0,
+        source: metadata_table_manager.RangeRecord = requested.basis.source,
+        transition: metadata_transition_state.SplitTransitionRecord = .{
+            .transition_id = 77,
+            .source_group_id = 101,
+            .destination_group_id = 102,
+            .attempt_epoch = 9,
+            .split_key = "m",
+            .phase = .bootstrap_peer,
+            .table_contract = .{ .table_id = 10, .table_name = "docs" },
+        },
+
+        fn apply(op: RequestedSplit, self: *@This(), _: std.mem.Allocator) !void {
+            try std.testing.expectEqualDeep(requested.intent, op.intent);
+            self.calls += 1;
+            // The first receipt applies but the placement comparison loses.
+            if (self.mode == .always_lost or (self.mode == .lost_once and self.calls == 1)) return;
+            self.source.split_attempt_epoch = op.intent.attempt_epoch;
+            if (self.mode == .ambiguous) return error.MetadataMutationOutcomeUnknown;
+            if (self.mode == .conflicting) self.transition.split_key = "x";
+        }
+
+        fn projectedStore(self: *@This()) ?*@This() {
+            return if (self.mode == .missing_receipt) null else self;
+        }
+        fn getRange(self: *@This(), _: std.mem.Allocator, _: u64, id: u64) !?metadata_table_manager.RangeRecord {
+            return if (id == self.source.group_id) self.source else null;
+        }
+        fn getTable(_: *@This(), _: std.mem.Allocator, _: u64, _: u64) !?metadata_table_manager.TableRecord {
+            return requested.basis.table;
+        }
+        fn listSplitTransitions(self: *@This(), alloc: std.mem.Allocator, _: u64) ![]const metadata_transition_state.SplitTransitionRecord {
+            if (self.mode == .replaced) return &.{};
+            return try alloc.dupe(metadata_transition_state.SplitTransitionRecord, &.{self.transition});
+        }
+    };
+    const a = std.testing.allocator;
+    var first = Fake{ .mode = .lost_once };
+    try requested.submit(&first, a, Fake.apply);
+    try std.testing.expectEqual(@as(usize, 2), first.calls);
+    var lost = Fake{ .mode = .always_lost };
+    try std.testing.expectError(error.MetadataMutationNotApplied, requested.submit(&lost, a, Fake.apply));
+    try std.testing.expectEqual(@as(usize, 2), lost.calls);
+    inline for (.{ .ambiguous, .missing_receipt, .conflicting, .replaced }) |mode| {
+        var other = Fake{ .mode = mode };
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, requested.submit(&other, a, Fake.apply));
+        try std.testing.expectEqual(@as(usize, 1), other.calls);
+    }
 }
 
 test "metadata split request validation rejects stale doc identity namespace" {
@@ -9235,7 +9887,7 @@ test "public execution routing budgets translate the ingress executor clock" {
     try std.testing.expect(admitted.deadline_io != null);
     try admitted.ensureActive();
     const before = platform_time.monotonicNs();
-    try MetadataHttpServer.applyRoutingBudget(&ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&ctx);
     const translated = MetadataHttpServer.requestContext(&ctx);
     try std.testing.expect(translated.deadline_io == null);
     const after = platform_time.monotonicNs();
@@ -9246,21 +9898,23 @@ test "public execution routing budgets translate the ingress executor clock" {
     const tighter = MetadataHttpServer.requestContext(&ctx);
     try clock.advance(50 * std.time.ns_per_ms);
     try std.testing.expectError(error.DeadlineExceeded, tighter.ensureActive());
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyRoutingBudget(&ctx));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyPlatformRoutingBudget(&ctx));
 
     ctx.application_deadline_ns = null;
     try request.headers.append(routes.routing_remaining_ms_header, "250");
     @import("../request_deadline.zig").tighten(&ctx, 100);
-    const privacy_request = try MetadataHttpServer.privacyPolicyRequestContext(&ctx);
+    const privacy_request = try MetadataHttpServer.routingRequestContext(&ctx);
     try std.testing.expect(privacy_request.deadline_io != null);
     try std.testing.expectEqual(@as(?u64, 7150 * std.time.ns_per_ms), privacy_request.deadline_ns);
     try clock.advance(100 * std.time.ns_per_ms);
     try std.testing.expectError(error.DeadlineExceeded, privacy_request.ensureActive());
-    try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.privacyPolicyRequestContext(&ctx));
+    try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.routingRequestContext(&ctx));
 }
 
 test "SQL pgwire native metadata system catalog distinguishes preflight from accepted failures" {
     const a = std.testing.allocator;
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .realtime_ns = 100 * std.time.ns_per_s });
+    defer clock.deinit();
     const Fixture = struct {
         mode: enum { preflight, accepted, not_applied } = .preflight,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
@@ -9329,8 +9983,7 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
     for (calls) |call| {
         const body = try std.json.Stringify.valueAlloc(a, call, .{});
         defer a.free(body);
-        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
-        const grant = try authority.sign(a, secret, issuer, .admin, body, now);
+        const grant = try authority.sign(a, secret, issuer, .admin, body, 100);
         defer a.free(grant);
         for ([_]@FieldType(Fixture, "mode"){ .preflight, .accepted, .not_applied }) |mode| {
             fixture.mode = mode;
@@ -9342,7 +9995,7 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
             try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
             try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
             try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
-            var context = httpx.Context.init(a, std.testing.io, &request);
+            var context = httpx.Context.init(a, clock.io(), &request);
             defer context.deinit();
             var response = try server.metadataSystemCatalog(&context);
             defer response.deinit();

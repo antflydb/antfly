@@ -41,6 +41,7 @@ from conftest import (
     setting_authority_header,
 )
 from helpers import ddl_publication_pending, ddl_topology_pending, wait_until
+from store_root_fixture import registered_local_incarnation
 from test_backup_restore import _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
@@ -268,7 +269,9 @@ def _proof(server, incarnation, node, action):
 @pytest.mark.e2e_resource("antfly_process")
 def test_raft_hybrid_enrollment_preserves_pq_pin_across_restart():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
+    server = StatefulAntflyServer(
+        binary, "127.0.0.1", 0, auth_enabled=True, enroll_store_root=False
+    )
 
     def submit(body, *, action="enroll"):
         return requests.post(
@@ -284,11 +287,7 @@ def test_raft_hybrid_enrollment_preserves_pq_pin_across_restart():
         assert observed.json() == expected
 
     try:
-        status = requests.get(
-            server.metadata_admin_url + "/metadata/v1/status", timeout=5
-        )
-        status.raise_for_status()
-        incarnation = status.json()["metadata_incarnation"]
+        incarnation = registered_local_incarnation(server)
         proof = _proof(server, incarnation, 2, "proof")
         identity = proof["identity"]
         binding = proof["mldsa87"]
@@ -576,9 +575,7 @@ def _committed_private_retirement(root, job, *, wait=False):
 
 
 def _enroll_raft_boot_owner(server):
-    status = requests.get(server.metadata_admin_url + "/metadata/v1/status", timeout=5)
-    status.raise_for_status()
-    incarnation = status.json()["metadata_incarnation"]
+    incarnation = registered_local_incarnation(server)
     proof = _proof(server, incarnation, 2, "proof")
     enrolled = requests.post(
         server.api_url + "/store-roots/enroll",
@@ -791,7 +788,9 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
     monkeypatch.setenv("ANTFLY_SQL_PREPARATION_SECRET", os.urandom(32).hex())
     monkeypatch.setenv("ANTFLY_SQL_PREPARATION_ISSUER", "boot-enrollment-test")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
+    server = StatefulAntflyServer(
+        binary, "127.0.0.1", 0, auth_enabled=True, enroll_store_root=False
+    )
     try:
         ready, first = _enroll_raft_boot_owner(server)
         created = _sql(

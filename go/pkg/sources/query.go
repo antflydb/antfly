@@ -15,11 +15,9 @@
 
 package sources
 
-// queryFreshness is how a query response says what it read from: a retained
-// snapshot, whose capture proves indexes caught up, or live state, because the
-// server's storage (Lite) can't retain one. Live reads show writes as soon as
-// the writer's sync level made them visible, not before. A response with
-// neither is not understood, so the source gates keep rejecting it.
+// queryFreshness distinguishes a retained snapshot from a live page.
+// Either Lite or a distributed table can serve a live page. Source checks
+// require an explicit response marker.
 type queryFreshness struct {
 	Snapshot string `json:"remote_snapshot"`
 	LiveRead bool   `json:"live_read"`

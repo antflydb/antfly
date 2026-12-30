@@ -76,13 +76,21 @@ pub fn processWriteTotals() Process.Totals {
     return totals;
 }
 
-pub const WAL = if (storage_source_options.control_only) client.WAL else native.WAL;
-pub const WalOptions = if (storage_source_options.control_only) client.WalOptions else native.WalOptions;
-pub const WalEntry = if (storage_source_options.control_only) client.WalEntry else native.WalEntry;
-pub const WalStats = if (storage_source_options.control_only) client.WalStats else native.WalStats;
+// A simulation must keep WAL completion, clocks and I/O on the same
+// scheduler as the storage fault model. The process owner deliberately
+// rejects caller-supplied clocks and storage backends.
+// Zig test executables use the runner as root. Select the source module
+// so traced and ordinary runners bind the same filesystem.
+const provider = if (@import("builtin").is_test and @hasDecl(@import("antfly_source_root"), "simulation_wal"))
+    @import("antfly_source_root").simulation_wal
+else if (storage_source_options.control_only) client else native;
+pub const WAL = provider.WAL;
+pub const WalOptions = provider.WalOptions;
+pub const WalEntry = provider.WalEntry;
+pub const WalStats = provider.WalStats;
 pub const BatchAppendResult = native.BatchAppendResult;
-pub const CommitBackend = if (storage_source_options.control_only) client.CommitBackend else native.CommitBackend;
-pub const StorageBackend = if (storage_source_options.control_only) client.StorageBackend else native.StorageBackend;
+pub const CommitBackend = provider.CommitBackend;
+pub const StorageBackend = provider.StorageBackend;
 
 pub fn appendAt(wal: *WAL, expected_lsn: u64, data: []const u8) !u64 {
     return wal.appendAt(expected_lsn, data);

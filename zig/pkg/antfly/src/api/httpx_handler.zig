@@ -638,14 +638,15 @@ test "internal capabilities advertise only the serving history apply profile" {
     var handler: AntflyApiHandler = undefined;
     var response = try handler.internalCapabilities(&context);
     defer response.deinit();
-    const Parsed = struct { data_raft_batch_protocol_version: u16, artifact_effect_protocol: u16, catalog_route_fence_protocol_version: u16 };
+    const Parsed = struct { data_raft_batch_protocol_version: u16, catalog_route_fence_protocol_version: u16, statement_v1: u16, artifact_effect_protocol: u16 };
     var parsed = try std.json.parseFromSlice(Parsed, a, response.body.?, .{});
     defer parsed.deinit();
     const protocol = @import("../common/data_raft_protocol.zig");
     try std.testing.expectEqual(protocol.batch_protocol_version, protocol.maximumForHistoryApply(true));
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
-    const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
+    const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_prepared_enrichments_protocol_version;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
+    try std.testing.expectEqual(protocol.statement_version, parsed.value.statement_v1);
     try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_reader_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
@@ -1503,12 +1504,16 @@ pub const AntflyApiHandler = struct {
         try self.api_server.reachRequestLifecycle(.ingress, null);
         try establishExecutionDeadlines(ctx);
         if (!std.mem.eql(u8, http_server_mod.stripApiPrefix(ctx.request.uri.path), "/sql")) {
-            if (try self.admitCompletion(ctx)) |response| return response;
+            if (try self.admitCompletion(ctx)) |response| {
+                query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .direct, response.status.code, response.body orelse "");
+                return response;
+            }
         }
         var response = next.call(ctx) catch |err| try mapIngressError(ctx, err);
         errdefer response.deinit();
         try self.completeSQLResponse(ctx, &response);
         try self.api_server.reachRequestLifecycle(.response_ready, null);
+        query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .direct, response.status.code, response.body orelse "");
         return response;
     }
 
@@ -1651,7 +1656,7 @@ pub const AntflyApiHandler = struct {
 
     fn establishInternalTxnStatusDeadline(ctx: *httpx.Context) void {
         if (ctx.application_deadline_invalid) return;
-        if (routes.matchGroupTxnStatus(ctx.request.uri.path) == null) return;
+        if (routes.matchGroupTxnStatus(ctx.request.uri.path) == null and routes.matchGroupStatementInstall(ctx.request.uri.path) == null) return;
         const raw = ctx.header(distributed_txn_contract.status_remaining_ms_header) orelse return;
         const budget_ms = std.fmt.parseUnsigned(u32, raw, 10) catch {
             ctx.application_deadline_invalid = true;
@@ -1958,6 +1963,7 @@ pub const AntflyApiHandler = struct {
         var response = self.dispatchLinkedRouteOwned(ctx, route_handler) catch |err| try mapIngressError(ctx, err);
         errdefer response.deinit();
         try self.completeSQLResponse(ctx, &response);
+        query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .linked, response.status.code, response.body orelse "");
         return response;
     }
 
@@ -1998,7 +2004,9 @@ pub const AntflyApiHandler = struct {
         legacy_accepted.* = ctx.header(internal_service_auth.header_name) == null and
             self.api_server.cfg.internal_service_accept_legacy_unauthenticated and
             requiresInternalServicePrincipal(ctx.request.uri.path);
-        return self.internalServiceAuthRejection(ctx);
+        const response = try self.internalServiceAuthRejection(ctx);
+        if (response) |rejected| query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .host_auth, rejected.status.code, rejected.body orelse "");
+        return response;
     }
 
     fn hotStandbyMutationRejection(self: *AntflyApiHandler, ctx: *httpx.Context) !?httpx.Response {
@@ -2032,6 +2040,17 @@ pub const AntflyApiHandler = struct {
             return null;
         }
 
+        // Permit the authenticated batch handler to *look up* an ordinary
+        // durable key. Recheck this policy before any other delivery path.
+        if (mutation.surface == .document_batch and ctx.request.method == .POST) {
+            if (ctx.header("Idempotency-Key")) |key| {
+                if (!std.mem.startsWith(u8, key, "issue:") and !std.mem.startsWith(u8, key, @import("windowed_batch_token.zig").prefix)) return null;
+            }
+        }
+        return try rejectUnreplicatedMutation(ctx, mutation);
+    }
+
+    fn rejectUnreplicatedMutation(ctx: *httpx.Context, mutation: hot_standby_mutation_inventory.Classification) !httpx.Response {
         _ = ctx.status(503);
         return try rejectBeforeSQLExecution(ctx, try ctx.json(.{
             .@"error" = "mutation is not continuously replicated while HA is active",
@@ -2567,10 +2586,10 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.identified_batch_suffix, httpx.Handler.bind(self, internalGroupIdentifiedBatch));
         try server.post(table_prefix ++ routes.windowed_batch_suffix, httpx.Handler.bind(self, internalGroupWindowedBatch));
         try server.post(table_prefix ++ routes.windowed_batch_key_suffix, httpx.Handler.bind(self, internalGroupWindowedBatchKey));
-        try server.post(table_prefix ++ routes.graph_request_claim_suffix, httpx.Handler.bind(self, internalGroupGraphRequestClaim));
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
         try server.post(table_prefix ++ routes.txn_resolve_suffix, httpx.Handler.bind(self, internalTxnResolve));
+        try server.post(table_prefix ++ routes.statement_install_suffix, httpx.Handler.bind(self, internalStatementInstall));
         try server.post(table_prefix ++ routes.txn_status_suffix, httpx.Handler.bind(self, internalTxnStatus));
         try server.post(table_prefix ++ routes.txn_acknowledge_suffix, httpx.Handler.bind(self, internalTxnAcknowledge));
         try server.post(table_prefix ++ routes.txn_acknowledge_many_suffix, httpx.Handler.bind(self, internalTxnAcknowledgeMany));
@@ -6584,6 +6603,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
+            .statement_v1 = @import("../common/data_raft_protocol.zig").statement_version,
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
             .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_reader_protocol else @as(u16, 0),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
@@ -6805,15 +6825,39 @@ pub const AntflyApiHandler = struct {
         var request_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 16 << 20 };
         var parsed = std.json.parseFromSlice(rpc.Request, request_budget.allocator(), body, .{ .parse_numbers = false }) catch return textResponse(ctx, 400, "invalid retained read request");
         defer parsed.deinit();
-        const request = try retainedReadContext(ctx);
-        var source = self.api_server.table_reads orelse return textResponse(ctx, 503, "retained read source unavailable");
-        source.bindCatalogRouteFenceJson(ctx.allocator, request.catalog_route_fence_json, params.group_id, request.deadline_ns, request.cancellation) catch return textResponse(ctx, 400, "invalid catalog route fence");
-        const route = self.nativeRelationOwnerFence(ctx, source.route_fence orelse return textResponse(ctx, 400, "catalog route fence required"), body, .read) catch |err| return textResponse(ctx, 403, @errorName(err));
+        var rpc_span = query_contract.operation_trace.Span.begin(.retained_rpc);
+        rpc_span.shard = params.group_id;
+        if (ctx.header("x-antfly-statement-id")) |raw| {
+            if (raw.len <= 39) rpc_span.statement_id = std.fmt.parseInt(u128, raw, 10) catch 0;
+        }
+        defer rpc_span.finish(null);
+        const request = retainedReadContext(ctx) catch |failure| {
+            rpc_span.failure = failure;
+            return failure;
+        };
+        var source = self.api_server.table_reads orelse {
+            rpc_span.failure = error.RetainedReadSourceUnavailable;
+            return textResponse(ctx, 503, "retained read source unavailable");
+        };
+        source.bindCatalogRouteFenceJson(ctx.allocator, request.catalog_route_fence_json, params.group_id, request.deadline_ns, request.cancellation) catch |failure| {
+            rpc_span.failure = failure;
+            return textResponse(ctx, 400, "invalid catalog route fence");
+        };
+        const route = self.nativeRelationOwnerFence(ctx, source.route_fence orelse {
+            rpc_span.failure = error.MissingCatalogRouteFence;
+            return textResponse(ctx, 400, "catalog route fence required");
+        }, body, .read) catch |failure| {
+            rpc_span.failure = failure;
+            return textResponse(ctx, 403, @errorName(failure));
+        };
         source.route_fence = route;
         var principal: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(identity.credential_principal, &principal, .{});
-        const runtime = self.api_server.retainedReadRuntime() catch return textResponse(ctx, 503, "retained read owner unavailable");
-        const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
+        const runtime = self.api_server.retainedReadRuntime() catch |failure| {
+            rpc_span.failure = failure;
+            return textResponse(ctx, 503, "retained read owner unavailable");
+        };
+        const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source, .telemetry_statement_id = rpc_span.statement_id }, .{
             .principal = principal,
             .authorization_revision = 1,
             .table_id = route.table_id,
@@ -6821,15 +6865,24 @@ pub const AntflyApiHandler = struct {
             .topology_revision = route.topology_epoch,
             .schema_version = parsed.value.schema_version,
         }, params.table_name, parsed.value) catch |err| {
+            rpc_span.failure = err;
             if (parsed.value.operation == .normalize or parsed.value.operation == .graph_page)
                 return textResponse(ctx, rpc.normalizationFailureHttpStatus(err), @errorName(err));
             return textResponse(ctx, rpc.errorStatus(err), @errorName(err));
         };
-        defer ctx.allocator.free(encoded);
-        try ctx.setHeader("content-type", if (parsed.value.operation == .next) @import("retained_read_page.zig").media_type else "application/json");
-        try ctx.setHeader(metadata_api.catalog_route_fence_ack_header, metadata_api.catalog_route_fence_ack_value);
-        try privacyFenceAck(ctx, parsed.value.privacy_policy_version);
-        return ctx.response.body(try ctx.allocator.dupe(u8, encoded)).build();
+        return retainedReadReply(ctx, &parsed.value, encoded);
+    }
+
+    fn retainedReadReply(ctx: *httpx.Context, input: *const @import("retained_read_rpc.zig").Request, encoded: []u8) !httpx.Response {
+        {
+            errdefer ctx.allocator.free(encoded);
+            try ctx.setHeader("content-type", if (input.operation == .next) @import("retained_read_page.zig").media_type else "application/json");
+            try ctx.setHeader(metadata_api.catalog_route_fence_ack_header, metadata_api.catalog_route_fence_ack_value);
+            try privacyFenceAck(ctx, input.privacy_policy_version);
+            _ = ctx.response.bodyOwned(ctx.allocator, encoded);
+        }
+        // The builder owns the bytes even if setting Content-Length fails.
+        return ctx.response.build();
     }
 
     fn internalGroupScan(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -6931,11 +6984,10 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid graph expand request");
         var input = distributed_graph.parseGraphExpandRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid graph expand request");
         defer input.deinit(ctx.allocator);
-        if (try self.rejectUnsafeLegacyGraphWire(ctx, params.table_name, input.index_name, input.legacy_wire_request)) |response| return response;
         var result = self.internalGroupOperations().graphExpand(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return if (err == error.InvalidArgument) textResponse(ctx, 400, @errorName(err)) else internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        const encoded = try distributed_graph.encodeGraphExpandResponseForWire(ctx.allocator, result, input.legacy_wire_request);
+        const encoded = try distributed_graph.encodeGraphExpandResponse(ctx.allocator, result);
         defer ctx.allocator.free(encoded);
         return jsonResponse(ctx, 200, encoded);
     }
@@ -6946,13 +6998,10 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid graph hydrate request");
         var input = distributed_graph.parseGraphHydrateRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid graph hydrate request");
         defer input.deinit(ctx.allocator);
-        if (input.incoming_index_name.len > 0) {
-            if (try self.rejectUnsafeLegacyGraphWire(ctx, params.table_name, input.incoming_index_name, input.legacy_wire_request)) |response| return response;
-        }
         var result = self.internalGroupOperations().graphHydrate(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        const encoded = try distributed_graph.encodeGraphHydrateResponseForWire(ctx.allocator, result, input.legacy_wire_request);
+        const encoded = try distributed_graph.encodeGraphHydrateResponse(ctx.allocator, result);
         defer ctx.allocator.free(encoded);
         return jsonResponse(ctx, 200, encoded);
     }
@@ -6965,25 +7014,12 @@ pub const AntflyApiHandler = struct {
         defer input.deinit(ctx.allocator);
         if (input.artifact_scope != null and ctx.header(internal_service_auth.header_name) == null)
             return unauthorizedResponse(ctx);
-        if (try self.rejectUnsafeLegacyGraphWire(ctx, params.table_name, input.index_name, input.legacy_wire_request)) |response| return response;
         var result = self.internalGroupOperations().graphEdges(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return if (err == error.InvalidArgument) textResponse(ctx, 400, "invalid graph edges request") else internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        const encoded = try distributed_graph.encodeGraphEdgesResponseForWire(ctx.allocator, result, input.legacy_wire_request);
+        const encoded = try distributed_graph.encodeGraphEdgesResponse(ctx.allocator, result);
         defer ctx.allocator.free(encoded);
         return jsonResponse(ctx, 200, encoded);
-    }
-
-    fn rejectUnsafeLegacyGraphWire(
-        self: *AntflyApiHandler,
-        ctx: *httpx.Context,
-        table_name: []const u8,
-        index_name: []const u8,
-        legacy: bool,
-    ) !?httpx.Response {
-        if (!legacy) return null;
-        if (try distributed_graph.catalogGraphIndexAllowsLegacyWire(ctx.allocator, self.api_server.catalogSource(), table_name, index_name)) return null;
-        return try textResponse(ctx, 409, "GraphWireUpgradeRequired");
     }
 
     fn internalSqlMaintenance(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -7070,7 +7106,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalGroupRoutedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
-        if (ctx.header(internal_batch_forwarding.request_id_header) != null or ctx.header(internal_batch_forwarding.request_scope_header) != null)
+        if (ctx.header(internal_batch_forwarding.request_id_header) != null or ctx.header(internal_batch_forwarding.request_scope_header) != null or ctx.header(internal_batch_forwarding.intent_header) != null)
             return textResponse(ctx, 400, "raft request identity requires identified endpoint");
         return self.internalGroupForwardedBatch(ctx, null);
     }
@@ -7116,50 +7152,24 @@ pub const AntflyApiHandler = struct {
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
         const encoded = ctx.header(internal_batch_forwarding.request_id_header) orelse
             return textResponse(ctx, 400, "missing raft request identity");
-        const id = @import("graph_request_claim.zig").parseRequestId(encoded) catch return textResponse(ctx, 400, "invalid raft request identity");
+        const id = internal_batch_forwarding.parseRequestId(encoded) catch return textResponse(ctx, 400, "invalid raft request identity");
         var request: internal_batch_forwarding.RequestIdentity = .{ .id = id };
-        if (windowed) {
+        var submission: internal_batch_forwarding.mutation.Submission = undefined;
+        const encoded_intent = ctx.header(internal_batch_forwarding.intent_header);
+        if (!windowed) {
+            if (ctx.header(internal_batch_forwarding.request_scope_header) != null) return textResponse(ctx, 400, "unexpected request scope");
+            const intent = std.meta.stringToEnum(internal_batch_forwarding.mutation.Intent, encoded_intent orelse "") orelse
+                return textResponse(ctx, 400, "invalid mutation intent");
+            submission = .{ .id = id, .intent = intent };
+            request.submission = &submission;
+        } else {
+            if (encoded_intent != null) return textResponse(ctx, 400, "unexpected mutation intent");
             const encoded_scope = ctx.header(internal_batch_forwarding.request_scope_header) orelse
                 return textResponse(ctx, 400, "missing request scope");
             request.windowed_scope = internal_batch_forwarding.WindowedScope.decode(encoded_scope) catch
                 return textResponse(ctx, 400, "invalid request scope");
         }
         return self.internalGroupForwardedBatch(ctx, request);
-    }
-
-    fn internalGroupGraphRequestClaim(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
-        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
-        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
-        defer identity.deinit(self.api_server.alloc);
-        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-
-        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
-        defer params.deinit(ctx.allocator);
-        const encoded_id = ctx.header(internal_batch_forwarding.request_id_header) orelse "";
-        const id = @import("graph_request_claim.zig").parseRequestId(encoded_id) catch return textResponse(ctx, 400, "invalid request identity");
-        const context = operationContext(ctx, null);
-        const encoded_fence = context.catalog_route_fence_json;
-        if (encoded_fence.len == 0 or encoded_fence.len > 16384) return textResponse(ctx, 400, "invalid catalog route fence");
-        const fence = std.json.parseFromSlice(metadata_api.CatalogRouteFence, ctx.allocator, encoded_fence, .{}) catch
-            return textResponse(ctx, 400, "invalid catalog route fence");
-        defer fence.deinit();
-        if (fence.value.route.group_id != params.group_id) return textResponse(ctx, 400, "invalid catalog route fence");
-        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing graph claim batch");
-        if (body.len > http_server_mod.public_api_max_request_body_bytes) return textResponse(ctx, 413, "graph claim batch too large");
-        var batch = batch_api.parseInternalBatchRequest(ctx.allocator, body) catch |err| return switch (err) {
-            error.OutOfMemory => return err,
-            error.ValueTooLong => textResponse(ctx, 413, "value too large"),
-            else => textResponse(ctx, 400, "invalid graph claim batch"),
-        };
-        defer batch.deinit(ctx.allocator);
-        const port = self.api_server.cfg.graph_request_claim orelse return textResponse(ctx, 501, "IdentifiedBatchUnsupported");
-        const result = port.claim(ctx.allocator, fence.value, params.table_name, batch.req, id, context) catch |err| return switch (err) {
-            error.InvalidCatalogRouteFence, error.InvalidCatalogRouteFenceProtocol, error.UnsupportedCatalogRouteFence, error.InvalidBatchRequest => textResponse(ctx, 400, "invalid graph claim"),
-            error.IdentifiedBatchUnsupported => textResponse(ctx, 501, @errorName(err)),
-            error.RequestConflict, error.GraphConstraintNotReady, error.TopologyChanged => textResponse(ctx, 409, @errorName(err)),
-            else => textResponse(ctx, 503, "graph claim outcome unknown"),
-        };
-        return textResponse(ctx, 200, @tagName(result));
     }
 
     fn internalGroupForwardedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, write_identity: ?internal_batch_forwarding.RequestIdentity) !httpx.Response {
@@ -7183,14 +7193,10 @@ pub const AntflyApiHandler = struct {
         };
         defer input.deinit(ctx.allocator);
         const dag_resolution = if (input.req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false;
-        const dag_control = if (input.req.transaction) |txn| switch (txn) {
-            .prepare => |prepare| prepare.dag_source_seal_version != null,
-            .resolve => |resolve| resolve.dag_publication_cycle or dag_resolution,
-            else => false,
-        } else false;
+        const registry_control = if (input.req.transaction) |txn| txn.externalOwner() != null else false;
         const install_restore_handoff = if (input.req.relational_topology) |command| command.action == .install_generation_handoff else false;
         const dag_discard = if (input.req.artifact_publication_transport) |control| control.action == .discard else false;
-        if (batch_api.requiresCompletionProtocol(input.req) or dag_control or dag_discard or input.req.dag_source_fence != null or install_restore_handoff) {
+        if (batch_api.requiresCompletionProtocol(input.req) or registry_control or dag_discard or input.req.dag_source_fence != null or install_restore_handoff) {
             // Completion commands, DAG controls, and private restore handoffs require service authority
             // even when legacy Raft forwarding allows unauthenticated peers.
             const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
@@ -7209,29 +7215,28 @@ pub const AntflyApiHandler = struct {
             routed_req.seed_report = seed_collector.sink();
         var request = operationContext(ctx, null);
         request.internal_dag_source_resolution = dag_resolution;
+        request.batch_submission = if (write_identity) |key| key.submission else null;
         if (write_identity) |key| request.batch_identity = .{
             .group = params.group_id,
             .id = key.id,
             .windowed_incarnation = if (windowed_scope) |scope| scope.incarnation else null,
         };
-        const result = self.internalGroupOperations().routedBatch(
+        var decision_receipt: ?metadata_api.CatalogRouteFence.DecisionReceipt = null;
+        const result = self.internalGroupOperations().routedBatchWithReceipt(
             ctx.allocator,
             request,
             params.group_id,
             params.table_name,
             routed_req,
             forwarding_context,
+            &decision_receipt,
         ) catch |err| return switch (err) {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
             error.HistoryFull => historyPressureResponse(ctx),
             error.InvalidArgument => textResponse(ctx, 400, internal_batch_forwarding.invalid_batch_body),
             error.UnsupportedCommitRequirement => textResponse(ctx, 400, @errorName(err)),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
-            error.IdentifiedGraphRequired => blk: {
-                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
-                break :blk textResponse(ctx, 409, "IdentifiedGraphRequired");
-            },
-            error.RequestConflict => textResponse(ctx, 409, "RequestConflict"),
+            error.RequestConflict, error.VersionConflict, error.IntentConflict, error.GraphConstraintNotReady => textResponse(ctx, 409, @errorName(err)),
             error.RequestExpired => textResponse(ctx, 410, "RequestExpired"),
             error.RequestFromFuture, error.WrongRequestScope => textResponse(ctx, 409, @errorName(err)),
             error.DecisionNotProposed => blk: {
@@ -7281,7 +7286,20 @@ pub const AntflyApiHandler = struct {
             },
             else => internalBatchFailureResponse(ctx, err),
         };
+        if (request.batch_submission) |submission| {
+            const claim = submission.completed() catch {
+                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_unknown_v1);
+                return textResponse(ctx, 409, "write outcome unknown");
+            };
+            try ctx.setHeader(internal_batch_forwarding.claim_header, @tagName(claim));
+        }
         _ = ctx.status(201);
+        if (decision_receipt) |confirmed| return ctx.json(.{
+            .inserted = result.inserted,
+            .deleted = result.deleted,
+            .transformed = result.transformed,
+            .decision_receipt = confirmed,
+        });
         if (seed_collector.json != null) {
             const counts = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .inserted = result.inserted, .deleted = result.deleted, .transformed = result.transformed }, .{});
             const relayed = try seed_collector.spliceAlloc(ctx.allocator, counts);
@@ -7333,6 +7351,10 @@ pub const AntflyApiHandler = struct {
             error.Canceled => textResponse(ctx, 408, "request canceled"),
             error.DeadlineExceeded => textResponse(ctx, 504, "request deadline exceeded"),
             error.PreDecisionDeadlineExceeded => textResponse(ctx, 504, "request deadline exceeded"),
+            error.RaftBatchWriteOutcomeUnknown => blk: {
+                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_unknown_v1);
+                break :blk textResponse(ctx, 504, "transaction outcome unknown");
+            },
             error.TransactionPreDecisionOutcomeUnknown => textResponse(ctx, 504, "transaction outcome unknown"),
             error.RetainedEffectsFull => retainedPressureResponse(ctx, false),
             error.EnrichmentWaitCanceled,
@@ -7415,20 +7437,100 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid transaction request");
-        const input = distributed_txn.parseTxnResolveRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
+        var input = distributed_txn.parseTxnResolveRequest(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
         if (input.route_fence) |fence| if (fence.route.execution == .native_local) {
             self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
             if (input.external_decision_owner == null) return textResponse(ctx, 403, "external decision authority required");
         };
+        var receipt: ?distributed_txn.DecisionReceipt = null;
+        if (input.status == .committed and input.sync_level == .write and input.external_decision_owner == null)
+            input.decision_receipt = &receipt;
         self.internalGroupOperations().txnResolve(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
             return internalTxnErrorResponse(ctx, err, .resolve);
+        if (receipt) |confirmed| return ctx.json(.{ .decision_receipt = confirmed });
         return ctx.json(struct {}{});
+    }
+
+    fn internalStatementInstall(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        // A migration allowance for unauthenticated legacy routes is never
+        // authority to request a replicated installation.
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var node = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer node.deinit(self.api_server.alloc);
+        if (!node.is_internal_service) return unauthorizedResponse(ctx);
+        if (ctx.application_deadline_invalid or ctx.header(distributed_txn_contract.status_remaining_ms_header) == null or
+            routes.matchGroupStatementInstall(ctx.request.uri.path) == null)
+            return textResponse(ctx, 400, "invalid installation request");
+        if (ctx.application_deadline_ns == null) return textResponse(ctx, 400, "missing installation deadline");
+        const request = operationContext(ctx, null);
+        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
+        defer params.deinit(ctx.allocator);
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing installation request");
+        const installer = self.api_server.cfg.statement_install orelse return textResponse(ctx, 503, "installation unavailable");
+        const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, .{
+            .io = request.deadline_io,
+            .deadline_ns = request.deadline_ns,
+            .cancellation = request.cancellation,
+        }) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+                std.log.warn("statement installation deferred group={d} deadline={?d} err={s}", .{ params.group_id, request.deadline_ns, @errorName(err) });
+            if (@import("http_client.zig").ApiHttpClient.statementInstallDeferral(err)) |body_text|
+                return textResponse(ctx, 503, body_text);
+            switch (err) {
+                error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
+                error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
+                else => return textResponse(ctx, 503, "installation unavailable"),
+            }
+        };
+        // The encoded page is owned by the donor until JSON serialization.
+        defer if (ack == .merge_page) ctx.allocator.free(ack.merge_page);
+        return ctx.json(ack);
     }
 
     fn internalTxnStatus(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "invalid transaction request");
+        if (ctx.header(@import("http_client.zig").ApiHttpClient.statement_participant_header)) |version| {
+            // A legacy migration allowance or end-user identity is never authority
+            // to observe durable transaction participants.
+            const node_token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+            var node = self.api_server.authenticateInternalServiceRequest(node_token) catch return unauthorizedResponse(ctx);
+            defer node.deinit(self.api_server.alloc);
+            if (!node.is_internal_service) return unauthorizedResponse(ctx);
+            const handoff = std.mem.eql(u8, version, @import("http_client.zig").ApiHttpClient.statement_handoff_version);
+            const clock_sample = std.mem.eql(u8, version, @import("http_client.zig").ApiHttpClient.statement_clock_version);
+            if ((!handoff and !clock_sample and !std.mem.eql(u8, version, "1")) or ctx.application_deadline_invalid or
+                ctx.header(distributed_txn_contract.status_remaining_ms_header) == null)
+                return textResponse(ctx, 400, "invalid participant request");
+            const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
+                return textResponse(ctx, 400, "missing participant deadline");
+            const reader = self.api_server.cfg.statement_participant orelse
+                return textResponse(ctx, 503, "statement participant unavailable");
+            if (clock_sample) {
+                const cancellation = requestCancellation(ctx);
+                const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns, cancellation.token()) catch |err| switch (err) {
+                    error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid assignment request"),
+                    else => return textResponse(ctx, 503, "assignment unavailable"),
+                };
+                return ctx.json(sample);
+            }
+            if (handoff) {
+                const port = reader.handoff orelse return textResponse(ctx, 503, "decision delivery unavailable");
+                const ack = distributed_txn.acceptDecisionHandoff(port, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                    error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid handoff request"),
+                    else => return textResponse(ctx, 503, "decision delivery unavailable"),
+                };
+                return ctx.json(ack);
+            }
+            const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
+                error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
+                error.RaftApplyWriterUnavailable, error.StorageBusy, error.ReadUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_participant_busy),
+                else => return textResponse(ctx, 503, "statement participant unavailable"),
+            };
+            return ctx.json(result);
+        }
         const input = distributed_txn.parseTxnStatusRequestWithScope(ctx.allocator, body) catch return textResponse(ctx, 400, "invalid transaction request");
         if (input.route_fence != null) self.requireNativeNodeAuthority(ctx) catch |err| return textResponse(ctx, 403, @errorName(err));
         const status = self.internalGroupOperations().txnStatusWithRequest(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, input) catch |err|
@@ -7582,6 +7684,8 @@ pub const AntflyApiHandler = struct {
     }
 
     fn changefeedError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+            std.log.warn("changefeed request failed cause={s}", .{@errorName(err)});
         switch (err) {
             error.Forbidden, error.Unauthorized, error.UserNotFound, error.ApiKeyExpired, error.ApiKeyNotFound => return jsonErrorResponse(ctx, 403, "changefeed access denied"),
             error.InvalidChangefeed => return jsonErrorResponse(ctx, 400, "invalid changefeed request"),
@@ -8701,10 +8805,7 @@ pub const AntflyApiHandler = struct {
         return ctx.text("");
     }
 
-    const CommitResponseMode = enum {
-        transaction,
-        multi_batch,
-    };
+    const CommitResponseMode = @import("mutation_execution.zig").Mode;
 
     pub fn multiBatchWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
@@ -8763,24 +8864,6 @@ pub const AntflyApiHandler = struct {
             // allocator-heavy stacks at this public failure boundary.
             if (@import("builtin").mode == .debug and !coordinated_failure_diagnostic_once.swap(true, .monotonic)) std.log.warn("public coordinated commit escaped phase={s} class={s}", .{ @tagName(response_mode), @errorName(failure) });
             return failure;
-        };
-    }
-
-    fn commitPublicTransactionMutation(
-        self: *AntflyApiHandler,
-        alloc: std.mem.Allocator,
-        identity: ?AuthenticatedIdentity,
-        context: operation_contract.RequestContext,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync: db_mod.types.SyncLevel,
-        mode: CommitResponseMode,
-        writer: table_writes.TableWriteSource,
-    ) !?distributed_txn.CommitOutcome {
-        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self.api_server, alloc, identity, context, tables, sync)) |outcome|
-            return outcome;
-        return switch (mode) {
-            .transaction => writer.commitTransactionWithContext(alloc, tables, sync, context),
-            .multi_batch => writer.commitBatchWithContext(alloc, tables, sync, context),
         };
     }
 
@@ -8852,7 +8935,7 @@ pub const AntflyApiHandler = struct {
         // as the single-table and SQL-session commit paths already do.
         const signed = self.api_server.signCurrentRowPolicyMutationParticipants(alloc, prepared.tables, commit_request) catch |err|
             return self.transactionPreparationError(ctx, err);
-        const outcome = (self.commitPublicTransactionMutation(alloc, authenticated_identity, commit_request, signed, commit_req.sync_level, response_mode, source) catch |err| switch (err) {
+        const outcome = (@import("mutation_execution.zig").execute(self.api_server, alloc, authenticated_identity, commit_request, signed, commit_req.sync_level, response_mode, source) catch |err| switch (err) {
             error.ChangefeedCapabilityUnsupported => return textResponse(ctx, 503, "transaction capability unavailable"),
             error.TransactionTooLarge => return textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.InvalidBatchRequest,
@@ -9048,7 +9131,7 @@ pub const AntflyApiHandler = struct {
                 }
             },
             .conflict => |conflict| {
-                const enriched_conflict = try self.api_server.enrichCommitConflict(commit_req.*, conflict);
+                const enriched_conflict = self.api_server.enrichCommitConflict(commit_req.*, conflict, commit_request);
                 var arena_impl = std.heap.ArenaAllocator.init(alloc);
                 defer arena_impl.deinit();
                 const response = try transactions_api.buildCommitResponse(
@@ -10064,7 +10147,7 @@ pub const AntflyApiHandler = struct {
             .conflict => |conflict| {
                 self.api_server.txn_sessions.publishAbortAndRetireForMutation(alloc, guard, execution_plan.?.publication) catch
                     return textResponse(ctx, 503, "transaction rejection persistence unavailable; reconcile this transaction id");
-                const enriched_conflict = try self.api_server.enrichCommitConflict(commit_req, conflict);
+                const enriched_conflict = self.api_server.enrichCommitConflict(commit_req, conflict, commit_request);
                 var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
                 defer arena_impl.deinit();
                 const response = try transactions_api.buildSessionCommitResponse(
@@ -14023,7 +14106,7 @@ pub const AntflyApiHandler = struct {
             break;
         }
         std.log.info("public create table metadata done table={s}", .{decoded_table_name});
-        if (self.api_server.finishCommittedTableCreate(alloc, decoded_table_name, create_req, .projection, operationContext(ctx, authenticated_identity))) |outcome|
+        if (self.api_server.finishCommittedTableCreate(alloc, decoded_table_name, create_req, .write_quorum, operationContext(ctx, authenticated_identity))) |outcome|
             return committedMutationOutcomeResponse(ctx, outcome);
         std.log.info("public create table visible table={s}", .{decoded_table_name});
 
@@ -14197,14 +14280,19 @@ pub const AntflyApiHandler = struct {
         }
 
         const principal = batchPrincipal(identity) orelse "";
+        const instance = if (identity) |user| user.user_instance_id else null;
         var stamp: [17]u8 = undefined;
-        stamp[0] = @intFromBool(identity != null);
+        // Tags 0 and 1 retain anonymous and external credential keys.
+        // A local account keeps its instance through password changes, but
+        // a replacement account with the same name gets a new namespace.
+        stamp[0] = if (instance != null) 2 else if (identity != null) 1 else 0;
         std.mem.writeInt(u64, stamp[1..9], group, .little);
         std.mem.writeInt(u64, stamp[9..17], @intCast(principal.len), .little);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("Antfly HTTP shard batch idempotency v1");
         hash.update(&stamp);
         hash.update(principal);
+        if (instance) |id_bytes| hash.update(&id_bytes);
         hash.update(key);
         const digest = hash.finalResult();
         const id = std.mem.readInt(u128, digest[0..16], .little);
@@ -14288,9 +14376,28 @@ pub const AntflyApiHandler = struct {
         };
         if (try self.acquirePublicOperation(ctx, "batchWrite")) |response| return response;
         defer self.releasePublicOperation("batchWrite");
+        const ha = self.api_server.hotStandbyMutationPolicy();
+        if (ha.failover_safe_mutations_only and !ha.remote_apply_mutations_enabled) {
+            const blocked: hot_standby_mutation_inventory.Classification = .{ .surface = .document_batch, .disposition = .remote_apply };
+            if (selection != .ordinary) return rejectUnreplicatedMutation(ctx, blocked);
+            const raw = ctx.header("Idempotency-Key") orelse return rejectUnreplicatedMutation(ctx, blocked);
+            if (std.mem.startsWith(u8, raw, "issue:") or std.mem.startsWith(u8, raw, @import("windowed_batch_token.zig").prefix))
+                return rejectUnreplicatedMutation(ctx, blocked);
+            var identity = parseBatchIdentity(raw, authenticated_identity) catch return rejectUnreplicatedMutation(ctx, blocked);
+            identity.receipt_only = true;
+            var request = tableMutationContext(ctx, &authenticated_identity);
+            request.batch_identity = identity;
+            // Never dispatch encrypted/object writes, token issuance, or seed
+            // planning from the HA lookup-only path.
+            return try handleTableBatchOffEventLoop(ctx, http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg), selection.ordinary.physical, body_data, self.api_server.tableApi(request), public_table_http.handleTableBatch);
+        }
         const decoded_table_name = switch (selection) {
             .ordinary => |binding| binding.physical,
             .encrypted_batch => |batch| {
+                // This adapter cannot atomically store the client identity.
+                // Never execute a requested conditional operation unkeyed.
+                if (ctx.header("Idempotency-Key") != null)
+                    return jsonErrorResponse(ctx, 400, "encrypted batches do not support Idempotency-Key");
                 return self.batchEncryptedDocuments(ctx, batch.logical, batch.routing, &authenticated_identity, body_data);
             },
             .managed, .native, .native_drop => unreachable,
@@ -18946,6 +19053,27 @@ test "internal transaction HTTP responses prove not-proposed only before decisio
         try std.testing.expectEqual(@as(u16, 503), response.status.code);
         try std.testing.expectEqualStrings("storage read temporarily unavailable", response.body.?);
         try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+    }
+
+    inline for (.{
+        .{ error.DeadlineExceeded, 504 },
+        .{ error.RaftBatchWriteOutcomeUnknown, 504 },
+        .{ error.StorageReadTemporarilyUnavailable, 503 },
+        .{ error.Canceled, 408 },
+    }) |case| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn/resolve");
+        defer request.deinit();
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.internalTxnErrorResponse(&ctx, case[0], .resolve);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, case[1]), response.status.code);
+        try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+        const outcome = response.headers.get(internal_batch_forwarding.outcome_header);
+        if (case[0] == error.RaftBatchWriteOutcomeUnknown)
+            try std.testing.expectEqualStrings(internal_batch_forwarding.outcome_unknown_v1, outcome.?)
+        else
+            try std.testing.expect(outcome == null);
     }
 
     var unavailable_request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/internal/txn");
@@ -27518,6 +27646,28 @@ test "httpx antfly schema update owns self partial support and requires coordina
     try std.testing.expect(std.mem.indexOf(u8, dropped.body.?, "server-owned") != null);
 }
 
+test "httpx retained read transfers prepare and close replies to the response" {
+    const rpc = @import("retained_read_rpc.zig");
+    const a = std.testing.allocator;
+    const token = @import("../storage/retained_read_registry.zig").Token{ .incarnation = std.math.maxInt(u128), .sequence = 1, .slot = 0 };
+    for ([_]rpc.Request{
+        .{ .operation = .ranked_prepare, .ranked_v1 = .published, .connection = 1, .schema_version = 1 },
+        .{ .operation = .close, .token = token, .schema_version = 1 },
+    }) |input| {
+        var request = try httpx.Request.init(a, .POST, "/internal/v1/groups/7/tables/docs/retained-read");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        const reply: rpc.Response = if (input.operation == .ranked_prepare) .{ .ranked_v1 = .published, .token = token } else .{};
+        const encoded = try rpc.encode(a, reply);
+        var response = try AntflyApiHandler.retainedReadReply(&ctx, &input, encoded);
+        defer response.deinit();
+        try std.testing.expect(response.body.?.ptr == encoded.ptr);
+        try std.testing.expectEqualStrings("application/json", response.headers.get("content-type").?);
+        try std.testing.expectEqualStrings(metadata_api.catalog_route_fence_ack_value, response.headers.get(metadata_api.catalog_route_fence_ack_header).?);
+    }
+}
+
 test "httpx retained read refuses unsigned migration requests and requires catalog authority" {
     const alloc = std.testing.allocator;
     var source = AuthStatusSource{};
@@ -28063,6 +28213,90 @@ test "httpx source legacy inventory refuses missing and invalid authority in leg
             try std.testing.expectEqual(@as(u16, 401), response.status.code);
         }
     }
+}
+
+test "ordinary batch keys follow the authenticated account through password rotation and stop at deletion" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var writer = try auth.manager.createUser("writer", "original", &.{});
+    defer writer.deinit(a);
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), null, null);
+    defer server.deinit();
+    const basic = try encodeBasicAuthorization(a, "writer", "original");
+    defer a.free(basic);
+    var admitted = try server.authenticateRequest(.{ .authorization = basic });
+    defer admitted.deinit(a);
+    const key = "37:lost-reply";
+    const original = try AntflyApiHandler.parseBatchIdentity(key, admitted);
+
+    try auth.manager.updatePassword("writer", "rotated");
+    const rotated = try encodeBasicAuthorization(a, "writer", "rotated");
+    defer a.free(rotated);
+    var retry = try server.authenticateRequest(.{ .authorization = rotated });
+    defer retry.deinit(a);
+    try std.testing.expectEqualDeep(original, try AntflyApiHandler.parseBatchIdentity(key, retry));
+
+    try auth.manager.deleteUser("writer");
+    var replacement = try auth.manager.createUser("writer", "original", &.{});
+    defer replacement.deinit(a);
+    var fresh = try server.authenticateRequest(.{ .authorization = basic });
+    defer fresh.deinit(a);
+    try std.testing.expectEqualStrings(admitted.credential_principal, fresh.credential_principal);
+    try std.testing.expect(original.id != (try AntflyApiHandler.parseBatchIdentity(key, fresh)).id);
+}
+
+test "ordinary batch keys distinguish credentials even on the same local account" {
+    const key = "37:lost-reply";
+    var user: AuthenticatedIdentity = .{
+        .username = @constCast("writer"),
+        .credential_principal = @constCast("api-key:first"),
+        .user_instance_id = @as([16]u8, @splat(1)),
+    };
+    const first = try AntflyApiHandler.parseBatchIdentity(key, user);
+    user.credential_principal = @constCast("api-key:second");
+    try std.testing.expect(first.id != (try AntflyApiHandler.parseBatchIdentity(key, user)).id);
+    user.credential_principal = @constCast("basic:writer");
+    try std.testing.expect(first.id != (try AntflyApiHandler.parseBatchIdentity(key, user)).id);
+    user.credential_principal = @constCast("api-key:first");
+    user.user_instance_id = null;
+    try std.testing.expect(first.id != (try AntflyApiHandler.parseBatchIdentity(key, user)).id);
+}
+
+test "httpx changefeed enrollment checks the original password admission against live authority" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var user = try auth.manager.createUser("feed-reader", "original", &.{});
+    defer user.deinit(a);
+    const basic = try encodeBasicAuthorization(a, "feed-reader", "original");
+    defer a.free(basic);
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), null, null);
+    defer server.deinit();
+    var admitted = try server.authenticateRequest(.{ .authorization = basic });
+    defer admitted.deinit(a);
+    try std.testing.expect(try admitted.basicAdmissionCurrent(&server));
+    try auth.manager.updatePassword("feed-reader", "rotated");
+    try std.testing.expect(!try admitted.basicAdmissionCurrent(&server));
+    try std.testing.expectError(error.InvalidPassword, server.authenticateRequest(.{ .authorization = basic }));
+    try auth.manager.deleteUser("feed-reader");
+    var recreated = try auth.manager.createUser("feed-reader", "original", &.{});
+    defer recreated.deinit(a);
+    var fresh = try server.authenticateRequest(.{ .authorization = basic });
+    defer fresh.deinit(a);
+    try std.testing.expect(try fresh.basicAdmissionCurrent(&server));
+    try std.testing.expect(!try admitted.basicAdmissionCurrent(&server));
+    // Even a matching revision cannot identify the former account.
+    admitted.admitted_authorization_revision = fresh.admitted_authorization_revision;
+    try std.testing.expect(!try admitted.basicAdmissionCurrent(&server));
 }
 
 test "httpx changefeed create requires an idempotency key and authenticated credential" {

@@ -33,6 +33,9 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
 }
 
 test "identified batch failures preserve meaning across API and data callbacks" {
+    const command = statusFromError(error.UnsupportedTableCommand);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), command.code);
+    try std.testing.expectEqual(error.UnsupportedTableCommand, errorFromStatus(command));
     const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
     try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
     try std.testing.expectEqual(@as(c_int, 1235), unsupported.detail);
@@ -41,10 +44,8 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
     try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
-    const graph_required = statusFromError(error.IdentifiedGraphRequired);
-    try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
-    try std.testing.expectEqual(@as(c_int, 1249), graph_required.detail);
-    try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
+    for ([_]anyerror{ error.IdentifiedReceiptAbsent, error.SyncPolicyUnsatisfied }) |err|
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
 }
 
 test "windowed batch rejections preserve terminal retry semantics across callbacks" {
@@ -1378,7 +1379,7 @@ pub const Detail = enum(c_int) {
     request_from_future = 1246,
     wrong_request_scope = 1247,
     upstream_response_truncated = 1248,
-    identified_graph_required = 1249,
+    // 1249 is retired. Admission is decided before transport.
     quorum_unavailable = 1250,
     conflicting_split_transition = 1251,
     constraint_validation_failed = 1252,
@@ -1473,6 +1474,60 @@ pub const Detail = enum(c_int) {
     placement_not_voter = 1341,
     membership_entry_unavailable = 1342,
     placement_not_ready = 1343,
+    incompatible_timeline = 1344,
+    invalid_timeline_owner = 1345,
+    duplicate_timeline_baseline = 1346,
+    duplicate_timeline_vote = 1347,
+    invalid_timeline_position = 1348,
+    missing_timeline_baseline = 1349,
+    missing_timeline_clock = 1350,
+    missing_timeline_decision = 1351,
+    missing_timeline_vote = 1352,
+    stale_timeline_assignment = 1353,
+    stale_timeline_close = 1354,
+    timeline_decision_required = 1355,
+    timeline_sealed = 1356,
+    retained_read_sequence_mismatch = 1357,
+    invalid_timeline_baseline = 1358,
+    invalid_timeline_decision = 1359,
+    invalid_timeline_record = 1360,
+    unsupported_timeline_effect = 1361,
+    timeline_capacity_exceeded = 1362,
+    timeline_drain_required = 1363,
+    statement_floor_pending = 1364,
+    timeline_version_conflict = 1365,
+    timeline_artifact_epoch_changed = 1366,
+    timeline_artifact_scope_changed = 1367,
+    timeline_artifact_invalid_command = 1368,
+    invalid_table_transition_fence = 1369,
+    statement_placement_changed = 1370,
+    native_snapshot_required = 1371,
+    missing_statement_preparation = 1372,
+    missing_metadata_api = 1373,
+    missing_metadata_store = 1374,
+    invalid_sql_backend_response = 1375,
+    query_delivery_failed = 1376,
+    inference_request_too_large = 1377,
+    write_failed = 1378,
+    published_owner_displaced = 1379,
+    invalid_doc_identity = 1380,
+    invalid_doc_identity_namespace = 1381,
+    invalid_visibility_chunk = 1382,
+    invalid_visibility_deleted_chunk = 1383,
+    invalid_visibility_manifest = 1384,
+    corrupt_replay_metadata = 1385,
+    timeline_dag_cycle = 1386,
+    timeline_dag_capacity = 1387,
+    timeline_dag_not_ready = 1388,
+    timeline_dag_owner_changed = 1389,
+    timeline_dag_revision_changed = 1390,
+    timeline_dag_busy = 1391,
+    timeline_dag_attempt_conflict = 1392,
+    timeline_dag_invalid_mutation = 1393,
+    unsupported_table_command = 1394,
+    // 1395 retired. Applied reservations travel with their receipt.
+    identified_receipt_absent = 1396,
+    sync_policy_unsatisfied = 1397,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2017,6 +2072,18 @@ pub fn statusFromError(err: anyerror) Status {
         error.GroupLeaderUnavailable => status(.retryable, .group_leader_unavailable),
         error.IntentConflict => status(.conflict, .intent_conflict),
         error.VersionConflict => status(.conflict, .version_conflict),
+        error.TimelineVersionConflict => status(.conflict, .timeline_version_conflict),
+        error.TimelineArtifactEpochChanged => status(.conflict, .timeline_artifact_epoch_changed),
+        error.TimelineArtifactScopeChanged => status(.conflict, .timeline_artifact_scope_changed),
+        error.TimelineArtifactInvalidCommand => status(.conflict, .timeline_artifact_invalid_command),
+        error.TimelineDagCycle => status(.conflict, .timeline_dag_cycle),
+        error.TimelineDagCapacity => status(.conflict, .timeline_dag_capacity),
+        error.TimelineDagNotReady => status(.conflict, .timeline_dag_not_ready),
+        error.TimelineDagOwnerChanged => status(.conflict, .timeline_dag_owner_changed),
+        error.TimelineDagRevisionChanged => status(.conflict, .timeline_dag_revision_changed),
+        error.TimelineDagBusy => status(.conflict, .timeline_dag_busy),
+        error.TimelineDagAttemptConflict => status(.conflict, .timeline_dag_attempt_conflict),
+        error.TimelineDagInvalidMutation => status(.conflict, .timeline_dag_invalid_mutation),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
         error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
@@ -2651,9 +2718,11 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedProtectedDocument => status(.invalid_argument, .unsupported_protected_document),
         error.ProtectedFieldTooLarge => status(.invalid_argument, .protected_field_too_large),
         error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
+        error.UnsupportedTableCommand => status(.unsupported, .unsupported_table_command),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
-        error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
+        error.IdentifiedReceiptAbsent => status(.not_found, .identified_receipt_absent),
+        error.SyncPolicyUnsatisfied => status(.unavailable, .sync_policy_unsatisfied),
         error.RequestExpired => status(.conflict, .request_expired),
         error.RequestFromFuture => status(.conflict, .request_from_future),
         error.WrongRequestScope => status(.conflict, .wrong_request_scope),
@@ -2906,6 +2975,46 @@ pub fn statusFromError(err: anyerror) Status {
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
         error.CapacityUnavailable => status(.unavailable, .capacity_unavailable),
         error.ResolverMergeNamespaceChange => status(.conflict, .resolver_merge_namespace_change),
+        error.IncompatibleTimeline => status(.conflict, .incompatible_timeline),
+        error.InvalidTimelineOwner => status(.conflict, .invalid_timeline_owner),
+        error.InvalidSqlBackendResponse => status(.internal, .invalid_sql_backend_response),
+        error.QueryDeliveryFailed => status(.internal, .query_delivery_failed),
+        error.InferenceRequestTooLarge => status(.invalid_argument, .inference_request_too_large),
+        error.WriteFailed => status(.internal, .write_failed),
+        // Both are observed during captures. Preserve their distinction:
+        // only admission can discard a cover, never delivery or execution.
+        error.PublishedOwnerDisplaced => status(.retryable, .published_owner_displaced),
+        error.InvalidTableTransitionFence => status(.conflict, .invalid_table_transition_fence),
+        error.StatementPlacementChanged => status(.conflict, .statement_placement_changed),
+        error.NativeSnapshotRequired => status(.unavailable, .native_snapshot_required),
+        error.MissingStatementPreparation => status(.not_found, .missing_statement_preparation),
+        error.MissingMetadataApi => status(.unavailable, .missing_metadata_api),
+        error.MissingMetadataStore => status(.unavailable, .missing_metadata_store),
+        error.DuplicateTimelineBaseline => status(.conflict, .duplicate_timeline_baseline),
+        error.DuplicateTimelineVote => status(.conflict, .duplicate_timeline_vote),
+        error.InvalidTimelinePosition => status(.conflict, .invalid_timeline_position),
+        error.InvalidDocIdentity => status(.corrupt, .invalid_doc_identity),
+        error.InvalidDocIdentityNamespace => status(.corrupt, .invalid_doc_identity_namespace),
+        error.InvalidVisibilityChunk => status(.corrupt, .invalid_visibility_chunk),
+        error.InvalidVisibilityDeletedChunk => status(.corrupt, .invalid_visibility_deleted_chunk),
+        error.InvalidVisibilityManifest => status(.corrupt, .invalid_visibility_manifest),
+        error.CorruptReplayMetadata => status(.corrupt, .corrupt_replay_metadata),
+        error.MissingTimelineBaseline => status(.conflict, .missing_timeline_baseline),
+        error.MissingTimelineClock => status(.conflict, .missing_timeline_clock),
+        error.MissingTimelineDecision => status(.conflict, .missing_timeline_decision),
+        error.MissingTimelineVote => status(.conflict, .missing_timeline_vote),
+        error.StaleTimelineAssignment => status(.conflict, .stale_timeline_assignment),
+        error.StaleTimelineClose => status(.conflict, .stale_timeline_close),
+        error.TimelineDecisionRequired => status(.conflict, .timeline_decision_required),
+        error.TimelineSealed => status(.conflict, .timeline_sealed),
+        error.RetainedReadSequenceMismatch => status(.conflict, .retained_read_sequence_mismatch),
+        error.InvalidTimelineBaseline => status(.invalid_argument, .invalid_timeline_baseline),
+        error.InvalidTimelineDecision => status(.invalid_argument, .invalid_timeline_decision),
+        error.InvalidTimelineRecord => status(.invalid_argument, .invalid_timeline_record),
+        error.UnsupportedTimelineEffect => status(.invalid_argument, .unsupported_timeline_effect),
+        error.TimelineCapacityExceeded => status(.retryable, .timeline_capacity_exceeded),
+        error.TimelineDrainRequired => status(.retryable, .timeline_drain_required),
+        error.StatementFloorPending => status(.retryable, .statement_floor_pending),
         error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
@@ -3398,6 +3507,45 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
         .capacity_unavailable => "CapacityUnavailable",
         .resolver_merge_namespace_change => "ResolverMergeNamespaceChange",
+        .incompatible_timeline => "IncompatibleTimeline",
+        .invalid_timeline_owner => "InvalidTimelineOwner",
+        .invalid_sql_backend_response => "InvalidSqlBackendResponse",
+        .query_delivery_failed => "QueryDeliveryFailed",
+        .inference_request_too_large => "InferenceRequestTooLarge",
+        .write_failed => "WriteFailed",
+        .published_owner_displaced => "PublishedOwnerDisplaced",
+        .invalid_table_transition_fence => "InvalidTableTransitionFence",
+        .statement_placement_changed => "StatementPlacementChanged",
+        .native_snapshot_required => "NativeSnapshotRequired",
+        .missing_statement_preparation => "MissingStatementPreparation",
+        .missing_metadata_api => "MissingMetadataApi",
+        .missing_metadata_store => "MissingMetadataStore",
+        .duplicate_timeline_baseline => "DuplicateTimelineBaseline",
+        .duplicate_timeline_vote => "DuplicateTimelineVote",
+        .invalid_timeline_position => "InvalidTimelinePosition",
+        .invalid_doc_identity => "InvalidDocIdentity",
+        .invalid_doc_identity_namespace => "InvalidDocIdentityNamespace",
+        .invalid_visibility_chunk => "InvalidVisibilityChunk",
+        .invalid_visibility_deleted_chunk => "InvalidVisibilityDeletedChunk",
+        .invalid_visibility_manifest => "InvalidVisibilityManifest",
+        .corrupt_replay_metadata => "CorruptReplayMetadata",
+        .missing_timeline_baseline => "MissingTimelineBaseline",
+        .missing_timeline_clock => "MissingTimelineClock",
+        .missing_timeline_decision => "MissingTimelineDecision",
+        .missing_timeline_vote => "MissingTimelineVote",
+        .stale_timeline_assignment => "StaleTimelineAssignment",
+        .stale_timeline_close => "StaleTimelineClose",
+        .timeline_decision_required => "TimelineDecisionRequired",
+        .timeline_sealed => "TimelineSealed",
+        .retained_read_sequence_mismatch => "RetainedReadSequenceMismatch",
+        .invalid_timeline_baseline => "InvalidTimelineBaseline",
+        .invalid_timeline_decision => "InvalidTimelineDecision",
+        .invalid_timeline_record => "InvalidTimelineRecord",
+        .unsupported_timeline_effect => "UnsupportedTimelineEffect",
+        .timeline_capacity_exceeded => "TimelineCapacityExceeded",
+        .timeline_drain_required => "TimelineDrainRequired",
+        .statement_floor_pending => "StatementFloorPending",
+        .join_worker_owned_locally => "JoinWorkerOwnedLocally",
         .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
@@ -3475,6 +3623,18 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .group_leader_unavailable => "GroupLeaderUnavailable",
         .intent_conflict => "IntentConflict",
         .version_conflict => "VersionConflict",
+        .timeline_version_conflict => "TimelineVersionConflict",
+        .timeline_artifact_epoch_changed => "TimelineArtifactEpochChanged",
+        .timeline_artifact_scope_changed => "TimelineArtifactScopeChanged",
+        .timeline_artifact_invalid_command => "TimelineArtifactInvalidCommand",
+        .timeline_dag_cycle => "TimelineDagCycle",
+        .timeline_dag_capacity => "TimelineDagCapacity",
+        .timeline_dag_not_ready => "TimelineDagNotReady",
+        .timeline_dag_owner_changed => "TimelineDagOwnerChanged",
+        .timeline_dag_revision_changed => "TimelineDagRevisionChanged",
+        .timeline_dag_busy => "TimelineDagBusy",
+        .timeline_dag_attempt_conflict => "TimelineDagAttemptConflict",
+        .timeline_dag_invalid_mutation => "TimelineDagInvalidMutation",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
         .upstream_response_truncated => "UpstreamResponseTruncated",
@@ -4096,7 +4256,6 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
         .backend_runtime_unavailable => "BackendRuntimeUnavailable",
         .application_decoder_unavailable => "ApplicationDecoderUnavailable",
-        .join_worker_owned_locally => "JoinWorkerOwnedLocally",
         .native_primary_retired => "NativePrimaryRetired",
         .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
         .managed_row_outside_range => "ManagedRowOutsideRange",
@@ -4112,9 +4271,11 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .semantic_index_required => "SemanticIndexRequired",
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
+        .unsupported_table_command => "UnsupportedTableCommand",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
-        .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
+        .identified_receipt_absent => "IdentifiedReceiptAbsent",
+        .sync_policy_unsatisfied => "SyncPolicyUnsatisfied",
         .request_expired => "RequestExpired",
         .request_from_future => "RequestFromFuture",
         .wrong_request_scope => "WrongRequestScope",
@@ -4320,7 +4481,7 @@ test "transaction capacity rejection retains a permanent public status" {
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
-    inline for (.{ error.IntentConflict, error.VersionConflict, error.MergePageRequired }) |err| {
+    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.TimelineDagCycle, error.TimelineDagCapacity, error.TimelineDagNotReady, error.TimelineDagOwnerChanged, error.TimelineDagRevisionChanged, error.TimelineDagBusy, error.TimelineDagAttemptConflict, error.TimelineDagInvalidMutation, error.MergePageRequired }) |err| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
         try std.testing.expectEqual(err, errorFromStatus(value));
@@ -5422,6 +5583,53 @@ test "SQL shape rejection retains a definite unsupported error across runtime ca
 
 test "storage capacity and resolver namespace errors survive compiled callbacks" {
     inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
+        try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "ranked and timeline callbacks retain typed owner failures" {
+    for ([_]anyerror{
+        error.IncompatibleTimeline,
+        error.InvalidTimelineOwner,
+        error.InvalidSqlBackendResponse,
+        error.QueryDeliveryFailed,
+        error.InferenceRequestTooLarge,
+        error.WriteFailed,
+        error.PrefixChanged,
+        error.PublishedOwnerDisplaced,
+        error.InvalidTableTransitionFence,
+        error.StatementPlacementChanged,
+        error.NativeSnapshotRequired,
+        error.MissingStatementPreparation,
+        error.MissingMetadataApi,
+        error.MissingMetadataStore,
+        error.DuplicateTimelineBaseline,
+        error.DuplicateTimelineVote,
+        error.InvalidTimelinePosition,
+        error.InvalidDocIdentity,
+        error.InvalidDocIdentityNamespace,
+        error.InvalidVisibilityChunk,
+        error.InvalidVisibilityDeletedChunk,
+        error.InvalidVisibilityManifest,
+        error.CorruptReplayMetadata,
+        error.MissingTimelineBaseline,
+        error.MissingTimelineClock,
+        error.MissingTimelineDecision,
+        error.MissingTimelineVote,
+        error.StaleTimelineAssignment,
+        error.StaleTimelineClose,
+        error.TimelineDecisionRequired,
+        error.TimelineSealed,
+        error.RetainedReadSequenceMismatch,
+        error.InvalidTimelineBaseline,
+        error.InvalidTimelineDecision,
+        error.InvalidTimelineRecord,
+        error.UnsupportedTimelineEffect,
+        error.TimelineCapacityExceeded,
+        error.TimelineDrainRequired,
+        error.StatementFloorPending,
+        error.JoinWorkerOwnedLocally,
+    }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }
 }

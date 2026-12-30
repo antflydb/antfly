@@ -28,6 +28,25 @@
 
 const std = @import("std");
 
+/// Remove only the specific outer conjunction produced by policy injection.
+/// The separately evaluated policy still governs the candidate scope.
+pub fn stripInjectedPolicyAlloc(alloc: std.mem.Allocator, filter_json: []const u8, policy_json: []const u8) !?[]const u8 {
+    if (filter_json.len == 0 or policy_json.len == 0) return null;
+    if (std.mem.eql(u8, filter_json, policy_json)) return "";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, filter_json, .{ .parse_numbers = false });
+    if (parsed != .object or parsed.object.count() != 1) return null;
+    const conjuncts = parsed.object.get("conjuncts") orelse return null;
+    if (conjuncts != .array or conjuncts.array.items.len != 2) return null;
+    const policy = try std.json.parseFromSliceLeaky(std.json.Value, scratch, policy_json, .{ .parse_numbers = false });
+    const expected = try std.json.Stringify.valueAlloc(scratch, policy, .{});
+    const actual = try std.json.Stringify.valueAlloc(scratch, conjuncts.array.items[1], .{});
+    if (!std.mem.eql(u8, actual, expected)) return null;
+    return try std.json.Stringify.valueAlloc(alloc, conjuncts.array.items[0], .{});
+}
+
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const Array = std.json.Array;
@@ -35,6 +54,57 @@ const Array = std.json.Array;
 pub const Error = error{ OutOfMemory, InvalidQueryRequest };
 
 pub const max_depth: usize = 64;
+
+pub fn decodePatternJsonPointerSegmentAlloc(
+    alloc: std.mem.Allocator,
+    encoded: []const u8,
+) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, encoded, '~') == null) return encoded;
+    const decoded = try alloc.alloc(u8, encoded.len);
+    errdefer alloc.free(decoded);
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < encoded.len) {
+        if (encoded[read] != '~') {
+            decoded[written] = encoded[read];
+            read += 1;
+            written += 1;
+            continue;
+        }
+        if (read + 1 >= encoded.len) return error.InvalidArgument;
+        decoded[written] = switch (encoded[read + 1]) {
+            '0' => '~',
+            '1' => '/',
+            else => return error.InvalidArgument,
+        };
+        read += 2;
+        written += 1;
+    }
+    return try alloc.realloc(decoded, written);
+}
+
+/// Native indexes use dotted source paths. Only translate pointers whose
+/// components have the same meaning; literal dots and array positions need
+/// stored evaluation rather than an approximate index predicate.
+/// Borrow ordinary fields. The caller owns the result for a pointer.
+pub fn nativeFilterFieldAlloc(alloc: std.mem.Allocator, field: []const u8) ![]const u8 {
+    if (!std.mem.startsWith(u8, field, "/")) {
+        if (field.len == 0) return error.InvalidArgument;
+        return field;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var parts = std.mem.splitScalar(u8, field[1..], '/');
+    while (parts.next()) |part| {
+        const decoded = try decodePatternJsonPointerSegmentAlloc(alloc, part);
+        defer if (std.mem.indexOfScalar(u8, part, '~') != null) alloc.free(decoded);
+        if (decoded.len == 0 or std.mem.indexOfScalar(u8, decoded, '.') != null) return error.InvalidArgument;
+        if (std.fmt.parseInt(u64, decoded, 10)) |_| return error.InvalidArgument else |_| {}
+        if (out.items.len != 0) try out.append(alloc, '.');
+        try out.appendSlice(alloc, decoded);
+    }
+    return out.toOwnedSlice(alloc);
+}
 
 /// A field addressed by declared column name or by JSON pointer.
 pub const Target = union(enum) {

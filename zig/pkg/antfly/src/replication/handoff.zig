@@ -16,7 +16,7 @@
 //! Identity of a cold Raft-to-QuePaxa handoff. The host pins the source
 //! incarnation and application snapshot and authenticates receipt provenance.
 const std = @import("std");
-const request_identity = @import("request_identity.zig");
+const request_envelope = @import("request_envelope.zig");
 const return_image = @import("return_image.zig");
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
@@ -286,6 +286,9 @@ pub const ReturnPlan = struct {
     /// Protected native plans bind the Raft checkpoint receipt stream.
     /// Clear plans retain the QuePaxa source-order digest.
     receipts_sha256: [32]u8,
+    /// Executed slot-bound and windowed requests have durable outcomes, but
+    /// their IDs cannot be reserved in the destination's opaque namespace.
+    scoped_outcomes_sha256: ?[32]u8 = null,
     /// Voter responsible for reproducing the approved physical image. A null
     /// source requires every signer to reproduce the same bytes.
     image_source: ?u64 = null,
@@ -309,6 +312,15 @@ pub const ReturnPlan = struct {
         if (self.identified_rows and self.image_source == null) return error.InvalidHandoffPlan;
         if (self.protected_native and (!self.identified_rows or self.cut <= 1)) return error.InvalidHandoffPlan;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        // Old nonempty exports have no lifetime proof in their stored rows.
+        // Bind the projection rule in the plan itself, including on remount.
+        // A legacy empty export had no executed commands and remains valid.
+        if (self.scoped_outcomes_sha256) |results| {
+            hash.update("Antfly opaque replay with scoped outcomes v1");
+            hash.update(&results);
+        } else if (!std.mem.eql(u8, &self.receipts_sha256, &try replayReceiptHash(&.{}, self.cut))) {
+            hash.update("Antfly opaque replay v1");
+        }
         if (self.image_source) |node| {
             if (std.mem.indexOfScalar(u64, self.source_voters, node) == null) return error.InvalidHandoffPlan;
             hash.update(if (self.protected_native)
@@ -445,6 +457,7 @@ pub const ReturnPlan = struct {
 
         var offset: u64 = if (log.config.snapshot_base) |base| base.index else 0;
         var prefix = try log.prefixHash(offset);
+        var scoped: ScopedOutcomes = .{};
         var matched: usize = 0;
         while (offset < before_seal) {
             const entry = (try log.next(a, offset)) orelse return error.IncompleteHandoff;
@@ -452,16 +465,17 @@ pub const ReturnPlan = struct {
             offset = entry.slot.index;
             prefix = entry.extendPrefix(prefix);
             if (entry.disposition != .execute) continue;
+            const outcome = try application.raftReturnOutcome(self.source_group, offset, entry.value, prefix);
+            const expected = (try scoped.observe(entry, &outcome)) orelse continue;
             if (matched == rows.len) return error.IncompleteHandoff;
             const row = rows[matched];
-            if (row.index != entry.slot.index or row.request != entry.content.request or row.value != entry.value or
-                !std.meta.eql(row.request_digest, try request_identity.fromAdmitted(entry.content.bytes())))
+            if (row.index != expected.index or row.request != expected.request or row.value != expected.value or
+                !std.meta.eql(row.request_digest, expected.request_digest) or !std.mem.eql(u8, row.outcome, expected.outcome))
                 return error.ConflictingHandoff;
-            const outcome = try application.raftReturnOutcome(self.source_group, row.index, row.value, prefix);
-            if (!std.mem.eql(u8, row.outcome, &outcome)) return error.ConflictingHandoff;
             matched += 1;
         }
-        if (matched != rows.len) return error.ConflictingHandoff;
+        if (matched != rows.len or !std.meta.eql(scoped.finish(), self.scoped_outcomes_sha256))
+            return error.ConflictingHandoff;
         return applied;
     }
 
@@ -541,7 +555,41 @@ pub const ReplayReceipt = struct {
     request: u128,
     value: u256,
     outcome: []const u8,
-    request_digest: ?request_identity.Digest = null,
+    request_digest: ?request_envelope.Digest = null,
+};
+
+/// The log authenticates each command's digest domain before returning it.
+/// Only opaque commands own a durable ID across a change of consensus engine.
+/// The prefix covers every value but does not cover application rejections.
+pub const ScopedOutcomes = struct {
+    hash: ?std.crypto.hash.sha2.Sha256 = null,
+
+    /// Observe one executed decision. The returned receipt borrows outcome.
+    pub fn observe(self: *ScopedOutcomes, entry: anytype, outcome: *const [4]u8) !?ReplayReceipt {
+        const request = entry.content.request;
+        const bytes = entry.content.bytes();
+        const fingerprint = try request_envelope.fromAdmitted(bytes);
+        if (entry.request_class == .control) return error.ConflictingHandoff;
+        if (entry.request_class == .command) return .{
+            .index = entry.slot.index,
+            .request = request,
+            .value = entry.value,
+            .outcome = outcome,
+            .request_digest = fingerprint,
+        };
+        if (self.hash == null) {
+            self.hash = std.crypto.hash.sha2.Sha256.init(.{});
+            self.hash.?.update("Antfly QuePaxa scoped outcomes v1");
+        }
+        hashInt(&self.hash.?, entry.slot.index);
+        hashInt(&self.hash.?, entry.value);
+        self.hash.?.update(outcome);
+        return null;
+    }
+
+    pub fn finish(self: *ScopedOutcomes) ?[32]u8 {
+        return if (self.hash) |*hash| hash.finalResult() else null;
+    }
 };
 
 pub fn hasRequestDigests(rows: []const ReplayReceipt) bool {
@@ -890,6 +938,20 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
         try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, application, snapshot, &rows, key));
     }
     try plan.verify(auth, &seals, snapshot, &rows);
+    // The old signed projection omitted the request class. Even a correctly
+    // signed legacy package cannot prove this nonempty set was opaque at mount.
+    var prior: Authorization = .{ .verification_root = root, .plan_digest = undefined };
+    _ = try std.fmt.hexToBytes(&prior.plan_digest, "66d25496df802bac85b8aa6a39c2e46a5489d3c45a45e823d15e67e152f2224a");
+    const prior_seals = [_]Receipt{
+        Receipt.signVerifiedReturn(3, prior.plan_digest, voterKey(root, 41, 3)),
+        Receipt.signVerifiedReturn(1, prior.plan_digest, voterKey(root, 41, 1)),
+    };
+    try std.testing.expectError(error.ConflictingHandoff, plan.verify(prior, &prior_seals, snapshot, &rows));
+    var empty = plan;
+    empty.cut = 1;
+    empty.prefix_hash = @splat(0);
+    empty.receipts_sha256 = try replayReceiptHash(&.{}, 1);
+    try std.testing.expectEqualStrings("95a7e429ba0eeaa47971c52512e2e81a3a51f041d009196d4f3a234d844f6877", &std.fmt.bytesToHex(try empty.digest(), .lower));
     try std.testing.expectError(error.IncompleteHandoff, plan.verify(auth, seals[0..1], snapshot, &rows));
     try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &.{ seals[0], seals[0] }, snapshot, &rows));
     var corrupted = seals;
@@ -921,4 +983,131 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
         .snapshot_hash = plan.snapshot_sha256,
     };
     try std.testing.expectError(error.IncompleteHandoff, plan.attest(a, &logs[2], application, snapshot, &.{}, voterKey(root, plan.source_group, 2)));
+}
+
+test "QuePaxa return keeps only opaque IDs but witnesses every scoped outcome" {
+    const qp = @import("quepaxa");
+    const checkpoint = @import("replication_checkpoint");
+    const returns = @import("return_export.zig");
+    const Log = qp.ReplicaLog(3, qp.testing.MemoryWal);
+    const a = std.testing.allocator;
+    const snapshot = "state after every command";
+    const rejection = [4]u8{ 2, 0, 0, 0 };
+    const Application = struct {
+        log: *Log,
+        applied: u64,
+        changed: ?u64 = null,
+
+        pub fn raftReturnAppliedCut(self: *@This(), _: u64, _: u64) !AppliedCut {
+            return .{ .index = self.applied, .hash = try self.log.prefixHash(self.applied) };
+        }
+
+        pub fn raftReturnOutcome(self: *@This(), _: u64, index: u64, value: u256, prefix: [32]u8) ![4]u8 {
+            try std.testing.expectEqual((try self.log.committedPosition(index)).value, value);
+            try std.testing.expectEqual(try self.log.prefixHash(index), prefix);
+            try std.testing.expect(index <= 4);
+            if (self.changed == index) return .{ 1, 0, 0, 0 };
+            return if (index == 4) rejection else [4]u8{ 0, 0, 0, 0 };
+        }
+
+        pub fn prepareRaftReturnSnapshot(self: *@This(), _: u64, _: u64) !checkpoint.Pin {
+            return .{ .ptr = self, .vtable = &.{ .materialize = materialize, .deinit = deinit } };
+        }
+
+        fn materialize(_: *anyopaque, alloc: std.mem.Allocator) anyerror!checkpoint.Materialization {
+            return .{ .bytes = try alloc.dupe(u8, snapshot) };
+        }
+
+        fn deinit(_: *anyopaque) void {}
+
+        pub fn raftReturnSnapshotHash(_: *@This(), _: std.mem.Allocator, _: u64, _: u64) ![32]u8 {
+            return (return_image.Image{ .bytes = snapshot }).digest();
+        }
+    };
+
+    const request = Log.slotBoundRequest(1, 9);
+    try std.testing.expectEqual(request, Log.windowedRequest(1, 9));
+    const windowed = try request_envelope.Statement.encodeWindowed(a, @splat(13), "{\"row\":1}");
+    defer a.free(windowed);
+    const fingerprint: request_envelope.Digest = @splat(42);
+    const command = try request_envelope.Statement.encode(a, request, fingerprint, "{\"row\":2}");
+    defer a.free(command);
+    const destination: returns.Destination = .{
+        .migration = 92,
+        .group = 41,
+        .incarnation = "22222222222222222222222222222222".*,
+        .voters = &.{ 4, 5, 6 },
+        .image_source = 1,
+    };
+    var wals: [2]qp.testing.MemoryWal = @splat(.{ .allocator = a });
+    defer for (&wals) |*wal| wal.deinit();
+    var logs: [2]Log = undefined;
+    var initialized: usize = 0;
+    defer for (logs[0..initialized]) |*log| log.deinit();
+    for (&logs, &wals, 1..) |*log, *wal, node| {
+        log.* = try Log.create(a, wal, .{
+            .node = node,
+            .members = .{ 1, 2, 3 },
+            .group = 41,
+            .epoch = 1,
+            .application = 5,
+            .incarnation = "11111111111111111111111111111111".*,
+            .ordered_membership = true,
+        });
+        initialized += 1;
+        try log.catchUp(3, try log.slot(1), Log.slotBoundDigest(request, "slot"), request, "slot");
+        try log.catchUp(3, try log.slot(2), Log.windowedDigest(request, windowed), request, windowed);
+        // A windowed-only numeric ID must also remain free for a future opaque command.
+        try log.catchUp(3, try log.slot(3), Log.windowedDigest(17, "window"), 17, "window");
+    }
+    var source: Application = .{ .log = &logs[0], .applied = 3 };
+    {
+        var scoped = try (try returns.pin(a, source.log, &source, destination, 3)).materialize(1024);
+        defer scoped.deinit();
+        try std.testing.expectEqual(0, scoped.receipts.len);
+        try std.testing.expect(scoped.plan.scoped_outcomes_sha256 != null);
+    }
+    for (&logs) |*log| {
+        try log.catchUp(3, try log.slot(4), Log.digest(request, command), request, command);
+        try log.catchUp(3, try log.slot(5), Log.digest(request, command), request, command);
+    }
+    source.applied = 5;
+    var draft = try (try returns.pin(a, source.log, &source, destination, 5)).materialize(1024);
+    defer draft.deinit();
+    const plan = draft.plan;
+    const rows = draft.receipts;
+    try std.testing.expectEqual(try source.log.prefixHash(5), plan.prefix_hash);
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(request, rows[0].request);
+    try std.testing.expectEqual(4, rows[0].index);
+    try std.testing.expectEqual(Log.digest(request, command), rows[0].value);
+    try std.testing.expectEqual(fingerprint, rows[0].request_digest.?);
+    try std.testing.expectEqualSlices(u8, &rejection, rows[0].outcome);
+
+    const auth: Authorization = .{ .plan_digest = try plan.digest(), .verification_root = @splat(81) };
+    const terminal: Log.RaftReturn = .{ .cut = plan.cut, .plan_digest = auth.plan_digest };
+    const bytes = try terminal.encode(2);
+    for (&logs) |*log| {
+        try log.retain(Log.sealDigest(&bytes), 0, &bytes);
+        try log.learnFrom(3, try log.slot(plan.cut), Log.sealDigest(&bytes));
+    }
+    const producer = try plan.attest(a, source.log, &source, draft.snapshot, rows, voterKey(auth.verification_root, 41, 1));
+    var witness: Application = .{ .log = &logs[1], .applied = plan.cut };
+    const key = voterKey(auth.verification_root, 41, 2);
+    const seal = try plan.attestWitness(a, witness.log, &witness, rows, key);
+    // A fresh target reopens the approved plan from JSON on restart.
+    const encoded = try std.json.Stringify.valueAlloc(a, plan, .{});
+    defer a.free(encoded);
+    var reopened = try std.json.parseFromSlice(ReturnPlan, a, encoded, .{});
+    defer reopened.deinit();
+    try reopened.value.verify(auth, &.{ producer, seal }, draft.snapshot, rows);
+    // The committed prefix is unchanged. Neither scoped class may hide a
+    // different journal result, and the ordinary rejection is still checked.
+    for (1..5) |slot| {
+        witness.changed = slot;
+        try std.testing.expectError(error.ConflictingHandoff, plan.attestWitness(a, witness.log, &witness, rows, key));
+    }
+    var stripped = plan;
+    stripped.scoped_outcomes_sha256 = null;
+    try std.testing.expectError(error.ConflictingHandoff, stripped.verify(auth, &.{ producer, seal }, draft.snapshot, rows));
 }

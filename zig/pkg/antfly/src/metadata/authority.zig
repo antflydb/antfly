@@ -19,6 +19,7 @@ pub const MutationOutcome = enum { unknown, not_applied };
 
 pub const unavailable_message = "metadata authority unavailable";
 const retryable = [_]anyerror{
+    error.MetadataTopologyNotSubmitted,
     error.NotLeader,
     error.ProposalDropped,
     error.LeaderTransferInProgress,
@@ -47,12 +48,13 @@ pub fn isAuthorityUnavailable(status: u16, body: []const u8) bool {
     return false;
 }
 
-/// Side-effecting clients may replay a mutation only when Raft rejected it
-/// before assigning a log index. Keep this deliberately narrower than the
+/// Side-effecting clients may replay a mutation only when validation or
+/// consensus rejected it before assigning a log index. Keep this deliberately narrower than the
 /// general authority retry set: read timeouts and reconcile-lease failures do
 /// not prove that a preceding mutation was never admitted.
 pub fn isMutationNotAdmittedError(err: anyerror) bool {
     return switch (err) {
+        error.MetadataTopologyNotSubmitted,
         error.NotLeader,
         error.ProposalDropped,
         error.LeaderTransferInProgress,

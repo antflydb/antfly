@@ -91,7 +91,7 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
             self.setting_authority_issuer orelse return ctx.status(403).text("setting authority unavailable"),
             if (admin_grant) .admin else .read,
             body,
-            @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)),
+            @intCast(@divFloor(std.Io.Clock.real.now(ctx.io).nanoseconds, std.time.ns_per_s)),
             ctx.header(authority.header_name) orelse return ctx.status(403).text("setting authority grant required"),
         ) catch return ctx.status(403).text("invalid setting authority grant");
     }

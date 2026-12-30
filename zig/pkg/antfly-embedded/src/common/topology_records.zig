@@ -23,6 +23,11 @@ pub const RelationPersistence = @import("relation_persistence.zig");
 pub const RelationPersistenceCodec = @import("relation_persistence_codec.zig");
 
 pub const TableRecord = struct {
+    /// Bound by distributed CREATE before replication. Remains true after
+    /// installation so the table cannot be silently downgraded by a rewrite.
+    requires_statement_timeline: bool = false,
+    /// Internal activation decision. Ordinary table mutations preserve it.
+    statement_timeline: ?StatementTimeline = null,
     /// Server-bound local row lifetime; never accepted as public table input.
     sql_persistence: ?RelationPersistence.Descriptor = null,
     /// Physical backing rows belong to this logical materialized-view identity.
@@ -71,6 +76,53 @@ pub const TableRecord = struct {
             if (!requirements.valid()) return error.InvalidSchemaReaderRequirements;
     }
 
+    pub const StatementTimeline = struct {
+        lineage: [16]u8,
+        activation_epoch: u64,
+
+        // Only activation changes history. Elections, range boundaries
+        // and clock samples never enter this identity.
+        pub fn derive(incarnation: [32]u8, table_id: u64, epoch: u64) !@This() {
+            if (table_id == 0 or epoch == 0 or !@import("../metadata/incarnation.zig").isValid(incarnation))
+                return error.InvalidStatementTimeline;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-lineage/ATL1");
+            hash.update(&incarnation);
+            var key: [16]u8 = undefined;
+            std.mem.writeInt(u64, key[0..8], table_id, .big);
+            std.mem.writeInt(u64, key[8..16], epoch, .big);
+            hash.update(&key);
+            var lineage: [16]u8 = undefined;
+            hash.final(&lineage);
+            const result = @This(){ .activation_epoch = epoch, .lineage = lineage };
+            try result.validate();
+            return result;
+        }
+
+        pub fn requireAuthority(self: @This(), incarnation: ?[32]u8, table_id: u64) !void {
+            const expected = try derive(incarnation orelse return error.InvalidStatementTimeline, table_id, self.activation_epoch);
+            if (!std.meta.eql(expected, self)) return error.InvalidStatementTimeline;
+        }
+
+        pub fn validate(self: @This()) !void {
+            if (self.activation_epoch == 0 or std.mem.allEqual(u8, &self.lineage, 0))
+                return error.InvalidStatementTimeline;
+        }
+    };
+
+    /// Catalog existence precedes activation. Only the completed timeline
+    /// permits a marked table to serve or acknowledge CREATE as ready.
+    pub fn awaitingStatementTimeline(self: *const TableRecord) bool {
+        return self.requires_statement_timeline and self.statement_timeline == null;
+    }
+
+    pub fn eligibleForFreshTimeline(self: TableRecord) bool {
+        return self.storage.engine == .local and self.storage_migration == null and
+            self.sql_persistence == null and self.sql_materialized_view_id == null and
+            self.read_schema_json.len == 0 and self.relational_retirement_json.len == 0 and
+            self.restore_backup_id.len == 0 and self.restore_location.len == 0;
+    }
+
     /// The native integrity writer reflects members recursively. A default
     /// added since the v0.3.12 restore plan must not change its digest. All
     /// fields that existed then (including the empty derived projection)
@@ -83,7 +135,8 @@ pub const TableRecord = struct {
         if (comptime std.mem.eql(u8, name, "full_text_read_index")) return self.full_text_read_index == null;
         if (comptime std.mem.eql(u8, name, "routing_storage_binding")) return self.routing_storage_binding == null;
         if (comptime std.mem.eql(u8, name, "routing_has_dag")) return !self.routing_has_dag;
-        return false;
+        if (comptime std.mem.eql(u8, name, "requires_statement_timeline")) return !self.requires_statement_timeline;
+        return std.mem.eql(u8, name, "statement_timeline") and self.statement_timeline == null;
     }
 
     pub fn jsonStringify(self: TableRecord, jw: anytype) !void {

@@ -22,6 +22,7 @@ import json
 import secrets
 import sys
 import time
+from itertools import cycle
 from urllib.error import URLError
 from urllib.parse import quote
 
@@ -192,7 +193,7 @@ class DataDrill(Drill):
             self.launch(node, 1)
         for node in DATA:
             self.connect(node)
-        self.wait_for_registration()
+        self.enroll_store_roots(self.wait_for_registration())
 
     def wait_for_registration(self):
         # Initial admission can precede local root recovery. Require another
@@ -212,35 +213,204 @@ class DataDrill(Drill):
             except (TimeoutError, URLError, ConnectionError):
                 status = 503
             if status == 200:
+                snapshot = json.loads(body, object_pairs_hook=unique_fields)
+                if snapshot["status"]["metadata_incarnation"] != self.incarnation:
+                    raise RuntimeError("unexpected catalog incarnation")
+                stores = {row["store_id"]: row for row in snapshot["stores"]}
+                if len(stores) != len(snapshot["stores"]) or any(
+                    node not in DATA or row["node_id"] != node
+                    for node, row in stores.items()
+                ):
+                    raise RuntimeError("unexpected data store owner")
                 live = {
-                    int(store["store_id"]): int(store["status_generation"])
-                    for store in json.loads(body)["stores"]
-                    if store["live"] is True and store["status_generation"]
+                    node: int(row["status_generation"])
+                    for node, row in stores.items()
+                    if row["live"] is True
+                    and row["status_generation"]
+                    and row["reporter_incarnation"]
+                    and row["replica_root_incarnation"]
+                    and any(row["replica_root_public_key"])
                 }
                 if set(live) != set(DATA):
                     baseline = None
                 elif baseline is None or any(live[n] < baseline[n] for n in DATA):
                     baseline = live
                 elif all(live[n] > baseline[n] for n in DATA):
-                    return
+                    return stores
             elif status not in (409, 503):
                 raise RuntimeError(f"data registration check failed with HTTP {status}")
             time.sleep(0.5)
         raise TimeoutError("waiting for live data store reports")
 
-    def call(self, node, suffix, body=None, *, request_deadline=None):
+    def public(self, node, path, body, *, request_deadline):
         password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
         auth = base64.b64encode(f"admin:{password}".encode()).decode()
         return request(
             self.api,
             node,
             "GET" if body is None else "POST",
-            "/db/v1/tables/" + self.table + suffix,
+            "/db/v1/" + path,
             body,
             signed=False,
             headers={"Authorization": "Basic " + auth},
             request_deadline=request_deadline,
         )
+
+    def call(self, node, suffix, body=None, *, request_deadline=None):
+        return self.public(
+            node,
+            "tables/" + self.table + suffix,
+            body,
+            request_deadline=request_deadline,
+        )
+
+    def store_root_proof(self, node, store):
+        # Sign only in the owner pod in this drill's namespace. The catalog
+        # can confirm the identity, never select the pod, path or incarnation.
+        raw = run(
+            self.kube
+            + [
+                "exec",
+                f"voter-{node}",
+                "--",
+                CLI,
+                "internal",
+                "store-root",
+                "proof",
+                "--replica-root-dir",
+                "/disk/replicas",
+                "--metadata-incarnation",
+                self.incarnation,
+                "--node-id",
+                str(node),
+                "--store-id",
+                str(node),
+            ]
+        )
+        proof = json.loads(raw, object_pairs_hook=unique_fields)
+        identity = proof["identity"]
+        key = store["replica_root_public_key"]
+        key = key.encode() if isinstance(key, str) else bytes(key)
+        if (
+            identity["metadata_incarnation"] != self.incarnation
+            or identity["node_id"] != node
+            or identity["store_id"] != node
+            or identity["root_incarnation"] != str(store["replica_root_incarnation"])
+            or len(key) != 32
+            or not any(key)
+            or identity["public_key"] != key.hex()
+            or not identity.get("pq_key_id")
+            or not proof.get("mldsa87")
+            or not proof.get("signature")
+            or proof.get("replaces_root") is not None
+        ):
+            raise RuntimeError(f"unexpected store-root proof for voter {node}")
+        return proof
+
+    def enroll_store_roots(self, stores):
+        proofs = [self.store_root_proof(node, stores[node]) for node in DATA]
+        # Pin the checkpoint byte order used by stores() during rotation.
+        roots = {}
+        for proof in proofs:
+            identity = proof["identity"]
+            root = int(identity["root_incarnation"])
+            roots[identity["node_id"]] = root.to_bytes(16, "little").hex()
+        if len(set(roots.values())) != len(DATA):
+            raise RuntimeError("duplicate voter root")
+        routes = cycle(DATA)
+
+        def post(action, payload, deadline):
+            try:
+                return self.public(
+                    next(routes),
+                    "store-roots/" + action,
+                    payload,
+                    request_deadline=min(deadline, time.monotonic() + 8),
+                )
+            except (TimeoutError, URLError, ConnectionError):
+                return None, None
+
+        for proof in proofs:
+            identity = proof["identity"]
+            deadline = time.monotonic() + 30
+            # request() retries only proven non-application. A missing or
+            # uncertain reply permits only observation from another gateway.
+            status, raw = post("enroll", proof, deadline)
+            if status == 200:
+                if json.loads(raw, object_pairs_hook=unique_fields) != identity:
+                    raise RuntimeError("store-root enrollment identity mismatch")
+            elif status is not None:
+                try:
+                    error = json.loads(raw)
+                except ValueError:
+                    error = raw.strip()
+                if isinstance(error, dict):
+                    error = error.get("code") or error.get("error")
+                if status != 503 or error not in (
+                    b"MetadataMutationOutcomeUnknown",
+                    "MetadataMutationOutcomeUnknown",
+                ):
+                    raise RuntimeError(
+                        f"store-root enrollment failed with HTTP {status}"
+                    )
+            while time.monotonic() < deadline:
+                status, raw = post("enrollment-status", identity, deadline)
+                if status == 200:
+                    if json.loads(raw, object_pairs_hook=unique_fields) != identity:
+                        raise RuntimeError("store-root status identity mismatch")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("store-root confirmation exceeded deadline")
+                    break
+                if status not in (None, 404, 503, 504):
+                    raise RuntimeError(f"store-root status failed with HTTP {status}")
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            else:
+                raise TimeoutError(
+                    f"store-root confirmation for voter {identity['node_id']}"
+                )
+        self.data_roots = roots
+
+    def create_table(self):
+        status, raw = self.call(DATA[0], "", {"num_shards": self.shards})
+        if status not in (200, 201, 202):
+            raise RuntimeError(f"table create failed with HTTP {status}")
+        table = json.loads(raw, object_pairs_hook=unique_fields)
+        if status == 202 and table.get("status") not in (
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ):
+            raise RuntimeError("unexpected table create outcome")
+        # A committed 202 may omit the ID. Pin the first visible identity
+        # and never repeat CREATE while publication or repair is pending.
+        table_id = None
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            visible = status in (200, 201)
+            if (visible or "name" in table) and table.get("name") != self.table:
+                raise RuntimeError("unexpected table name")
+            if visible or "table_id" in table:
+                current = str(table.get("table_id"))
+                current = int(current) if current.isdecimal() else 0
+                if current <= 0 or table_id not in (None, current):
+                    raise RuntimeError("unexpected table identity")
+                table_id = current
+            if visible and table.get("statement_ready") is True:
+                return table_id
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                break
+            try:
+                status, raw = self.call(DATA[0], "", request_deadline=deadline)
+            except (TimeoutError, URLError, ConnectionError):
+                status = 503
+            if status not in (200, 404, 503):
+                raise RuntimeError(f"table observation failed with HTTP {status}")
+            table = (
+                json.loads(raw, object_pairs_hook=unique_fields)
+                if status == 200
+                else {}
+            )
+        raise TimeoutError("waiting for statement-ready recovery table")
 
     def placement(self):
         status, body = request(
@@ -621,10 +791,7 @@ class DataDrill(Drill):
         self.start()
         self.docs = {}
         self.table = "recovery_" + secrets.token_hex(5)
-        status, body = self.call(4, "", {"num_shards": self.shards})
-        if status not in (200, 201):
-            raise RuntimeError((status, body[:300]))
-        self.table_id = int(json.loads(body)["table_id"])
+        self.table_id = self.create_table()
         deadline = time.monotonic() + 90
         while True:
             self.groups = self.placement()

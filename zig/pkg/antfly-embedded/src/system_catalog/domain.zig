@@ -65,6 +65,9 @@ pub fn namespaceRelation(kind: Kind) bool {
 /// Request-owned query preparation data, excluding topology and unrelated
 /// tables. Read schema and index generations are captured together.
 pub const QueryDefinition = struct {
+    /// Used only for planning. The execution owner validates the active
+    /// timeline against the route before admitting a statement.
+    statement_timeline: ?@import("../common/topology_records.zig").TableRecord.StatementTimeline = null,
     sql_persistence: ?RelationPersistence.Descriptor = null,
     full_text_read_index: ?[]const u8 = null,
     native_service: ?ServiceOwner = null,
@@ -77,6 +80,19 @@ pub const QueryDefinition = struct {
     lake_index_catalog_json: []const u8 = "",
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.statement_timeline) |timeline| return jw.write(.{
+            .statement_timeline = timeline,
+            .native_service = self.native_service,
+            .storage_engine = self.storage_engine,
+            .table_id = self.table_id,
+            .object_storage_generation = self.object_storage_generation,
+            .schema_json = self.schema_json,
+            .read_schema_json = self.read_schema_json,
+            .indexes_json = self.indexes_json,
+            .lake_index_catalog_json = self.lake_index_catalog_json,
+            .full_text_read_index = self.full_text_read_index,
+            .sql_persistence = self.sql_persistence,
+        });
         if (self.sql_persistence != null) return jw.write(.{ .native_service = self.native_service, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = self.schema_json, .read_schema_json = self.read_schema_json, .indexes_json = self.indexes_json, .lake_index_catalog_json = self.lake_index_catalog_json, .full_text_read_index = self.full_text_read_index, .sql_persistence = self.sql_persistence });
         if (self.native_service != null and self.full_text_read_index != null) return jw.write(.{ .native_service = self.native_service, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = self.schema_json, .read_schema_json = self.read_schema_json, .indexes_json = self.indexes_json, .lake_index_catalog_json = self.lake_index_catalog_json, .full_text_read_index = self.full_text_read_index });
         if (self.native_service != null) return jw.write(.{ .native_service = self.native_service, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = self.schema_json, .read_schema_json = self.read_schema_json, .indexes_json = self.indexes_json, .lake_index_catalog_json = self.lake_index_catalog_json });
@@ -96,7 +112,18 @@ pub const QueryDefinition = struct {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(table),
         };
-        return .{ .sql_persistence = table.sql_persistence, .full_text_read_index = table.full_text_read_index, .storage_engine = table.storage.engine, .table_id = table.table_id, .object_storage_generation = table.object_storage_generation, .schema_json = table.schema_json, .read_schema_json = table.read_schema_json, .indexes_json = if (@hasField(T, "query_indexes_json")) (if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json) else table.indexes_json, .lake_index_catalog_json = table.lake_index_catalog_json };
+        return .{
+            .statement_timeline = if (@hasField(T, "statement_timeline")) table.statement_timeline else null,
+            .sql_persistence = table.sql_persistence,
+            .full_text_read_index = table.full_text_read_index,
+            .storage_engine = table.storage.engine,
+            .table_id = table.table_id,
+            .object_storage_generation = table.object_storage_generation,
+            .schema_json = table.schema_json,
+            .read_schema_json = table.read_schema_json,
+            .indexes_json = if (@hasField(T, "query_indexes_json")) (if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json) else table.indexes_json,
+            .lake_index_catalog_json = table.lake_index_catalog_json,
+        };
     }
     pub fn clone(self: @This(), alloc: std.mem.Allocator) !@This() {
         const schema = try alloc.dupe(u8, self.schema_json);
@@ -107,7 +134,13 @@ pub const QueryDefinition = struct {
         errdefer alloc.free(indexes);
         const full_text_read_index = if (self.full_text_read_index) |name| try alloc.dupe(u8, name) else null;
         errdefer if (full_text_read_index) |name| alloc.free(name);
-        return .{ .sql_persistence = self.sql_persistence, .native_service = self.native_service, .full_text_read_index = full_text_read_index, .storage_engine = self.storage_engine, .table_id = self.table_id, .object_storage_generation = self.object_storage_generation, .schema_json = schema, .read_schema_json = read_schema, .indexes_json = indexes, .lake_index_catalog_json = try alloc.dupe(u8, self.lake_index_catalog_json) };
+        var copy = self;
+        copy.full_text_read_index = full_text_read_index;
+        copy.schema_json = schema;
+        copy.read_schema_json = read_schema;
+        copy.indexes_json = indexes;
+        copy.lake_index_catalog_json = try alloc.dupe(u8, self.lake_index_catalog_json);
+        return copy;
     }
     pub fn requireRequestAccess(self: @This(), capability: ?ServiceOwner, owner: ?RelationPersistence.Owner) !void {
         try @import("../common/service_ownership.zig").requireAccess(self.native_service, capability);

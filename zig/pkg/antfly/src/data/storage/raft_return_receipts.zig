@@ -46,6 +46,9 @@ pub const Record = struct {
         return switch (match) {
             .encoded => |value| self.value == value,
             .logical => |wanted| if (self.request_digest) |fingerprint| std.mem.eql(u8, &fingerprint, &wanted) else false,
+            // Admission compares the stored fingerprint with the ordinary
+            // request and its graph reservation after this read.
+            .history => true,
         };
     }
 };

@@ -49,6 +49,14 @@ fn fieldSource(comptime field: RequestField) Source {
         .identity_read_generation,
         .remote_snapshot,
         .native_query_cut,
+        .read_mode,
+        .prefer_published_statement,
+        .minimum_revision,
+        .minimum_revision_token,
+        .minimum_revision_domain,
+        .minimum_statement,
+        .minimum_shard_revisions,
+        .telemetry_statement_id,
         .lake_read,
         .graph_owning_table,
         .graph_ttl_now_ns,
@@ -174,6 +182,7 @@ fn fieldSource(comptime field: RequestField) Source {
         .resolved_doc_filter_wire_context,
         .graph_query_diagnostic_sink,
         .public_query_started_ns,
+        .telemetry_preparation,
         .public_query_clock,
         .require_algebraic_filter_resolution,
         .distributed_text_stats,
@@ -237,6 +246,24 @@ test "artifact graph expansion operators cannot supply their own authorization o
     inline for (.{ "authorization_filter_query_json", "graph_table_read_authorizer", "derived_release", "recorded_context_audience", "privacy_policy_version", "remote_snapshot", "parsed_filter", "parsed_exclusion", "cancellation", "execution_deadline_ns" }) |field| {
         try std.testing.expect(@hasField(Request, field));
         try std.testing.expect(!@hasField(Operation, field));
+    }
+}
+
+test "artifact graph expansion inherits statement visibility and trace identity" {
+    const parent = Request{
+        .read_mode = .at_least,
+        .minimum_revision_token = "revision",
+        .minimum_statement = .{ .table_id = 7, .lineage = @splat(3), .instant = 42 },
+        .telemetry_statement_id = 71,
+        .telemetry_preparation = .{ .preflight_ns = 27 },
+    };
+    inline for (.{ Membership.authorized_rows, Membership.retrieval }) |scope| {
+        const child = derive(parent, scope, .{});
+        try std.testing.expectEqual(parent.read_mode, child.read_mode);
+        try std.testing.expectEqualStrings(parent.minimum_revision_token.?, child.minimum_revision_token.?);
+        try std.testing.expectEqualDeep(parent.minimum_statement, child.minimum_statement);
+        try std.testing.expectEqual(parent.telemetry_statement_id, child.telemetry_statement_id);
+        try std.testing.expectEqual(0, child.telemetry_preparation.elapsed());
     }
 }
 
@@ -590,11 +617,12 @@ pub fn Release(comptime Grant: type) type {
             inline for (comptime std.meta.tags(Field).*) |field| {
                 @field(sink, @tagName(field)) = switch (field) {
                     .ptr => self,
+                    .boundary_dispatch => response.Delivery.local_dispatch,
                     .start_fn => start,
                     .write_fn => write,
                     .typed_result => if (original.typed_result != null) .{ .ptr = self, .consume = typed } else null,
                     .native_graph_result => if (original.native_graph_result != null) .{ .ptr = self, .consume = graph } else null,
-                    .prefer_retained_snapshot, .max_bytes, .preparation_bytes, .spill_io, .consume_columns, .hydrator => @field(original, @tagName(field)),
+                    .authorization, .prefer_retained_snapshot, .max_bytes, .preparation_bytes, .spill_io, .consume_columns, .hydrator => @field(original, @tagName(field)),
                 };
             }
             return sink;
@@ -606,7 +634,7 @@ pub fn Release(comptime Grant: type) type {
             errdefer self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = self.original.?;
-            try sink.start_fn(sink.ptr, size);
+            try sink.start(size);
             self.expected = size;
             self.stream = .started;
         }
@@ -620,7 +648,7 @@ pub fn Release(comptime Grant: type) type {
             if (bytes.len > self.expected - self.written) return error.QueryDeliveryFailed;
             if (bytes.len != 0) try self.grant.?.revalidate();
             const sink = self.original.?;
-            try sink.write_fn(sink.ptr, bytes);
+            try sink.write(bytes);
             self.written += bytes.len;
         }
 
@@ -631,7 +659,7 @@ pub fn Release(comptime Grant: type) type {
             self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = @field(self.original.?, field).?;
-            try sink.consume(sink.ptr, value);
+            try sink.deliver(value);
             self.stream = .consumed;
         }
 

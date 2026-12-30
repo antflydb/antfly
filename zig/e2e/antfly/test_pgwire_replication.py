@@ -31,6 +31,7 @@ import requests
 from helpers import wait_until
 from port_reservations import find_free_port
 from publication_rollout import publication_catalog_read as _publication_catalog_read
+from store_root_fixture import registered_local_incarnation
 from test_backup_restore import (
     PgwireBackupCluster,
     _admit_metadata_transition,
@@ -102,8 +103,7 @@ def _journal_client(server, psql, port):
 
 
 def _enroll_native_owner(binary, server):
-    status = requests.get(f"{server.metadata_admin_url}/metadata/v1/status", timeout=5)
-    status.raise_for_status()
+    incarnation = registered_local_incarnation(server)
     proof = subprocess.check_output(
         [
             binary,
@@ -113,7 +113,7 @@ def _enroll_native_owner(binary, server):
             "--replica-root-dir",
             str(server.replica_root),
             "--metadata-incarnation",
-            status.json()["metadata_incarnation"],
+            incarnation,
             "--node-id",
             "2",
             "--store-id",
@@ -140,6 +140,7 @@ def test_schema_validation_enrolled_owner_recovery():
         "127.0.0.1",
         0,
         auth_enabled=True,
+        enroll_store_root=False,
         data_config={"pgwire": {"enabled": True, "bind_port": port}},
     )
     sql, eventually = _journal_client(server, psql, port)
@@ -205,6 +206,7 @@ def test_journal_publication_requires_enrolled_root():
         "127.0.0.1",
         0,
         auth_enabled=True,
+        enroll_store_root=False,
         data_config={"pgwire": {"enabled": True, "bind_port": port}},
     )
     sql, eventually = _journal_client(server, psql, port)
@@ -1354,7 +1356,6 @@ def test_pg_recvlogical_resume_after_restart(
             data_voters=4 if replace_voter else 3,
             default_shards_per_table=1 if replace_voter else 3,
             repair_placements=replace_voter,
-            enroll_store_roots=replace_voter or merge_ranges,
         )
         first_owner, next_owner = 0, 1
         connection[3] = str(server.pgwire_ports[0])

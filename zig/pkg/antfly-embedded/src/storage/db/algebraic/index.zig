@@ -1915,6 +1915,32 @@ const PlannerDecision = enum {
     }
 };
 
+/// Process-local diagnostics belong to an index incarnation. A statement
+/// may outlive its catalog entry, including a replacement with the same name.
+pub const PartialCounters = struct {
+    alloc: Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
+    proven: AtomicU64 = .init(0),
+    rejected: AtomicU64 = .init(0),
+    exported: AtomicU64 = .init(0),
+
+    fn create(alloc: Allocator) !*PartialCounters {
+        const counters = try alloc.create(PartialCounters);
+        counters.* = .{ .alloc = alloc };
+        return counters;
+    }
+
+    pub fn retain(self: *PartialCounters) *PartialCounters {
+        const previous = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(previous != 0);
+        return self;
+    }
+
+    pub fn release(self: *PartialCounters) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
+    }
+};
+
 pub const Status = struct {
     parse_error_count: u64 = 0,
     last_error_doc_key: ?[]const u8 = null,
@@ -2838,6 +2864,14 @@ const JoinScanBounds = struct {
     }
 };
 
+pub const TemporalChange = struct {
+    key: []const u8,
+    /// The final canonical document in the statement, or null on deletion.
+    document: ?[]const u8,
+    /// Only when the caller can prove absence means no prior contribution.
+    allow_missing_base: bool = false,
+};
+
 /// Request-owned budget shared by temporal scans across all aggregation roots.
 pub const TemporalScanBudget = struct {
     remaining_cells: usize = 1_000_000,
@@ -2862,7 +2896,9 @@ pub const Index = struct {
     /// for `parsed`. Restored only from that generation's completion marker
     /// with a matching config hash and reset by every config reload.
     projection_config_ready: bool = false,
-    parse_error_count: u64 = 0,
+    // A statement samples health under shared catalog ownership while the
+    // replay worker may be writing facts in its own storage transaction.
+    parse_error_count: AtomicU64 = .init(0),
     last_error_doc_key: ?[]u8 = null,
     last_error_reason: ?[]u8 = null,
     join_facts_scanned: u64 = 0,
@@ -2877,6 +2913,10 @@ pub const Index = struct {
     planner_algebraic_selected: u64 = 0,
     planner_fallback_count: u64 = 0,
     planner_last_decision: ?PlannerDecision = null,
+    // Planner observations can also change on read paths outside worker apply.
+    // These in-memory samples are best effort. Never nest a blocking acquisition
+    // with replay or a store operation.
+    query_status_mutex: std.atomic.Mutex = .unlocked,
     planner_last_fallback_reason: ?[]u8 = null,
     planner_last_estimated_scan_rows: ?usize = null,
     planner_last_estimated_result_buckets: ?usize = null,
@@ -2895,9 +2935,7 @@ pub const Index = struct {
     dictionary_registry_ready_hit_count: u64 = 0,
     dictionary_registry_ready_miss_count: u64 = 0,
     path_dictionary_fst_rebuild_count: u64 = 0,
-    distributed_partial_validation_proven_count: u64 = 0,
-    distributed_partial_validation_rejected_count: u64 = 0,
-    distributed_partial_rows_exported_count: u64 = 0,
+    partial_counters: *PartialCounters,
     vector_filter_attempt_count: u64 = 0,
     vector_filter_resolved_count: u64 = 0,
     vector_filter_unsupported_count: u64 = 0,
@@ -2991,6 +3029,18 @@ pub const Index = struct {
         storage_namespace: []const u8,
         config_json: []const u8,
     ) !Index {
+        return openWithPartialCounters(alloc, name, storage_namespace, config_json, null);
+    }
+
+    /// A detached reader takes its own reference to the captured counters.
+    /// A newly opened index always starts with an independent sink.
+    pub fn openWithPartialCounters(
+        alloc: Allocator,
+        name: []const u8,
+        storage_namespace: []const u8,
+        config_json: []const u8,
+        counters: ?*PartialCounters,
+    ) !Index {
         var parsed = try std.json.parseFromSlice(Config, alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
@@ -3000,8 +3050,11 @@ pub const Index = struct {
         errdefer alloc.free(owned_storage_namespace);
         var materialization_by_name = try materializationNamesAlloc(alloc, parsed.value);
         errdefer materialization_by_name.deinit(alloc);
+        const partial_counters = if (counters) |shared| shared.retain() else try PartialCounters.create(alloc);
+        errdefer partial_counters.release();
         var self: Index = .{
             .alloc = alloc,
+            .partial_counters = partial_counters,
             .name = owned_name,
             .storage_namespace = owned_storage_namespace,
             .parsed = parsed,
@@ -3140,6 +3193,7 @@ pub const Index = struct {
             counter_key: []u8,
             bytes: u64,
             dirty: bool = false,
+            projection_read: ?*docstore_mod.DocStore.Txn = null,
             prior_value_lengths: std.StringHashMapUnmanaged(CachedValueLength) = .empty,
 
             fn init(index: *Index, inner: Inner) !@This() {
@@ -3214,6 +3268,17 @@ pub const Index = struct {
             }
 
             pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+                if (self.projection_read) |read| {
+                    // A write batch reads through to the latest value. Pin
+                    // one native view for all document ordinal lookups.
+                    if (key.len > 0 and key[0] == internal_keys.identity_namespace) return read.get(key);
+                    if (!self.counts(key)) return error.InvalidAlgebraicStorage;
+                }
+                // A coalesced update and its fallback can probe the same missing
+                // fact. All mutations of counted keys refresh this cache.
+                if (self.prior_value_lengths.get(key)) |cached| {
+                    if (cached.value_len == null and self.counts(key)) return error.NotFound;
+                }
                 const value = self.inner.get(key) catch |err| switch (err) {
                     error.NotFound => {
                         if (self.counts(key)) try self.rememberValueLength(key, null);
@@ -3226,6 +3291,15 @@ pub const Index = struct {
             }
 
             pub fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
+                if (self.projection_read != null) for (keys) |key| {
+                    if (!self.counts(key)) {
+                        for (keys, values) |k, *v| v.* = self.get(k) catch |err| switch (err) {
+                            error.NotFound => null,
+                            else => return err,
+                        };
+                        return;
+                    }
+                };
                 try self.inner.getManySorted(keys, values);
                 for (keys, values) |key, value| {
                     if (!self.counts(key)) continue;
@@ -3234,6 +3308,7 @@ pub const Index = struct {
             }
 
             pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+                if (self.projection_read != null and !self.counts(key)) return error.InvalidAlgebraicStorage;
                 const old_value_len = if (self.counts(key)) try self.valueLength(key) else null;
                 const old_bytes = if (old_value_len) |len| @as(u64, @intCast(key.len)) +| len else 0;
                 try self.inner.put(key, value);
@@ -3245,6 +3320,7 @@ pub const Index = struct {
             }
 
             pub fn appendPut(self: *@This(), key: []const u8, value: []const u8) !void {
+                if (self.projection_read != null and !self.counts(key)) return error.InvalidAlgebraicStorage;
                 try self.inner.appendPut(key, value);
                 if (!self.counts(key)) return;
                 self.bytes +|= entryBytes(key, value);
@@ -3253,6 +3329,7 @@ pub const Index = struct {
             }
 
             pub fn delete(self: *@This(), key: []const u8) !void {
+                if (self.projection_read != null and !self.counts(key)) return error.InvalidAlgebraicStorage;
                 const old_value_len = if (self.counts(key)) try self.valueLength(key) else null;
                 const old_bytes = if (old_value_len) |len| @as(u64, @intCast(key.len)) +| len else 0;
                 try self.inner.delete(key);
@@ -3314,20 +3391,43 @@ pub const Index = struct {
     /// becomes shared with live readers, this swap must be guarded (e.g. by the
     /// index apply_mutex with readers taking it too).
     pub fn reloadConfigJson(self: *Index, config_json: []const u8) !void {
+        var prepared = try self.prepareConfig(config_json);
+        defer prepared.deinit();
+        self.exchangeConfig(&prepared);
+    }
+
+    /// Before exchange this owns the candidate. Afterwards it owns the
+    /// retired plan. The name map borrows keys from the parsed arena.
+    pub const PreparedConfig = struct {
+        alloc: Allocator,
+        parsed: std.json.Parsed(Config),
+        names: std.StringHashMapUnmanaged(usize),
+
+        pub fn deinit(self: *PreparedConfig) void {
+            self.names.deinit(self.alloc);
+            self.parsed.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn prepareConfig(self: *Index, config_json: []const u8) !PreparedConfig {
         var parsed = try std.json.parseFromSlice(Config, self.alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
-        var materialization_by_name = try materializationNamesAlloc(self.alloc, parsed.value);
-        errdefer materialization_by_name.deinit(self.alloc);
-        // Cached adaptive specs are derived from the old config; drop them so
-        // they are recomputed lazily against the new one.
+        return .{
+            .alloc = self.alloc,
+            .parsed = parsed,
+            .names = try materializationNamesAlloc(self.alloc, parsed.value),
+        };
+    }
+
+    /// Caller holds the same structural ownership as reloadConfigJson.
+    /// Once a catalog starts exchanging plans there is no fallible work.
+    pub fn exchangeConfig(self: *Index, prepared: *PreparedConfig) void {
         self.invalidateAdaptiveReadySpecCache();
-        const old = self.parsed;
-        self.materialization_by_name.deinit(self.alloc);
-        self.materialization_by_name = materialization_by_name;
-        self.parsed = parsed;
+        std.mem.swap(std.json.Parsed(Config), &self.parsed, &prepared.parsed);
+        std.mem.swap(std.StringHashMapUnmanaged(usize), &self.materialization_by_name, &prepared.names);
         self.projection_config_ready = false;
-        old.deinit();
     }
 
     pub fn markProjectionConfigReady(self: *Index) void {
@@ -3376,6 +3476,7 @@ pub const Index = struct {
         self.clearPendingHllObservations();
         self.freeHllRegistry();
         self.materialization_by_name.deinit(self.alloc);
+        self.partial_counters.release();
         self.parsed.deinit();
         self.* = undefined;
     }
@@ -3474,7 +3575,22 @@ pub const Index = struct {
         // its own write txn on another thread); the store is single-writer.
         // Scheduling runs after the lock is released — it only opens a read txn
         // and submits a job, and must not be held while doing so.
-        try self.applyBatchWritesLocked(store, batch, options);
+        try self.applyBatchWritesLocked(store, batch, options, null);
+        self.scheduleHllMaintenanceIfDirty(store);
+    }
+
+    /// A shadow page already owns the decoded postimages from its primary
+    /// transaction. Resolve ordinals against that same cut. Destination
+    /// facts, including prior pages, still belong to the writer's view.
+    pub fn applySnapshotPage(
+        self: *Index,
+        store: *docstore_mod.DocStore,
+        primary: *docstore_mod.DocStore.Txn,
+        batch: derived_types.DerivedBatch,
+    ) !void {
+        for (batch.documents) |doc| if (doc.action != .upsert or doc.cleaned_value == null)
+            return error.InvalidAlgebraicStorage;
+        try self.applyBatchWritesLocked(store, batch, .{ .batch_options = .{ .mode = .bulk_ingest } }, primary);
         self.scheduleHllMaintenanceIfDirty(store);
     }
 
@@ -3537,26 +3653,45 @@ pub const Index = struct {
         try accounting.finish();
     }
 
+    // An absent postimage makes applyBatchMutationsWithTxn fetch the
+    // primary row. Such a batch must exclude concurrent primary writers.
+    fn projectionOptions(options: backend_types.BatchOptions, batch: derived_types.DerivedBatch) backend_types.BatchOptions {
+        var scoped = options;
+        scoped.write_domain = .projection;
+        for (batch.documents) |doc| {
+            if (doc.action == .upsert and doc.cleaned_value == null) {
+                scoped.write_domain = .general;
+                break;
+            }
+        }
+        return scoped;
+    }
+
     fn applyBatchWritesLocked(
         self: *Index,
         store: *docstore_mod.DocStore,
         batch: derived_types.DerivedBatch,
         options: ApplyOptions,
+        primary: ?*docstore_mod.DocStore.Txn,
     ) !void {
         if (builtin.is_test) if (self.test_hll_hooks) |hooks| hooks.foreground_lock(hooks.context);
         self.lockWrites();
         defer self.unlockWrites();
 
         if (self.canUseAppendOnlyBulkPath(batch, options) and try self.appendOnlyDocFactsAreMissing(store, batch)) {
-            return try self.applyAppendOnlyBatchWithOptions(store, batch, options);
+            return try self.applyAppendOnlyBatchWithOptions(store, batch, options, primary);
         }
 
         if (options.batch_options.mode == .bulk_ingest) {
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
-            var write_batch = try store.beginWriteBatchWithOptions(options.batch_options);
+            const scoped = projectionOptions(options.batch_options, batch);
+            var identity: ?docstore_mod.DocStore.Txn = if (primary == null and scoped.write_domain == .projection) try store.beginReadTxn() else null;
+            defer if (identity) |*read| read.abort();
+            var write_batch = try store.beginWriteBatchWithOptions(scoped);
             errdefer write_batch.abort();
             var accounting = try storage_accounting.txn(write_batch.asTxn());
+            accounting.projection_read = if (identity) |*read| read else primary;
             defer accounting.deinit();
             try self.applyBatchMutationsWithTxn(&accounting, batch, options);
             try accounting.finish();
@@ -3585,6 +3720,7 @@ pub const Index = struct {
         batch: derived_types.DerivedBatch,
         options: ApplyOptions,
     ) !void {
+        if (txn.bytes == 0) try self.seedTemporalScalarCoverageTxn(txn);
         var maintenance_context = try self.buildBatchMaintenanceContext(txn, options);
         defer if (maintenance_context) |*ctx| {
             self.clearAccumulatorResourceUsage(&self.maintenance_accumulator_resource_bytes);
@@ -3624,6 +3760,18 @@ pub const Index = struct {
     // HLL updates. Identity summaries advance for creates/deletes but not for
     // ordinary in-place updates, so this watermark is required to reject a
     // pinned HLL read whose snapshot already contains a newer overwrite.
+    pub fn effectsWithinCut(self: *Index, txn: anytype, target: u64) !bool {
+        const key = try self.appliedGenerationKeyAlloc();
+        defer self.alloc.free(key);
+        const raw = txn.get(key) catch |err| switch (err) {
+            // The progress record certifies the prefix. A namespace need
+            // not have received any materializing mutations in that prefix.
+            error.NotFound => return true,
+            else => return err,
+        };
+        return raw.len == @sizeOf(u64) and std.mem.readInt(u64, raw[0..8], .big) <= target;
+    }
+
     fn recordAppliedGenerationTxn(self: *Index, txn: anytype, generation: u64) !void {
         if (generation == 0) return;
         const key = try self.appliedGenerationKeyAlloc();
@@ -3770,12 +3918,17 @@ pub const Index = struct {
         store: *docstore_mod.DocStore,
         batch: derived_types.DerivedBatch,
         options: ApplyOptions,
+        primary: ?*docstore_mod.DocStore.Txn,
     ) !void {
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var write_batch = try store.beginWriteBatchWithOptions(options.batch_options);
+        const scoped = projectionOptions(options.batch_options, batch);
+        var identity: ?docstore_mod.DocStore.Txn = if (primary == null and scoped.write_domain == .projection) try store.beginReadTxn() else null;
+        defer if (identity) |*read| read.abort();
+        var write_batch = try store.beginWriteBatchWithOptions(scoped);
         errdefer write_batch.abort();
         var accounting = try storage_accounting.txn(write_batch.asTxn());
+        accounting.projection_read = if (identity) |*read| read else primary;
         defer accounting.deinit();
         const txn = &accounting;
         var accumulator = AppendOnlyAccumulator{};
@@ -4764,6 +4917,15 @@ pub const Index = struct {
         return try partials.toOwnedSlice(self.alloc);
     }
 
+    /// Static config alone misses HLLs promoted by adaptive maintenance.
+    pub fn partialReaderConfigAlloc(self: *const Index, alloc: Allocator) ![]u8 {
+        var registry = self.lockHllRegistry();
+        defer registry.deinit();
+        var cfg = self.config();
+        cfg.hll_cardinalities = registry.items;
+        return std.json.Stringify.valueAlloc(alloc, cfg, .{});
+    }
+
     pub fn scanDistributedPartialsForExpressions(self: *Index, store: *docstore_mod.DocStore, exprs: []const ir.TensorExpr) ![]distributed_mod.Partial {
         if (exprs.len == 0) return try self.alloc.alloc(distributed_mod.Partial, 0);
 
@@ -4823,18 +4985,16 @@ pub const Index = struct {
     ) !?[]distributed_mod.Partial {
         const proof = try ir.tensorProgramProof(self.alloc, access_paths, program);
         if (!proof.safe()) {
-            self.distributed_partial_validation_rejected_count += 1;
+            _ = self.partial_counters.rejected.fetchAdd(1, .monotonic);
             return null;
         }
-        self.distributed_partial_validation_proven_count += 1;
+        _ = self.partial_counters.proven.fetchAdd(1, .monotonic);
         const refs = if (program.outputs.len > 0) program.outputs else &[_]ir.TensorProgramRef{program.output};
         var partials = std.ArrayListUnmanaged(distributed_mod.Partial).empty;
-        errdefer {
-            for (partials.items) |partial| {
-                self.alloc.free(@constCast(partial.canonical_axis));
-                if (partial.metric.len > 0) self.alloc.free(@constCast(partial.metric));
-                self.alloc.free(@constCast(partial.value));
-            }
+        // An unsupported later output returns null after earlier outputs
+        // appended rows. toOwnedSlice empties the list on successful transfer.
+        defer {
+            for (partials.items) |partial| partial.deinit(self.alloc);
             partials.deinit(self.alloc);
         }
         var handled_any = false;
@@ -4947,11 +5107,11 @@ pub const Index = struct {
             handled_any = true;
         }
         if (!handled_any) {
-            self.distributed_partial_validation_rejected_count += 1;
+            _ = self.partial_counters.rejected.fetchAdd(1, .monotonic);
             return null;
         }
         const owned = try partials.toOwnedSlice(self.alloc);
-        self.distributed_partial_rows_exported_count += owned.len;
+        _ = self.partial_counters.exported.fetchAdd(@intCast(owned.len), .monotonic);
         return owned;
     }
 
@@ -7114,7 +7274,7 @@ pub const Index = struct {
         };
         var include_filter: ?doc_set.ResolvedDocFilter = null;
         var exclude: ?doc_set.ResolvedDocSet = null;
-        errdefer {
+        defer {
             if (include_filter) |*filter| filter.deinit(self.alloc);
             if (exclude) |*set| set.deinit(self.alloc);
         }
@@ -7157,7 +7317,10 @@ pub const Index = struct {
             var owned_set = set;
             exclude = null;
             defer owned_set.deinit(self.alloc);
-            const merged = (try doc_set.unionAlloc(self.alloc, &filter.exclude, &owned_set)) orelse return null;
+            const merged = (try doc_set.unionAlloc(self.alloc, &filter.exclude, &owned_set)) orelse {
+                filter.deinit(self.alloc);
+                return null;
+            };
             filter.exclude.deinit(self.alloc);
             filter.exclude = merged;
         }
@@ -7181,24 +7344,22 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: ?doc_set.ResolvedDocFilter = null;
-        errdefer if (out) |*filter| filter.deinit(self.alloc);
+        defer if (out) |*filter| filter.deinit(self.alloc);
         for (array.items) |item| {
             var raw_item_filter = (try self.resolvedDocFilterForFilterValueAlloc(store, item, generation, bindings)) orelse return null;
             defer raw_item_filter.deinit(self.alloc);
             if (out) |*current| {
                 const maybe_next = try doc_set.intersectFiltersAlloc(self.alloc, current, &raw_item_filter);
-                const next = maybe_next orelse {
-                    current.deinit(self.alloc);
-                    out = null;
-                    return null;
-                };
+                const next = maybe_next orelse return null;
                 current.deinit(self.alloc);
                 out = next;
             } else {
                 out = try cloneResolvedDocFilterAlloc(self.alloc, &raw_item_filter);
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn resolvedDocSetForAllFilterValueAlloc(
@@ -7218,24 +7379,22 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: ?doc_set.ResolvedDocSet = null;
-        errdefer if (out) |*set| set.deinit(self.alloc);
+        defer if (out) |*set| set.deinit(self.alloc);
         for (array.items) |item| {
             var raw_item_set = (try self.resolvedDocSetForFilterValueAlloc(store, item, generation, bindings)) orelse return null;
             defer raw_item_set.deinit(self.alloc);
             if (out) |*current| {
                 const maybe_next = try doc_set.intersectAlloc(self.alloc, current, &raw_item_set);
-                const next = maybe_next orelse {
-                    current.deinit(self.alloc);
-                    out = null;
-                    return null;
-                };
+                const next = maybe_next orelse return null;
                 current.deinit(self.alloc);
                 out = next;
             } else {
                 out = try doc_set.cloneAlloc(self.alloc, &raw_item_set);
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn resolvedDocSetForAnyFilterValueAlloc(
@@ -7255,20 +7414,18 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: doc_set.ResolvedDocSet = .none;
-        errdefer out.deinit(self.alloc);
+        defer out.deinit(self.alloc);
         for (array.items) |item| {
             var raw_item_set = (try self.resolvedDocSetForFilterValueAlloc(store, item, generation, bindings)) orelse return null;
             defer raw_item_set.deinit(self.alloc);
             const maybe_next = try doc_set.unionAlloc(self.alloc, &out, &raw_item_set);
-            const next = maybe_next orelse {
-                out.deinit(self.alloc);
-                out = .none;
-                return null;
-            };
+            const next = maybe_next orelse return null;
             out.deinit(self.alloc);
             out = next;
         }
-        return out;
+        const result = out;
+        out = .none;
+        return result;
     }
 
     fn resolvedDocSetForBoolFilterAlloc(
@@ -7284,7 +7441,7 @@ pub const Index = struct {
         };
         if (bool_object.get("must_not") != null) return null;
         var out: ?doc_set.ResolvedDocSet = null;
-        errdefer if (out) |*set| set.deinit(self.alloc);
+        defer if (out) |*set| set.deinit(self.alloc);
         if (bool_object.get("must")) |must_value| {
             out = (try self.resolvedDocSetForAllFilterValueAlloc(store, must_value, generation, bindings)) orelse return null;
         }
@@ -7301,16 +7458,15 @@ pub const Index = struct {
         }
         if (bool_object.get("should")) |should_value| {
             if (out != null) {
-                if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) {
-                    if (out) |*current| current.deinit(self.alloc);
-                    return null;
-                }
+                if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) return null;
             } else {
                 if (!boolMinimumShouldMatchIsSingleRequired(bool_object.get("minimum_should_match"))) return null;
                 out = (try self.resolvedDocSetForAnyFilterValueAlloc(store, should_value, generation, bindings)) orelse return null;
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn findResolvedFilterBinding(bindings: []const ResolvedFilterBinding, name: []const u8) ?ResolvedFilterBinding {
@@ -8432,30 +8588,26 @@ pub const Index = struct {
                 else => return null,
             };
             var out = FilterDocIdSet{};
-            errdefer out.deinit(self);
+            defer out.deinit(self);
             if (bool_object.get("must")) |must_value| {
                 out.include = (try self.docIdsForAllFilterValueWithBindingsAlloc(store, must_value, bindings)) orelse return null;
             }
             if (bool_object.get("filter")) |filter_value| {
                 const filter_ids = (try self.docIdsForAllFilterValueWithBindingsAlloc(store, filter_value, bindings)) orelse return null;
                 if (out.include) |current| {
-                    defer self.freeDocIds(current);
                     defer self.freeDocIds(filter_ids);
                     out.include = try self.intersectDocIdsAlloc(current, filter_ids);
+                    self.freeDocIds(current);
                 } else {
                     out.include = filter_ids;
                 }
             }
             if (bool_object.get("should")) |should_value| {
                 if (out.include != null) {
-                    if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) {
-                        out.deinit(self);
-                        return null;
-                    }
+                    if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) return null;
                 } else if (boolMinimumShouldMatchIsSingleRequired(bool_object.get("minimum_should_match"))) {
                     out.include = (try self.docIdsForAnyFilterValueWithBindingsAlloc(store, should_value, bindings)) orelse return null;
                 } else if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) {
-                    out.deinit(self);
                     return null;
                 }
             }
@@ -8463,7 +8615,9 @@ pub const Index = struct {
                 out.exclude = (try self.docIdsForAnyFilterValueWithBindingsAlloc(store, must_not_value, bindings)) orelse return null;
             }
             if (out.include == null and out.exclude.len == 0) return null;
-            return out;
+            const result = out;
+            out = .{};
+            return result;
         }
 
         const include = (try self.docIdsForFilterValueWithBindingsAlloc(store, value, bindings)) orelse return null;
@@ -8647,18 +8801,20 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: ?[][]u8 = null;
-        errdefer if (out) |ids| self.freeDocIds(ids);
+        defer if (out) |ids| self.freeDocIds(ids);
         for (array.items) |item| {
             const item_ids = (try self.docIdsForFilterValueWithBindingsAlloc(store, item, bindings)) orelse return null;
             if (out) |current| {
-                defer self.freeDocIds(current);
                 defer self.freeDocIds(item_ids);
                 out = try self.intersectDocIdsAlloc(current, item_ids);
+                self.freeDocIds(current);
             } else {
                 out = item_ids;
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn docIdsForAnyFilterValueAlloc(self: *Index, store: *docstore_mod.DocStore, value: std.json.Value) anyerror!?[][]u8 {
@@ -8693,7 +8849,7 @@ pub const Index = struct {
 
     fn docIdsForIdsFilterAlloc(self: *Index, store: *docstore_mod.DocStore, value: std.json.Value) anyerror!?[][]u8 {
         var out = std.ArrayListUnmanaged([]u8).empty;
-        errdefer freeDocIdList(self.alloc, &out);
+        defer freeDocIdList(self.alloc, &out);
 
         var txn = try store.beginReadTxn();
         defer txn.abort();
@@ -8749,7 +8905,8 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        try out.append(self.alloc, try self.alloc.dupe(u8, doc_id));
+        try out.ensureUnusedCapacity(self.alloc, 1);
+        out.appendAssumeCapacity(try self.alloc.dupe(u8, doc_id));
     }
 
     fn docIdsForTermFilterAlloc(self: *Index, store: *docstore_mod.DocStore, value: std.json.Value) anyerror!?[][]u8 {
@@ -12588,7 +12745,147 @@ pub const Index = struct {
         if (scanned >= (self.config().max_planner_scan_rows orelse std.math.maxInt(usize)) or width > budget.remaining_cells) return error.QueryCandidateBudgetExceeded;
     }
 
-    fn scanMaterializedExpressionRowsBudgetedTxn(self: *Index, txn: anytype, materializations: []const []const u8, budget: ?*TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
+    /// The path lookup combines integers, floats and oversized numeric
+    /// literals. A presence marker certifies this field has never received
+    /// a number that its typed projection could omit or change.
+    fn temporalScalarMarkerAlloc(self: *Index, field: FieldConfig, class: FieldClass) ![]u8 {
+        return self.keyAlloc(&.{ "temporal-scalar-ready:v1", @tagName(class), field.name, field.path, field.type });
+    }
+
+    fn temporalProjectionEmpty(self: *Index, cursor: *backend_erased.Cursor) !bool {
+        const facts = try self.docFactPrefixAlloc();
+        defer self.alloc.free(facts);
+        if (try cursor.seekAtOrAfter(facts)) |entry| if (std.mem.startsWith(u8, entry.key, facts)) return false;
+        const tuples = try tupleStoragePrefixAlloc(self.alloc, self.storage_namespace);
+        defer self.alloc.free(tuples);
+        if (try cursor.seekAtOrAfter(tuples)) |entry| if (std.mem.startsWith(u8, entry.key, tuples)) return false;
+        return true;
+    }
+
+    /// An absent byte counter alone cannot certify an older generation.
+    /// Seed only before the first projection into an empty namespace.
+    fn seedTemporalScalarCoverageTxn(self: *Index, txn: anytype) !void {
+        const cfg = self.config();
+        if (cfg.time_fields.len == 0 or cfg.materializations.len == 0) return;
+        {
+            var cursor = txn.openCursor() catch |err| switch (err) {
+                error.CursorUnsupported, error.Unsupported => return,
+                else => return err,
+            };
+            defer cursor.close();
+            cursor.setKeysOnly();
+            if (!try self.temporalProjectionEmpty(&cursor)) return;
+        }
+        inline for (.{ FieldClass.group, FieldClass.measure, FieldClass.time }) |class| {
+            const fields = switch (class) {
+                .group => cfg.group_fields,
+                .measure => cfg.measure_fields,
+                .time => cfg.time_fields,
+                .any => unreachable,
+            };
+            for (fields) |field| {
+                const key = try self.temporalScalarMarkerAlloc(field, class);
+                defer self.alloc.free(key);
+                try txn.put(key, "");
+            }
+        }
+    }
+
+    fn temporalScalarCompatible(field: FieldConfig, class: FieldClass, value: std.json.Value) bool {
+        const kind = value_mod.kindFromFieldType(field.type);
+        if (class == .measure) return switch (value) {
+            .integer => kind == .integer or kind == .number,
+            .float => |v| kind == .number and std.math.isFinite(v),
+            .number_string => false,
+            else => true,
+        };
+        return switch (value) {
+            // A number token cannot reconstruct the JSON type for a
+            // composite term. Integer fields also omit floats entirely.
+            .float, .number_string => false,
+            .integer => |v| switch (kind) {
+                .number => v >= -9_007_199_254_740_991 and v <= 9_007_199_254_740_991,
+                .datetime => false,
+                else => true,
+            },
+            // The fresh writer skips these strings, but stored facts can
+            // coerce them. A later replacement can keep identical facts.
+            .string => kind != .integer and kind != .number,
+            else => true,
+        };
+    }
+
+    fn revokeLossyTemporalCoverageTxn(self: *Index, txn: anytype, root: std.json.Value) !void {
+        const cfg = self.config();
+        if (cfg.time_fields.len == 0 or cfg.materializations.len == 0) return;
+        inline for (.{ FieldClass.group, FieldClass.measure }) |class| {
+            const fields = if (class == .group) cfg.group_fields else cfg.measure_fields;
+            for (fields) |field| {
+                const value = valueAtPath(root, field.path) orelse continue;
+                if (temporalScalarCompatible(field, class, value)) continue;
+                const key = try self.temporalScalarMarkerAlloc(field, class);
+                defer self.alloc.free(key);
+                if ((try txn.valueLength(key)) != null) try txn.delete(key);
+            }
+        }
+    }
+
+    fn temporalPathHasKind(self: *Index, cursor: *backend_erased.Cursor, path: []const u8, kind: pathfact_mod.Kind, budget: *TemporalScanBudget) !bool {
+        try budget.control.check();
+        const prefix = try self.pathLookupKindPrefixAlloc(path, kind);
+        defer self.alloc.free(prefix);
+        const entry = (try cursor.seekAtOrAfter(prefix)) orelse return false;
+        return std.mem.startsWith(u8, entry.key, prefix);
+    }
+
+    /// A scalar expression omits arrays, but row predicates and terms can
+    /// match their elements. Check the structural lookup rows written with
+    /// the expression, including arrays above a dotted field. These rows
+    /// are maintained even when adaptive path profiles are disabled.
+    fn temporalFieldCovered(self: *Index, cursor: *backend_erased.Cursor, name: []const u8, class: FieldClass, budget: *TemporalScanBudget) !bool {
+        const field = self.fieldConfig(name, class) orelse return false;
+        if (!std.mem.eql(u8, field.name, name)) return false;
+        if (class == .time and value_mod.kindFromFieldType(field.type) != .datetime) return false;
+        {
+            try budget.control.check();
+            const key = try self.temporalScalarMarkerAlloc(field, class);
+            defer self.alloc.free(key);
+            const entry = try cursor.seekAtOrAfter(key);
+            if (entry == null or !std.mem.eql(u8, entry.?.key, key)) return self.temporalProjectionEmpty(cursor);
+        }
+        var path = std.ArrayListUnmanaged(u8).empty;
+        defer path.deinit(self.alloc);
+        var parts = std.mem.splitScalar(u8, field.path, '.');
+        while (parts.next()) |part| {
+            if (part.len == 0) return false;
+            try path.append(self.alloc, '/');
+            for (part) |byte| switch (byte) {
+                '~' => try path.appendSlice(self.alloc, "~0"),
+                '/' => try path.appendSlice(self.alloc, "~1"),
+                else => try path.append(self.alloc, byte),
+            };
+            if (try self.temporalPathHasKind(cursor, path.items, .array, budget)) return false;
+        }
+        // fieldMeasureAlloc parses numeric text, but the exact numeric
+        // reducer ignores JSON strings, even if they resemble numbers.
+        if (class == .measure and try self.temporalPathHasKind(cursor, path.items, .string, budget)) return false;
+        // Grouping an object produces a JSON term in the exact reducer.
+        // Typed fields can also omit incompatible scalars on insert or
+        // coerce them differently when applying a replacement from facts.
+        const unsupported: []const pathfact_mod.Kind = if (class == .group) switch (value_mod.kindFromFieldType(field.type)) {
+            .integer, .number => &.{ .object, .bool, .string },
+            .boolean => &.{ .object, .number, .string },
+            .datetime => &.{ .object, .bool, .number },
+            .bytes => return false,
+            .string => &.{.object},
+        } else &.{.object};
+        for (unsupported) |kind| if (try self.temporalPathHasKind(cursor, path.items, kind, budget)) return false;
+        return true;
+    }
+
+    /// Borrow the statement transaction. Every expression and namespace
+    /// must be observed through the same cursor visibility boundary.
+    pub fn scanMaterializedExpressionRowsBudgetedTxn(self: *Index, txn: anytype, materializations: []const []const u8, budget: ?*TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
         if (materializations.len == 0) return null;
         if (budget) |limit| try limit.control.check();
         const first_mat_idx = self.materializationIndex(materializations[0]) orelse return null;
@@ -12600,6 +12897,23 @@ pub const Index = struct {
             const mat_idx = self.materializationIndex(name) orelse return null;
             if (!sameLayoutShape(first_mat, self.config().materializations[mat_idx])) return null;
         }
+        // This must precede the empty-expression shortcut. A document with
+        // an array-valued dimension may have produced no count cells at all.
+        if (budget) |limit| if (first_mat.time) |time| {
+            var probe = try txn.openCursor();
+            defer probe.close();
+            probe.setKeysOnly();
+            if (!try self.temporalFieldCovered(&probe, time, .time, limit)) return null;
+            for (first_mat.group_by) |field| if (!try self.temporalFieldCovered(&probe, field, .group, limit)) return null;
+            var last_measure: ?[]const u8 = null;
+            for (materializations) |name| {
+                const mat = self.config().materializations[self.materializationIndex(name).?];
+                const field = mat.measure orelse continue;
+                if (last_measure) |prior| if (std.mem.eql(u8, field, prior)) continue;
+                if (!try self.temporalFieldCovered(&probe, field, .measure, limit)) return null;
+                last_measure = field;
+            }
+        };
         const first = (try self.prepareMaterializedExpressionRead(first_mat)) orelse return null;
         defer self.alloc.free(first.expression_id);
         const first_law_id = first.law_id;
@@ -12940,14 +13254,52 @@ pub const Index = struct {
         return self.parsed.value;
     }
 
-    pub fn hasErrors(self: *const Index) bool {
-        return self.parse_error_count > 0;
+    pub fn parseErrorCount(self: *const Index) u64 {
+        return self.parse_error_count.load(.acquire);
     }
 
+    pub fn hasErrors(self: *const Index) bool {
+        return self.parseErrorCount() > 0;
+    }
+
+    pub const DiagnosticStatus = struct {
+        value: Status,
+        apply_mutex: *std.atomic.Mutex,
+        query_mutex: *std.atomic.Mutex,
+
+        pub fn release(self: DiagnosticStatus) void {
+            self.query_mutex.unlock();
+            self.apply_mutex.unlock();
+        }
+    };
+
+    /// Copy borrowed bytes before release. The DB does not expose pending HLL
+    /// counts, so never wait on their separate flush lock while holding apply.
+    pub fn tryBorrowDiagnosticStatus(self: *Index, apply_mutex: *std.atomic.Mutex) ?DiagnosticStatus {
+        if (!apply_mutex.tryLock()) return null;
+        if (!self.query_status_mutex.tryLock()) {
+            apply_mutex.unlock();
+            return null;
+        }
+        return .{
+            .value = self.statusWithoutPendingHll(),
+            .apply_mutex = apply_mutex,
+            .query_mutex = &self.query_status_mutex,
+        };
+    }
+
+    /// Borrowed status for callers with exclusive access to this index.
     pub fn status(self: *const Index) Status {
         const hll_observations = self.hllObservationStatus();
+        var result = self.statusWithoutPendingHll();
+        result.pending_hll_observation_count = hll_observations.count;
+        result.pending_hll_observation_bytes = hll_observations.bytes;
+        return result;
+    }
+
+    fn statusWithoutPendingHll(self: *const Index) Status {
         return .{
-            .parse_error_count = self.parse_error_count,
+            .parse_error_count = self.parseErrorCount(),
             .last_error_doc_key = self.last_error_doc_key,
             .last_error_reason = self.last_error_reason,
             .join_facts_scanned = self.join_facts_scanned,
@@ -12969,8 +13321,6 @@ pub const Index = struct {
             .planner_lifecycle_blocking_reason = self.plannerLifecycleBlockingReason(),
             .observed_query_shape_count = self.observed_query_shape_count,
             .recommendation_count = self.recommendation_count,
-            .pending_hll_observation_count = hll_observations.count,
-            .pending_hll_observation_bytes = hll_observations.bytes,
             .dropped_hll_observation_count = self.droppedHllObservationCount(),
             .last_observed_query_shape = self.last_observed_query_shape,
             .last_recommended_materialization = self.last_recommended_materialization,
@@ -12984,9 +13334,9 @@ pub const Index = struct {
             .dictionary_registry_ready_hit_count = self.dictionary_registry_ready_hit_count,
             .dictionary_registry_ready_miss_count = self.dictionary_registry_ready_miss_count,
             .path_dictionary_fst_rebuild_count = self.path_dictionary_fst_rebuild_count,
-            .distributed_partial_validation_proven_count = self.distributed_partial_validation_proven_count,
-            .distributed_partial_validation_rejected_count = self.distributed_partial_validation_rejected_count,
-            .distributed_partial_rows_exported_count = self.distributed_partial_rows_exported_count,
+            .distributed_partial_validation_proven_count = self.partial_counters.proven.load(.monotonic),
+            .distributed_partial_validation_rejected_count = self.partial_counters.rejected.load(.monotonic),
+            .distributed_partial_rows_exported_count = self.partial_counters.exported.load(.monotonic),
             .vector_filter_attempt_count = self.vector_filter_attempt_count,
             .vector_filter_resolved_count = self.vector_filter_resolved_count,
             .vector_filter_unsupported_count = self.vector_filter_unsupported_count,
@@ -13000,6 +13350,8 @@ pub const Index = struct {
     }
 
     pub fn recordPlannerSelected(self: *Index, estimated_scan_rows: ?usize, estimated_result_buckets: ?usize) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.planner_algebraic_selected += 1;
         self.planner_last_decision = .selected;
         self.planner_last_estimated_scan_rows = estimated_scan_rows;
@@ -13007,6 +13359,8 @@ pub const Index = struct {
     }
 
     pub fn recordPlannerFallback(self: *Index, reason: []const u8, estimated_scan_rows: ?usize, estimated_result_buckets: ?usize) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.planner_fallback_count += 1;
         self.planner_last_decision = .fallback;
         self.planner_last_estimated_scan_rows = estimated_scan_rows;
@@ -13027,21 +13381,29 @@ pub const Index = struct {
     }
 
     pub fn recordVectorFilterAttempt(self: *Index) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.vector_filter_attempt_count += 1;
     }
 
     pub fn recordVectorFilterResolved(self: *Index, include_count: usize, exclude_count: usize) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.vector_filter_resolved_count += 1;
         self.vector_filter_include_doc_id_count += @intCast(include_count);
         self.vector_filter_exclude_doc_id_count += @intCast(exclude_count);
     }
 
     pub fn recordVectorFilterUnsupported(self: *Index, fail_closed: bool) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         self.vector_filter_unsupported_count += 1;
         if (fail_closed) self.vector_filter_fail_closed_count += 1;
     }
 
     pub fn recordObservedQueryShape(self: *Index, query: ir.Query, reason: []const u8) void {
+        if (!self.query_status_mutex.tryLock()) return;
+        defer self.query_status_mutex.unlock();
         const shape = adaptive_mod.shapeKeyAlloc(self.alloc, query) catch return;
         errdefer self.alloc.free(shape);
         if (self.last_observed_query_shape) |old| self.alloc.free(old);
@@ -13053,8 +13415,9 @@ pub const Index = struct {
         if (gop.found_existing) {
             self.alloc.free(shape);
             gop.value_ptr.count += 1;
+            const replacement = self.alloc.dupe(u8, reason) catch return;
             self.alloc.free(gop.value_ptr.last_reason);
-            gop.value_ptr.last_reason = self.alloc.dupe(u8, reason) catch return;
+            gop.value_ptr.last_reason = replacement;
         } else {
             gop.key_ptr.* = shape;
             gop.value_ptr.* = .{
@@ -13527,6 +13890,12 @@ pub const Index = struct {
         errdefer self.alloc.free(shape);
         const reason = try self.alloc.dupe(u8, observation.reason);
         errdefer self.alloc.free(reason);
+        // Complete fallible copies before replacing the old diagnostics or
+        // transferring shape and reason to the map.
+        const latest = try self.alloc.dupe(u8, observation.shape);
+        errdefer self.alloc.free(latest);
+        const next_recommendation = if (observation.recommendation) |text| try self.alloc.dupe(u8, text) else null;
+        errdefer if (next_recommendation) |value| self.alloc.free(value);
         const gop = try self.observed_query_shapes.getOrPut(self.alloc, shape);
         if (gop.found_existing) {
             self.alloc.free(shape);
@@ -13542,11 +13911,11 @@ pub const Index = struct {
         }
         self.observed_query_shape_count += observation.count;
         if (self.last_observed_query_shape) |old| self.alloc.free(old);
-        self.last_observed_query_shape = try self.alloc.dupe(u8, observation.shape);
-        if (observation.recommendation) |recommendation| {
+        self.last_observed_query_shape = latest;
+        if (next_recommendation) |recommendation| {
             self.recommendation_count += observation.count;
             if (self.last_recommended_materialization) |old| self.alloc.free(old);
-            self.last_recommended_materialization = try self.alloc.dupe(u8, recommendation);
+            self.last_recommended_materialization = recommendation;
         }
     }
 
@@ -16515,13 +16884,9 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var facts = fact_mod.decodeListAlloc(self.alloc, fact_payload) catch {
-            txn.delete(fact_key) catch |err| switch (err) {
-                error.NotFound => {},
-                else => return err,
-            };
-            return;
-        };
+        // Removing an unreadable fact would leave its contribution in the
+        // aggregate. Abort the entire batch, including the applied watermark.
+        var facts = try fact_mod.decodeListAlloc(self.alloc, fact_payload);
         defer facts.deinit(self.alloc);
 
         try self.applyDocFactDelta(txn, doc_key, facts.facts, -1);
@@ -16553,7 +16918,7 @@ pub const Index = struct {
             error.NotFound => return false,
             else => return err,
         };
-        var old_facts = fact_mod.decodeListAlloc(self.alloc, old_fact_payload) catch return false;
+        var old_facts = try fact_mod.decodeListAlloc(self.alloc, old_fact_payload);
         defer old_facts.deinit(self.alloc);
 
         const path_key = try self.pathFactKey(doc_key);
@@ -16562,13 +16927,14 @@ pub const Index = struct {
             error.NotFound => return false,
             else => return err,
         };
-        var old_projection = pathfact_mod.decodeProjectionAlloc(self.alloc, old_path_payload) catch return false;
+        var old_projection = try pathfact_mod.decodeProjectionAlloc(self.alloc, old_path_payload);
         defer old_projection.deinit(self.alloc);
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch return false;
         defer parsed.deinit();
         if (parsed.value != .object) return false;
 
+        try self.revokeLossyTemporalCoverageTxn(txn, parsed.value);
         var new_facts = try self.projectAllDocFactsAlloc(parsed.value);
         defer new_facts.deinit(self.alloc);
         const new_fact_payload = try fact_mod.encodeListAlloc(self.alloc, new_facts.facts);
@@ -16662,9 +17028,13 @@ pub const Index = struct {
     }
 
     fn writeDocFacts(self: *Index, txn: anytype, doc_key: []const u8, value: []const u8, maintenance_context: ?*BatchMaintenanceContext) !void {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return;
+        try self.revokeLossyTemporalCoverageTxn(txn, parsed.value);
         var facts = try self.projectAllDocFactsAlloc(parsed.value);
         defer facts.deinit(self.alloc);
         const encoded = try fact_mod.encodeListAlloc(self.alloc, facts.facts);
@@ -16945,14 +17315,7 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var projection = pathfact_mod.decodeProjectionAlloc(self.alloc, payload) catch {
-            txn.delete(path_key) catch |err| switch (err) {
-                error.NotFound => {},
-                else => return err,
-            };
-            try self.deletePathFactOrdinalIfAvailableTxn(txn, doc_key);
-            return;
-        };
+        var projection = try pathfact_mod.decodeProjectionAlloc(self.alloc, payload);
         defer projection.deinit(self.alloc);
         try self.applyReadyPathPromotionDelta(txn, doc_key, projection.facts, -1, maintenance_context);
         try self.deletePathFactLookupRows(txn, doc_key, projection.facts);
@@ -17448,7 +17811,8 @@ pub const Index = struct {
     }
 
     fn applyDocDelta(self: *Index, txn: anytype, doc_key: []const u8, value: []const u8, sign: i8, maintenance_context: ?*BatchMaintenanceContext) !void {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try self.recordError(doc_key, "invalid_json");
             return;
         };
@@ -17522,7 +17886,7 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var facts = fact_mod.decodeListAlloc(self.alloc, fact_payload) catch return;
+        var facts = try fact_mod.decodeListAlloc(self.alloc, fact_payload);
         defer facts.deinit(self.alloc);
         try self.applyAdaptiveDocFactDelta(txn, facts.facts, sign, maintenance_context);
     }
@@ -17545,7 +17909,7 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        var facts = fact_mod.decodeListAlloc(self.alloc, fact_payload) catch return;
+        var facts = try fact_mod.decodeListAlloc(self.alloc, fact_payload);
         defer facts.deinit(self.alloc);
         try self.applyAdaptiveDocFactDeltaAppendOnly(txn, accumulator, facts.facts, ctx);
     }
@@ -17862,6 +18226,175 @@ pub const Index = struct {
         }
     }
 
+    fn directBucketStartAlloc(self: *Index, facts: []const fact_mod.Fact, mat: MaterializationConfig) !?[]u8 {
+        const bucket = cylinder.Bucket.parse(mat.bucket orelse return null) orelse return null;
+        const text = (try self.factTimeTextAlloc(facts, mat.time orelse return null)) orelse return null;
+        defer self.alloc.free(text);
+        return try cylinder.bucketStartAlloc(self.alloc, bucket, text);
+    }
+
+    fn temporalCountAxisAlloc(self: *Index, facts: []const fact_mod.Fact, mat: MaterializationConfig) !?[]u8 {
+        const group = fact_mod.axisTupleAlloc(self.alloc, facts, mat.group_by) catch |err| switch (err) {
+            error.MissingField => return null,
+            else => return err,
+        };
+        defer self.alloc.free(group);
+        const start = (try self.directBucketStartAlloc(facts, mat)) orelse return null;
+        defer self.alloc.free(start);
+        return try self.supportGroupKeyAlloc(.cylinder, group, start);
+    }
+
+    /// The caller proves complete replay coverage, owner range and visibility.
+    /// Read old contributions from the same transaction as the base cells.
+    /// Never assume an overwrite's old timestamp matches its current row.
+    /// Base cells are borrowed and already selected. The result owns all bytes.
+    pub fn temporalCountDeltaAlloc(
+        self: *Index,
+        a: Allocator,
+        txn: anytype,
+        metric: []const u8,
+        base: []const distributed_mod.Partial,
+        changes: []const TemporalChange,
+        budget: *TemporalScanBudget,
+        selection: anytype,
+    ) !?[]distributed_mod.Partial {
+        try budget.control.check();
+        const cfg = self.config();
+        const mat = cfg.materializations[self.materializationIndex(metric) orelse return null];
+        if (self.hasErrors() or !self.plannerLifecycleReady() or cfg.dynamic_field_rules.len != 0 or
+            mat.join != null or mat.measure != null or mat.time == null or mat.bucket == null or
+            mat.axes.len != 0 or !std.mem.eql(u8, mat.op, "count") or self.materializationLawId(mat, .count) != .count)
+            return null;
+        for (mat.group_by) |name| {
+            const field = self.fieldConfig(name, .group) orelse return null;
+            // Projection facts use configured names. An alias resolving to
+            // another field is not proof that the group was absent.
+            if (!std.mem.eql(u8, name, field.name)) return null;
+        }
+        // Both passes and each input cell count against the statement's
+        // existing allowance, including changes rejected by the predicate.
+        if (base.len > budget.remaining_cells or changes.len > (budget.remaining_cells - base.len) / 2) return null;
+        budget.remaining_cells -= base.len + changes.len * 2;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const work = arena.allocator();
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const specs = try self.factSpecsAlloc();
+        defer self.alloc.free(specs);
+        var counts = std.StringHashMapUnmanaged(i64).empty;
+        var seen = std.StringHashMapUnmanaged(void).empty;
+        for (base) |cell| {
+            try budget.control.check();
+            if (!std.mem.eql(u8, cell.metric, metric) or cell.law_id != .count) return null;
+            const count = algebra.parseI64(cell.value) catch return null;
+            const slot = try counts.getOrPut(work, cell.canonical_axis);
+            if (slot.found_existing or count < 0) return null;
+            slot.value_ptr.* = count;
+        }
+        // Remove every old contribution before adding any new ones. A new
+        // row must never conceal an underflow in a different row's removal.
+        for ([_]bool{ true, false }) |remove| {
+            changed: for (changes) |change| {
+                try budget.control.check();
+                defer _ = scratch.reset(.retain_capacity);
+                const tmp = scratch.allocator();
+                const facts = if (remove) blk: {
+                    if (change.key.len > budget.remaining_bytes) return null;
+                    budget.remaining_bytes -= change.key.len;
+                    if ((try seen.getOrPut(work, change.key)).found_existing) return null;
+                    const key = try self.docFactKey(change.key);
+                    defer self.alloc.free(key);
+                    const raw = txn.get(key) catch |err| switch (err) {
+                        error.NotFound => {
+                            if (change.allow_missing_base) continue;
+                            return null;
+                        },
+                        else => return err,
+                    };
+                    if (raw.len > budget.remaining_bytes) return null;
+                    budget.remaining_bytes -= raw.len;
+                    const prior = fact_mod.decodeListAlloc(tmp, raw) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                    // Match applyDirectMaterializationFromFacts. A decoded
+                    // row missing a required group has no contribution.
+                    // A missing fact *record* still requires insertion proof.
+                    for (mat.group_by) |name| {
+                        if (fact_mod.findScalar(prior.facts, .group, name) == null) continue :changed;
+                    }
+                    break :blk prior;
+                } else blk: {
+                    const doc = change.document orelse continue;
+                    if (doc.len > budget.remaining_bytes) return null;
+                    budget.remaining_bytes -= doc.len;
+                    const root = std.json.parseFromSliceLeaky(std.json.Value, tmp, doc, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                    if (root != .object) return null;
+                    const projected = fact_mod.projectDocumentAlloc(tmp, specs, root) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                    // Only absence is definitive. Require the direct write
+                    // and replay projections to agree on scalar type and
+                    // value (fact projection can coerce numeric strings).
+                    for (mat.group_by) |name| {
+                        const field = self.fieldConfig(name, .group) orelse return null;
+                        const value = valueAtPath(root, field.path) orelse {
+                            if (std.mem.indexOfScalar(u8, field.path, '.') != null) return null;
+                            continue :changed;
+                        };
+                        if (!temporalScalarCompatible(field, .group, value)) return null;
+                        const direct = (try token.scalarTokenFromFieldValueAlloc(tmp, field.type, value)) orelse return null;
+                        const scalar = fact_mod.findScalar(projected.facts, .group, name) orelse return null;
+                        if (!std.mem.eql(u8, direct, scalar)) return null;
+                    }
+                    break :blk projected;
+                };
+                const axis = (self.temporalCountAxisAlloc(facts.facts, mat) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return null,
+                }) orelse return null;
+                defer self.alloc.free(axis);
+                if (axis.len > budget.remaining_bytes) return null;
+                budget.remaining_bytes -= axis.len;
+                if (!try selection.accept(tmp, axis)) continue;
+                if (counts.getPtr(axis)) |count| {
+                    if (remove and count.* == 0) return null;
+                    count.* = std.math.add(i64, count.*, if (remove) -1 else 1) catch return null;
+                } else {
+                    if (remove) return null;
+                    try counts.put(work, try work.dupe(u8, axis), 1);
+                }
+            }
+        }
+
+        var out = std.ArrayList(distributed_mod.Partial).empty;
+        var it = counts.iterator();
+        defer {
+            for (out.items) |cell| cell.deinit(a);
+            out.deinit(a);
+        }
+        while (it.next()) |entry| {
+            try budget.control.check();
+            if (entry.value_ptr.* == 0) continue;
+            const bytes = entry.key_ptr.*.len +| metric.len +| 20;
+            if (bytes > budget.remaining_bytes) return null;
+            budget.remaining_bytes -= bytes;
+            const key = try a.dupe(u8, entry.key_ptr.*);
+            errdefer a.free(key);
+            const name = try a.dupe(u8, metric);
+            errdefer a.free(name);
+            const value = try algebra.encodeI64Alloc(a, entry.value_ptr.*);
+            errdefer a.free(value);
+            try out.append(a, .{ .canonical_axis = key, .metric = name, .law_id = .count, .value = value });
+        }
+        return try out.toOwnedSlice(a);
+    }
+
     fn applyDirectMaterializationFromFacts(
         self: *Index,
         txn: anytype,
@@ -17884,15 +18417,9 @@ pub const Index = struct {
 
         if (mat.time == null) try self.applyConfiguredExpressionMutationTxn(txn, mat, op, group_key, measure_value, sign, .direct, null);
 
-        if (mat.time) |time_name| {
-            if (mat.bucket) |bucket_name| {
-                const bucket = cylinder.Bucket.parse(bucket_name) orelse return;
-                const time_value = (try self.factTimeTextAlloc(facts, time_name)) orelse return;
-                defer self.alloc.free(time_value);
-                const bucket_start = try cylinder.bucketStartAlloc(self.alloc, bucket, time_value);
-                defer self.alloc.free(bucket_start);
-                try self.applyConfiguredExpressionMutationTxn(txn, mat, op, group_key, measure_value, sign, .cylinder, bucket_start);
-            }
+        if (try self.directBucketStartAlloc(facts, mat)) |bucket_start| {
+            defer self.alloc.free(bucket_start);
+            try self.applyConfiguredExpressionMutationTxn(txn, mat, op, group_key, measure_value, sign, .cylinder, bucket_start);
         }
     }
 
@@ -20375,13 +20902,26 @@ pub const Index = struct {
     fn fieldStringAlloc(self: *Index, root: std.json.Value, field_name: []const u8, class: FieldClass) !?[]u8 {
         const cfg = self.fieldConfig(field_name, class) orelse return null;
         const value = valueAtPath(root, cfg.path) orelse return null;
+        // Initial cylinder writes must see the same signed nanoseconds as
+        // the replay facts, including integers wider than i64.
+        if (class == .time and (value == .integer or value == .number_string) and
+            value_mod.kindFromFieldType(cfg.type) == .datetime)
+        {
+            const scalar = (try value_mod.scalarFromJsonAlloc(self.alloc, cfg.type, value)) orelse return null;
+            defer self.alloc.free(scalar);
+            return try token.scalarTokenTextAlloc(self.alloc, scalar);
+        }
         return try jsonScalarToStringAlloc(self.alloc, value);
     }
 
     fn fieldMeasureAlloc(self: *Index, root: std.json.Value, field_name: []const u8) !?MeasureValue {
         const cfg = self.fieldConfig(field_name, .measure) orelse return null;
         const value = valueAtPath(root, cfg.path) orelse return null;
-        const support_token = switch (value) {
+        // Min/max support is keyed by token bytes. Use the same numeric
+        // canonicalization as the stored facts that remove this value.
+        const support_token = if (value_mod.kindFromFieldType(cfg.type) == .number)
+            (try value_mod.scalarFromJsonAlloc(self.alloc, cfg.type, value)) orelse return null
+        else switch (value) {
             .string => |text| token.scalarTokenFromFieldTextAlloc(self.alloc, cfg.type, text) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
@@ -20422,7 +20962,7 @@ pub const Index = struct {
     }
 
     fn recordError(self: *Index, doc_key: []const u8, reason: []const u8) !void {
-        self.parse_error_count += 1;
+        _ = self.parse_error_count.fetchAdd(1, .release);
         if (self.last_error_doc_key) |value| self.alloc.free(value);
         if (self.last_error_reason) |value| self.alloc.free(value);
         self.last_error_doc_key = null;
@@ -20716,15 +21256,27 @@ test "algebraic storage accounting reuses transaction reads for updates" {
 
     const CountingTxn = struct {
         data_key: []const u8,
+        stored: ?[]const u8 = "old",
         get_count: usize = 0,
 
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
             self.get_count += 1;
-            if (std.mem.eql(u8, key, self.data_key)) return "old";
-            return error.NotFound;
+            if (!std.mem.eql(u8, key, self.data_key)) return error.NotFound;
+            return self.stored orelse error.NotFound;
         }
 
-        pub fn put(_: *@This(), _: []const u8, _: []const u8) !void {}
+        pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+            self.data_key = key;
+            self.stored = value;
+        }
+
+        pub fn appendPut(self: *@This(), key: []const u8, value: []const u8) !void {
+            try self.put(key, value);
+        }
+
+        pub fn delete(self: *@This(), key: []const u8) !void {
+            if (std.mem.eql(u8, key, self.data_key)) self.stored = null;
+        }
     };
     var inner = CountingTxn{ .data_key = data_key };
     var accounting = try Index.StorageAccountingTxn(*CountingTxn).init(&idx, &inner);
@@ -20733,6 +21285,19 @@ test "algebraic storage accounting reuses transaction reads for updates" {
     _ = try accounting.get(data_key);
     try accounting.put(data_key, "replacement");
     try std.testing.expectEqual(@as(usize, 2), inner.get_count);
+
+    const fact_key = try idx.docFactKey("new");
+    defer alloc.free(fact_key);
+    try std.testing.expectError(error.NotFound, accounting.get(fact_key));
+    try std.testing.expectError(error.NotFound, accounting.get(fact_key));
+    try std.testing.expectEqual(@as(usize, 3), inner.get_count);
+    try accounting.put(fact_key, "");
+    try std.testing.expectEqualStrings("", try accounting.get(fact_key));
+    try accounting.delete(fact_key);
+    try std.testing.expectError(error.NotFound, accounting.get(fact_key));
+    try std.testing.expectEqual(@as(usize, 4), inner.get_count);
+    try accounting.appendPut(fact_key, "new");
+    try std.testing.expectEqualStrings("new", try accounting.get(fact_key));
 }
 
 test "algebraic storage accounting serializes concurrent generation writes" {
@@ -25472,6 +26037,13 @@ test "algebraic index rebuilds materialized expression cache from aggregate mate
     }
     try std.testing.expect(saw_expression_partial);
 
+    // Capture before a later replay changes the non-temporal aggregate.
+    var statement = try store.beginReadTxn();
+    defer statement.abort();
+    var pinned = try statement.borrowStatementStore();
+    defer pinned.close();
+    try std.testing.expectError(error.ReadOnly, pinned.beginWriteTxn());
+
     const incremental = [_]derived_types.DerivedDocument{
         .{ .key = "o4", .action = .upsert, .cleaned_value = "{\"customer\":\"alice\",\"created_at\":\"2026-05-01T12:00:00Z\",\"amount\":2}" },
     };
@@ -25480,6 +26052,15 @@ test "algebraic index rebuilds materialized expression cache from aggregate mate
     const rebuilt_alice_raw = (try idx.materializedExpressionRawValueAlloc(&store, expr, alice_axes, null, .sum)).?;
     defer alloc.free(rebuilt_alice_raw);
     try std.testing.expectEqualStrings("17", rebuilt_alice_raw);
+    const pinned_partials = try idx.scanDistributedPartialsForExpressions(&pinned, &.{ expr, expr });
+    defer distributed_mod.freePartials(alloc, pinned_partials);
+    var old_totals: usize = 0;
+    for (pinned_partials) |partial| {
+        if (!std.mem.eql(u8, partial.canonical_axis, alice_axes)) continue;
+        try std.testing.expectEqualStrings("15", partial.value);
+        old_totals += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), old_totals);
     try std.testing.expectEqual(@as(usize, 2), try idx.rebuildMaterializedExpressionFromMaterialization(&store, day_expr, "orders_by_day"));
     const rebuilt_day_raw = (try idx.materializedExpressionRawValueAlloc(&store, day_expr, empty_axes, may_first, .count)).?;
     defer alloc.free(rebuilt_day_raw);
@@ -25512,12 +26093,17 @@ test "algebraic bulk ingest existing doc falls back through docfact compensation
         \\  ]
         \\}
     ;
+    const missing = [_]derived_types.DerivedDocument{
+        .{ .key = "o1", .action = .upsert, .cleaned_value = null },
+    };
+    try std.testing.expect(Index.projectionOptions(.{}, .{ .documents = &missing }).write_domain == .general);
     var idx = try Index.open(alloc, "alg_bulk_docfact_guard", cfg);
     defer idx.close();
 
     const first = [_]derived_types.DerivedDocument{
         .{ .key = "o1", .action = .upsert, .cleaned_value = "{\"customer\":\"alice\",\"amount\":10}" },
     };
+    try std.testing.expect(Index.projectionOptions(.{}, .{ .documents = &first }).write_domain == .projection);
     try idx.applyBatchWithOptions(&store, .{ .documents = first[0..] }, .{ .batch_options = .{ .mode = .bulk_ingest } });
 
     const first_customer_token = try idx.constraintTokenAlloc(alloc, "customer", "alice");
@@ -27000,6 +27586,53 @@ test "algebraic index maintains composite equi join aggregate" {
     ref_read_txn.abort();
 }
 
+test "algebraic detached readers count concurrent rejected tensor proofs once" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    const cfg =
+        \\{"version":1,"table":"orders","group_fields":[{"name":"tenant","path":"tenant","type":"string"}],"materializations":[]}
+    ;
+    var owner = try Index.open(alloc, "alg", cfg);
+    defer owner.close();
+    var first = try Index.openWithPartialCounters(alloc, owner.name, owner.storage_namespace, cfg, owner.partial_counters);
+    defer first.close();
+    var second = try Index.openWithPartialCounters(alloc, owner.name, owner.storage_namespace, cfg, owner.partial_counters);
+    defer second.close();
+    const Scan = struct {
+        index: *Index,
+        store: *docstore_mod.DocStore,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            // An invalid output ref is rejected before opening a store reader.
+            const invalid: ir.TensorProgram = .{ .output = .{ .step = 0 } };
+            for (0..512) |_| {
+                const result = self.index.scanDistributedPartialsForTensorProgram(self.store, &.{}, invalid) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                if (result) |rows| {
+                    distributed_mod.freePartials(self.index.alloc, rows);
+                    self.failure = error.TestUnexpectedResult;
+                    return;
+                }
+            }
+        }
+    };
+    var foreground = Scan{ .index = &first, .store = &store };
+    var background = Scan{ .index = &second, .store = &store };
+    const thread = try std.Thread.spawn(.{}, Scan.run, .{&background});
+    foreground.run();
+    thread.join();
+    if (foreground.failure) |err| return err;
+    if (background.failure) |err| return err;
+    try std.testing.expectEqual(1024, owner.status().distributed_partial_validation_rejected_count);
+}
+
 test "algebraic index executes proven docfact bucket fold tensor program" {
     var allocator_state: @import("../../test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -27138,6 +27771,41 @@ test "algebraic index executes proven docfact bucket fold tensor program" {
     try std.testing.expectEqual(@as(u64, 2), status_value.distributed_partial_validation_proven_count);
     try std.testing.expectEqual(@as(u64, 1), status_value.distributed_partial_validation_rejected_count);
     try std.testing.expectEqual(@as(u64, 4), status_value.distributed_partial_rows_exported_count);
+
+    // The manager can retire the source after capture but before a detached
+    // scan opens. Exercise both proof outcomes against the original sink.
+    const captured = blk: {
+        const source = try Index.createWithStorageNamespace(alloc, idx.name, idx.storage_namespace, cfg);
+        defer source.destroy();
+        var reader = try Index.openWithPartialCounters(alloc, idx.name, idx.storage_namespace, cfg, source.partial_counters);
+        defer reader.close();
+        const rows = (try reader.scanDistributedPartialsForTensorProgram(&store, &access_paths, program)) orelse return error.TestUnexpectedResult;
+        defer distributed_mod.freePartials(alloc, rows);
+        const snapshot = source.status();
+        try std.testing.expectEqual(1, snapshot.distributed_partial_validation_proven_count);
+        try std.testing.expectEqual(2, snapshot.distributed_partial_rows_exported_count);
+        break :blk source.partial_counters.retain();
+    };
+    defer captured.release();
+    var replacement = try Index.openWithStorageNamespace(alloc, idx.name, idx.storage_namespace, cfg);
+    defer replacement.close();
+    {
+        var late = try Index.openWithPartialCounters(alloc, idx.name, idx.storage_namespace, cfg, captured);
+        defer late.close();
+        if (try late.scanDistributedPartialsForTensorProgram(&store, &rejected_access_paths, program)) |rows| {
+            distributed_mod.freePartials(alloc, rows);
+            return error.TestUnexpectedResult;
+        }
+        const previous = late.status();
+        try std.testing.expectEqual(1, previous.distributed_partial_validation_proven_count);
+        try std.testing.expectEqual(1, previous.distributed_partial_validation_rejected_count);
+        try std.testing.expectEqual(2, previous.distributed_partial_rows_exported_count);
+    }
+    try std.testing.expectEqual(1, captured.refs.load(.acquire));
+    const fresh = replacement.status();
+    try std.testing.expectEqual(0, fresh.distributed_partial_validation_proven_count);
+    try std.testing.expectEqual(0, fresh.distributed_partial_validation_rejected_count);
+    try std.testing.expectEqual(0, fresh.distributed_partial_rows_exported_count);
 
     var tampered_steps = steps;
     tampered_steps[1].expr.metadata = "wrong";
@@ -30810,6 +31478,484 @@ test "algebraic adaptive backfill supports configured join tensors" {
     var expr_after_delete = (try idx.adaptiveMaterializedExpressionRawValueForRecommendationAlloc(&store, recommendation, axes, null)).?;
     defer expr_after_delete.deinit(idx.alloc);
     try std.testing.expectEqual(@as(f64, 32), try algebra.parseF64(expr_after_delete.raw.?));
+}
+
+test "time series pinned numeric minimum drops signed zero support on replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "measure_fields":[{"name":"v","path":"v","type":"number"}],
+        \\ "materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"},
+        \\                     {"name":"smallest","op":"min","measure":"v","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",\"v\":";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "zero", .cleaned_value = at ++ "-0.0}" },
+        .{ .key = "next", .cleaned_value = at ++ "2}" },
+    } });
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    try index.applyBatch(&store, .{ .documents = &.{.{ .key = "quoted", .cleaned_value = at ++ "\"-0\"}" }} });
+    try index.applyBatch(&store, .{ .deleted_keys = &.{ "zero", "quoted" } });
+    var budget = TemporalScanBudget{};
+    const names: []const []const u8 = &.{ "rows", "smallest" };
+    const before = (try index.scanMaterializedExpressionRowsBudgetedTxn(&pinned, names, &budget)).?;
+    defer {
+        for (before) |*row| row.deinit(a);
+        a.free(before);
+    }
+    try std.testing.expectEqual(1, before.len);
+    try std.testing.expectEqualStrings("2", before[0].values[0].?);
+    try std.testing.expectEqualStrings("0", before[0].values[1].?);
+    const after = (try index.scanMaterializedExpressionRowsBounded(&store, names, &budget)).?;
+    defer {
+        for (after) |*row| row.deinit(a);
+        a.free(after);
+    }
+    try std.testing.expectEqual(1, after.len);
+    try std.testing.expectEqualStrings("1", after[0].values[0].?);
+    try std.testing.expectEqualStrings("2", after[0].values[1].?);
+}
+
+test "time series pinned numeric timestamps share signed nanosecond projection across replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "early", .cleaned_value = "{\"ts\":-1}" },
+        .{ .key = "wide", .cleaned_value = "{\"ts\":9223372036854775808}" },
+    } });
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    try index.applyBatch(&store, .{
+        .deleted_keys = &.{"early"},
+        .documents = &.{.{ .key = "wide", .cleaned_value = "{\"ts\":\"2262-04-11T23:47:16.854775808Z\"}" }},
+    });
+    var budget = TemporalScanBudget{};
+    const before = (try index.scanMaterializedExpressionRowsBudgetedTxn(&pinned, &.{"rows"}, &budget)).?;
+    defer {
+        for (before) |*row| row.deinit(a);
+        a.free(before);
+    }
+    try std.testing.expectEqual(2, before.len);
+    try std.testing.expectEqualStrings("1969-12-31T23:00:00Z", (try token.componentAt(before[0].group_key, 0)).payload);
+    try std.testing.expectEqualStrings("2262-04-11T23:00:00Z", (try token.componentAt(before[1].group_key, 0)).payload);
+    const after = (try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)).?;
+    defer {
+        for (after) |*row| row.deinit(a);
+        a.free(after);
+    }
+    try std.testing.expectEqual(1, after.len);
+    try std.testing.expectEqualStrings(before[1].group_key, after[0].group_key);
+    try std.testing.expectEqualStrings("1", after[0].values[0].?);
+}
+
+test "time series pinned numeric coverage survives replay and declines lossy generations" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const config_json =
+        \\{"version":1,"table":"readings","adaptive":{"observe":false},
+        \\ "group_fields":[{"name":"tier","path":"tier","type":"integer"},{"name":"score","path":"score","type":"number"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "measure_fields":[{"name":"units","path":"units","type":"integer"}],
+        \\ "materializations":[{"name":"tiers","op":"count","group_by":["tier"],"time":"ts","bucket":"hour"},
+        \\                     {"name":"scores","op":"count","group_by":["score"],"time":"ts","bucket":"hour"},
+        \\                     {"name":"rows","op":"count","time":"ts","bucket":"hour"},
+        \\                     {"name":"total","op":"sum","measure":"units","time":"ts","bucket":"hour"}]}
+    ;
+    const Check = struct {
+        fn cell(index: *Index, read: *docstore_mod.DocStore.Txn, metric: []const u8, expected: ?[]const u8) !void {
+            var budget = TemporalScanBudget{};
+            const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(read, &.{metric}, &budget)) orelse {
+                try std.testing.expect(expected == null);
+                return;
+            };
+            defer {
+                for (rows) |*row| row.deinit(index.alloc);
+                index.alloc.free(rows);
+            }
+            try std.testing.expect(expected != null);
+            try std.testing.expectEqual(1, rows.len);
+            try std.testing.expectEqualStrings(expected.?, rows[0].values[0].?);
+        }
+
+        pub fn accept(_: @This(), _: Allocator, _: []const u8) !bool {
+            return true;
+        }
+    };
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",";
+    const clean = at ++ "\"tier\":-3,\"score\":-2,\"units\":2}";
+    const quoted = at ++ "\"tier\":\"-3\",\"score\":-2,\"units\":2}";
+    const lossy = at ++ "\"tier\":-3,\"score\":9007199254740993,\"units\":2.5}";
+    var pinned = blk: {
+        var index = try Index.openWithStorageNamespace(a, "series", "live", config_json);
+        defer index.close();
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "a", .cleaned_value = clean }} });
+        break :blk try store.beginReadTxn();
+    };
+    defer pinned.abort();
+    {
+        var index = try Index.openWithStorageNamespace(a, "series", "live", config_json);
+        defer index.close();
+        var budget = TemporalScanBudget{};
+        const change = TemporalChange{ .key = "b", .document = lossy, .allow_missing_base = true };
+        try std.testing.expect((try index.temporalCountDeltaAlloc(a, &pinned, "scores", &.{}, &.{change}, &budget, Check{})) == null);
+        try index.applyBatchWithOptions(&store, .{ .documents = &.{.{ .key = "b", .cleaned_value = quoted }} }, .{ .batch_options = .{ .mode = .bulk_ingest } });
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "b", .cleaned_value = clean }} });
+        // Identical stored facts suppress a replacement delta. Both rows
+        // now contain -3 but the original quoted value had no count cell.
+        const raw = (try index.scanMaterializedExpressionRows(&store, &.{"tiers"})).?;
+        defer {
+            for (raw) |*row| row.deinit(a);
+            a.free(raw);
+        }
+        try std.testing.expectEqual(1, raw.len);
+        try std.testing.expectEqualStrings("1", raw[0].values[0].?);
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try Check.cell(&index, &read, "tiers", null);
+        try Check.cell(&index, &read, "scores", "2");
+        try Check.cell(&index, &read, "total", "4");
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "a", .cleaned_value = lossy }} });
+    }
+    var reopened = try Index.openWithStorageNamespace(a, "series", "live", config_json);
+    defer reopened.close();
+    var current = try store.beginReadTxn();
+    defer current.abort();
+    try Check.cell(&reopened, &current, "tiers", null);
+    try Check.cell(&reopened, &current, "scores", null);
+    try Check.cell(&reopened, &current, "total", null);
+    try Check.cell(&reopened, &current, "rows", "2");
+    try Check.cell(&reopened, &pinned, "tiers", "1");
+    try Check.cell(&reopened, &pinned, "scores", "1");
+    try Check.cell(&reopened, &pinned, "total", "2");
+
+    // A rebuilt namespace can certify clean input again. Simulate an older
+    // copy without the marker or accounting counter, then replay one row.
+    var rebuilt = try Index.openWithStorageNamespace(a, "series", "rebuilt", config_json);
+    defer rebuilt.close();
+    try rebuilt.applyBatch(&store, .{ .documents = &.{ .{ .key = "a", .cleaned_value = clean }, .{ .key = "b", .cleaned_value = clean } } });
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try Check.cell(&rebuilt, &read, "tiers", "2");
+    }
+    {
+        const key = try rebuilt.temporalScalarMarkerAlloc(rebuilt.config().group_fields[0], .group);
+        defer a.free(key);
+        const counter = try storageBytesKeyAlloc(a, rebuilt.storage_namespace);
+        defer a.free(counter);
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try write.delete(key);
+        try write.delete(counter);
+        try write.commit();
+    }
+    try rebuilt.applyBatch(&store, .{ .documents = &.{.{ .key = "c", .cleaned_value = clean }} });
+    var legacy = try store.beginReadTxn();
+    defer legacy.abort();
+    try Check.cell(&rebuilt, &legacy, "tiers", null);
+    try Check.cell(&rebuilt, &legacy, "scores", "3");
+}
+
+test "time series pinned scalar coverage follows structural path facts across reopen and replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const config_json =
+        \\{"version":1,"table":"readings","adaptive":{"observe":false},
+        \\ "group_fields":[{"name":"active","path":"active","type":"boolean"},{"name":"region","path":"scope.zone/~label","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "measure_fields":[{"name":"v","path":"v","type":"number"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["active","region"],"time":"ts","bucket":"hour"},
+        \\                     {"name":"total","op":"sum","measure":"v","group_by":["active","region"],"time":"ts","bucket":"hour"}]}
+    ;
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",";
+    const valid = at ++ "\"active\":true,\"scope\":{\"zone/~label\":\"west\",\"unrelated\":[1]},\"v\":2}";
+    var unsafe_pin = blk: {
+        var original = try Index.openWithStorageNamespace(a, "series", "repaired", config_json);
+        defer original.close();
+        try original.applyBatch(&store, .{ .documents = &.{
+            .{ .key = "a", .cleaned_value = at ++ "\"active\":true,\"scope\":{\"zone/~label\":[\"west\"]}}" },
+        } });
+        // The path lookup contains a matching element even without an
+        // adaptive profile or a corresponding scalar count cell.
+        const ids = try original.docIdsForIndexedDocFactPrefixAlloc(&store, try original.pathLookupPrefixAlloc("/scope/zone~1~0label", .string, "west"));
+        defer original.freeDocIds(ids);
+        try std.testing.expectEqual(1, ids.len);
+        try std.testing.expectEqualStrings("a", ids[0]);
+        const raw = (try original.scanMaterializedExpressionRows(&store, &.{"rows"})).?;
+        defer {
+            for (raw) |*row| row.deinit(a);
+            a.free(raw);
+        }
+        try std.testing.expectEqual(0, raw.len);
+        break :blk try store.beginReadTxn();
+    };
+    defer unsafe_pin.abort();
+    var index = try Index.openWithStorageNamespace(a, "series", "repaired", config_json);
+    defer index.close();
+    var budget = TemporalScanBudget{};
+    try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)) == null);
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .cleaned_value = valid },
+        .{ .key = "missing", .cleaned_value = at ++ "\"active\":true}" },
+        .{ .key = "null", .cleaned_value = at ++ "\"active\":true,\"scope\":{\"zone/~label\":null}}" },
+    } });
+    try std.testing.expect((try index.scanMaterializedExpressionRowsBudgetedTxn(&unsafe_pin, &.{"rows"}, &budget)) == null);
+    var clean_pin = try store.beginReadTxn();
+    defer clean_pin.abort();
+    for ([_][]const u8{
+        at ++ "\"active\":true,\"scope\":[{\"zone/~label\":\"west\"}]}",
+        at ++ "\"active\":true,\"scope\":{\"zone/~label\":{\"name\":\"west\"}}}",
+        at ++ "\"active\":\"true\",\"scope\":{\"zone/~label\":\"west\"}}",
+        "{\"ts\":[\"2026-11-06T12:01:00Z\"],\"active\":true,\"scope\":{\"zone/~label\":\"west\"}}",
+    }) |doc| {
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "other", .cleaned_value = doc }} });
+        try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)) == null);
+        try index.applyBatch(&store, .{ .deleted_keys = &.{"other"} });
+    }
+    // The quoted replacement has the same typed measure fact as the
+    // original number. Only the path records expose the change in type.
+    for ([_][]const u8{
+        at ++ "\"active\":true,\"scope\":{\"zone/~label\":\"west\"},\"v\":\"2\"}",
+        at ++ "\"active\":true,\"scope\":{\"zone/~label\":\"west\"},\"v\":[1,2]}",
+    }) |doc| {
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "a", .cleaned_value = doc }} });
+        try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{ "rows", "total" }, &budget)) == null);
+    }
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&clean_pin, &.{ "rows", "total" }, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("1", rows[0].values[0].?);
+    try std.testing.expectEqualStrings("2", rows[0].values[1].?);
+    const counts = (try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)).?;
+    defer {
+        for (counts) |*row| row.deinit(a);
+        a.free(counts);
+    }
+    try std.testing.expectEqual(1, counts.len);
+    try std.testing.expectEqualStrings("1", counts[0].values[0].?);
+    try std.testing.expectEqual(1_000_000 - 3, budget.remaining_cells);
+}
+
+test "time series pinned count delta applies compound group selection to each contribution" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings",
+        \\ "group_fields":[{"name":"region","path":"region","type":"string"},{"name":"kind","path":"kind","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["region","kind"],"time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\",\"kind\":\"alert\"}";
+    const late = "{\"ts\":\"2026-11-06T13:01:00Z\",\"region\":\"west\",\"kind\":\"alert\"}";
+    const east = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"east\",\"kind\":\"alert\"}";
+    const sparse = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\"}";
+    const info = "{\"ts\":\"2026-11-06T13:01:00Z\",\"region\":\"west\",\"kind\":\"info\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = early },
+        .{ .key = "b", .action = .upsert, .cleaned_value = early },
+        .{ .key = "c", .action = .upsert, .cleaned_value = east },
+        .{ .key = "d", .action = .upsert, .cleaned_value = sparse },
+        .{ .key = "e", .action = .upsert, .cleaned_value = late },
+    } });
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var budget = TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&read, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    const Selection = struct {
+        region: []const u8,
+        kind: []const u8,
+        pub fn accept(self: @This(), tmp: Allocator, axis: []const u8) !bool {
+            const parts = try token.decodeTupleAlloc(tmp, axis);
+            const group = try token.decodeTupleAlloc(tmp, parts[1]);
+            return std.mem.eql(u8, group[0], self.region) and std.mem.eql(u8, group[1], self.kind);
+        }
+    };
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const selection = Selection{
+        .region = try index.constraintTokenAlloc(tmp, "region", "west"),
+        .kind = try index.constraintTokenAlloc(tmp, "kind", "alert"),
+    };
+    var base = std.ArrayList(distributed_mod.Partial).empty;
+    var late_axis: ?[]const u8 = null;
+    for (rows) |row| {
+        if (!try selection.accept(tmp, row.group_key)) continue;
+        const value = row.values[0].?;
+        if (std.mem.eql(u8, value, "1")) late_axis = row.group_key;
+        try base.append(tmp, .{ .canonical_axis = row.group_key, .metric = "rows", .law_id = .count, .value = value });
+    }
+    try std.testing.expectEqual(2, base.items.len);
+    // Both early rows leave the selected group. A previously excluded
+    // region and a row with no prior group both enter the later bucket.
+    const changes = [_]TemporalChange{
+        .{ .key = "a", .document = sparse },
+        .{ .key = "b", .document = info },
+        .{ .key = "c", .document = late },
+        .{ .key = "d", .document = late },
+    };
+    const result = (try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &changes, &budget, selection)).?;
+    defer distributed_mod.freePartials(a, result);
+    try std.testing.expectEqual(1, result.len);
+    try std.testing.expectEqualStrings(late_axis.?, result[0].canonical_axis);
+    try std.testing.expectEqualStrings("3", result[0].value);
+    const unsupported = "{\"ts\":\"2026-11-06T12:01:00Z\",\"region\":\"west\",\"kind\":[\"alert\"]}";
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &.{.{ .key = "a", .document = unsupported }}, &budget, selection) == null);
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", base.items, &.{.{ .key = "unknown", .document = sparse }}, &budget, selection) == null);
+}
+
+test "time series pinned replay preserves contributions and progress on unreadable prior facts" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try index.applyBatch(&store, .{ .sequence = 1, .documents = &.{.{ .key = "a", .cleaned_value = early }} });
+
+    // Break the version of one projection without changing the byte count.
+    // Exercise both the coalesced replacement and explicit deletion paths.
+    for ([_]bool{ false, true }) |path| {
+        const key = if (path) try index.pathFactKey("a") else try index.docFactKey("a");
+        defer a.free(key);
+        const prior = try store.get(a, key);
+        defer a.free(prior);
+        const version = std.mem.indexOf(u8, prior, if (path) "pathfacts:v" else "facts:v1") orelse return error.TestUnexpectedResult;
+        const original = prior[version];
+        prior[version] = 'X';
+        try store.put(key, prior);
+        const failure: anyerror = if (path) error.InvalidPathFactList else error.InvalidAlgebraicFact;
+        try std.testing.expectError(failure, index.applyBatchWithOptions(&store, .{
+            .sequence = 2,
+            .overwritten_doc_keys = &.{"a"},
+            .documents = &.{.{ .key = "a", .cleaned_value = late }},
+        }, .{ .batch_options = .{ .mode = .bulk_ingest } }));
+        try std.testing.expectError(failure, index.applyBatch(&store, .{
+            .sequence = 2,
+            .deleted_keys = &.{"a"},
+        }));
+        const stored = try store.get(a, key);
+        defer a.free(stored);
+        try std.testing.expectEqualSlices(u8, prior, stored);
+        prior[version] = original;
+        try store.put(key, prior);
+    }
+
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const watermark = try index.appliedGenerationKeyAlloc();
+    defer a.free(watermark);
+    const raw = try read.get(watermark);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, raw[0..8], .big));
+    var budget = TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&read, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("1", rows[0].values[0].?);
+}
+
+test "time series pinned count delta removes old contributions before adding final documents" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"},{"name":"global","op":"count"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = early },
+        .{ .key = "b", .action = .upsert, .cleaned_value = early },
+    } });
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var budget = TemporalScanBudget{};
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&read, &.{"rows"}, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const base = [_]distributed_mod.Partial{
+        .{ .canonical_axis = rows[0].group_key, .metric = "rows", .law_id = .count, .value = rows[0].values[0].? },
+    };
+    const changes = [_]TemporalChange{
+        .{ .key = "a", .document = late },
+        .{ .key = "b", .document = null },
+        .{ .key = "c", .document = late, .allow_missing_base = true },
+    };
+    const Select = struct {
+        reject: ?[]const u8 = null,
+        pub fn accept(self: @This(), _: Allocator, axis: []const u8) !bool {
+            return if (self.reject) |excluded| !std.mem.eql(u8, axis, excluded) else true;
+        }
+    };
+    const result = (try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &changes, &budget, Select{})).?;
+    defer distributed_mod.freePartials(a, result);
+    try std.testing.expectEqual(@as(usize, 1), result.len);
+    try std.testing.expectEqualStrings("2", result[0].value);
+    try std.testing.expect(!std.mem.eql(u8, base[0].canonical_axis, result[0].canonical_axis));
+    // Both prior contributions are outside the query. No matching base cell
+    // exists, but both final contributions enter the selected hour.
+    const selected = (try index.temporalCountDeltaAlloc(a, &read, "rows", &.{}, &changes, &budget, Select{ .reject = base[0].canonical_axis })).?;
+    defer distributed_mod.freePartials(a, selected);
+    try std.testing.expectEqual(@as(usize, 1), selected.len);
+    try std.testing.expectEqualStrings("2", selected[0].value);
+    try std.testing.expectEqualStrings(result[0].canonical_axis, selected[0].canonical_axis);
+
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &.{ changes[0], changes[0] }, &budget, Select{}) == null);
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &.{.{ .key = "missing", .document = null }}, &budget, Select{}) == null);
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "global", &base, &changes, &budget, Select{}) == null);
+    var wrong = base;
+    wrong[0].value = "1";
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &wrong, &changes, &budget, Select{}) == null);
+    wrong[0].value = "9223372036854775807";
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &wrong, &.{.{ .key = "c", .document = early, .allow_missing_base = true }}, &budget, Select{}) == null);
+    budget.remaining_cells = 1;
+    try std.testing.expect(try index.temporalCountDeltaAlloc(a, &read, "rows", &base, &changes, &budget, Select{}) == null);
+    try std.testing.expectEqualStrings("2", base[0].value);
 }
 
 test "time series prepared materialized scans release metadata on every allocation failure" {

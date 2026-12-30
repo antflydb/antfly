@@ -759,7 +759,7 @@ pub const Replacement = struct {
             return error.ManagedSnapshotPeerRejected;
         if (role == .source) {
             if (status.soft.role != .leader) return error.ManagedSnapshotPeerRejected;
-            if (durable_version < protocol.raft_portable_native_snapshot_protocol_version)
+            if (!protocol.isRaftDirectoryMarker(durable_version))
                 return error.SnapshotTransferProtocolUpgradeRequired;
         } else if (status.soft.role != .follower) return error.ManagedSnapshotPeerRejected;
         return self.digest(status.hard.current_term);
@@ -895,11 +895,11 @@ fn checkedMembership(t: Transfer, role: Role, placements: [2][]const u64, status
             status.hard.current_term > term or status.hard.commit_index != 0 or status.applied_index != 0 or status.last_index != 0)
             return error.ManagedSnapshotPeerRejected;
     } else {
-        const required: u16 = switch (mode) {
-            .catalog => protocol.native_managed_snapshot_protocol_version,
-            .directory => if (role == .source) protocol.raft_portable_native_snapshot_protocol_version else 0,
+        const eligible = switch (mode) {
+            .catalog => durable_version >= protocol.native_managed_snapshot_protocol_version,
+            .directory => role != .source or protocol.isRaftDirectoryMarker(durable_version),
         };
-        if (durable_version < required) return error.SnapshotTransferProtocolUpgradeRequired;
+        if (!eligible) return error.SnapshotTransferProtocolUpgradeRequired;
         if (status.soft.leader_id != t.from or (if (role == .source) status.soft.role != .leader else status.soft.role != .follower) or
             (t.bootstrap_read and term != t.bootstrap_term)) return error.ManagedSnapshotPeerRejected;
     }

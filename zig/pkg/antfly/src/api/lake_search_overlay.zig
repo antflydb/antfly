@@ -377,6 +377,44 @@ pub const Overlay = struct {
 /// Coverage is an attribute of each snapshot, not the current table watermark.
 /// Pre-native snapshots have no WAL changes. Older native snapshots missing the
 /// proof fail closed instead of silently double-applying an accepted prefix.
+/// Bind a WAL image to the archive selected for this statement. Neither
+/// the newest metadata snapshot nor a high enough receipt proves adjacency.
+pub fn requireFrontier(coverage: u64, pending: ingestion.Pending, published_only: bool) !void {
+    if (published_only) {
+        // Earlier published-only cursors omitted the redundant base.
+        if (pending.lsn != coverage or (pending.base_lsn != 0 and pending.base_lsn != coverage) or pending.count() != 0)
+            return error.CatalogGenerationChanged;
+    } else if (pending.base_lsn != coverage or pending.lsn < coverage or (pending.lsn == coverage and pending.count() != 0)) {
+        return error.CatalogGenerationChanged;
+    }
+}
+
+test "external lake global frontier binds WAL to the selected archive during replacement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = try std.json.parseFromSliceLeaky(V, arena.allocator(),
+        \\{"current-snapshot-id":22,"snapshots":[{"snapshot-id":21,"summary":{"antfly.wal.coverage":"4"}},{"snapshot-id":22,"summary":{"antfly.wal.coverage":"7"}}]}
+    , .{});
+    const selected = try snapshotCoverage(root, "21");
+    const replacement = try snapshotCoverage(root, "22");
+    var pending: ingestion.Pending = .{ .base_lsn = 4, .lsn = 9, .key_fields = &.{"id"} };
+    try requireFrontier(selected, pending, false);
+    try std.testing.expectError(error.CatalogGenerationChanged, requireFrontier(replacement, pending, false));
+    pending.base_lsn = 7;
+    try std.testing.expectError(error.CatalogGenerationChanged, requireFrontier(selected, pending, false));
+    pending.lsn = 6;
+    try std.testing.expectError(error.CatalogGenerationChanged, requireFrontier(replacement, pending, false));
+    pending.lsn = 7;
+    try requireFrontier(replacement, pending, true);
+    pending.base_lsn = 0;
+    try requireFrontier(replacement, pending, true);
+    try std.testing.expectError(error.CatalogGenerationChanged, requireFrontier(replacement, pending, false));
+    pending.base_lsn = 7;
+    pending.changes = &.{.{ .op = .upsert, .row = root }};
+    try std.testing.expectError(error.CatalogGenerationChanged, requireFrontier(replacement, pending, true));
+    try std.testing.expectError(error.CatalogGenerationChanged, requireFrontier(replacement, pending, false));
+}
+
 pub fn snapshotCoverage(metadata: V, snapshot_id: []const u8) !u64 {
     const catalog = local.serverless_external_source_mod.lake_catalog;
     if (try emptySnapshot(metadata, snapshot_id)) return 0;

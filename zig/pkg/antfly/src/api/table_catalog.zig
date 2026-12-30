@@ -33,6 +33,75 @@ const runtime_io_abi = @import("antfly_runtime_abi").io_abi;
 /// scans interruptible without putting a clock read on every range.
 pub const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
+/// Borrowed for a synchronous routing operation. Admission can carry a
+/// renewable lease independent of the caller's cancellation signal. Never
+/// copy a token referring to this pair into a stored route or pending job.
+pub const AdmissionCancellation = @import("antfly_local_sources").api_routing_budget.AdmissionCancellation;
+
+test "retained read client search cohort bounds fallback identity snapshots through pinned routing" {
+    const Fixture = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        frees: usize = 0,
+
+        fn capture(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), budget.deadline_ns);
+            self.stop.store(true, .release);
+            return emptyAdminSnapshot(ptr);
+        }
+
+        fn release(ptr: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.frees += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var state = Fixture{};
+    const base: CatalogSource = .{ .ptr = &state, .vtable = &.{
+        .admin_snapshot = emptyAdminSnapshot,
+        .admin_snapshot_with_budget = Fixture.capture,
+        .free_admin_snapshot = Fixture.release,
+    } };
+    const generation = try RoutingGeneration.create(a, .{ .tables = &.{}, .ranges = &.{} }, .{});
+    var session = generation.session(a, base, true);
+    defer session.deinit();
+    const budget = RoutingBudget{ .cancellation = .fromAtomic(&state.stop), .deadline_ns = std.math.maxInt(u64) };
+    try std.testing.expectError(error.Canceled, validateIdentityWithBudget(a, session.catalog(), "docs", false, budget));
+    try std.testing.expectEqual(1, state.frees);
+}
+
+test "retained read client search cohort keeps request and admission cancellation independent" {
+    const Check = struct {
+        count: usize = 0,
+        fn renew(raw: *const anyopaque) !void {
+            const state: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            state.count += 1;
+            if (state.count > 1) return error.LeaseExpired;
+        }
+    };
+    var state = Check{};
+    const lease: @FieldType(RoutingBudget, "cancellation") = .{ .ptr = &state, .check_fn = Check.renew };
+    const same = AdmissionCancellation{ .request = lease, .admission = lease };
+    try same.token().check();
+    try std.testing.expectEqual(1, state.count);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const both = AdmissionCancellation{ .request = .fromAtomic(&stop), .admission = lease };
+    const swapped = AdmissionCancellation{ .request = lease, .admission = .fromAtomic(&stop) };
+    try std.testing.expect(!both.token().isCancelled());
+    try std.testing.expect(!swapped.token().isCancelled());
+    var another = Check{};
+    const two_leases = AdmissionCancellation{ .request = lease, .admission = .{ .ptr = &another, .check_fn = Check.renew } };
+    try std.testing.expect(two_leases.token().is_cancelled_fn == null);
+    try std.testing.expectEqual(1, state.count);
+    try std.testing.expectError(error.LeaseExpired, both.token().check());
+    stop.store(true, .release);
+    try std.testing.expect(both.token().isCancelled());
+    try std.testing.expect(swapped.token().isCancelled());
+    try std.testing.expectError(error.Canceled, both.token().check());
+    try std.testing.expectEqual(2, state.count);
+}
+
 /// Narrow a fence in its own clock domain. A timestamp and its clock are one
 /// budget; callers must never compare raw timestamps from different clocks.
 pub fn narrowRouteFenceBudget(fence: *metadata_api.CatalogRouteFence, source: RoutingBudget) void {
@@ -67,6 +136,12 @@ pub const CatalogSource = struct {
     /// request-scoped projections as well as remote capture and retries.
     io: ?runtime_io_abi.Borrow = null,
 
+    /// Exact local source identity. Matching metadata group IDs alone
+    /// cannot certify equal routing policies or a common cache.
+    pub fn sameSource(self: CatalogSource, other: CatalogSource) bool {
+        return self.ptr == other.ptr and self.vtable == other.vtable;
+    }
+
     pub fn budget(self: CatalogSource, deadline_ns: ?u64) RoutingBudget {
         return .{ .deadline_ns = deadline_ns, .io = self.io };
     }
@@ -78,10 +153,14 @@ pub const CatalogSource = struct {
         return self.budget(null).deadlineFrom(source);
     }
 
+    pub fn translateBudget(self: CatalogSource, source: RoutingBudget) RoutingBudget {
+        var translated = self.budget(self.deadlineFrom(source));
+        translated.cancellation = source.cancellation;
+        return translated;
+    }
+
     pub fn requestBudget(self: CatalogSource, context: @import("antfly_local_sources").api_operation.RequestContext) RoutingBudget {
-        var result = self.budget(self.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
-        result.cancellation = context.cancellation;
-        return result;
+        return self.translateBudget(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io, .cancellation = context.cancellation });
     }
 
     pub fn routeFenceDeadline(self: CatalogSource, fence: metadata_api.CatalogRouteFence) ?u64 {
@@ -103,6 +182,7 @@ pub const CatalogSource = struct {
         restore_plan_for_group: ?*const fn (ptr: *anyopaque, table_name: []const u8, group_id: u64) anyerror!?[16]u8 = null,
         /// Snapshot slices and all transitively referenced bytes must remain
         /// valid until the matching `free_admin_snapshot` call returns.
+        transaction_snapshot: ?*const fn (ptr: *anyopaque, request: @import("antfly_local_sources").api_operation.RequestContext) anyerror!?metadata_api.AdminSnapshot = null,
         admin_snapshot: *const fn (ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot,
         admin_snapshot_with_budget: ?*const fn (*anyopaque, RoutingBudget) anyerror!metadata_api.AdminSnapshot = null,
         free_admin_snapshot: *const fn (ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void,
@@ -132,10 +212,10 @@ pub const CatalogSource = struct {
         /// is only required to confirm an eventual negative routing result.
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         linearizable_table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
-        /// Fresh metadata barrier with a fixed-size result, independent of jobs.
+        validate_identity_snapshot: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, bool, RoutingBudget) anyerror!void = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, RoutingBudget) anyerror!metadata_api.OwnerReadiness = null,
         decision_admission: ?*const fn (*anyopaque, metadata_api.DecisionAdmissionRequest, RoutingBudget) anyerror!metadata_api.DecisionAdmission = null,
-        privacy_policy_binding: ?*const fn (*anyopaque, []const u8, ?u64) anyerror!metadata_api.PrivacyPolicyBinding = null,
+        privacy_policy_binding: ?*const fn (*anyopaque, []const u8, RoutingBudget) anyerror!metadata_api.PrivacyPolicyBinding = null,
         free_routing_snapshot: *const fn (ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void = unsupportedFreeRoutingSnapshot,
         /// Request-scoped route capabilities may pin DB identity through this
         /// callback. When present, consumers must not re-derive identity from
@@ -262,6 +342,28 @@ pub const CatalogSource = struct {
             return error.CatalogRoutingUnavailable;
     }
 
+    // Epochs bind both range ownership and the activated timeline. A
+    // diagnostic cache can still contain the old epoch after the routing
+    // owner has begun enforcing the new one. Read the transition records
+    // and the ranges together from the metadata authority.
+    fn transactionSnapshot(self: CatalogSource, request_budget: RoutingBudget) !metadata_api.AdminSnapshot {
+        const owner = decisionCatalog(self);
+        try request_budget.checkpoint();
+        if (owner.vtable.transaction_snapshot) |capture| {
+            var snapshot = (try capture(owner.ptr, .{
+                .deadline_ns = request_budget.deadline_ns,
+                .deadline_io = request_budget.io,
+                .cancellation = request_budget.cancellation,
+            })) orelse return error.MetadataLinearizableReadUnavailable;
+            errdefer owner.freeAdminSnapshot(&snapshot);
+            try request_budget.checkpoint();
+            return snapshot;
+        }
+        if (request_budget.deadline_ns != null or request_budget.cancellation.ptr != null)
+            return self.adminSnapshotWithBudget(request_budget);
+        return self.adminSnapshot();
+    }
+
     pub fn adminSnapshot(self: CatalogSource) !metadata_api.AdminSnapshot {
         return try self.vtable.admin_snapshot(self.ptr);
     }
@@ -293,6 +395,25 @@ pub const CatalogSource = struct {
         const identity = self.vtable.catalog_identity orelse
             return error.CatalogPublicationFenceUnavailable;
         return try identity(self.ptr);
+    }
+
+    /// Resolve all routes from one authoritative cut, including tables
+    /// required only for predicates. Only mutations can add authorities.
+    pub fn planParticipants(
+        self: CatalogSource,
+        alloc: std.mem.Allocator,
+        tables: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest,
+        routing_budget: RoutingBudget,
+    ) !@import("antfly_local_sources").api_local_table_writes.ParticipantPlan {
+        var routes = try RoutingSession.initWithBudget(alloc, self, routing_budget);
+        defer routes.deinit();
+        var plan: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan = .{};
+        errdefer plan.deinit(alloc);
+        for (tables) |table| {
+            const view = try routes.tableRoutingView(table.table_name, routing_budget);
+            try plan.include(alloc, table, view, tables.len);
+        }
+        return plan;
     }
 
     /// Produce the complete routing capability carried by this catalog. A
@@ -510,6 +631,20 @@ pub const RoutingGeneration = struct {
     refs: std.atomic.Value(usize) = .init(1),
     alloc: std.mem.Allocator,
     indexed: RoutingSession,
+    // One optional immutable physical projection per table in this routing
+    // generation. No owner, live root, authorization or query handle is cached.
+    descriptor_points: []PointSlot = &.{},
+    const PointSlot = std.atomic.Value(?*DescriptorPoint);
+    const DescriptorPoint = struct {
+        provider: *anyopaque,
+        callbacks: *const CatalogSource.VTable,
+        snapshot: metadata_api.CatalogRoutingSnapshot,
+
+        fn destroy(point: *@This(), alloc: std.mem.Allocator) void {
+            freeClonedRoutingSnapshot(alloc, &point.snapshot);
+            alloc.destroy(point);
+        }
+    };
 
     pub fn create(alloc: std.mem.Allocator, snapshot: metadata_api.CatalogRoutingSnapshot, budget: RoutingBudget) !*RoutingGeneration {
         return createProjected(alloc, snapshot, budget, .compact);
@@ -530,6 +665,11 @@ pub const RoutingGeneration = struct {
             .value = try cloneRoutingSnapshot(alloc, snapshot, budget, records),
         };
         self.indexed = try RoutingSession.initOwned(alloc, emptyCatalogSource(), owned, false, budget);
+        if (snapshot.metadata_incarnation != null and snapshot.catalog_revision != 0) {
+            // The routing generation is complete even if optional reuse is unavailable.
+            self.descriptor_points = alloc.alloc(PointSlot, snapshot.tables.len) catch return self;
+            @memset(self.descriptor_points, .init(null));
+        }
         return self;
     }
 
@@ -547,8 +687,52 @@ pub const RoutingGeneration = struct {
         std.debug.assert(previous > 0);
         if (previous != 1) return;
         const alloc = self.alloc;
+        for (self.descriptor_points) |*slot| {
+            if (slot.load(.acquire)) |point| point.destroy(alloc);
+        }
+        alloc.free(self.descriptor_points);
         self.indexed.deinit();
         alloc.destroy(self);
+    }
+
+    fn releaseDescriptor(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+        const generation: *RoutingGeneration = @ptrCast(@alignCast(ptr));
+        generation.release();
+    }
+
+    fn descriptorSlot(self: *RoutingGeneration, table: []const u8, expected: metadata_api.CatalogRouteFence, budget: RoutingBudget) !?*PointSlot {
+        if (self.descriptor_points.len == 0) return null;
+        const value = self.indexed.snapshot.value;
+        const token = metadata_api.CatalogRoutingChangeToken.fromSnapshot(value);
+        if (token.revision != expected.catalog_revision or !token.eql(value.change_token) or
+            token.metadata_group_id != expected.metadata_group_id or !std.meta.eql(token.metadata_incarnation, expected.metadata_incarnation)) return null;
+        const index = self.indexed.table_indexes.get(table) orelse return null;
+        if (value.tables[index].table_id != expected.table_id) return null;
+        const observed = generationGroupRoute(self, table, expected.route.group_id, budget) catch |err| switch (err) {
+            error.TableNotFound, error.TopologyChanged, error.StorageReadTemporarilyUnavailable => return null,
+            else => return err,
+        };
+        if (!routeMatchesFence(observed, expected)) return null;
+        return &self.descriptor_points[index];
+    }
+
+    fn rememberDescriptor(self: *RoutingGeneration, slot: *PointSlot, catalog: CatalogSource, snapshot: metadata_api.CatalogRoutingSnapshot, budget: RoutingBudget) !void {
+        // Only a full, single-table applied capture can fill the slot. Compact
+        // routing omits schema, aliases and restore fields. A cache allocation
+        // failure must leave the already acquired statement usable.
+        if (snapshot.tables.len != 1 or !self.indexed.snapshot.value.change_token.eql(snapshot.change_token) or
+            !snapshot.change_token.eql(metadata_api.CatalogRoutingChangeToken.fromSnapshot(snapshot))) return;
+        const point = self.alloc.create(DescriptorPoint) catch return;
+        point.* = .{
+            .provider = catalog.ptr,
+            .callbacks = catalog.vtable,
+            .snapshot = cloneRoutingSnapshot(self.alloc, snapshot, budget, .descriptor) catch |err| {
+                self.alloc.destroy(point);
+                if (err == error.OutOfMemory) return;
+                return err;
+            },
+        };
+        if (slot.cmpxchgStrong(null, point, .release, .monotonic) != null) point.destroy(self.alloc);
     }
 
     /// Transfers the caller's reference into a session. Maps and snapshot are
@@ -573,6 +757,379 @@ pub fn repairFenceDigest(topology_epoch: u64, table_id: u64) std.hash.Wyhash {
     var digest = std.hash.Wyhash.init(topology_epoch);
     digest.update(std.mem.asBytes(&table_id));
     return digest;
+}
+
+test "fresh statement timeline keeps owner installation routes but denies pending user admission" {
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    var tables = [_]metadata_table_manager.TableRecord{
+        .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true },
+        .{ .table_id = 8, .name = "materialized", .sql_materialized_view_id = 91 },
+    };
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" },
+        .{ .group_id = 8001, .range_id = 12, .table_id = 8, .start_key = "" },
+    };
+    const generation = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer generation.release();
+    const session = &generation.indexed;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, session.tableRoutingView("docs", .{}));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, session.fenceForGroup(7, 7001, .{}));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, session.documentKeyRoutesWithBudget(a, "docs", &.{"a"}, .{}));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, session.routePlan(a, "docs", .all_ranges, .{}));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, generationDecisionRoute(generation, "docs", 7001, .{}));
+    generation.retain();
+    var pinned = generation.session(a, emptyCatalogSource(), true);
+    defer pinned.deinit();
+    const source = pinned.catalog();
+    var pending = (try authoritativeTableRoutingSnapshot(a, source, "docs", null)) orelse return error.TableNotFound;
+    defer pending.deinit(a);
+    const left = pending.resolveRouteForKey("a") orelse return error.TopologyChanged;
+    const owner = pending.fenceForRoute(left);
+    try std.testing.expect(owner.requires_statement_timeline);
+    try owner.validate();
+    var unmarked = owner;
+    unmarked.requires_statement_timeline = false;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(unmarked, .{}));
+    const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 2);
+    const install = try pending.preparedFence("docs", left, timeline, .{});
+    try std.testing.expect(install.requires_statement_timeline);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(install, .{}));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, tableRoutingSnapshotForWrite(a, source, "docs", null));
+    const view = try session.fenceForGroup(8, 8001, .{});
+    try view.requireStatementReady();
+}
+
+test "retained read client search cohort completion probes preserve each activated shard fence" {
+    const incarnation: [32]u8 = @splat('a');
+    const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .statement_timeline = timeline }};
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "", .end_key = "m" },
+        .{ .group_id = 7002, .range_id = 12, .table_id = 7, .start_key = "m" },
+    };
+    const generation = try RoutingGeneration.create(std.testing.allocator, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer generation.release();
+    for (ranges) |range| {
+        const fence = try generation.indexed.fenceForGroup(7, range.group_id, .{});
+        try fence.validate();
+        try std.testing.expectEqualDeep(timeline, fence.statement_timeline.?);
+        try std.testing.expectEqual(range.range_id, fence.route.range_id);
+        try std.testing.expectError(error.TopologyChanged, generation.indexed.fenceForGroup(8, range.group_id, .{}));
+    }
+}
+
+test "retained read client search cohort direct route misses pending projections on both transports" {
+    const Fixture = struct {
+        pending: *RoutingGeneration,
+        current: *RoutingGeneration,
+        confirmations: usize = 0,
+
+        fn acquire(ptr: *anyopaque, _: RoutingBudget, authoritative: bool) !*RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (authoritative) self.confirmations += 1;
+            const gen = if (authoritative) self.current else self.pending;
+            gen.retain();
+            return gen;
+        }
+        fn eventual(ptr: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.pending.indexed.snapshot.value;
+        }
+        fn authoritativeSnapshot(ptr: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.confirmations += 1;
+            return self.current.indexed.snapshot.value;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    };
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    var tables = [_]metadata_table_manager.TableRecord{
+        .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true },
+        .{ .table_id = 8, .name = "orders", .requires_statement_timeline = true, .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 8, 1) },
+    };
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" },
+        .{ .group_id = 8001, .range_id = 12, .table_id = 8, .start_key = "" },
+    };
+    const pending = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+    defer pending.release();
+    tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 1);
+    const no_graph = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer no_graph.release();
+    tables[0].routing_has_dag = true;
+    const live = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 18, .tables = &tables, .ranges = &ranges }, .{});
+    defer live.release();
+    for ([_]bool{ true, false }) |indexed| {
+        var fixture = Fixture{ .pending = pending, .current = live };
+        var callbacks = CatalogSource.VTable{
+            .admin_snapshot = emptyAdminSnapshot,
+            .free_admin_snapshot = emptyFreeAdminSnapshot,
+            .routing_snapshot = Fixture.eventual,
+            .linearizable_routing_snapshot = Fixture.authoritativeSnapshot,
+            .free_routing_snapshot = Fixture.free,
+        };
+        if (indexed) callbacks.acquire_routing_generation = Fixture.acquire;
+        const base = CatalogSource{ .ptr = &fixture, .vtable = &callbacks };
+        const routing = try base.routingSource();
+        var result = try resolveRoute(a, routing, "docs", .all_ranges, null);
+        defer result.deinit(a);
+        try std.testing.expect(result == .found);
+        try std.testing.expect(result.found.requires_statement_timeline);
+        try std.testing.expectEqualDeep(tables[0].statement_timeline, result.found.statement_timeline);
+        try std.testing.expectEqual(1, fixture.confirmations);
+        fixture.current = pending;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, resolveRoute(a, routing, "docs", .all_ranges, null));
+        try std.testing.expectEqual(2, fixture.confirmations);
+
+        // The cached route for orders is healthy. Only the second table is
+        // missing its timeline, and activation also enables graph ownership.
+        const batch: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest = &.{
+            .{ .table_name = "orders", .deletes = &.{"key"} }, .{ .table_name = "docs", .deletes = &.{"key"} },
+        };
+        var pinned = try RoutingSession.initWithBudget(a, base, .{});
+        defer pinned.deinit();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, base.planParticipants(a, batch, .{}));
+        try std.testing.expectEqual(4, fixture.confirmations);
+        fixture.current = live;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pinned.catalog().planParticipants(a, batch, .{}));
+        try std.testing.expectEqual(4, fixture.confirmations);
+        {
+            var plan = try base.planParticipants(a, batch, .{});
+            defer plan.deinit(a);
+            try std.testing.expectEqual(.reserve_graph, plan.intent());
+        }
+        try std.testing.expectEqual(5, fixture.confirmations);
+        // Both cached routes are now active, but the second route still
+        // predates the graph declaration. A positive hit is insufficient.
+        fixture.pending = no_graph;
+        {
+            var plan = try base.planParticipants(a, batch, .{});
+            defer plan.deinit(a);
+            try std.testing.expectEqual(.reserve_graph, plan.intent());
+        }
+        try std.testing.expectEqual(6, fixture.confirmations);
+        fixture.current = no_graph;
+        {
+            var plan = try base.planParticipants(a, batch, .{});
+            defer plan.deinit(a);
+            try std.testing.expectEqual(.rows, plan.intent());
+        }
+        try std.testing.expectEqual(7, fixture.confirmations);
+        fixture.current = live;
+        var guarded = try base.planParticipants(a, &.{ batch[0], .{
+            .table_name = "docs",
+            .predicates = &.{.{ .key = "guard", .expected_version = 1 }},
+        } }, .{});
+        defer guarded.deinit(a);
+        try std.testing.expectEqual(.rows, guarded.intent());
+        try std.testing.expectEqual(8, fixture.confirmations);
+    }
+}
+
+test "retained read client search cohort binds only mutation sources to their claimed participants" {
+    const a = std.testing.allocator;
+    const Participant = @import("../system_catalog/prepared_transactions.zig").Participant;
+    const Sample = struct {
+        table_name: []const u8 = "docs",
+        dag: ?Participant.DagParticipant,
+        route: struct { table_id: u64 = 7, route: struct { group_id: u64 } },
+    };
+    var plan: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan = .{};
+    defer plan.deinit(a);
+    try plan.include(a, .{ .table_name = "docs", .deletes = &.{"key"} }, .{ .table_id = 7, .has_dag = true }, 4);
+    const claim: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan.Claim = .{ .table = 7, .group = 71 };
+    const single: Sample = .{ .dag = .{ .role = .source_and_authority }, .route = .{ .route = .{ .group_id = 71 } } };
+    const source: Sample = .{ .dag = .{ .role = .source }, .route = single.route };
+    const vote: Sample = .{ .dag = .{ .role = .authority }, .route = .{ .route = .{ .group_id = 72 } } };
+    const moved: Sample = .{ .dag = source.dag, .route = vote.route };
+    const replaced: Sample = .{ .dag = source.dag, .route = .{ .table_id = 8, .route = .{ .group_id = 71 } } };
+    const old_vote: Sample = .{ .dag = vote.dag, .route = single.route };
+    try plan.validate(&[_]Sample{single}, claim);
+    try plan.validate(&[_]Sample{ source, vote }, claim);
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ old_vote, moved }, claim));
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, moved }, claim));
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{replaced}, claim));
+    try std.testing.expectError(error.GraphConstraintNotReady, plan.validate(&[_]Sample{vote}, claim));
+    try plan.include(a, .{ .table_name = "more", .deletes = &.{"other"} }, .{ .table_id = 8, .has_dag = true }, 4);
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{single}, null));
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, replaced }, null));
+    const more: Sample = .{ .table_name = "more", .dag = source.dag, .route = replaced.route };
+    const missing: Sample = .{ .table_name = "more", .dag = null, .route = more.route };
+    try std.testing.expectError(error.GraphConstraintNotReady, plan.validate(&[_]Sample{ single, missing }, null));
+    try plan.validate(&[_]Sample{ single, more }, null);
+    try plan.include(a, .{ .table_name = "audit", .predicates = &.{.{ .key = "old", .expected_version = 3 }} }, .{ .table_id = 9, .has_dag = false }, 4);
+    const audit: Sample = .{ .table_name = "audit", .dag = null, .route = .{ .table_id = 9, .route = .{ .group_id = 90 } } };
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, more }, null));
+    try plan.validate(&[_]Sample{ single, more, audit }, null);
+    try plan.include(a, .{ .table_name = "barrier", .commit_requires = .direct_enrichments }, .{ .table_id = 10, .has_dag = false }, 4);
+    const barrier: Sample = .{ .table_name = "barrier", .dag = null, .route = .{ .table_id = 10, .route = .{ .group_id = 100 } } };
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, more, audit }, null));
+    try plan.validate(&[_]Sample{ single, more, audit, barrier }, null);
+}
+
+test "retained read client search cohort confirms a newer pinned activation against the same authority" {
+    const Fixture = struct {
+        cached: *RoutingGeneration,
+        live: *RoutingGeneration,
+        confirmations: usize = 0,
+
+        fn snapshot(_: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return error.UnexpectedSnapshot;
+        }
+
+        fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            unreachable;
+        }
+
+        fn acquire(ptr: *anyopaque, _: RoutingBudget, authoritative: bool) !*RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (authoritative) self.confirmations += 1;
+            const selected = if (authoritative) self.live else self.cached;
+            selected.retain();
+            return selected;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const incarnation: [32]u8 = @splat('a');
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+    const cached = try RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+    defer cached.release();
+    tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
+    const live = try RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer live.release();
+    var fixture = Fixture{ .cached = cached, .live = live };
+    const base = CatalogSource{ .ptr = &fixture, .vtable = &.{
+        .admin_snapshot = emptyAdminSnapshot,
+        .free_admin_snapshot = emptyFreeAdminSnapshot,
+        .routing_snapshot = Fixture.snapshot,
+        .linearizable_routing_snapshot = Fixture.snapshot,
+        .free_routing_snapshot = Fixture.free,
+        .acquire_routing_generation = Fixture.acquire,
+    } };
+    {
+        var pending_tables = tables;
+        pending_tables[0].requires_statement_timeline = true;
+        pending_tables[0].statement_timeline = null;
+        const pending = try RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 16, .tables = &pending_tables, .ranges = &ranges }, .{});
+        defer pending.release();
+        fixture.cached = pending;
+        defer fixture = .{ .cached = cached, .live = live };
+        var refreshed = try RoutingSession.initForRoute(alloc, base, "docs", .all_ranges, null);
+        defer refreshed.deinit();
+        try std.testing.expect(refreshed.authoritative);
+        try std.testing.expect((try refreshed.tableRoutingView("docs", .{})).timeline_installed);
+        try std.testing.expectEqual(1, fixture.confirmations);
+
+        fixture.live = pending;
+        var blocked = try RoutingSession.initForRoute(alloc, base, "docs", .all_ranges, null);
+        defer blocked.deinit();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, blocked.tableRoutingView("docs", .{}));
+        try std.testing.expectEqual(2, fixture.confirmations);
+        fixture.live = live;
+        var child = try RoutingSession.initForRoute(alloc, blocked.catalog(), "docs", .all_ranges, null);
+        defer child.deinit();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, child.tableRoutingView("docs", .{}));
+        try std.testing.expectEqual(2, fixture.confirmations);
+    }
+    const lineage = tables[0].statement_timeline.?.lineage;
+    {
+        var activated = try RoutingSession.initForStatement(alloc, base, "docs", 7, lineage, null);
+        defer activated.deinit();
+        try std.testing.expect(activated.authoritative);
+        try std.testing.expectEqualDeep(lineage, activated.snapshot.value.tables[0].statement_timeline.?.lineage);
+        fixture.cached = live;
+        var matching = try RoutingSession.initForStatement(alloc, base, "docs", 7, lineage, null);
+        defer matching.deinit();
+        try std.testing.expect(!matching.authoritative);
+        try std.testing.expectEqual(1, fixture.confirmations);
+        var foreign = try RoutingSession.initForStatement(alloc, base, "docs", 8, lineage, null);
+        defer foreign.deinit();
+        try std.testing.expect(foreign.authoritative);
+        try std.testing.expectEqual(7, foreign.snapshot.value.tables[0].table_id);
+        var next = lineage;
+        next[0] ^= 1;
+        var nested = try RoutingSession.initForStatement(alloc, activated.catalog(), "docs", 7, next, null);
+        defer nested.deinit();
+        try std.testing.expect(nested.authoritative);
+        try std.testing.expectEqualDeep(lineage, nested.snapshot.value.tables[0].statement_timeline.?.lineage);
+        // Only the owner of an eventual projection may refresh it. A
+        // child cannot combine new routes with its parent's older fence.
+        try std.testing.expectError(error.CatalogProjectionRefreshRequired, RoutingSession.initForStatement(alloc, matching.catalog(), "docs", 7, next, null));
+        try std.testing.expectEqual(2, fixture.confirmations);
+    }
+    fixture.cached = cached;
+    fixture.confirmations = 0;
+    live.retain();
+    var session = live.session(alloc, base, true);
+    defer session.deinit();
+    var span = try routedSpanSnapshotUntil(alloc, session.catalog(), "docs", "", "", null);
+    defer span.deinit(alloc);
+    // Warm and stale-positive probes borrow only an immutable generation.
+    // A pinned request session cannot hide changes at its validation source.
+    {
+        const a = std.testing.failing_allocator;
+        const valid = span.fenceAt(0);
+        fixture.cached = live;
+        try validateCatalogRouteFenceUntil(a, base, "docs", valid, null);
+        try validateCatalogRouteFenceUntil(a, session.catalog(), "docs", valid, null);
+        var stale = valid;
+        stale.route.identity_namespace.shard_id += 1;
+        try std.testing.expectError(error.TopologyChanged, validateCatalogRouteFenceUntil(a, session.catalog(), "docs", stale, null));
+        stale = valid;
+        stale.statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 2);
+        try std.testing.expectError(error.TopologyChanged, validateCatalogRouteFenceUntil(a, session.catalog(), "docs", stale, null));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, validateCatalogRouteFenceUntil(a, base, "docs", valid, 0));
+        const stop = std.atomic.Value(bool).init(true);
+        var canceled = valid;
+        canceled.admission_cancellation = .fromAtomic(&stop);
+        try std.testing.expectError(error.Canceled, validateCatalogRouteFenceUntil(a, base, "docs", canceled, null));
+        try std.testing.expectEqual(0, fixture.confirmations);
+        try std.testing.expectError(error.TopologyChanged, validateCatalogRouteFenceUntil(a, base, "another", valid, null));
+        try std.testing.expectEqual(1, fixture.confirmations);
+        fixture.confirmations = 0;
+        fixture.cached = cached;
+    }
+    try validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null);
+    try std.testing.expectEqual(1, fixture.confirmations);
+    fixture.live = cached;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
+    fixture.live = live;
+    span.metadata_group_id += 1;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
+    try std.testing.expectEqual(2, fixture.confirmations);
+    span.metadata_group_id -= 1;
+    span.catalog_revision = 0;
+    try validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null);
+    try std.testing.expectEqual(3, fixture.confirmations);
+    fixture.live = cached;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
+    try std.testing.expectEqual(4, fixture.confirmations);
+    span.metadata_group_id += 1;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(std.testing.failing_allocator, session.catalog(), "docs", span, null));
+    try std.testing.expectEqual(4, fixture.confirmations);
+}
+
+test "retained read client search cohort invalidates the route on timeline activation" {
+    const table = metadata_table_manager.TableRecord{ .table_id = 7, .name = "docs" };
+    const range = metadata_table_manager.RangeRecord{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" };
+    const before_ranges = [_]*const metadata_table_manager.RangeRecord{&range};
+    var activated = table;
+    activated.statement_timeline = .{ .activation_epoch = 1, .lineage = @splat(2) };
+    const route = CatalogGroupRoute{ .group_id = 7001, .range_id = 11, .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 11 } };
+    const check = metadata_api.DecisionAdmissionRequest.RouteCheck{ .topology_epoch = 4, .statement_timeline = activated.statement_timeline, .route = route };
+    try std.testing.expect(check.matches(4, activated.statement_timeline, route));
+    try std.testing.expect(!check.matches(4, null, route));
+    try std.testing.expect(!check.matches(4, .{ .activation_epoch = 1, .lineage = @splat(3) }, route));
+    const epoch = topologyEpochFromSortedRanges(activated, &before_ranges);
+    try std.testing.expect(epoch != topologyEpochFromSortedRanges(table, &before_ranges));
+    activated.statement_timeline.?.activation_epoch += 1;
+    try std.testing.expect(epoch != topologyEpochFromSortedRanges(activated, &before_ranges));
+    activated.statement_timeline.?.activation_epoch = 1;
+    activated.statement_timeline.?.lineage = @splat(3);
+    try std.testing.expect(epoch != topologyEpochFromSortedRanges(activated, &before_ranges));
 }
 
 /// Immutable request-scoped catalog capability. A session captures one
@@ -625,13 +1182,22 @@ pub const RoutingSession = struct {
         query: RouteQuery,
         deadline_ns: ?u64,
     ) !RoutingSession {
-        const budget = base.budget(deadline_ns);
+        return initForRouteWithBudget(alloc, base, table_name, query, base.budget(deadline_ns));
+    }
+
+    pub fn initForRouteWithBudget(
+        alloc: std.mem.Allocator,
+        base: CatalogSource,
+        table_name: []const u8,
+        query: RouteQuery,
+        budget: RoutingBudget,
+    ) !RoutingSession {
         try budget.checkpoint();
         var session = if (base.vtable.acquire_routing_generation) |acquire|
             (try acquire(base.ptr, budget, false)).session(alloc, base, false)
         else blk: {
             const routing = try base.routingSource();
-            break :blk try initOwned(alloc, base, try routing.eventualSnapshot(deadline_ns), false, budget);
+            break :blk try initOwned(alloc, base, try routing.eventualSnapshot(budget.deadline_ns), false, budget);
         };
         const found = session.hasRoute(table_name, query, budget) catch |err| {
             session.deinit();
@@ -639,7 +1205,47 @@ pub const RoutingSession = struct {
         };
         if (found) return session;
         session.deinit();
-        return try init(alloc, base, deadline_ns);
+        return try initWithBudget(alloc, base, budget);
+    }
+
+    /// Activation can change a table's timeline without changing its ranges.
+    /// A cached route can establish a match, but cannot reject a newer token.
+    /// The statement still validates the token against the final pinned span.
+    pub fn initForStatement(
+        alloc: std.mem.Allocator,
+        base: CatalogSource,
+        table_name: []const u8,
+        table_id: u64,
+        lineage: [16]u8,
+        deadline_ns: ?u64,
+    ) !RoutingSession {
+        return initForStatementWithBudget(alloc, base, table_name, table_id, lineage, base.budget(deadline_ns));
+    }
+
+    pub fn initForStatementWithBudget(
+        alloc: std.mem.Allocator,
+        base: CatalogSource,
+        table_name: []const u8,
+        table_id: u64,
+        lineage: [16]u8,
+        budget: RoutingBudget,
+    ) !RoutingSession {
+        // An authoritative parent already chose the immutable catalog.
+        // Clone it once, even when the requested lineage is foreign.
+        if (base.vtable == &vtable and cast(base.ptr).authoritative)
+            return initWithBudget(alloc, base, budget);
+        var session = try initForRouteWithBudget(alloc, base, table_name, .all_ranges, budget);
+        if (session.authoritative) return session;
+        if (session.table_indexes.get(table_name)) |index| {
+            const table = session.snapshot.value.tables[index];
+            if (table.table_id == table_id) {
+                if (table.statement_timeline) |timeline| {
+                    if (std.meta.eql(timeline.lineage, lineage)) return session;
+                }
+            }
+        }
+        session.deinit();
+        return initWithBudget(alloc, base, budget);
     }
 
     fn initOwned(
@@ -762,15 +1368,35 @@ pub const RoutingSession = struct {
     }
 
     pub const DocumentKeyRoutes = struct { span: RoutedSpanSnapshot, key_groups: []u64 };
-    pub const TableRoutingView = struct { table_id: u64, topology_epoch: u64, covers_keyspace: bool, has_dag: bool = false };
+    pub const TableRoutingView = struct { timeline_installed: bool = false, table_id: u64, topology_epoch: u64, covers_keyspace: bool, has_dag: bool = false };
 
     /// Borrow only the indexed table contract. No wire snapshot or catalog
     /// bytes are copied; the caller must retain this session through capture.
     pub fn tableRoutingView(self: *const RoutingSession, table_name: []const u8, budget: RoutingBudget) !TableRoutingView {
         try budget.checkpoint();
         const index = self.table_indexes.get(table_name) orelse return error.TableNotFound;
+        try requireServingTable(&self.snapshot.value.tables[index]);
         const id = self.snapshot.value.tables[index].table_id;
-        return .{ .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false, .has_dag = self.snapshot.value.tables[index].routing_has_dag };
+        return .{ .timeline_installed = self.snapshot.value.tables[index].statement_timeline != null, .table_id = id, .topology_epoch = self.topology_epochs.get(id).?, .covers_keyspace = if (self.table_range_refs.get(id)) |entry| entry.covers_keyspace else false, .has_dag = self.snapshot.value.tables[index].routing_has_dag };
+    }
+
+    /// Verify a full-table plan against the pinned generation before fanout.
+    /// The compact routes have no key boundaries. The session retained those
+    /// boundaries and checked adjacency when it indexed this table.
+    pub fn requireFullRoute(self: *const RoutingSession, table_name: []const u8, span: anytype, budget: RoutingBudget) !void {
+        const view = try self.tableRoutingView(table_name, budget);
+        if (!view.covers_keyspace or view.table_id != span.table_id or view.topology_epoch != span.topology_epoch)
+            return error.CatalogGenerationChanged;
+        const records = (self.table_range_refs.get(view.table_id) orelse return error.CatalogGenerationChanged).ranges;
+        if (records.len != span.routes.len or records.len != span.group_ids.len) return error.CatalogGenerationChanged;
+        for (records, span.routes, span.group_ids, 0..) |record, route, group, i| {
+            try budget.checkpointIndex(i);
+            const range = metadata_table_manager.rangeDocIdentityRangeId(record.*);
+            const ns = route.identity_namespace;
+            if (group != record.group_id or route.group_id != group or route.range_id != range or
+                ns.table_id != view.table_id or ns.range_id != range or ns.shard_id != metadata_table_manager.rangeDocIdentityShardId(record.*))
+                return error.CatalogGenerationChanged;
+        }
     }
 
     const RepairRoutingView = struct { table_id: u64, fence: u64 };
@@ -827,6 +1453,7 @@ pub const RoutingSession = struct {
         try budget.checkpoint();
         const table_index = self.table_indexes.get(table_name) orelse return error.TableNotFound;
         const table = self.snapshot.value.tables[table_index];
+        try requireServingTable(&table);
         const ranges = (self.table_range_refs.get(table.table_id) orelse return error.TopologyChanged).ranges;
         const key_groups = try alloc.alloc(u64, keys.len);
         errdefer alloc.free(key_groups);
@@ -855,7 +1482,7 @@ pub const RoutingSession = struct {
         }
         const owned_routes = try routes.toOwnedSlice(alloc);
         errdefer alloc.free(owned_routes);
-        return .{ .key_groups = key_groups, .span = .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = self.snapshot.value.metadata_group_id, .metadata_incarnation = self.snapshot.value.metadata_incarnation, .catalog_revision = self.snapshot.value.catalog_revision, .table_id = table.table_id, .topology_epoch = self.topology_epochs.get(table.table_id).? } };
+        return .{ .key_groups = key_groups, .span = .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = self.snapshot.value.metadata_group_id, .requires_statement_timeline = table.requires_statement_timeline, .statement_timeline = table.statement_timeline, .metadata_incarnation = self.snapshot.value.metadata_incarnation, .catalog_revision = self.snapshot.value.catalog_revision, .table_id = table.table_id, .topology_epoch = self.topology_epochs.get(table.table_id).? } };
     }
 
     pub fn catalog(self: *RoutingSession) CatalogSource {
@@ -957,6 +1584,15 @@ pub const RoutingSession = struct {
         return null;
     }
 
+    // Completion probes and history roots must carry the same timeline
+    // and execution identity as the write that selected this routing cut.
+    pub fn fenceForGroup(self: *RoutingSession, table_id: u64, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+        _ = try self.rangeForGroup(table_id, group_id, budget);
+        const fence = (try routeFence(self, group_id)) orelse return error.TopologyChanged;
+        if (fence.table_id != table_id) return error.TopologyChanged;
+        return fence;
+    }
+
     fn routeFence(ptr: *anyopaque, group_id: u64) !?metadata_api.CatalogRouteFence {
         return cast(ptr).groupFence(group_id);
     }
@@ -969,9 +1605,12 @@ pub const RoutingSession = struct {
             const range = snapshot.ranges[range_index];
             const table_index = self.table_id_indexes.get(range.table_id) orelse return error.InvalidCatalogProjection;
             const table = snapshot.tables[table_index];
+            try requireServingTable(&table);
             const range_id = metadata_table_manager.rangeDocIdentityRangeId(range);
             return .{
                 .metadata_group_id = snapshot.metadata_group_id,
+                .requires_statement_timeline = table.requires_statement_timeline,
+                .statement_timeline = table.statement_timeline,
                 .metadata_incarnation = snapshot.metadata_incarnation,
                 .catalog_revision = snapshot.catalog_revision,
                 .table_id = table.table_id,
@@ -1006,6 +1645,12 @@ pub const RoutingSession = struct {
         try budget.checkpoint();
         const table_index = self.table_indexes.get(table_name) orelse return false;
         const table = self.snapshot.value.tables[table_index];
+        // Activation changes visibility without moving a range. A positive
+        // range match in a pre-activation projection is still a cache miss.
+        // Only the outer session may replace it. Children keep their parent's
+        // generation and the normal fence checks reject pending access.
+        if (self.base.vtable != &vtable and table.requires_statement_timeline and
+            table.statement_timeline == null) return false;
         const ranges = if (self.table_range_refs.get(table.table_id)) |entry| entry.ranges else &.{};
         return switch (query) {
             .table => true,
@@ -1101,7 +1746,7 @@ pub const RoutingSession = struct {
     }
 };
 
-const RoutingRecordSource = enum { full, compact };
+const RoutingRecordSource = enum { full, compact, descriptor };
 
 fn cloneRoutingSnapshot(
     alloc: std.mem.Allocator,
@@ -1121,6 +1766,7 @@ fn cloneRoutingSnapshot(
         tables[index] = switch (records) {
             .full => try metadata_table_manager.cloneRoutingTable(alloc, table),
             .compact => try metadata_table_manager.cloneCompactRoutingTable(alloc, table),
+            .descriptor => try metadata_table_manager.cloneTable(alloc, table),
         };
         table_count = index + 1;
     }
@@ -1133,7 +1779,10 @@ fn cloneRoutingSnapshot(
     }
     for (source.ranges, 0..) |range, index| {
         try budget.checkpointIndex(index);
-        ranges[index] = try metadata_table_manager.cloneRoutingRange(alloc, range);
+        ranges[index] = if (records == .descriptor)
+            try metadata_table_manager.cloneRange(alloc, range)
+        else
+            try metadata_table_manager.cloneRoutingRange(alloc, range);
         range_count = index + 1;
     }
     try budget.checkpoint();
@@ -1358,6 +2007,8 @@ pub const RoutedGroupSnapshot = struct {
     route: ?CatalogGroupRoute,
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    requires_statement_timeline: bool = false,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     catalog_revision: u64,
     topology_epoch: u64,
 
@@ -1365,6 +2016,8 @@ pub const RoutedGroupSnapshot = struct {
         const route = self.route orelse return null;
         return .{
             .metadata_group_id = self.metadata_group_id,
+            .requires_statement_timeline = self.requires_statement_timeline,
+            .statement_timeline = self.statement_timeline,
             .metadata_incarnation = self.metadata_incarnation,
             .catalog_revision = self.catalog_revision,
             .table_id = route.identity_namespace.table_id,
@@ -1400,6 +2053,8 @@ pub fn routedGroupSnapshotUntil(
         .found => |plan| .{
             .route = plan.groups[0],
             .metadata_group_id = plan.metadata_group_id,
+            .requires_statement_timeline = plan.requires_statement_timeline,
+            .statement_timeline = plan.statement_timeline,
             .metadata_incarnation = plan.metadata_incarnation,
             .catalog_revision = plan.catalog_revision,
             .topology_epoch = plan.topology_epoch,
@@ -1425,6 +2080,8 @@ pub fn routedGroupIdSnapshotUntil(
         .found => |plan| .{
             .route = plan.groups[0],
             .metadata_group_id = plan.metadata_group_id,
+            .requires_statement_timeline = plan.requires_statement_timeline,
+            .statement_timeline = plan.statement_timeline,
             .metadata_incarnation = plan.metadata_incarnation,
             .catalog_revision = plan.catalog_revision,
             .topology_epoch = plan.topology_epoch,
@@ -1456,6 +2113,7 @@ pub fn routedGroupsSnapshotUntil(
             try budget.checkpointIndex(index);
             const fence = (try route_fence(catalog.ptr, group_id)) orelse return error.TopologyChanged;
             try fence.validate();
+            try fence.requireStatementReady();
             if (fence.route.group_id != group_id) return error.TopologyChanged;
             const identity = (route_identity.?(catalog.ptr, table_name, group_id) catch |err| switch (err) {
                 // A request-scoped catalog can reject a table name that is
@@ -1467,6 +2125,8 @@ pub fn routedGroupsSnapshotUntil(
             if (!std.meta.eql(identity, fence.route.identity_namespace)) return error.TopologyChanged;
             if (first) |expected| {
                 if (fence.metadata_group_id != expected.metadata_group_id or
+                    fence.requires_statement_timeline != expected.requires_statement_timeline or
+                    !std.meta.eql(fence.statement_timeline, expected.statement_timeline) or
                     !std.meta.eql(fence.metadata_incarnation, expected.metadata_incarnation) or
                     fence.catalog_revision != expected.catalog_revision or
                     fence.table_id != expected.table_id or
@@ -1495,6 +2155,8 @@ pub fn routedGroupsSnapshotUntil(
             .routes = routes,
             .group_ids = ids,
             .metadata_group_id = authority.metadata_group_id,
+            .requires_statement_timeline = authority.requires_statement_timeline,
+            .statement_timeline = authority.statement_timeline,
             .metadata_incarnation = authority.metadata_incarnation,
             .table_id = authority.table_id,
             .catalog_revision = authority.catalog_revision,
@@ -1518,6 +2180,8 @@ pub fn routedGroupsSnapshotUntil(
         .routes = routes,
         .group_ids = ids,
         .metadata_group_id = plan.metadata_group_id,
+        .requires_statement_timeline = plan.requires_statement_timeline,
+        .statement_timeline = plan.statement_timeline,
         .metadata_incarnation = plan.metadata_incarnation,
         .table_id = plan.table_id,
         .catalog_revision = plan.catalog_revision,
@@ -1560,11 +2224,27 @@ test "distributed txn routes sorted boundary keys and rejects gaps" {
 /// linearizable catalog revision without capturing operational admin state.
 pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
+    descriptor_origin: ?*const CatalogSource.VTable = null,
+
+    requires_statement_timeline: bool = false,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     table_id: u64,
     has_dag: bool = false,
     execution: RouteExecution = .replicated,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
+
+    /// Only authoritative single-table projections own the complete physical
+    /// definition. A compact cut with the same revision cannot open an owner.
+    /// Borrow the bytes for the lifetime of this cut and only at its issuer.
+    pub fn borrowedDescriptor(self: *const @This()) bool {
+        return self.snapshot.source.free_snapshot == RoutingGeneration.releaseDescriptor;
+    }
+
+    pub fn authoritativePoint(self: *const @This(), catalog: CatalogSource) ?*const metadata_api.CatalogRoutingSnapshot {
+        if (self.descriptor_origin != catalog.vtable or self.snapshot.source.ptr != catalog.ptr) return null;
+        return &self.snapshot.value;
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.ranges);
@@ -1599,6 +2279,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     pub fn validateGroupFence(self: *const @This(), fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !void {
         try budget.checkpoint();
         const current = self.fenceForRoute(fence.route);
+        try current.validateStatementRoute(fence);
         if (current.metadata_group_id != fence.metadata_group_id or
             !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or
             current.table_id != fence.table_id or current.topology_epoch != fence.topology_epoch)
@@ -1629,6 +2310,8 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
         captured_route.execution = self.execution;
         return .{
             .metadata_group_id = self.snapshot.value.metadata_group_id,
+            .requires_statement_timeline = self.requires_statement_timeline,
+            .statement_timeline = self.statement_timeline,
             .metadata_incarnation = self.snapshot.value.metadata_incarnation,
             .catalog_revision = self.snapshot.value.catalog_revision,
             .table_id = self.table_id,
@@ -1636,17 +2319,26 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
             .route = captured_route,
         };
     }
+
+    /// Installation precedes the metadata CAS. Derive exactly the epoch
+    /// ordinary writers will see from the same complete sorted ranges.
+    pub fn preparedFence(self: *const @This(), name: []const u8, route: CatalogGroupRoute, timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline"), budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+        if (!self.requires_statement_timeline or self.statement_timeline != null or timeline == null or !self.coversKeyspace()) return error.InvalidTableTransitionFence;
+        const current = findTableByName(self.snapshot.value.tables, name) orelse return error.TableNotFound;
+        if (current.table_id != self.table_id or current.requires_statement_timeline != self.requires_statement_timeline or current.statement_timeline != null) return error.InvalidTableTransitionFence;
+        var projected = current.*;
+        projected.statement_timeline = timeline;
+        var fence = self.fenceForRoute(route);
+        fence.statement_timeline = timeline;
+        fence.topology_epoch = try topologyEpochFromSortedRangesWithBudget(projected, self.ranges, budget);
+        try fence.validate();
+        return fence;
+    }
 };
 
 pub fn rangesCoverKeyspace(ranges: []const *const metadata_table_manager.RangeRecord) bool {
-    if (ranges.len == 0 or ranges[0].start_key.len != 0) return false;
-    for (ranges[0 .. ranges.len - 1], ranges[1..]) |left, right| {
-        const end_key = left.end_key orelse return false;
-        if (std.mem.order(u8, left.start_key, end_key) != .lt) return false;
-        if (!std.mem.eql(u8, end_key, right.start_key)) return false;
-    }
-    const last = ranges[ranges.len - 1];
-    return last.end_key == null;
+    metadata_table_manager.validateCompleteKeyspaceRanges(ranges) catch return false;
+    return true;
 }
 
 fn tableRoutingSnapshotFromOwned(
@@ -1672,6 +2364,8 @@ fn tableRoutingSnapshotFromOwned(
     sortRangeRefs(ranges);
     return .{
         .snapshot = snapshot,
+        .requires_statement_timeline = table.requires_statement_timeline,
+        .statement_timeline = table.statement_timeline,
         .table_id = table.table_id,
         .has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table.*),
         .execution = RouteExecution.fromPersistence(table.sql_persistence),
@@ -1697,20 +2391,70 @@ pub fn tableRoutingSnapshotForWriteWithBudget(alloc: std.mem.Allocator, catalog:
         return error.CatalogRoutingUnavailable;
     if (try captureTableRouting(alloc, catalog, table_name, budget, false)) |value| {
         var observed = value;
-        if (observed.coversKeyspace()) return observed;
+        if (observed.coversKeyspace() and !(observed.requires_statement_timeline and observed.statement_timeline == null)) return observed;
         observed.deinit(alloc);
     }
-    return captureTableRouting(alloc, catalog, table_name, budget, true);
+    // An observation made before publication may outlive the baseline install.
+    // Refresh it once here. Raw capture remains usable by the installer.
+    var current = try captureTableRouting(alloc, catalog, table_name, budget, true) orelse return null;
+    errdefer current.deinit(alloc);
+    if (current.requires_statement_timeline and current.statement_timeline == null)
+        return error.StorageReadTemporarilyUnavailable;
+    return current;
 }
 
 pub fn authoritativeTableRoutingSnapshot(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, deadline_ns: ?u64) !?AuthoritativeTableRoutingSnapshot {
     return captureTableRouting(alloc, catalog, table_name, catalog.budget(deadline_ns), true);
 }
 
+/// A published reader may reuse physical metadata for its exact positive
+/// routing generation. Never satisfy a write, current-policy check, absent
+/// table, or linearizable read from this projection. The generation reference
+/// pins the immutable bytes through every concurrent owner admission.
+pub fn captureStatementDescriptors(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table: []const u8,
+    budget: RoutingBudget,
+    anchor: ?*const metadata_api.CatalogRouteFence,
+) !?AuthoritativeTableRoutingSnapshot {
+    try budget.checkpoint();
+    const generation = if (anchor != null and anchor.?.route.execution == .replicated and
+        anchor.?.statement_timeline != null and catalog.vtable.cached_routing_generation != null)
+        catalog.vtable.cached_routing_generation.?(catalog.ptr)
+    else
+        null;
+    defer if (generation) |held| held.release();
+    const slot = if (generation) |held| try held.descriptorSlot(table, anchor.?.*, budget) else null;
+    if (slot) |at| if (at.load(.acquire)) |point| {
+        if (point.provider == catalog.ptr and point.callbacks == catalog.vtable) {
+            const held = generation.?;
+            held.retain();
+            return tableRoutingSnapshotFromOwned(alloc, .{
+                .source = .{ .ptr = held, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = RoutingGeneration.releaseDescriptor },
+                .value = point.snapshot,
+            }, table, budget);
+        }
+    };
+
+    var cut = try captureTableRouting(alloc, catalog, table, budget, false) orelse return null;
+    errdefer cut.deinit(alloc);
+    if (slot) |at| {
+        const fence = anchor.?.*;
+        if (cut.execution == .replicated and cut.table_id == fence.table_id and cut.topology_epoch == fence.topology_epoch and
+            std.meta.eql(cut.statement_timeline, fence.statement_timeline) and cut.requires_statement_timeline == fence.requires_statement_timeline)
+        {
+            try generation.?.rememberDescriptor(at, catalog, cut.snapshot.value, budget);
+        }
+    }
+    return cut;
+}
+
 pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, budget: RoutingBudget, authoritative: bool) !?AuthoritativeTableRoutingSnapshot {
     try budget.checkpoint();
     const point = if (authoritative) catalog.vtable.linearizable_table_routing_snapshot else catalog.vtable.table_routing_snapshot;
-    const snapshot: OwnedRoutingSnapshot = if (catalog.vtable.table_routing_snapshot_with_budget != null or point != null) capture: {
+    const single_table = catalog.vtable.table_routing_snapshot_with_budget != null or point != null;
+    const snapshot: OwnedRoutingSnapshot = if (single_table) capture: {
         if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot) return error.CatalogRoutingUnavailable;
         break :capture .{
             .source = .{ .ptr = catalog.ptr, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = catalog.vtable.free_routing_snapshot },
@@ -1723,7 +2467,9 @@ pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, tab
         const routing = try catalog.routingSource();
         break :legacy if (authoritative) try routing.linearizableSnapshot(budget.deadline_ns) else try routing.eventualSnapshot(budget.deadline_ns);
     };
-    return tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget);
+    var cut = try tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget) orelse return null;
+    if (single_table and authoritative) cut.descriptor_origin = catalog.vtable;
+    return cut;
 }
 
 /// Owns one catalog snapshot and its sorted table-range projection for the
@@ -1762,10 +2508,7 @@ pub fn transactionRoutingSnapshotWithBudget(
     table_name: []const u8,
     budget: RoutingBudget,
 ) !?TransactionRoutingSnapshot {
-    var snapshot = if (budget.deadline_ns != null or budget.cancellation.ptr != null)
-        try catalog.adminSnapshotWithBudget(budget)
-    else
-        try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(budget);
     var transferred = false;
     defer if (!transferred) catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
@@ -1880,28 +2623,13 @@ fn topologyEpochFromSortedRangesWithBudget(
     budget: RoutingBudget,
 ) !u64 {
     try budget.checkpoint();
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update(table.name);
-    hasher.update(std.mem.asBytes(&table.table_id));
-    hasher.update(std.mem.asBytes(&@as(u64, @intCast(ranges.len))));
+    var epoch = try metadata_table_manager.TopologyEpoch.init(table, ranges.len);
     for (ranges, 0..) |range, index| {
         try budget.checkpointIndex(index);
-        hasher.update(std.mem.asBytes(&range.group_id));
-        hasher.update(std.mem.asBytes(&range.range_id));
-        const identity_shard_id = metadata_table_manager.rangeDocIdentityShardId(range.*);
-        const identity_range_id = metadata_table_manager.rangeDocIdentityRangeId(range.*);
-        hasher.update(std.mem.asBytes(&identity_shard_id));
-        hasher.update(std.mem.asBytes(&identity_range_id));
-        hasher.update(range.start_key);
-        if (range.end_key) |end_key| {
-            hasher.update(&[_]u8{1});
-            hasher.update(end_key);
-        } else {
-            hasher.update(&[_]u8{0});
-        }
+        epoch.add(range);
     }
     try budget.checkpoint();
-    return hasher.final();
+    return epoch.finish();
 }
 
 pub fn transactionTopologyEpoch(
@@ -1909,7 +2637,7 @@ pub fn transactionTopologyEpoch(
     catalog: CatalogSource,
     table_name: []const u8,
 ) !u64 {
-    var snapshot = try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(catalog.budget(null));
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return 0;
     try validateTransactionTopologyStableSnapshot(&snapshot, table.*);
@@ -1947,18 +2675,48 @@ pub fn decisionCatalog(catalog: CatalogSource) CatalogSource {
     return catalog;
 }
 
-pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+fn generationGroupRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const session = &generation.indexed;
     const view = try session.tableRoutingView(table_name, budget);
-    var fence = (try session.groupFence(group_id)) orelse return error.TopologyChanged;
-    if (fence.table_id != view.table_id) return error.TopologyChanged;
+    const fence = try session.fenceForGroup(view.table_id, group_id, budget);
+    try fence.requireStatementReady();
+    try budget.checkpoint();
+    return fence;
+}
+
+pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+    var fence = try generationGroupRoute(generation, table_name, group_id, budget);
     fence.protocol = metadata_api.CatalogRouteFence.decision_protocol;
     return fence;
+}
+
+// Route selection happens outside proposal admission. The transaction has
+// already bound the table topology to a metadata incarnation. A matching
+// active generation can supply a destination, never authority or absence.
+// The receiving leader must still call validateRaftDecision under its
+// structural gates, including when this node is the leader.
+fn cachedDecisionCandidate(catalog: CatalogSource, table: []const u8, epoch: u64, group: u64, budget: RoutingBudget) !?metadata_api.CatalogRouteFence {
+    if (catalog.vtable.decision_admission == null) return null;
+    const peek = catalog.vtable.cached_routing_generation orelse return null;
+    const generation = peek(catalog.ptr) orelse return null;
+    defer generation.release();
+    const route = generationDecisionRoute(generation, table, group, budget) catch |err| switch (err) {
+        error.TableNotFound, error.TopologyChanged, error.StorageReadTemporarilyUnavailable => return null,
+        else => return err,
+    };
+    // Native-local dispatch goes directly to the owner without this gate.
+    if (route.route.execution != .replicated or route.statement_timeline == null or
+        route.metadata_incarnation == null or route.catalog_revision == 0 or
+        epoch != decisionEpochForAuthority(route.metadata_group_id, route.metadata_incarnation, route.topology_epoch)) return null;
+    try budget.checkpoint();
+    return route;
 }
 
 pub fn raftDecisionRoute(alloc: std.mem.Allocator, source: CatalogSource, table_name: []const u8, epoch: u64, group: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const catalog = decisionCatalog(source);
     if (catalog.vtable.acquire_routing_generation) |acquire| {
+        try budget.checkpoint();
+        if (try cachedDecisionCandidate(catalog, table_name, epoch, group, budget)) |candidate| return candidate;
         const generation = try acquire(catalog.ptr, budget, true);
         defer generation.release();
         const fence = try generationDecisionRoute(generation, table_name, group, budget);
@@ -1973,7 +2731,14 @@ pub fn raftDecisionRoute(alloc: std.mem.Allocator, source: CatalogSource, table_
 }
 
 pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !void {
+    _ = try admitRaftDecision(source, table_name, fence, budget);
+}
+
+// Only the authoritative check establishes a lower bound on the catalog
+// projection. Placement alone does not include the current index definition.
+pub fn admitRaftDecision(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !u64 {
     const catalog = decisionCatalog(source);
+    try fence.requireStatementReady();
     const capture = catalog.vtable.decision_admission orelse return error.CatalogRouteFenceUnsupported;
     try budget.checkpoint();
     const revision: ?u64 = verified: {
@@ -1981,21 +2746,115 @@ pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence
         const generation = peek(catalog.ptr) orelse break :verified null;
         defer generation.release();
         const route = generationDecisionRoute(generation, table_name, fence.route.group_id, budget) catch |err| switch (err) {
-            error.TableNotFound, error.TopologyChanged => break :verified null,
+            // A pending projection cannot validate an active fence. Send
+            // the complete route to the authority without a revision hint.
+            error.TableNotFound, error.TopologyChanged, error.StorageReadTemporarilyUnavailable => break :verified null,
             else => return err,
         };
         if (route.catalog_revision != 0 and route.metadata_incarnation != null and route.metadata_group_id == fence.metadata_group_id and std.meta.eql(route.metadata_incarnation, fence.metadata_incarnation) and
-            route.table_id == fence.table_id and route.topology_epoch == fence.topology_epoch and std.meta.eql(route.route, fence.route)) break :verified route.catalog_revision;
+            route.table_id == fence.table_id and route.topology_epoch == fence.topology_epoch and route.requires_statement_timeline == fence.requires_statement_timeline and std.meta.eql(route.statement_timeline, fence.statement_timeline) and std.meta.eql(route.route, fence.route)) break :verified route.catalog_revision;
         break :verified null;
     };
     const check = try capture(catalog.ptr, .{ .table_id = fence.table_id, .table_name = table_name, .route_check = .{
         .verified_revision = revision,
+        .statement_timeline = fence.statement_timeline,
         .topology_epoch = fence.topology_epoch,
         .route = fence.route,
     } }, budget);
     if (!check.stable or check.metadata_group_id != fence.metadata_group_id or !std.meta.eql(check.metadata_incarnation, fence.metadata_incarnation)) return error.TopologyChanged;
     if (!check.route_checked and revision != check.catalog_revision) return error.CatalogRouteFenceUnsupported;
     try budget.checkpoint();
+    return check.catalog_revision;
+}
+
+pub const DecisionProjection = struct {
+    // Raft already holds the proposal gate. A mounted voter checks the
+    // candidate against its authoritative point immediately before use.
+    admitted_revision: u64 = 0,
+    refresh: bool = false,
+    /// Empty on entry. A successful same-attempt capture can transfer its
+    /// owned table map for selecting participant routes. This conveys no
+    /// leadership, transaction or publication authority.
+    peer_routes: ?*?AuthoritativeTableRoutingSnapshot = null,
+};
+
+/// Bind placement and physical indexes to the same point. Compact catalog
+/// snapshots omit the physical definition. Never consult them on a miss.
+pub fn decisionProjection(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table: []const u8,
+    fence: *metadata_api.CatalogRouteFence,
+    options: DecisionProjection,
+    budget: RoutingBudget,
+) !TableGroupDescriptorProjection {
+    const bounded = catalog.vtable.table_routing_snapshot_with_budget != null;
+    for ([_]bool{ false, true }) |authoritative| {
+        try budget.checkpoint();
+        if (!authoritative and (options.refresh or (!bounded and catalog.vtable.table_routing_snapshot == null))) continue;
+        if (authoritative and !bounded and catalog.vtable.linearizable_table_routing_snapshot == null)
+            return error.CatalogRoutingUnavailable;
+        var point = (try captureTableRouting(alloc, catalog, table, budget, authoritative)) orelse {
+            if (!authoritative) continue;
+            return error.TopologyChanged;
+        };
+        var transferred = false;
+        defer if (!transferred) point.deinit(alloc);
+        const cut = point.snapshot.value;
+        var candidate = fence.*;
+        if (!try bindDecisionProjection(&candidate, options.admitted_revision, metadata_api.CatalogRoutingChangeToken.fromSnapshot(cut))) {
+            if (!authoritative) continue;
+            return error.StorageReadTemporarilyUnavailable;
+        }
+        try point.validateGroupFence(candidate, budget);
+        var projection = (try descriptorProjectionFromRoutingSnapshot(alloc, cut, table, candidate.route.group_id)) orelse return error.TopologyChanged;
+        errdefer projection.deinit(alloc);
+        try budget.checkpoint();
+        // Selection can share the linearizable point of this admission.
+        // An eventual projection at a *later* revision may supply the
+        // descriptor, but the earlier route proof does not cover its peers.
+        // A mounted attempt with no admission revision must also recapture.
+        const confirmed = authoritative or (options.admitted_revision != 0 and
+            candidate.catalog_revision == options.admitted_revision);
+        if (options.peer_routes) |out| {
+            std.debug.assert(out.* == null);
+            if (confirmed and candidate.metadata_incarnation != null and point.coversKeyspace()) {
+                out.* = point;
+                transferred = true;
+            }
+        }
+        fence.* = candidate;
+        return projection;
+    }
+    unreachable;
+}
+
+// Never pair current index bytes with a cached route's earlier revision.
+// Returning false requests a complete point projection from the authority.
+fn bindDecisionProjection(fence: *metadata_api.CatalogRouteFence, admitted_revision: u64, observation: ?metadata_api.CatalogRoutingChangeToken) !bool {
+    const observed = observation orelse return false;
+    if (!observed.authorityEql(.{ .metadata_group_id = fence.metadata_group_id, .metadata_incarnation = fence.metadata_incarnation })) return error.TopologyChanged;
+    if (observed.revision == 0 or observed.revision < @max(admitted_revision, fence.catalog_revision)) return false;
+    fence.catalog_revision = observed.revision;
+    return true;
+}
+
+/// Only call at the catalog check before admitting a BEGIN. A stale owner
+/// cannot accept that route. GroupLeaderUnavailable carries the existing local
+/// and RPC proof that no proposal was sent. Never classify an apply failure,
+/// PREPARE or RESOLVE this way, even if it reports the same topology error.
+pub fn catalogAdmissionFailure(is_begin: bool, err: anyerror) anyerror {
+    if (is_begin and err == error.TopologyChanged) return error.GroupLeaderUnavailable;
+    return err;
+}
+
+/// The data owner samples the prefix before checking the catalog again.
+/// This is still pre-dispatch. Once proposal starts the same errors cannot
+/// certify that a fresh transaction left no state.
+pub fn validateRaftBegin(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, epoch: u64, budget: RoutingBudget) !void {
+    try budget.checkpoint();
+    if (epoch != fence.topology_epoch) return error.GroupLeaderUnavailable;
+    validateRaftDecision(source, table_name, fence, budget) catch |err| return catalogAdmissionFailure(true, err);
 }
 
 pub fn localDecisionRoute(alloc: std.mem.Allocator, source: CatalogSource, table_name: []const u8, epoch: u64, group: u64, cancellation: @import("antfly_cancellation").CancellationToken) !metadata_api.CatalogRouteFence {
@@ -2021,7 +2880,7 @@ pub fn validateTransactionEpoch(alloc: std.mem.Allocator, catalog: CatalogSource
 /// Select the final Raft owner's route from the very snapshot that passed
 /// decision admission. The leader rechecks this fence under its proposal gate.
 pub fn checkedTransactionRoute(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, expected_epoch: u64, decision: bool, group: ?u64) !?metadata_api.CatalogRouteFence {
-    var snapshot = try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(catalog.budget(null));
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     try validateTransactionTopologyStableSnapshot(&snapshot, table.*);
@@ -2033,6 +2892,8 @@ pub fn checkedTransactionRoute(alloc: std.mem.Allocator, catalog: CatalogSource,
     const range_id = metadata_table_manager.rangeDocIdentityRangeId(range);
     return .{
         .metadata_group_id = snapshot.status.metadata_group_id,
+        .requires_statement_timeline = table.requires_statement_timeline,
+        .statement_timeline = table.statement_timeline,
         .metadata_incarnation = snapshot.status.metadata_incarnation,
         .catalog_revision = 0,
         .table_id = table.table_id,
@@ -2074,6 +2935,22 @@ pub fn validatePinnedTopologyEpoch(
     expected_epoch: u64,
 ) !void {
     return try validatePinnedTopologyEpochUntil(alloc, catalog, table_name, expected_epoch, null);
+}
+
+/// A timeline installation can reach the statement's pinned catalog
+/// before a positive cache entry expires. Validate the captured fence,
+/// including the whole table epoch, with the original request budget.
+pub fn validatePinnedSpanUntil(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    span: RoutedSpanSnapshot,
+    deadline_ns: ?u64,
+) !void {
+    if (span.requires_statement_timeline and span.statement_timeline == null) return error.StorageReadTemporarilyUnavailable;
+    if (span.statement_timeline != null and span.routes.len != 0)
+        return validateCatalogRouteFenceUntil(alloc, catalog, table_name, span.fenceAt(0), deadline_ns);
+    return validatePinnedTopologyEpochUntil(alloc, catalog, table_name, span.topology_epoch, deadline_ns);
 }
 
 pub fn validatePinnedTopologyEpochUntil(
@@ -2152,7 +3029,7 @@ pub fn validateTransactionTopologyStable(
     catalog: CatalogSource,
     table_name: []const u8,
 ) !void {
-    var snapshot = try catalog.adminSnapshot();
+    var snapshot = try catalog.transactionSnapshot(catalog.budget(null));
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     return validateTransactionTopologyStableSnapshot(&snapshot, table.*);
@@ -2162,6 +3039,7 @@ pub fn validateTransactionTopologyStableSnapshot(
     snapshot: *const metadata_api.AdminSnapshot,
     table: metadata_table_manager.TableRecord,
 ) !void {
+    try requireServingTable(&table);
     for (snapshot.split_transitions) |transition| {
         if (!blocksTransactionRouting(transition)) continue;
         if (transition.table_contract.table_id == table.table_id or
@@ -2295,8 +3173,23 @@ fn validateDocIdentityReadyForTableMode(
     table_name: []const u8,
     require_runtime_status: bool,
 ) !void {
-    var snapshot = try catalog.adminSnapshot();
+    return validateIdentityWithBudget(alloc, catalog, table_name, require_runtime_status, catalog.budget(null));
+}
+
+pub fn validateIdentityWithBudget(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, require_runtime_status: bool, budget: RoutingBudget) !void {
+    try budget.checkpoint();
+    const base = decisionCatalog(catalog);
+    if (base.vtable.validate_identity_snapshot) |validate| {
+        try validate(base.ptr, alloc, table_name, require_runtime_status, budget);
+        return budget.checkpoint();
+    }
+    var snapshot = try catalog.adminSnapshotWithBudget(budget);
     defer catalog.freeAdminSnapshot(&snapshot);
+    try validateIdentitySnapshot(alloc, snapshot, table_name, require_runtime_status);
+    try budget.checkpoint();
+}
+
+pub fn validateIdentitySnapshot(alloc: std.mem.Allocator, snapshot: metadata_api.AdminSnapshot, table_name: []const u8, require_runtime_status: bool) !void {
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return;
     const ranges = try metadata_admin.listTableRanges(alloc, &snapshot, table.table_id);
     defer metadata_admin.freeRangeRefs(alloc, ranges);
@@ -2470,16 +3363,30 @@ pub fn appliedTableGroupDescriptorAtLeast(
     budget: RoutingBudget,
     minimum: ?metadata_api.CatalogRoutingChangeToken,
 ) !?TableGroupDescriptorProjection {
+    return pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, false, minimum);
+}
+
+fn pointGroupDescriptor(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+    authoritative: bool,
+    minimum: ?metadata_api.CatalogRoutingChangeToken,
+) !?TableGroupDescriptorProjection {
     try budget.checkpoint();
-    const capture = catalog.vtable.table_routing_snapshot orelse return error.CatalogRoutingUnavailable;
     if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
         return error.CatalogRoutingUnavailable;
-    var snapshot = if (minimum != null and minimum.?.revision != 0 and catalog.vtable.refresh_applied_table != null)
+    const legacy = if (authoritative) catalog.vtable.linearizable_table_routing_snapshot else catalog.vtable.table_routing_snapshot;
+    var snapshot = if (!authoritative and minimum != null and minimum.?.revision != 0 and catalog.vtable.refresh_applied_table != null)
         try catalog.vtable.refresh_applied_table.?(catalog.ptr, table_name, budget, minimum.?)
-    else if (catalog.vtable.table_routing_snapshot_with_budget) |point|
-        try point(catalog.ptr, table_name, budget, false)
+    else if (catalog.vtable.table_routing_snapshot_with_budget) |capture|
+        try capture(catalog.ptr, table_name, budget, authoritative)
+    else if (legacy) |capture|
+        try capture(catalog.ptr, table_name, budget.deadline_ns)
     else
-        try capture(catalog.ptr, table_name, budget.deadline_ns);
+        return error.CatalogRoutingUnavailable;
     defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
     try budget.checkpoint();
     return descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id);
@@ -2502,28 +3409,16 @@ pub fn tableGroupDescriptorProjectionControlled(
     // Sources without that capability (including rolling-upgrade peers and
     // simple fixtures) fall through to the coherent admin projection below;
     // never manufacture an owner descriptor from compact routing fields.
-    if (catalog.vtable.table_routing_snapshot) |capture| {
-        if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
-            return error.CatalogRoutingUnavailable;
-        try budget.checkpoint();
-        var snapshot = try capture(catalog.ptr, table_name, budget.deadline_ns);
-        defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
-        try budget.checkpoint();
-        if (try descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id)) |projection|
+    if (catalog.vtable.table_routing_snapshot_with_budget != null or catalog.vtable.table_routing_snapshot != null) {
+        if (try appliedTableGroupDescriptor(alloc, catalog, table_name, group_id, budget)) |projection|
             return projection;
     }
     // A positive route may already be known while the eventual metadata
     // replica serving this descriptor request is still applying it. Confirm a
     // point miss through the read-index capability before consulting broader
     // lifecycle state; this keeps owner creation free of cache-timing races.
-    if (catalog.vtable.linearizable_table_routing_snapshot) |capture| {
-        if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
-            return error.CatalogRoutingUnavailable;
-        try budget.checkpoint();
-        var snapshot = try capture(catalog.ptr, table_name, budget.deadline_ns);
-        defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
-        try budget.checkpoint();
-        if (try descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id)) |projection|
+    if (catalog.vtable.table_routing_snapshot_with_budget != null or catalog.vtable.linearizable_table_routing_snapshot != null) {
+        if (try pointGroupDescriptor(alloc, catalog, table_name, group_id, budget, true, null)) |projection|
             return projection;
     }
 
@@ -2645,6 +3540,10 @@ pub fn descriptorProjectionFromRoutingSnapshot(
     return null;
 }
 
+pub fn descriptorIndexes(table: *const metadata_table_manager.TableRecord) []const u8 {
+    return if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json;
+}
+
 pub fn descriptorProjectionFromTableRange(alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord) !TableGroupDescriptorProjection {
     if (range.table_id != table.table_id) return error.IdentityNamespaceMismatch;
     return descriptorProjectionFromValues(
@@ -2653,7 +3552,7 @@ pub fn descriptorProjectionFromTableRange(alloc: std.mem.Allocator, table: metad
         metadata_table_manager.rangeDocIdentityShardId(range),
         metadata_table_manager.rangeDocIdentityRangeId(range),
         table.schema_json,
-        if (table.query_indexes_json.len != 0) table.query_indexes_json else table.indexes_json,
+        descriptorIndexes(&table),
         table.storage,
         table.sql_persistence,
         .{ .start = range.start_key, .end = range.end_key orelse "" },
@@ -2725,7 +3624,8 @@ fn descriptorProjectionFromValues(
     };
 }
 
-fn restoreIdentityFromRange(range: metadata_table_manager.RangeRecord) ?@import("../storage/restore_identity.zig").Identity {
+/// The strings in this view are owned by the pinned metadata snapshot.
+pub fn restoreIdentityFromRange(range: metadata_table_manager.RangeRecord) ?@import("../storage/restore_identity.zig").Identity {
     if (range.restore_backup_id.len == 0) return null;
     return .{
         .backup_id = range.restore_backup_id,
@@ -2801,6 +3701,8 @@ const RouteExecution = @import("antfly_local_sources").metadata_catalog_route_co
 pub const CatalogRoutePlan = struct {
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    requires_statement_timeline: bool = false,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     catalog_revision: u64,
     table_id: u64,
     topology_epoch: u64,
@@ -2993,6 +3895,9 @@ fn resolveRouteObserved(
             defer session.deinit();
             const plan = session.routePlan(alloc, table_name, query, budget) catch |err| switch (err) {
                 error.CatalogRoutingSnapshotTimeout => return .timed_out,
+                // A pending cached range is not a serving route. Confirm
+                // activation once before returning a negative observation.
+                error.StorageReadTemporarilyUnavailable => if (!authoritative) continue else return err,
                 else => return err,
             };
             if (plan) |value| return .{ .found = value };
@@ -3008,6 +3913,7 @@ fn resolveRouteObserved(
     const budget = RoutingBudget{ .deadline_ns = deadline_ns, .io = routing.io };
     const eventual_plan = routePlanFromSnapshotWithBudget(alloc, eventual.value, table_name, query, budget) catch |err| switch (err) {
         error.CatalogRoutingSnapshotTimeout => return .timed_out,
+        error.StorageReadTemporarilyUnavailable => null,
         else => return err,
     };
     if (eventual_plan) |plan| {
@@ -3127,6 +4033,11 @@ pub fn routePlanFromSnapshotWithBudget(
     return routePlanFromIndexedRanges(alloc, snapshot, table, ranges, epoch, query, budget);
 }
 
+fn requireServingTable(table: *const metadata_table_manager.TableRecord) !void {
+    if (table.awaitingStatementTimeline())
+        return error.StorageReadTemporarilyUnavailable;
+}
+
 fn routePlanFromIndexedRanges(
     alloc: std.mem.Allocator,
     snapshot: metadata_api.CatalogRoutingSnapshot,
@@ -3136,6 +4047,7 @@ fn routePlanFromIndexedRanges(
     query: RouteQuery,
     budget: RoutingBudget,
 ) !?CatalogRoutePlan {
+    try requireServingTable(table);
     var groups = std.ArrayListUnmanaged(CatalogGroupRoute).empty;
     defer groups.deinit(alloc);
     for (ranges, 0..) |range, index| {
@@ -3173,6 +4085,8 @@ fn routePlanFromIndexedRanges(
     try budget.checkpoint();
     return .{
         .metadata_group_id = snapshot.metadata_group_id,
+        .requires_statement_timeline = table.requires_statement_timeline,
+        .statement_timeline = table.statement_timeline,
         .metadata_incarnation = snapshot.metadata_incarnation,
         .catalog_revision = snapshot.catalog_revision,
         .table_id = table.table_id,
@@ -3186,6 +4100,8 @@ pub const RoutedSpanSnapshot = struct {
     group_ids: []u64,
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    requires_statement_timeline: bool = false,
+    statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     table_id: u64,
     catalog_revision: u64,
     topology_epoch: u64,
@@ -3199,6 +4115,8 @@ pub const RoutedSpanSnapshot = struct {
     pub fn fenceAt(self: @This(), index: usize) metadata_api.CatalogRouteFence {
         return .{
             .metadata_group_id = self.metadata_group_id,
+            .requires_statement_timeline = self.requires_statement_timeline,
+            .statement_timeline = self.statement_timeline,
             .metadata_incarnation = self.metadata_incarnation,
             .catalog_revision = self.catalog_revision,
             .table_id = self.table_id,
@@ -3227,6 +4145,8 @@ pub const RoutedSpanSnapshot = struct {
             .routes = routes,
             .group_ids = group_ids,
             .metadata_group_id = plan.metadata_group_id,
+            .requires_statement_timeline = plan.requires_statement_timeline,
+            .statement_timeline = plan.statement_timeline,
             .metadata_incarnation = plan.metadata_incarnation,
             .table_id = plan.table_id,
             .catalog_revision = plan.catalog_revision,
@@ -3234,6 +4154,59 @@ pub const RoutedSpanSnapshot = struct {
         };
     }
 };
+
+/// An observed group is a value. Keep no pointer to the catalog and
+/// avoid allocating a one-element plan on each native fence check.
+fn observeGroupRoute(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    group_id: u64,
+    budget: RoutingBudget,
+) !metadata_api.CatalogRouteFence {
+    // Match resolveObservedRoute: validate through the session's source,
+    // not the pinned request projection. Preserve custom route validators.
+    const source = if (catalog.vtable == &RoutingSession.vtable) RoutingSession.cast(catalog.ptr).base else catalog;
+    if (source.vtable.validate_route == null and source.vtable.resolve_route == null and
+        source.vtable.acquire_routing_generation != null)
+    {
+        const routing = try source.routingSource();
+        const acquire = routing.acquire_generation.?;
+        // A positive projection is sufficient. As in resolveRouteObserved,
+        // confirm missing and pending routes once against the authority.
+        for ([_]bool{ false, true }) |authoritative| {
+            try budget.checkpoint();
+            const generation = try acquire(routing.projection.ptr, budget, authoritative);
+            defer generation.release();
+            return generationGroupRoute(generation, table_name, group_id, budget) catch |err| switch (err) {
+                error.TableNotFound, error.TopologyChanged => if (!authoritative) continue else return error.TopologyChanged,
+                error.StorageReadTemporarilyUnavailable => if (!authoritative) continue else return err,
+                else => return err,
+            };
+        }
+        unreachable;
+    }
+
+    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = group_id }, budget.deadline_ns);
+    defer result.deinit(alloc);
+    try budget.checkpoint();
+    const plan = switch (result) {
+        .found => |value| value,
+        .not_found => return error.TopologyChanged,
+        .timed_out => return error.CatalogRoutingSnapshotTimeout,
+    };
+    if (plan.groups.len != 1) return error.TopologyChanged;
+    return .{
+        .metadata_group_id = plan.metadata_group_id,
+        .metadata_incarnation = plan.metadata_incarnation,
+        .catalog_revision = plan.catalog_revision,
+        .table_id = plan.table_id,
+        .topology_epoch = plan.topology_epoch,
+        .requires_statement_timeline = plan.requires_statement_timeline,
+        .statement_timeline = plan.statement_timeline,
+        .route = plan.groups[0],
+    };
+}
 
 pub fn validateCatalogRouteFenceUntil(
     alloc: std.mem.Allocator,
@@ -3243,22 +4216,45 @@ pub fn validateCatalogRouteFenceUntil(
     deadline_ns: ?u64,
 ) !void {
     try fence.validate();
-    var result = try resolveCatalogRouteForValidation(alloc, catalog, table_name, .{ .group = fence.route.group_id }, deadline_ns);
-    defer result.deinit(alloc);
-    const plan = switch (result) {
-        .found => |value| value,
-        .not_found => return error.TopologyChanged,
-        .timed_out => return error.CatalogRoutingSnapshotTimeout,
-    };
-    if (plan.metadata_group_id != fence.metadata_group_id or
-        !std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) or
-        plan.table_id != fence.table_id or
-        plan.topology_epoch != fence.topology_epoch or
-        plan.groups.len != 1 or
-        !std.meta.eql(plan.groups[0], fence.route))
-    {
+    var budget = catalog.budget(deadline_ns);
+    budget.cancellation = fence.admission_cancellation;
+    try budget.checkpoint();
+    const observed = try observeGroupRoute(alloc, catalog, table_name, fence.route.group_id, budget);
+    try observed.requireStatementReady();
+    if (routeMatchesFence(observed, fence)) return;
+
+    // A compact fence may carry no revision (zero). Its relative age is
+    // unknown. Confirm the exact route against the same authority before
+    // rejecting a stale positive cache entry. Never adopt the new route.
+    if ((fence.catalog_revision != 0 and observed.catalog_revision >= fence.catalog_revision) or
+        observed.metadata_group_id != fence.metadata_group_id or
+        !std.meta.eql(observed.metadata_incarnation, fence.metadata_incarnation) or
+        observed.table_id != fence.table_id) return error.TopologyChanged;
+    const base = decisionCatalog(catalog);
+    if (base.vtable.validate_route != null or base.vtable.resolve_route != null)
         return error.TopologyChanged;
-    }
+    const acquire = base.vtable.acquire_routing_generation orelse return error.TopologyChanged;
+    try budget.checkpoint();
+    const current = try acquire(base.ptr, budget, true);
+    defer current.release();
+    const confirmed = generationGroupRoute(current, table_name, fence.route.group_id, budget) catch |err| switch (err) {
+        error.TableNotFound => return error.TopologyChanged,
+        else => return err,
+    };
+    if (confirmed.catalog_revision < fence.catalog_revision or !routeMatchesFence(confirmed, fence))
+        return error.TopologyChanged;
+}
+
+/// Compare placement and visibility authority. The caller separately
+/// decides whether an older catalog observation needs confirmation.
+pub fn routeMatchesFence(observed: metadata_api.CatalogRouteFence, fence: metadata_api.CatalogRouteFence) bool {
+    return observed.metadata_group_id == fence.metadata_group_id and
+        std.meta.eql(observed.metadata_incarnation, fence.metadata_incarnation) and
+        observed.table_id == fence.table_id and
+        observed.requires_statement_timeline == fence.requires_statement_timeline and
+        std.meta.eql(observed.statement_timeline, fence.statement_timeline) and
+        observed.topology_epoch == fence.topology_epoch and
+        std.meta.eql(observed.route, fence.route);
 }
 
 /// Resolve a span and compute the routing epoch from one catalog snapshot.
@@ -3290,7 +4286,7 @@ pub fn routedDocumentKeysSnapshotWithBudget(alloc: std.mem.Allocator, catalog: C
         try budget.checkpoint();
         const fence = routed.fence() orelse return error.TopologyChanged;
         if (first) |previous| {
-            if (previous.metadata_group_id != fence.metadata_group_id or !std.meta.eql(previous.metadata_incarnation, fence.metadata_incarnation) or previous.catalog_revision != fence.catalog_revision or previous.table_id != fence.table_id or previous.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+            if (previous.metadata_group_id != fence.metadata_group_id or !std.meta.eql(previous.metadata_incarnation, fence.metadata_incarnation) or previous.catalog_revision != fence.catalog_revision or previous.table_id != fence.table_id or previous.topology_epoch != fence.topology_epoch or previous.requires_statement_timeline != fence.requires_statement_timeline or !std.meta.eql(previous.statement_timeline, fence.statement_timeline)) return error.TopologyChanged;
         } else first = fence;
         if (seen.contains(fence.route.group_id)) continue;
         try seen.put(alloc, fence.route.group_id, {});
@@ -3300,7 +4296,7 @@ pub fn routedDocumentKeysSnapshotWithBudget(alloc: std.mem.Allocator, catalog: C
     const fence = first.?;
     const owned_routes = try routes.toOwnedSlice(alloc);
     errdefer alloc.free(owned_routes);
-    return .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = fence.metadata_group_id, .metadata_incarnation = fence.metadata_incarnation, .catalog_revision = fence.catalog_revision, .table_id = fence.table_id, .topology_epoch = fence.topology_epoch };
+    return .{ .routes = owned_routes, .group_ids = try groups.toOwnedSlice(alloc), .metadata_group_id = fence.metadata_group_id, .requires_statement_timeline = fence.requires_statement_timeline, .statement_timeline = fence.statement_timeline, .metadata_incarnation = fence.metadata_incarnation, .catalog_revision = fence.catalog_revision, .table_id = fence.table_id, .topology_epoch = fence.topology_epoch };
 }
 
 pub fn routedSpanSnapshot(
@@ -3488,11 +4484,16 @@ fn metadataServiceRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_
     return try svc.catalogRoutingSnapshot(deadline_ns);
 }
 
-fn serviceTableRoutingWithBudget(svc: anytype, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
-    if (authoritative) svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation }) catch |err| switch (err) {
+fn ensureCatalogRead(svc: anytype, budget: RoutingBudget) !void {
+    try budget.checkpoint();
+    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation }) catch |err| switch (err) {
         error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
         else => return err,
     };
+}
+
+fn serviceTableRoutingWithBudget(svc: anytype, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+    if (authoritative) try ensureCatalogRead(svc, budget);
     return svc.catalogTableRoutingWithBudget(table, budget);
 }
 
@@ -3534,13 +4535,10 @@ fn metadataServiceDecisionAdmission(ptr: *anyopaque, request: metadata_api.Decis
     return svc.decisionAdmission(request, budget);
 }
 
-fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
+fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: RoutingBudget) !metadata_api.PrivacyPolicyBinding {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
-    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    return svc.privacyPolicyBinding(table_name, deadline_ns);
+    try ensureCatalogRead(svc, budget);
+    return svc.privacyPolicyBindingWithBudget(table_name, budget);
 }
 
 fn metadataServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -3654,13 +4652,10 @@ fn metadataHttpServiceDecisionAdmission(ptr: *anyopaque, request: metadata_api.D
     return svc.decisionAdmission(request, budget);
 }
 
-fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
+fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: RoutingBudget) !metadata_api.PrivacyPolicyBinding {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    return svc.privacyPolicyBinding(table_name, deadline_ns);
+    try ensureCatalogRead(svc, budget);
+    return svc.privacyPolicyBindingWithBudget(table_name, budget);
 }
 
 fn metadataHttpServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -3775,13 +4770,10 @@ fn metadataServerDecisionAdmission(ptr: *anyopaque, request: metadata_api.Decisi
     return srv.svc.decisionAdmission(request, budget);
 }
 
-fn metadataServerPrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
+fn metadataServerPrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: RoutingBudget) !metadata_api.PrivacyPolicyBinding {
     const srv: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    srv.svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    return srv.svc.privacyPolicyBinding(table_name, deadline_ns);
+    try ensureCatalogRead(srv.svc, budget);
+    return srv.svc.privacyPolicyBindingWithBudget(table_name, budget);
 }
 
 fn metadataServerFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -3925,6 +4917,185 @@ fn consumerTests() type {
                 topologyEpochFromSortedRanges(table, &after_ranges));
         }
 
+        test "decision dispatch uses an epoch-bound candidate only before authoritative admission" {
+            const Fixture = struct {
+                cached: ?*RoutingGeneration,
+                fresh: *RoutingGeneration,
+                loads: usize = 0,
+                admissions: usize = 0,
+                stable: bool = true,
+
+                fn peek(ptr: *anyopaque) ?*RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const hit = self.cached orelse return null;
+                    hit.retain();
+                    return hit;
+                }
+                fn load(ptr: *anyopaque, _: RoutingBudget, authoritative: bool) !*RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(authoritative);
+                    self.loads += 1;
+                    self.fresh.retain();
+                    return self.fresh;
+                }
+                fn admit(ptr: *anyopaque, request: metadata_api.DecisionAdmissionRequest, _: RoutingBudget) !metadata_api.DecisionAdmission {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.admissions += 1;
+                    const check = request.route_check orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(7001, check.route.group_id);
+                    try std.testing.expect(check.statement_timeline != null);
+                    return .{ .stable = self.stable, .metadata_group_id = 1, .metadata_incarnation = @splat('a'), .catalog_revision = 17, .route_checked = true };
+                }
+            };
+            const a = std.testing.allocator;
+            const realm: [32]u8 = @splat('a');
+            var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true }};
+            var ranges = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+            const pending = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+            defer pending.release();
+            tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 1);
+            const live = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+            defer live.release();
+            var fixture = Fixture{ .cached = live, .fresh = live };
+            const source = CatalogSource{ .ptr = &fixture, .vtable = &.{
+                .admin_snapshot = emptyAdminSnapshot,
+                .free_admin_snapshot = emptyFreeAdminSnapshot,
+                .cached_routing_generation = Fixture.peek,
+                .acquire_routing_generation = Fixture.load,
+                .decision_admission = Fixture.admit,
+            } };
+            const live_route = try generationDecisionRoute(live, "docs", 7001, .{});
+            const epoch = decisionEpochForAuthority(1, realm, live_route.topology_epoch);
+            // Index DDL advanced the catalog without changing placement.
+            var stamped = live_route;
+            var observed = metadata_api.CatalogRoutingChangeToken{ .metadata_group_id = 1, .metadata_incarnation = realm, .revision = 17 };
+            try std.testing.expect(!try bindDecisionProjection(&stamped, 18, null));
+            try std.testing.expect(!try bindDecisionProjection(&stamped, 18, observed));
+            observed.revision = 19;
+            try std.testing.expect(try bindDecisionProjection(&stamped, 18, observed));
+            try std.testing.expectEqual(19, stamped.catalog_revision);
+            try std.testing.expectEqualDeep(live_route.statement_timeline, stamped.statement_timeline);
+            observed.metadata_group_id = 2;
+            try std.testing.expectError(error.TopologyChanged, bindDecisionProjection(&stamped, 18, observed));
+            _ = try localDecisionRoute(a, source, "docs", epoch, 7001, .none);
+            fixture.stable = false;
+            try std.testing.expectError(error.DecisionNotProposed, localDecisionRoute(a, source, "docs", epoch, 7001, .none));
+            try std.testing.expectEqual(0, fixture.loads);
+            try std.testing.expectEqual(2, fixture.admissions);
+
+            // The eventual voter stays on 17 even after a retry. A mounted
+            // rejection refreshes the point. Raft already has an admission floor.
+            const Points = struct {
+                tables: []metadata_table_manager.TableRecord,
+                ranges: []metadata_table_manager.RangeRecord,
+                eventual: usize = 0,
+                fresh: usize = 0,
+                released: usize = 0,
+
+                fn read(ptr: *anyopaque, name: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try budget.checkpoint();
+                    try std.testing.expectEqualStrings("docs", name);
+                    if (authoritative) self.fresh += 1 else self.eventual += 1;
+                    self.tables[0].indexes_json = if (authoritative) "{\"new\":{}}" else "{\"old\":{}}";
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = if (authoritative) 18 else 17, .tables = self.tables, .ranges = self.ranges };
+                }
+
+                fn free(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.released += 1;
+                }
+            };
+            var points = Points{ .tables = &tables, .ranges = &ranges };
+            const scoped = CatalogSource{ .ptr = &points, .vtable = &.{
+                .admin_snapshot = emptyAdminSnapshot,
+                .free_admin_snapshot = emptyFreeAdminSnapshot,
+                .table_routing_snapshot_with_budget = Points.read,
+                .free_routing_snapshot = Points.free,
+            } };
+            var candidate = live_route;
+            var first = try decisionProjection(a, scoped, "docs", &candidate, .{}, .{});
+            defer first.deinit(a);
+            try std.testing.expectEqual(17, candidate.catalog_revision);
+            var refreshed = try decisionProjection(a, scoped, "docs", &candidate, .{ .refresh = true }, .{});
+            defer refreshed.deinit(a);
+            try std.testing.expectEqual(18, candidate.catalog_revision);
+            try std.testing.expectEqualStrings("{\"old\":{}}", first.indexes_json);
+            try std.testing.expectEqualStrings("{\"new\":{}}", refreshed.indexes_json);
+            try std.testing.expectEqual(1, points.eventual);
+            candidate = live_route;
+            var admitted = try decisionProjection(a, scoped, "docs", &candidate, .{ .admitted_revision = 18 }, .{});
+            defer admitted.deinit(a);
+            try std.testing.expectEqual(18, candidate.catalog_revision);
+            try std.testing.expectEqualStrings(refreshed.indexes_json, admitted.indexes_json);
+            try std.testing.expectEqual(2, points.fresh);
+            try std.testing.expectEqual(4, points.released);
+
+            // A batch of idle closes can share a complete definition. Never
+            // upgrade eventual or catalog-wide routing into that capability.
+            {
+                var observed_cut = (try captureTableRouting(a, scoped, "docs", .{}, false)).?;
+                defer observed_cut.deinit(a);
+                try std.testing.expect(observed_cut.authoritativePoint(scoped) == null);
+            }
+            {
+                var proof = (try authoritativeTableRoutingSnapshot(a, scoped, "docs", null)).?;
+                defer proof.deinit(a);
+                const point = proof.authoritativePoint(scoped) orelse return error.TestUnexpectedResult;
+                var peer = points;
+                try std.testing.expect(proof.authoritativePoint(.{ .ptr = &peer, .vtable = scoped.vtable }) == null);
+                try std.testing.expect(proof.authoritativePoint(.{ .ptr = scoped.ptr, .vtable = source.vtable }) == null);
+                for (0..2) |_| {
+                    var decoded = (try descriptorProjectionFromRoutingSnapshot(a, point.*, "docs", 7001)).?;
+                    defer decoded.deinit(a);
+                    try std.testing.expectEqualStrings(refreshed.indexes_json, decoded.indexes_json);
+                    try std.testing.expectEqual(18, decoded.catalog_observation.?.revision);
+                }
+                try std.testing.expectEqual(3, points.fresh);
+                try std.testing.expectEqual(5, points.released);
+            }
+            try std.testing.expectEqual(6, points.released);
+
+            // The unconfirmed mounted attempt and an eventual point newer
+            // than admission cannot lend a table map. Exact Raft admission,
+            // authoritative refresh and admission-floor fallback all can.
+            for ([_]u64{ 0, 16, 17, 0, 18 }, [_]bool{ false, false, false, true, false }, [_]bool{ false, false, true, true, true }) |floor, refresh, shared| {
+                const before = points.released;
+                var selected = live_route;
+                var routes: ?AuthoritativeTableRoutingSnapshot = null;
+                defer if (routes) |*owned| owned.deinit(a);
+                var descriptor = try decisionProjection(a, scoped, "docs", &selected, .{
+                    .admitted_revision = floor,
+                    .refresh = refresh,
+                    .peer_routes = &routes,
+                }, .{});
+                descriptor.deinit(a);
+                try std.testing.expectEqual(shared, routes != null);
+                const stale_attempts: usize = @intFromBool(floor == 18);
+                try std.testing.expectEqual(before + stale_attempts + @as(usize, @intFromBool(!shared)), points.released);
+                if (routes) |*owned| {
+                    try owned.validateGroupFence(selected, .{});
+                    try std.testing.expectEqual(selected.catalog_revision, owned.snapshot.value.catalog_revision);
+                    // A matching eventual point is still not an authoritative
+                    // source for index definitions in a later admission.
+                    try std.testing.expectEqual(refresh or floor == 18, owned.authoritativePoint(scoped) != null);
+                }
+            }
+            try std.testing.expectEqual(12, points.released);
+            try std.testing.expectError(error.CatalogRoutingUnavailable, decisionProjection(a, source, "docs", &candidate, .{ .refresh = true }, .{}));
+
+            // A stale local epoch cannot certify a rejection. Only the
+            // authoritative fallback may decide whether the route changed.
+            const restored = decisionEpochForAuthority(1, @as([32]u8, @splat('b')), live_route.topology_epoch);
+            try std.testing.expectError(error.TopologyChanged, raftDecisionRoute(a, source, "docs", restored, 7001, .{}));
+            _ = try raftDecisionRoute(a, source, "docs", live_route.topology_epoch, 7001, .{});
+            fixture.cached = pending;
+            try std.testing.expectEqualDeep(live_route, try raftDecisionRoute(a, source, "docs", epoch, 7001, .{}));
+            fixture.cached = null;
+            try std.testing.expectEqualDeep(live_route, try raftDecisionRoute(a, source, "docs", epoch, 7001, .{}));
+            try std.testing.expectEqual(4, fixture.loads);
+        }
+
         test "authoritative write routing pins keys and identity in one compact snapshot" {
             const State = struct {
                 eventual_calls: usize = 0,
@@ -4008,6 +5179,30 @@ fn consumerTests() type {
                 const left = routing.resolveRouteForKey("a").?;
                 const right = routing.resolveRouteForKey("z").?;
                 try std.testing.expectEqual(@as(u64, 7001), left.group_id);
+                const realm: [32]u8 = @splat('a');
+                routing.snapshot.value.metadata_group_id = 3;
+                routing.snapshot.value.metadata_incarnation = realm;
+                const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 2);
+                var pending = routing;
+                pending.requires_statement_timeline = true;
+                const unmarked = routing.fenceForRoute(left);
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(unmarked, .{}));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(pending.fenceForRoute(left), .{}));
+                try std.testing.expectError(error.InvalidTableTransitionFence, routing.preparedFence("docs", left, timeline, .{}));
+                try std.testing.expectError(error.InvalidTableTransitionFence, pending.preparedFence("docs", left, timeline, .{}));
+                var reserved = State.tables;
+                reserved[0].requires_statement_timeline = true;
+                pending.snapshot.value.tables = &reserved;
+                const install = try pending.preparedFence("docs", left, timeline, .{});
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(install, .{}));
+                var stripped = install;
+                stripped.topology_epoch = routing.topology_epoch;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(stripped, .{}));
+                var published = reserved[0];
+                published.statement_timeline = timeline;
+                try std.testing.expect(install.topology_epoch != routing.topology_epoch);
+                try std.testing.expectEqual(topologyEpochFromSortedRanges(published, routing.ranges), install.topology_epoch);
+                try std.testing.expect(routing.fenceForRoute(left).statement_timeline == null);
                 try std.testing.expectEqual(@as(u64, 71), left.identity_namespace.range_id);
                 try std.testing.expectEqual(@as(u64, 7002), right.group_id);
                 try std.testing.expectEqual(@as(u64, 72), right.identity_namespace.range_id);
@@ -4301,6 +5496,16 @@ fn consumerTests() type {
                 fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
                     return @as(*metadata_api.AdminSnapshot, @ptrCast(@alignCast(ptr))).*;
                 }
+                fn validateRoute(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, query: RouteQuery, deadline: ?u64) !RouteResult {
+                    const cut = try snapshot(ptr);
+                    const plan = try routePlanFromSnapshotUntil(a, .{
+                        .metadata_group_id = cut.status.metadata_group_id,
+                        .metadata_incarnation = cut.status.metadata_incarnation,
+                        .tables = cut.tables,
+                        .ranges = cut.ranges,
+                    }, table, query, deadline);
+                    return if (plan) |found| .{ .found = found } else .not_found;
+                }
                 fn acquire(ptr: *anyopaque, budget: RoutingBudget, _: bool) !*RoutingGeneration {
                     const cut = try snapshot(ptr);
                     return RoutingGeneration.create(std.testing.allocator, .{ .metadata_group_id = cut.status.metadata_group_id, .metadata_incarnation = cut.status.metadata_incarnation, .tables = cut.tables, .ranges = cut.ranges }, budget);
@@ -4314,7 +5519,7 @@ fn consumerTests() type {
                         const gen = try acquire(ptr, budget, false);
                         defer gen.release();
                         const current = try generationDecisionRoute(gen, req.table_name, check.route.group_id, budget);
-                        stable = current.table_id == req.table_id and current.topology_epoch == check.topology_epoch and std.meta.eql(current.route, check.route);
+                        stable = current.table_id == req.table_id and check.matches(current.topology_epoch, current.statement_timeline, current.route);
                     };
                     return .{ .stable = stable, .route_checked = req.route_check != null, .metadata_group_id = cut.status.metadata_group_id, .metadata_incarnation = cut.status.metadata_incarnation, .catalog_revision = 1 };
                 }
@@ -4347,7 +5552,7 @@ fn consumerTests() type {
                 .split_transitions = &.{},
                 .merge_transitions = &merges,
             };
-            const source: CatalogSource = .{ .ptr = &snapshot, .vtable = &.{ .decision_admission = Source.admit, .acquire_routing_generation = Source.acquire, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.free } };
+            const source: CatalogSource = .{ .ptr = &snapshot, .vtable = &.{ .decision_admission = Source.admit, .validate_route = Source.validateRoute, .acquire_routing_generation = Source.acquire, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.free } };
             const epoch = try transactionTopologyEpoch(std.testing.allocator, source, "rows");
             const decision = transactionDecisionEpoch(&snapshot, epoch);
             const fence = (try checkedTransactionRoute(std.testing.allocator, source, "rows", decision, true, 2)).?;
@@ -4378,7 +5583,7 @@ fn consumerTests() type {
                     defer wire.deinit();
                     try std.testing.expect(wire.value.protocol != metadata_api.catalog_route_fence_protocol_current);
                     if (self.replace) self.catalog.status.metadata_incarnation = @splat(7);
-                    var admitted = try self.source.acquireProposalAdmission(a, table, route, std.math.maxInt(u64), cancel, true);
+                    var admitted = try self.source.acquireProposalAdmission(a, table, route, std.math.maxInt(u64), cancel, .decision);
                     defer admitted.deinit();
                     self.accepted += 1;
                 }
@@ -4391,6 +5596,13 @@ fn consumerTests() type {
             probe.replace = true;
             try std.testing.expectError(error.DecisionNotProposed, owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none));
             try std.testing.expectEqual(@as(usize, 1), probe.accepted);
+            // The stale route can be retried for a fresh BEGIN. Ordinary
+            // mutations must retain the original topology error.
+            try std.testing.expectError(error.TopologyChanged, validateRaftDecision(source, "rows", fence, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch +% 1, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .begin));
+            try std.testing.expectError(error.TopologyChanged, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .ordinary));
             // The kernel owner validates under its writer lease. The changed
             // outer catalog catches a redundant check before this handoff.
             const Local = struct {

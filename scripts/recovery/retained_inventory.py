@@ -133,6 +133,7 @@ INDEX_ARTIFACT_KINDS = (
     "active_index_root",
     "index_generation",
     "index_repair",
+    "index_rebuild_cursor",
     "exact_vector_block",
     "source_vector_block",
     "hbc_posting_segment",

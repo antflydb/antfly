@@ -829,6 +829,7 @@ pub const storage_source_proof_registry = @import("storage/source_proof_registry
 pub const storage_source_pin_state = @import("storage/source_pin_state.zig");
 pub const storage_source_snapshot = @import("storage/source_snapshot.zig");
 pub const storage_statement_read_fence = @import("storage/statement_read_fence.zig");
+pub const storage_statement_timeline = @import("storage/statement_timeline.zig");
 pub const storage_lite_test_allocator = @import("storage/lite/test_allocator.zig");
 pub const storage_test_allocator = @import("storage/test_allocator.zig");
 pub const storage_transactions = @import("storage/transactions.zig");

@@ -179,15 +179,98 @@ pub const AntflyClient = struct {
     // --- Table operations ---
 
     pub fn createTable(self: *AntflyClient, table_name: []const u8, body: openapi.types.CreateTableRequest) !void {
-        if (self.catalog_scope) |scope| {
-            var resp = try self.inner.createNamespaceTable(scope.database, scope.namespace, table_name, body);
-            defer resp.deinit();
-            if (resp.status_code >= 300) return self.apiErrorFromResponse(&resp);
-            return;
+        return self.createTableWithReadinessTimeout(table_name, body, 30_000);
+    }
+
+    /// Submit CREATE once. If the catalog has committed but the table cannot
+    /// yet serve, spend at most timeout_ms observing that same scoped URL.
+    /// TableCreatePending means the caller should inspect the table, never
+    /// repeat the mutation. The initial POST uses the client's normal timeout.
+    pub fn createTableWithReadinessTimeout(self: *AntflyClient, table_name: []const u8, body: openapi.types.CreateTableRequest, timeout_ms: u64) !void {
+        const path = try self.tablePathAlloc(table_name);
+        defer self.allocator.free(path);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.inner.base_url, path });
+        defer self.allocator.free(url);
+        const headers: ?[]const [2][]const u8 = if (self.inner.auth_header) |*header| @as(*const [1][2][]const u8, header) else null;
+        var progress = CreateProgress{ .name = table_name };
+        defer if (progress.id) |id| self.allocator.free(id);
+        {
+            const json = try httpx.json.Json.stringifyRequest(self.allocator, body);
+            defer self.allocator.free(json);
+            var raw = try self.inner.http.post(url, .{ .json = json, .headers = headers, .max_retries = 0, .follow_redirects = false });
+            const ready = if (self.catalog_scope != null)
+                try self.createdImmediately(openapi.client.CreateNamespaceTableResponse, &raw, &progress)
+            else
+                try self.createdImmediately(openapi.client.CreateTableResponse, &raw, &progress);
+            if (ready) return;
         }
-        var resp = try self.inner.createTable(table_name, body);
+
+        const io = self.inner.http.io;
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds +| @as(i128, timeout_ms) * std.time.ns_per_ms;
+        var backoff_ns: i128 = 100 * std.time.ns_per_ms;
+        while (true) {
+            const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
+            if (remaining <= 0) return error.TableCreatePending;
+            const remaining_ms: u64 = @intCast(@divFloor(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+            if (self.inner.http.get(url, .{ .headers = headers, .timeout_ms = remaining_ms, .max_retries = 0, .follow_redirects = false })) |response| {
+                var raw = response;
+                var resp = try openapi.ApiResponse(openapi.types.TableStatus).fromResponse(self.allocator, &raw);
+                defer resp.deinit();
+                if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.TableCreatePending;
+                switch (resp.status_code) {
+                    200 => {
+                        const table = (resp.data orelse return error.InvalidApiResponse).value;
+                        if (try progress.ready(self.allocator, table)) return;
+                    },
+                    404, 408, 425, 429, 500, 502, 503, 504 => {},
+                    else => return self.apiErrorFromResponse(&resp),
+                }
+            } else |err| {
+                if (err != error.Timeout and !httpx.isRetryableTransportError(err)) return err;
+            }
+            const delay = @min(backoff_ns, deadline - std.Io.Clock.awake.now(io).nanoseconds);
+            if (delay <= 0) return error.TableCreatePending;
+            try io.sleep(.fromNanoseconds(@intCast(delay)), .awake);
+            backoff_ns = @min(backoff_ns * 2, std.time.ns_per_s);
+        }
+    }
+
+    const CreateProgress = struct {
+        name: []const u8,
+        id: ?[]const u8 = null,
+        awaiting_timeline: bool = false,
+
+        fn ready(self: *@This(), allocator: std.mem.Allocator, table: openapi.types.TableStatus) !bool {
+            if (!std.mem.eql(u8, table.name, self.name)) return error.InvalidApiResponse;
+            if (self.id) |id| {
+                if (!std.mem.eql(u8, id, table.table_id orelse return error.InvalidApiResponse)) return error.TableCreateSuperseded;
+            }
+            // Lite and legacy tables omit the field. Once this owner reports
+            // a pending timeline, only explicit completion satisfies CREATE.
+            if (table.statement_ready orelse !self.awaiting_timeline) return true;
+            self.awaiting_timeline = true;
+            if (self.id == null) {
+                if (table.table_id) |id| self.id = try allocator.dupe(u8, id);
+            }
+            return false;
+        }
+    };
+
+    fn createdImmediately(self: *AntflyClient, comptime Result: type, raw: *httpx.Response, progress: *CreateProgress) !bool {
+        var resp = try openapi.ApiResponse(Result).fromResponse(self.allocator, raw);
         defer resp.deinit();
         if (resp.status_code >= 300) return self.apiErrorFromResponse(&resp);
+        const result = (resp.data orelse return error.InvalidApiResponse).value;
+        if (result == .status_202) {
+            const status = result.status_202.status;
+            if (std.mem.eql(u8, status, "committed_visibility_pending") or
+                std.mem.eql(u8, status, "committed_repair_required")) return false;
+            if (std.mem.eql(u8, status, "committed_superseded")) return error.TableCreateSuperseded;
+            if (std.mem.eql(u8, status, "committed_repair_unavailable")) return error.TableCreateRepairUnavailable;
+            return error.TableCreateUnconfirmed;
+        }
+        if (Result == openapi.client.CreateNamespaceTableResponse) return progress.ready(self.allocator, result.status_201);
+        return true;
     }
 
     pub fn dropTable(self: *AntflyClient, table_name: []const u8) !void {

@@ -1493,17 +1493,33 @@ pub fn ackTokensAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, values:
 
 /// Replicated (Raft) owner hooks.
 pub const Replication = struct {
-    const Methods = struct { propose: *const fn (ptr: *anyopaque, alloc: Allocator, command: command_mod.Command) anyerror!void };
+    // Work may be supplied by a separately compiled host. Numeric Zig
+    // error values have meaning only in the producer's compilation unit.
+    const Methods = struct {
+        propose: *const fn (*anyopaque, Allocator, command_mod.Command) anyerror!void,
+        begin_work: *const fn (*anyopaque, Allocator) anyerror![]u8,
+        propose_work: *const fn (*anyopaque, Allocator, []const u8, command_mod.Command) anyerror!void,
+    };
     const NativeBoundary = named.Boundary(Methods);
     callback_dispatch: named.Dispatch = NativeBoundary.local_dispatch,
     ptr: *anyopaque,
     /// Propose `command` to this table's group and return once it is applied
     /// on this replica (the leader).
-    propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, command: command_mod.Command) anyerror!void,
+    propose_fn: @FieldType(Methods, "propose"),
     /// Whether this replica currently leads the group.
     is_owner_fn: *const fn (ptr: *anyopaque) bool,
-    begin_work_fn: ?*const fn (*anyopaque, Allocator) anyerror![]u8 = null,
-    propose_work_fn: ?*const fn (*anyopaque, Allocator, []const u8, command_mod.Command) anyerror!void = null,
+    begin_work_fn: ?@FieldType(Methods, "begin_work") = null,
+    propose_work_fn: ?@FieldType(Methods, "propose_work") = null,
+
+    fn beginWork(self: Replication, alloc: Allocator) !?[]u8 {
+        const begin = self.begin_work_fn orelse return null;
+        return try NativeBoundary.call("begin_work", self.callback_dispatch, begin, .{ self.ptr, alloc });
+    }
+
+    fn proposeWork(self: Replication, alloc: Allocator, scope: []const u8, command: command_mod.Command) !void {
+        const submit = self.propose_work_fn orelse return error.ContextDependencyNotOwner;
+        return NativeBoundary.call("propose_work", self.callback_dispatch, submit, .{ self.ptr, alloc, scope, command });
+    }
 
     pub fn propose(self: Replication, alloc: Allocator, command: command_mod.Command) !void {
         return NativeBoundary.call("propose", self.callback_dispatch, self.propose_fn, .{ self.ptr, alloc, command });
@@ -1513,6 +1529,46 @@ pub const Replication = struct {
         return self.is_owner_fn(self.ptr);
     }
 };
+
+test "statement reader ordered context work preserves callback errors across storage owners" {
+    if (@import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const Host = struct {
+        const abi = @import("antfly_runtime_abi");
+        var calls: usize = 0;
+
+        fn relay(contract: *const abi.native_abi.CallContract, method: *const anyopaque, args: *const anyopaque, out: *anyopaque) callconv(.c) abi.error_abi.Status {
+            calls += 1;
+            return Replication.NativeBoundary.local_dispatch(contract, method, args, out);
+        }
+
+        fn begin(_: *anyopaque, _: Allocator) anyerror![]u8 {
+            return error.ContextDependencyNotOwner;
+        }
+        fn submit(_: *anyopaque, _: Allocator, scope: []const u8, _: command_mod.Command) anyerror!void {
+            if (!std.mem.eql(u8, scope, "owned")) return error.InvalidArgument;
+            return error.MembershipChangeFenced;
+        }
+        fn unexpected(_: *anyopaque, _: Allocator, _: command_mod.Command) anyerror!void {
+            unreachable;
+        }
+        fn isOwner(_: *anyopaque) bool {
+            unreachable;
+        }
+    };
+    var state: u8 = 0;
+    const binding: Replication = .{
+        .ptr = &state,
+        .callback_dispatch = Host.relay,
+        .begin_work_fn = Host.begin,
+        .propose_work_fn = Host.submit,
+        .propose_fn = Host.unexpected,
+        .is_owner_fn = Host.isOwner,
+    };
+    Host.calls = 0;
+    try std.testing.expectError(error.ContextDependencyNotOwner, binding.beginWork(std.testing.allocator));
+    try std.testing.expectError(error.MembershipChangeFenced, binding.proposeWork(std.testing.allocator, "owned", .{}));
+    try std.testing.expectEqual(@as(usize, 2), Host.calls);
+}
 
 /// One planning pass against a reader. On a replicated owner the pass may
 /// run more than once (a stale read set re-plans); `reset_fn` discards the
@@ -1631,7 +1687,7 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             try collector.addCommand(command);
             return;
         }
-        const work: ?[]u8 = if (replication.begin_work_fn) |begin| try begin(replication.ptr, alloc) else null;
+        const work = try replication.beginWork(alloc);
         defer if (work) |scope| alloc.free(scope);
         if (work == null and !replication.isOwner()) return error.ContextDependencyNotOwner;
         manager.lockContextProposals();
@@ -1656,8 +1712,7 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             defer rebuilds_arena.deinit();
             if (planner.rebuilds_fn) |rebuilds| command.rebuilds = try command_mod.rebuildsAlloc(rebuilds_arena.allocator(), rebuilds(planner.ptr));
             if (work) |scope| {
-                const submit = replication.propose_work_fn orelse return error.ContextDependencyNotOwner;
-                try submit(replication.ptr, alloc, scope, command);
+                try replication.proposeWork(alloc, scope, command);
             } else try replication.propose(alloc, command);
             var check = try StoreReader.init(primary);
             defer check.deinit();

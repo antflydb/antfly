@@ -34,6 +34,7 @@ pub const DataStateMachine = struct {
                 .snapshot_compacted = snapshotCompacted,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
+                .apply_progress = applyProgress,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = retireGroup,
             },
@@ -93,7 +94,11 @@ pub const DataStateMachine = struct {
         }
         const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
         const apply_owned_projection = for (committed_entries) |entry| {
-            if (entry.entry_type == .normal and RaftRequest.isEnvelope(entry.data)) break true;
+            // The raw projection holds only the current route. When a
+            // follower catches up across a handoff, alternate projection and
+            // native execution so earlier entries still see their own route.
+            if (entry.entry_type == .normal and (RaftRequest.isEnvelope(entry.data) or
+                @import("../../common/data_raft_protocol.zig").changesStatementRoute(entry.data))) break true;
         } else false;
         const ordered_apply = if (apply_owned_projection)
             (self.delegate orelse return error.StorageKernelOwnerUnavailable).vtable.apply_ready_with_projection orelse
@@ -113,7 +118,21 @@ pub const DataStateMachine = struct {
                 }
             }
         }
-        if (!apply_owned_projection and committed_entries.len > 0) {
+        // The ordered head cannot change until collection. A ready native
+        // job proves that its raw projection already succeeded. In particular
+        // do not re-encode or re-apply an entire multi-entry batch per job.
+        const resuming = if (self.delegate) |delegate| delegate.applyProgress(group_id) == .ready else false;
+        // Collect a completed projection before entering the native stage.
+        // A ready native job is also evidence of prior projection success.
+        const staged = staged: {
+            if (snapshot != null or apply_owned_projection or committed_entries.len == 0) break :staged false;
+            const delegate = self.delegate orelse break :staged false;
+            const stage = delegate.vtable.stage_projection orelse break :staged false;
+            const builder = self.snapshot_builder orelse break :staged false;
+            break :staged stage(delegate.ptr, builder.ptr, group_id, committed_entries) catch |err|
+                return normalizeDurableProjectionApplyError(err);
+        };
+        if (!staged and !resuming and !apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
                 const payload = try @import("entries.zig").encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);
@@ -138,6 +157,12 @@ pub const DataStateMachine = struct {
         else
             0;
         if (applied_index > 0) try self.applied_sink.setAppliedIndex(group_id, applied_index);
+    }
+
+    fn applyProgress(ptr: *anyopaque, group_id: u64) raft_engine.runtime.storage_iface.ApplyProgress {
+        const self: *DataStateMachine = @ptrCast(@alignCast(ptr));
+        const delegate = self.delegate orelse return .idle;
+        return delegate.applyProgress(group_id);
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
@@ -209,6 +234,7 @@ test "data state machine defers unavailable durable projections" {
         }}, &.{}),
     );
     try std.testing.expectEqual(@as(usize, 1), builder.apply_calls);
+    try std.testing.expect(normalizeDurableProjectionApplyError(error.RaftApplyWriterUnavailable) == error.RaftApplyWriterUnavailable);
     builder.fault = error.ApplyStoreGroupRetired;
     const machine = state_machine.stateMachine();
     try std.testing.expectError(error.ApplyStoreGroupRetired, machine.applyReady(17, null, &.{.{

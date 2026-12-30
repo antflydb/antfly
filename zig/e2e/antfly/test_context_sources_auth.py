@@ -2821,6 +2821,14 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             }
             counted = total.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == 1
+        ordered = read(
+            {
+                "filter_query": {"term": {"path": "/text", "value": "coast"}},
+                "order_by": [{"field": "_id"}],
+                "limit": 2,
+                "fields": [],
+            }
+        )
         # One primary and its opted-in passage share the same parent.
         # Both zero and nonzero exclusion-only counts require its source
         # grant, even without a ranking query or any document projection.
@@ -2838,6 +2846,16 @@ def test_default_text_rechecks_generated_chunk_source_grants(
                 continue
             counted = filtered.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == expected
+            if not exclude:
+                assert ordered.status_code == 200, ordered.status_code
+                visible = ordered.json()["responses"][0]["hits"]
+                assert visible["total"] == counted["total"]
+                passage = "af1:chunk:" + _artifact_identity("owner", "passages") + ":0"
+                assert [hit["_id"] for hit in visible["hits"]] == [passage, "owner"]
+        if not allowed:
+            _assert_query_withheld(
+                ordered, (private, "celadon", "af1:chunk:", "public owner")
+            )
         _record_revocation(request, step, *responses)
 
     assert _wait_until(lambda: all(published(query) for query in (public, *pages)))

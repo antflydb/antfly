@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const abi = @import("kernel_owner_abi");
+const admission_policy = @import("antfly_local_sources").storage_db_types.mutation_admission;
 const error_identity = @import("kernel_error_identity");
 const maintenance = @import("antfly_local_sources").storage_maintenance;
 const system_store_client = @import("kernel_system_store_client.zig");
@@ -554,15 +555,9 @@ pub const Owner = struct {
     }
 
     pub fn prepareEnrichments(self: *Owner, table_name: []const u8, request_json: []const u8, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !Response {
-        const Callback = struct {
-            fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
-                const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
-                return @intFromBool(token.isCancelled());
-            }
-        };
         var token = cancellation;
         var response = Response{};
-        try statusToError(abi.antfly_storage_owner_prepare_enrichments(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(request_json), .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = &token, .cancellation_fn = Callback.canceled }, &response.buffer));
+        try statusToError(abi.antfly_storage_owner_prepare_enrichments(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(request_json), .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = &token, .cancellation_fn = checkCancellation }, &response.buffer));
         return response;
     }
 
@@ -571,7 +566,7 @@ pub const Owner = struct {
     }
 
     pub fn preflightWriteAdmissionJson(self: *Owner, table_name: []const u8, request_json: []const u8) !bool {
-        return (try self.writeAdmissionFlags(table_name, request_json)) & abi.write_admission_has_groups != 0;
+        return (try self.writeAdmissionFlags(table_name, request_json, false)) & abi.write_admission_has_groups != 0;
     }
 
     pub fn preflightPlanAdmission(self: *Owner, table_name: []const u8, authority: @import("antfly_local_sources").storage_db_artifact_publication.Authority) !void {
@@ -589,12 +584,18 @@ pub const Owner = struct {
     /// Whether the table's enrichments map document fields to seeds, so a
     /// write may carry seeds without `_artifacts`/`_chunks` (#1791).
     pub fn hasSeedMappings(self: *Owner, table_name: []const u8) !bool {
-        return (try self.writeAdmissionFlags(table_name, "")) & abi.write_admission_has_seed_mappings != 0;
+        return (try self.writeAdmissionFlags(table_name, "", false)) & abi.write_admission_has_seed_mappings != 0;
     }
 
-    fn writeAdmissionFlags(self: *Owner, table_name: []const u8, request_json: []const u8) !u8 {
+    /// Run on the proposing owner before the row is ordered or prepared.
+    pub fn preflightDocumentAdmission(self: *Owner, table_name: []const u8) !bool {
+        return (try self.writeAdmissionFlags(table_name, "", true)) & abi.write_admission_has_groups != 0;
+    }
+
+    fn writeAdmissionFlags(self: *Owner, table_name: []const u8, request_json: []const u8, document_input: bool) !u8 {
         var flags: u8 = 0;
         try statusToError(abi.antfly_storage_owner_preflight_write_admission(self.handle, &.{
+            .document_input = @intFromBool(document_input),
             .table_name = .fromSlice(table_name),
             .request_json = .fromSlice(request_json),
         }, &flags));
@@ -726,46 +727,42 @@ pub const Owner = struct {
         dispatch_ctx: ?*anyopaque,
         dispatch_fn: ?abi.DocumentChildRangeDispatchFn,
     ) !Response {
-        var response: Response = .{};
-        try statusToError(self.batchJsonWithCallbacksStatus(
-            table_name,
-            request_json,
-            dispatch_ctx,
-            dispatch_fn,
-            null,
-            null,
-            &response,
-        ));
-        return response;
+        return self.applyDocumentBatch(table_name, request_json, dispatch_ctx, dispatch_fn, null, false, .none);
     }
 
-    /// Raw status is exposed for callback consumers that retain an exact local
-    /// error relay across the compiled provider boundary.
-    pub fn batchJsonWithCallbacksStatus(
+    fn checkCancellation(ptr: ?*anyopaque) callconv(.c) u8 {
+        const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
+        return @intFromBool(token.isCancelled());
+    }
+
+    pub fn applyDocumentBatch(
         self: *Owner,
         table_name: []const u8,
         request_json: []const u8,
         dispatch_ctx: ?*anyopaque,
         dispatch_fn: ?abi.DocumentChildRangeDispatchFn,
-        committed_effects_ctx: ?*anyopaque,
-        committed_effects_fn: ?abi.CommittedBatchEffectsFn,
-        response: *Response,
-    ) abi.Status {
-        response.* = .{};
-        if ((dispatch_ctx == null) != (dispatch_fn == null)) return .invalid_argument;
-        if ((committed_effects_ctx == null) != (committed_effects_fn == null)) return .invalid_argument;
-        return abi.antfly_storage_owner_batch_json(
+        receipt: ?*const abi.StatementAtRaftEntryRequest.ClientReceipt,
+        receipt_only: bool,
+        cancellation: @import("antfly_cancellation").CancellationToken,
+    ) !Response {
+        var token = cancellation;
+        var response: Response = .{};
+        if ((dispatch_ctx == null) != (dispatch_fn == null)) return error.InvalidArgument;
+        try statusToError(abi.antfly_storage_owner_batch_json(
             self.handle,
             &.{
                 .table_name = .fromSlice(table_name),
                 .request_json = .fromSlice(request_json),
                 .document_child_range_dispatch_ctx = dispatch_ctx,
                 .document_child_range_dispatch_fn = dispatch_fn,
-                .committed_batch_effects_ctx = committed_effects_ctx,
-                .committed_batch_effects_fn = committed_effects_fn,
+                .client = receipt,
+                .receipt_only = @intFromBool(receipt_only),
+                .cancellation_ctx = if (token.ptr == null) null else &token,
+                .cancellation_fn = if (token.ptr == null) null else checkCancellation,
             },
             &response.buffer,
-        );
+        ));
+        return response;
     }
 
     pub fn replicatedBatchJson(self: *Owner, table_name: []const u8, request_json: []const u8) !Response {
@@ -786,6 +783,264 @@ pub const Owner = struct {
             .entry = .{ .table_name = .fromSlice(table), .request_json = .fromSlice(batch_json), .raft_term = term, .raft_index = index },
             .committed_at_ns = committed_at_ns,
         }));
+    }
+
+    /// Borrow only while holding the descriptor lease. Never substitute a
+    /// freshly probed physical domain for the one in the installation plan.
+    pub const Timeline = struct {
+        const visibility = @import("antfly_local_sources").storage_db_apply_receipts.visibility;
+        const Instant = @FieldType(visibility.Progress, "closed");
+        owner: *Owner,
+        table: []const u8,
+        group: u64,
+        binding: visibility.Binding,
+
+        fn decodeBinding(result: abi.StatementProgressResult) visibility.Binding {
+            return .{ .root = std.mem.readInt(u128, &result.root, .big), .namespace = .{ .table_id = result.table_id, .shard_id = result.shard_id, .range_id = result.range_id } };
+        }
+
+        fn read(self: Timeline, req: abi.StatementProgressRequest) !visibility.TimelineProbe {
+            var result: abi.StatementProgressResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_progress(self.owner.handle, &req, &result));
+            return self.decodeProgress(req, result);
+        }
+
+        pub fn drainedParent(self: Timeline, lineage: [16]u8, bounds: [32]u8) !visibility.Progress {
+            const req: abi.StatementProgressRequest = .{ .operation = .probe, .bounds = bounds, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner, .table_name = .fromSlice(self.table), .group_id = self.group };
+            return self.parentProgress(req);
+        }
+
+        fn parentProgress(self: Timeline, req: abi.StatementProgressRequest) !visibility.Progress {
+            var result: abi.StatementParentResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_parent(self.owner.handle, &req, &result));
+            var point = (try self.decodeProgress(req, result.progress)).progress;
+            if (!std.mem.allEqual(u8, &result.plan, 0) or !std.mem.allEqual(u8, &result.bounds, 0) or !std.mem.allEqual(u8, &result.copy, 0)) {
+                const seal = visibility.SourceSeal{ .plan = result.plan, .bounds = result.bounds, .copy = result.copy };
+                try seal.validate();
+                if (!std.meta.eql(seal.bounds, req.bounds)) return error.InvalidTimelineOwner;
+                point.seal = seal;
+            }
+            return point;
+        }
+
+        fn decodeProgress(self: Timeline, req: abi.StatementProgressRequest, result: abi.StatementProgressResult) !visibility.TimelineProbe {
+            if (!std.meta.eql(self.binding, decodeBinding(result)) or result.index == 0 or result.term == 0) return error.InvalidTimelineOwner;
+            const history = try admission_policy.History.decode(result.client_history);
+            if ((req.client_key == null) != (history == .pending)) return error.InvalidTimelineRecord;
+            return .{ .binding = self.binding, .client_history = history, .progress = .{
+                .position = .{ .term = result.term, .index = result.index },
+                .owner = .{ .lineage = req.lineage, .incarnation = req.domain },
+                .last = @fromBackingInt(std.mem.readInt(u128, &result.last, .big)),
+                .closed = @fromBackingInt(std.mem.readInt(u128, &result.closed, .big)),
+            } };
+        }
+
+        pub fn participant(self: Timeline, lineage: [16]u8, id: [16]u8) !abi.StatementParticipantResult {
+            return self.participantWithReplay(lineage, id, null);
+        }
+
+        pub fn externalVote(self: Timeline, lineage: [16]u8, id: [16]u8, authority: *const [88]u8) ![16]u8 {
+            var result: abi.StatementParticipantResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+                .id = id,
+                .external_authority = authority,
+            }, &result));
+            const vote = result.logical;
+            result.logical = @splat(0);
+            if (!std.meta.eql(result, abi.StatementParticipantResult{}) or
+                std.mem.allEqual(u8, &vote, 0) or std.mem.allEqual(u8, &vote, 255)) return error.InvalidTimelineVote;
+            return vote;
+        }
+
+        pub fn participantWithReplay(self: Timeline, lineage: [16]u8, id: [16]u8, local_replay_sequence: ?*u64) !abi.StatementParticipantResult {
+            var result: abi.StatementParticipantResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+                .id = id,
+                .local_replay_sequence = local_replay_sequence,
+            }, &result));
+            try result.validate(self.group);
+            return result;
+        }
+
+        pub fn predecessor(self: Timeline) !u64 {
+            var result: abi.StatementProgressResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_progress(self.owner.handle, &.{
+                .operation = .predecessor,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+            }, &result));
+            if (!std.meta.eql(self.binding, decodeBinding(result))) return error.InvalidTimelineOwner;
+            if ((result.term == 0) != (result.index == 0)) return error.InvalidTimelinePosition;
+            return result.index;
+        }
+
+        pub fn replayHead(self: Timeline, lineage: [16]u8, bounds: [32]u8) !?visibility.Progress {
+            return self.parentProgress(.{ .operation = .replay_probe, .bounds = bounds, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
+                error.MissingTimelineBaseline => return null,
+                else => return err,
+            };
+        }
+
+        pub fn committedRowTime(self: Timeline, lineage: [16]u8) !u128 {
+            var result: abi.StatementProgressResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_progress(self.owner.handle, &.{
+                .operation = .row_clock,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+            }, &result));
+            if (!std.meta.eql(self.binding, decodeBinding(result)) or result.index != 0 or result.term != 0 or
+                !std.mem.allEqual(u8, &result.closed, 0)) return error.InvalidTimelineOwner;
+            const at = std.mem.readInt(u128, &result.last, .big);
+            if (at == 0 or at == std.math.maxInt(u128)) return error.InvalidTimelineRecord;
+            return at;
+        }
+
+        pub fn probeTimeline(self: Timeline, lineage: [16]u8) !?visibility.TimelineProbe {
+            return self.probeAdmission(lineage, null);
+        }
+
+        pub fn probeAdmission(self: Timeline, lineage: [16]u8, key: ?*const [32]u8) !?visibility.TimelineProbe {
+            return self.read(.{ .operation = .probe, .client_key = key, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
+                error.StorageBusy => null,
+                else => return err,
+            };
+        }
+
+        pub fn applyOrderedTimelineBaseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8) !visibility.InstalledBaseline {
+            return self.baseline(entry, instant, bounds, false);
+        }
+
+        pub fn verifyOrderedTimelineBaseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8) !visibility.InstalledBaseline {
+            return self.baseline(entry, instant, bounds, true);
+        }
+
+        pub fn applyOrderedTimelineSuccessor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
+            return (try self.successor(entry, bounds, parents, receiver, .install)).?;
+        }
+
+        pub fn verifyOrderedTimelineSuccessor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
+            return (try self.successor(entry, bounds, parents, receiver, .verify_install)).?;
+        }
+
+        pub fn checkOrderedTimelineSuccessor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !void {
+            _ = try self.successor(entry, bounds, parents, receiver, .check_successor);
+        }
+
+        fn successor(self: Timeline, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver, operation: @FieldType(abi.StatementProgressRequest, "operation")) !?visibility.InstalledBaseline {
+            if (!std.meta.eql(entry.owner.incarnation, self.binding.domain() orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
+            const floor = try visibility.successorFloor(entry.owner, parents);
+            _ = try visibility.successorRecord(entry, bounds, parents, receiver);
+            var input: abi.StatementSuccessorRequest = .{ .header = .{
+                .operation = operation,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = entry.owner.lineage,
+                .domain = entry.owner.incarnation,
+                .term = entry.term,
+                .index = entry.index,
+                .predecessor = entry.predecessor,
+                .bounds = bounds,
+            }, .count = @intCast(parents.len) };
+            switch (receiver) {
+                .retained => |slot| input.retained = @intCast(slot + 1),
+                .split_source, .split_destination => {
+                    const cut = switch (receiver) {
+                        .split_source => |source| blk: {
+                            if (source.cut.marker.source_group_id != self.group or source.key.len == 0 or
+                                source.key.len +| source.end.len > 4 * 1024 * 1024 or
+                                (source.end.len != 0 and !std.mem.lessThan(u8, source.key, source.end))) return error.InvalidTimelineOwner;
+                            input.split_key = .fromSlice(source.key);
+                            input.original_end = .fromSlice(source.end);
+                            break :blk source.cut;
+                        },
+                        .split_destination => |destination| blk: {
+                            if (destination.marker.destination_group_id != self.group) return error.InvalidTimelineOwner;
+                            break :blk destination;
+                        },
+                        .retained => unreachable,
+                    };
+                    const marker = cut.marker;
+                    if (parents.len != 1 or !marker.bootstrap_complete or marker.transition_id == 0 or marker.attempt_epoch == 0 or
+                        marker.source_group_id == 0 or marker.destination_group_id == 0 or marker.source_group_id == marker.destination_group_id)
+                        return error.InvalidTimelineOwner;
+                    input.copy = .{
+                        .transition = marker.transition_id,
+                        .attempt = marker.attempt_epoch,
+                        .source = marker.source_group_id,
+                        .destination = marker.destination_group_id,
+                        .sequence = cut.sequence,
+                    };
+                },
+            }
+            for (parents, 0..) |parent, i| {
+                const seal = parent.seal.?;
+                const row = &input.parents[i];
+                row.* = .{ .domain = parent.owner.incarnation, .term = parent.position.term, .index = parent.position.index, .bounds = seal.bounds, .plan = seal.plan, .copy = seal.copy };
+                std.mem.writeInt(u128, &row.last, @backingInt(parent.last), .big);
+                std.mem.writeInt(u128, &row.closed, @backingInt(parent.closed), .big);
+            }
+            var result: abi.StatementProgressResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_successor(self.owner.handle, &input, &result));
+            if (operation == .check_successor) return null;
+            return try checkedInstall(try self.decodeProgress(input.header, result), entry, floor);
+        }
+
+        fn baseline(self: Timeline, entry: visibility.Entry, instant: Instant, bounds: [32]u8, verify_only: bool) !visibility.InstalledBaseline {
+            if (!std.meta.eql(entry.owner.incarnation, self.binding.domain() orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
+            var req: abi.StatementProgressRequest = .{
+                .operation = if (verify_only) .verify_install else .install,
+                .bounds = bounds,
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = entry.owner.lineage,
+                .domain = entry.owner.incarnation,
+                .term = entry.term,
+                .index = entry.index,
+                .predecessor = entry.predecessor,
+            };
+            std.mem.writeInt(u128, &req.baseline, @backingInt(instant), .big);
+            return checkedInstall(try self.read(req), entry, instant);
+        }
+
+        fn checkedInstall(installed: visibility.TimelineProbe, entry: visibility.Entry, instant: Instant) !visibility.InstalledBaseline {
+            const pos = installed.progress.position;
+            if (pos.term != entry.term or pos.index != entry.index or installed.progress.last != instant or installed.progress.closed != instant) return error.InvalidTimelineBaseline;
+            return .{ .binding = installed.binding, .progress = installed.progress };
+        }
+    };
+
+    pub fn timelineOwner(self: *Owner, table: []const u8, group: u64) !Timeline {
+        var result: abi.StatementProgressResult = .{};
+        try statusToError(abi.antfly_storage_owner_statement_progress(self.handle, &.{ .group_id = group, .table_name = .fromSlice(table) }, &result));
+        return .{ .owner = self, .table = table, .group = group, .binding = Timeline.decodeBinding(result) };
+    }
+
+    pub fn statementAtRaftEntry(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64) !void {
+        _ = try self.statementAtRaftEntryWithAdmission(table, fence_json, stamp, rows_json, term, index, .{});
+    }
+
+    pub fn statementAtRaftEntryWithAdmission(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64, order: admission_policy.Ordered) !?[16]u8 {
+        const identity: ?abi.StatementAtRaftEntryRequest.ClientReceipt = if (order.client) |c| .{ .key = c.key, .digest = c.digest } else null;
+        var committed: [16]u8 = @splat(0);
+        try statusToError(abi.antfly_storage_owner_statement_at_raft_entry(self.handle, &.{
+            .entry = .{ ._reserved0 = if (order.worker) abi.StatementAtRaftEntryRequest.worker_flag else 0, .table_name = .fromSlice(table), .request_json = .fromSlice(rows_json), .raft_term = term, .raft_index = index },
+            .fence_json = .fromSlice(fence_json),
+            .stamp = stamp,
+            .local_row_commit = &committed,
+            .client = if (identity) |*c| c else null,
+        }));
+        return if (std.mem.allEqual(u8, &committed, 0)) null else committed;
     }
 
     pub fn replicatedBatchAtRaftEntryJson(

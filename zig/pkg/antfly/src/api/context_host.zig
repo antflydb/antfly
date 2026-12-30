@@ -1570,6 +1570,7 @@ test "context host does not retain declarations without cross-table readers" {
     try cache.refreshLocked(alloc, &.{}, .{ .collect_fn = testCollect });
     try std.testing.expect(!cache.participants.contains(3));
     try std.testing.expect(!cache.participants.contains(128));
+    try std.testing.expectEqual(@as(usize, 0), cache.arena.?.queryCapacity());
 }
 
 test "context host retains inbound routes on a failed filter refresh and retries the same catalog" {

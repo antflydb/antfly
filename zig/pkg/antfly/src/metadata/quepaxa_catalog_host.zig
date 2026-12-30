@@ -76,6 +76,13 @@ fn activateCatalog(host: anytype) !void {
 
 test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
+    try testing.expect(Application.decoder_version >= topology_protocol.guarded_vector_merge_version);
+    try testing.expect(topology_protocol.statement_version > topology_protocol.lost_native_settlement_version);
+    const mounted = topology_protocol.statement_version;
+    try testing.expectEqual(@as(?u16, mounted), catalog.catalogDecoderVersion(mounted));
+    try testing.expectEqual(topology_protocol.current_version, Application.decoder_version);
+    try testing.expect(mounted < topology_protocol.native_return_cutover_version);
+    try testing.expect(topology_protocol.native_return_cutover_version < topology_protocol.native_fk_lifetime_version);
     const expected = topology_protocol.native_fk_lifetime_version;
     try testing.expectEqual(expected, Application.decoder_version);
     try testing.expectEqual(@as(?u16, expected), catalog.topologyActivationDecoder(expected));

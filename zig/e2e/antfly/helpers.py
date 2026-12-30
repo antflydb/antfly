@@ -34,6 +34,43 @@ HTTP_SERVER_POLL_INTERVAL_S = 0.02
 T = TypeVar("T")
 
 
+def independent_batch(api, name, docs, barrier=None):
+    """Return the write interval without holding PublicApi's session lock."""
+    with requests.Session() as writer:
+        writer.headers.update(api.s.headers)
+        writer.auth = api.s.auth
+        writer.cookies.update(api.s.cookies)
+        batch = writer.prepare_request(
+            requests.Request(
+                "POST",
+                f"{api.url}/tables/{name}/batch",
+                json={"inserts": docs, "sync_level": "full_index"},
+            )
+        )
+        if barrier is not None:
+            barrier.wait(timeout=30)
+        started = time.monotonic_ns()
+        response = writer.send(batch, timeout=60)
+        finished = time.monotonic_ns()
+        response.raise_for_status()
+        result = response.json()
+        assert result["status"] in ("committed", "committed_pending"), result
+        assert result["inserted"] == len(docs) and not result.get("failure"), result
+        return started, finished
+
+
+def read_during_write(pool, write, epoch, read):
+    """Release both clients together and measure actual request overlap."""
+    barrier = threading.Barrier(2)
+    update = pool.submit(write, epoch, barrier)
+    barrier.wait(timeout=30)
+    start = time.monotonic_ns()
+    result = read()
+    end = time.monotonic_ns()
+    sent, received = update.result(timeout=65)
+    return result, start < received and sent < end
+
+
 def write_private_fixture(path: Path, value: dict | str) -> None:
     """Publish a complete owner-only file, including when replacing a public inode."""
     pending = tempfile.NamedTemporaryFile(

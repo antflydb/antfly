@@ -160,6 +160,23 @@ const Task = struct {
     cancel_protection: std.Io.CancelProtection = .unblocked,
     reap_after_switch: bool = false,
 
+    fn rememberSpawn(self: *const Task, family: anytype, start: anytype, context_len: usize) void {
+        if (!builtin.is_test) return;
+        const parent = self.kernel.current;
+        // Group children share Wrapper.run. Fingerprint the original start
+        // thunk instead, without inspecting arguments or printing addresses.
+        @import("choice.zig").SpawnDiagnostic.remember(.{
+            .actor = self.id,
+            .parent = if (parent) |p| p.id else null,
+            .parent_resume = if (parent) |p| p.resume_generation else 0,
+            .sequence = self.identity_sequence,
+            .family = family,
+            .callback = ids.derive("vopr-io.diagnostic-start", 0, @intFromPtr(start) -% @intFromPtr(&taskIdentityAnchor)),
+            .context_len = context_len,
+            .result_len = self.result_len,
+        });
+    }
+
     fn transitionId(self: *const Task) ids.StableId {
         return ids.derive("vopr-io.task-resume", self.id, self.resume_generation);
     }
@@ -399,6 +416,7 @@ pub const Kernel = struct {
     pub fn init(allocator: std.mem.Allocator, config: Config) !Kernel {
         if (config.stack_size < 64 * 1024) return error.VoprIoStackTooSmall;
         if (config.max_tasks == 0) return error.InvalidVoprIoTaskLimit;
+        if (builtin.is_test) @import("choice.zig").SpawnDiagnostic.reset();
         return .{ .allocator = allocator, .config = config };
     }
 
@@ -484,6 +502,7 @@ pub const Kernel = struct {
             start(context.ptr, eager_result.ptr);
             return null;
         };
+        task.rememberSpawn(.future_async, start, context.len);
         return @ptrCast(task);
     }
 
@@ -503,6 +522,7 @@ pub const Kernel = struct {
             start,
             null,
         ) catch return error.ConcurrencyUnavailable;
+        task.rememberSpawn(.future_concurrent, start, context.len);
         return @ptrCast(task);
     }
 
@@ -615,6 +635,7 @@ pub const Kernel = struct {
         errdefer self.removeAndDestroyTask(task);
         if (group.cancel_requested) task.requestCancel();
         try group.tasks.append(self.allocator, task);
+        task.rememberSpawn(.group, start, context.len);
     }
 
     pub fn groupAwait(self: *Kernel, public_group: *std.Io.Group, token: *anyopaque) !void {

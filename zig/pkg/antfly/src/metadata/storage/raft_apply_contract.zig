@@ -61,6 +61,24 @@ pub const TableTransitionFence = struct {
     }
 };
 
+/// The control loop must never fold a terminal marker into an older
+/// partition. Keep this projection private to reconciliation so ordinary
+/// provisioning consumers never see transition payloads.
+pub const ReconciliationCatalog = struct {
+    provisioning: @import("../restore_staging.zig").ProvisioningProjection,
+    splits: []metadata.SplitTransitionRecord,
+    merges: []metadata.MergeTransitionRecord,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.provisioning.deinit(alloc);
+        for (self.splits) |record| metadata_table_manager.freeSplitTransitionRecord(alloc, record);
+        alloc.free(self.splits);
+        for (self.merges) |record| metadata_table_manager.freeMergeTransitionRecord(alloc, record);
+        alloc.free(self.merges);
+        self.* = undefined;
+    }
+};
+
 pub const TableRestoreAdmission = struct {
     expected_transition_generation: u64,
     incarnation_generation: u64,
@@ -243,12 +261,8 @@ pub const TableTopologyMutation = union(enum) {
         table_id: u64,
         expected_name: []const u8,
         expected_transition_generation: u64,
-        range_contract: union(enum) {
-            /// Fixed-size membership proof used by topology protocol v2.
+        range_contract: struct {
             membership: topology_protocol.RangeMembership,
-            /// Decode-only compatibility for v1 entries already present in a
-            /// Raft log during a rolling binary upgrade.
-            legacy_group_ids: []const u64,
         },
     },
 };
@@ -446,6 +460,71 @@ const feed = @import("../changefeed_control.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// One native metadata transaction. Missing identity alone proves nothing
+/// about whether a prospective learner has prior application history.
+pub const StatementOwnerStatus = enum { verified, invalid, enrollment_required };
+
+/// Durable metadata incarnation extension. Both consensus engines require
+/// the complete native contract once any timeline has been reserved.
+/// Tags 5..13 belonged to unreleased partial formats.
+pub const StatementFormat = enum(u16) {
+    none = 0,
+    native = 14,
+};
+
+pub const StatementProtocolObservation = struct {
+    state: enum { empty, unidentified, initialized },
+    checkpoint: ?u64,
+    incarnation: ?[32]u8,
+    // The decoder requirement survives retirement of the last table.
+    format: StatementFormat,
+};
+
+pub const PendingStatementPage = struct { after: u64, table: ?u64 };
+
+/// Read-only discovery for a pending activated split. Placement comes
+/// from the current voters. Neither this hint nor a route cache grants
+/// permission to mutate an owner.
+/// Only unresolved transitions from the transaction admission index. Ties
+/// are possible because split and merge identifiers have separate key spaces.
+pub const RangeWork = struct {
+    split: ?metadata.SplitTransitionRecord = null,
+    merge: ?metadata.MergeTransitionRecord = null,
+
+    pub fn deinit(self: @This(), a: std.mem.Allocator) void {
+        if (self.split) |row| metadata_table_manager.freeSplitTransitionRecord(a, row);
+        if (self.merge) |row| metadata_table_manager.freeMergeTransitionRecord(a, row);
+    }
+};
+
+pub const StatementSplitBase = struct {
+    receipt: [124]u8,
+    fence_generation: u64,
+    ranges: []const @import("statement_activation.zig").Base.Range,
+};
+
+pub const SplitBasis = struct {
+    /// Observed at initial planning only. Apply independently checks all
+    /// current parents against the reservation's decoder tag and roster.
+    mounted: bool = false,
+    activation: [32]u8,
+    generation: u64,
+    active: bool,
+    ranges: u64,
+};
+
+pub const StatementSplitStepCheck = struct {
+    merge: bool = false,
+    require_unfrozen: bool = false,
+    freeze: ?[32]u8 = null,
+    table: u64,
+    transition: u64,
+    activation: [32]u8,
+    generation: u64,
+    active: bool,
+    record: [32]u8,
+};
+
 /// Process-local request only. Never place the keyring locator in the seed
 /// topology, the exported logical catalog or any replication message.
 pub const ProtectedCheckpointTarget = struct {
@@ -464,6 +543,7 @@ pub const ProtectedCheckpointTarget = struct {
 };
 
 pub const CatalogProjectionRequest = union(enum) {
+    statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
     // Preflight is read-only; the accepted mutation retains its decoder floor.
     sql_extension_registration_preflight: @import("../../extensions/mod.zig").PackageManifest,
@@ -724,6 +804,27 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_graph_preparation_outcome: @import("../../system_catalog/graph_preparation.zig").Observation,
     sql_trigger_snapshot: @import("../../system_catalog/trigger_snapshot.zig").Request,
     has_index_alias_lifecycle_state: void,
+    statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
+    statement_fresh_page: u64,
+    statement_split_page: u64,
+    // Return raw SSD2 bytes, empty if absent. Delivery prefixes the
+    // historical 32-byte public key. Partition keys need not be UTF-8.
+    statement_split_basis: u64,
+    statement_split_parents: struct { table: u64, generation: u64, activation: [32]u8, ids: []const u64 },
+    statement_split_base: struct { table: u64, ids: []const u64 },
+    statement_split_freeze: u64,
+    statement_split_decision: u64,
+    statement_split_delivery: struct { table: u64, receiver: u64, expected: [32]u8 },
+    statement_split_matches: StatementSplitStepCheck,
+    statement_split_published: struct { table: u64, decision: [32]u8 },
+    statement_activation_matches: struct { table: u64, receipt: [124]u8 },
+    statement_owner_proof: struct {
+        table: u64,
+        shard: u64,
+        challenge: [32]u8,
+        proof: @import("statement_activation.zig").OwnerProof,
+    },
+    statement_preparation: u64,
     policy_create_has_capacity: void,
     native_restore_manifest_required: void,
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,

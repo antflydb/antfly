@@ -14163,8 +14163,10 @@ hybrid enrollment must retain the same physical root and Ed25519 verifier
 and add a distinct ML-DSA-87 pin. A second cold restart checks the rows,
 the enrolled pins and the keys actually loaded from disk. Replaying an
 original classical-only enrollment as a new request must fail without
-changing its upgraded pin. This checks one shard in document and indexed
-relational modes with both metadata-first and data-first rolls.
+changing its upgraded pin. The rolling control is an indexed relational
+table. In the document variant the drill also restores a released native
+backup onto the upgraded roster and checks its statement revision through
+a cold restart. Both variants exercise metadata-first and data-first rolls.
 
 During a rolling upgrade the admission check must use the first cohort
 that implemented each command. Released metadata voters can advertise
@@ -15012,6 +15014,11 @@ activation tests verified that both backup endpoints returned
 `503 backup_decoder_unavailable` with an offline voter before activation.
 No backup was published. When the voter returned, the cluster accepted
 another write and completed the backup under the original ID.
+
+In the current QuePaxa fixture, an indexed relational table exercises
+that pre-activation rejection. Distributed document CREATE installs the
+statement decoder before serving. Its first backup must therefore work
+on the surviving quorum, including through a forwarding gateway.
 
 #### Protected tenant grant recovery
 
@@ -16699,13 +16706,30 @@ block-and-WAL protection, median batch and checkpoint time was 321 and
 block-protected batch took 3.82 s. Larger release-build workloads remain
 to be measured.
 
-**Released Raft upgrades and encrypted transfer.** Upgrade metadata
-voters first and then data voters, restarting followers before each
-incumbent leader. Keep a rollback copy. After each restart, wait for
+**Released Raft upgrades and encrypted transfer.** A distributed
+document table needs a statement timeline. For a released catalog that
+lacks one, keep the source on its original binary, quiesce writes and
+retain a rollback copy. Export the table with the released writer and
+restore the archive onto a fully upgraded roster. Verify all rows, the
+new timeline and a read at or above the saved revision after cold restart before
+retiring the source. Never roll a catalog containing unmarked distributed
+document tables in place. Lite and standalone stores keep their own
+migration procedures.
+
+For a roster containing only compatible relational tables, upgrade
+metadata voters first and then data voters, restarting followers before
+each incumbent leader. Keep a rollback copy. After each restart, wait for
 stable metadata leadership, the original table and shard identities and
 the full healthy voter count. Check the pre-upgrade row locally on every
 restarted data voter. Stop the rollout if a check fails. A binary roll
 alone leaves the source storage plaintext.
+
+The following historical measurements predate the distributed statement
+format. Their document runs describe those specific builds. Current
+mixed-version writes exercise the indexed relational control. Document
+cases restore a separate released archive after the roll, preserve one
+released row per shard and apply the control's committed values in a
+new batch before re-export.
 
 After the catalog revision fix, stripped Debug CLI `e442ffc4a7cb`
 passed all 16 [rolling upgrade cases](e2e/antfly/test_backup_restore.py)
@@ -16760,8 +16784,9 @@ capture at the same catalog revision rules out the missing dependency
 and there is no trigger or graph work. Typed preimage checks remain
 mandatory when needed.
 
-For fresh, single-shard ordinary Raft inserts and deletes, a stable
-voter set containing a released protocol-31 or protocol-34 peer can use
+For compatible tables outside the distributed statement protocol, fresh
+single-shard Raft inserts and deletes on a stable voter set containing
+a released protocol-31 or protocol-34 peer can use
 the historical unlabelled row envelope. Every peer must report one of
 those two versions or support the current row producer format. The
 lowest released version bounds pending, active and durable protocol

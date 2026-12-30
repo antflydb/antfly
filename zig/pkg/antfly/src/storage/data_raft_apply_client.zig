@@ -361,13 +361,21 @@ pub const RaftApplyStore = struct {
             .after_key = .fromSlice(&lookup),
         });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        const receipt = (try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
-        return .{ .index = receipt.index, .outcome_bytes = try alloc.dupe(u8, &receipt.outcome) };
+        const receipt = (if (match == .history)
+            try projection_wire.ReturnReceipt.decodeHistory(response.slice())
+        else
+            try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
+        return .{
+            .index = receipt.index,
+            .outcome_bytes = try alloc.dupe(u8, &receipt.outcome),
+            .fingerprint = receipt.fingerprint,
+        };
     }
 
     pub const ReturnReceipt = struct {
         index: u64,
         outcome_bytes: []u8,
+        fingerprint: ?[32]u8,
 
         pub fn outcome(self: ReturnReceipt) []const u8 {
             return self.outcome_bytes;
@@ -384,6 +392,69 @@ pub const RaftApplyStore = struct {
             .group_id = group_id,
         }, &result));
         return try decodeLatest(result);
+    }
+
+    pub fn installedStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !std.json.Parsed(@import("../data/statement_route.zig").Record) {
+        var response = try self.projection(.{ .kind = .statement_baseline, .group_id = group_id });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr == null) return error.MissingTimelineBaseline;
+        return @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
+    }
+
+    pub fn checkStatementHandoff(self: *RaftApplyStore, _: std.mem.Allocator, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        var response = try self.projection(.{ .kind = .check_statement_successor, .group_id = group, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr != null) return error.InvalidDataApplyBatch;
+    }
+
+    pub const EntryRoute = struct {
+        route: std.json.Parsed(@import("../data/statement_route.zig").Record),
+        predecessor: ?projection_wire.StatementPredecessor = null,
+    };
+
+    pub fn statementRouteForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) !EntryRoute {
+        var response = try self.projection(.{ .kind = .statement_route, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr == null) return error.MissingTimelineBaseline;
+        var parsed = try @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
+        errdefer parsed.deinit();
+        const install = @import("../data/statement_route.zig").changesRoute(bytes);
+        errdefer {
+            std.log.warn("statement replay rejected group={d} entry={d}/{d} installed={d}/{d} install={}", .{
+                group_id, term, index, parsed.value.installed.term, parsed.value.installed.index, install,
+            });
+        }
+        if (index < parsed.value.installed.index) {
+            var prefix = try self.projection(.{ .kind = .statement_predecessor, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+            defer abi.antfly_storage_owner_buffer_destroy(&prefix);
+            if (prefix.ptr == null) return error.MissingTimelineBaseline;
+            const prior = try projection_wire.StatementPredecessor.decode(prefix.slice());
+            if (!std.mem.eql(u8, response.slice()[0..32], &prior.current_route)) return error.InvalidTimelineOwner;
+            if (index > prior.frozen_index or prior.frozen_index >= parsed.value.installed.index or term > prior.frozen_term or
+                prior.frozen_term > parsed.value.installed.term or (index == prior.frozen_index and term != prior.frozen_term))
+                return error.InvalidTimelinePosition;
+            return .{ .route = parsed, .predecessor = prior };
+        }
+        if (install) {
+            if (parsed.value.installed.term != term or parsed.value.installed.index != index)
+                return error.InvalidTimelinePosition;
+        } else {
+            _ = try parsed.value.forEntry(group_id, .{ .term = term, .index = index });
+        }
+        return .{ .route = parsed };
+    }
+
+    pub fn legacyBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
+        var version: u16 = 0;
+        var admitted: u8 = 0;
+        try statusToError(abi.antfly_data_apply_store_legacy_batch_admission(
+            self.handle,
+            &.{ .group_id = group_id },
+            &version,
+            &admitted,
+        ));
+        if (admitted != 1) return error.TopologyChanged;
+        return version;
     }
 
     pub fn raftBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {

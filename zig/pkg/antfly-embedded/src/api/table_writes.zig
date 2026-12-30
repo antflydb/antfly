@@ -129,6 +129,7 @@ pub const BoundTableWriteSource = struct {
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
+                .order_identified = orderIdentified,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -736,6 +737,26 @@ pub const BoundTableWriteSource = struct {
         return try commitBatchWithCancellation(ptr, alloc, tables, sync_level, .none);
     }
 
+    fn orderIdentified(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        context: @import("operation.zig").RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !TableWriteSource.IdentifiedOutcome {
+        if (intent != .rows) return error.IdentifiedBatchUnsupported;
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        const cancellation = context.deadlineCancellation();
+        const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
+        const identified = try identifyDocument(alloc, tables, .write, identity);
+        if (!std.mem.eql(u8, self.table_name, tables[0].table_name) or
+            identity.group != (self.owner_group_id orelse return error.IdentifiedBatchUnsupported)) return error.TopologyChanged;
+        const db = try self.activeDb();
+        if (comptime !@hasDecl(db_mod.DB, "applyDocumentBatch")) return error.IdentifiedBatchUnsupported;
+        try db.applyDocumentBatch(identified.rows, null, identified.receipt, identity.receipt_only, cancellation);
+        return TableWriteSource.IdentifiedOutcome.committed();
+    }
+
     pub fn commitBatchWithCancellation(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -1314,6 +1335,10 @@ pub const BoundTableWriteSource = struct {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         try ensurePreDecisionContextActive(context);
+        // A bound local DB cannot authenticate or persist a cross-table
+        // statement decision. Only the replicated owner may accept it.
+        for (participants) |participant| if (distributed_txn.StatementMember.parse(participant) != null)
+            return error.InvalidParticipant;
         if (context.external_decision_owner) |owner| {
             _ = try (try self.activeDb()).beginExternalTransaction(.{
                 .txn_id = txn_id,
@@ -1463,6 +1488,7 @@ pub const BoundTableWriteSource = struct {
     ) !?void {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
+        if (distributed_txn.StatementMember.parse(participant) != null) return error.InvalidParticipant;
         _ = group_id;
         _ = alloc;
         try (try self.activeDb()).markTransactionParticipantResolved(txn_id, participant);
@@ -1489,6 +1515,157 @@ pub fn nextTxnId(io: ?Io) db_mod.types.TxnId {
     std.mem.writeInt(u64, txn_id[0..8], nextTxnTimestamp(null), .big);
     std.mem.writeInt(u64, txn_id[8..16], nonce, .big);
     return txn_id;
+}
+
+/// Shared constraint inventory. A new authority belongs here, above the
+/// local, Raft and QuePaxa adapters. The execution owner still validates
+/// schema, range membership and every attached proof on submission.
+pub fn constraintsFor(req: distributed_txn.TableCommitRequest) db_mod.types.mutation_admission.Constraints {
+    return .{
+        .source = req.source_admission != null,
+        .graph = req.dag_owners.len != 0 or req.graph_preparation != null or req.normalized_graph_rows or
+            req.graph_writes.len != 0 or req.graph_deletes.len != 0,
+        .integrity = req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or
+            req.relational_retirement != null or req.relational_index_maintenance != null or
+            req.relational_integrity_generation_set != null or req.relational_repair,
+        .participants = req.sql_persistence != null or req.bound_catalog_incarnation != null or
+            req.document_revision_handoffs.len != 0 or req.range_guards.len != 0 or req.trigger_receipts.len != 0 or
+            req.relational_schema_version != null or req.schema_version != null or req.trigger_minter != null or
+            req.relation_owner_minter != null or req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or
+            req.row_policy_admitted_at_seconds != 0 or req.restore_staging_scope != null or req.restore_staging_plan_id != null,
+    };
+}
+
+/// External authorities are enlisted by the catalog for actual source
+/// effects. Other requirements (SQL, integrity and source ownership) stay
+/// on the existing native participant path, including pre-bound proofs.
+pub const ParticipantPlan = struct {
+    const policy = db_mod.types.mutation_admission;
+    const Requirement = struct {
+        table: []const u8,
+        authority: policy.Intent = .rows,
+        seen: bool = false,
+        captured: bool = false,
+    };
+    pub const Claim = struct { table: u64, group: u64 };
+
+    tables: std.AutoHashMapUnmanaged(u64, Requirement) = .empty,
+    authority: policy.Intent = .rows,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.tables.deinit(alloc);
+    }
+
+    pub fn include(self: *@This(), alloc: std.mem.Allocator, table: distributed_txn.TableCommitRequest, route: anytype, table_count: usize) !void {
+        const required = policy.Constraints.routed(route, table).reservation();
+        // A single ordinary table needs no external roster allocation.
+        if (table_count == 1 and required == .rows) return;
+        const changed = policy.mutatesSource(table);
+        // Schema and owner proofs alone do not create a participant. An
+        // explicit direct-enrichment barrier does, even for an empty table.
+        if (!changed and table.predicates.len == 0 and table.range_guards.len == 0 and
+            table.document_revision_handoffs.len == 0 and table.trigger_receipts.len == 0 and
+            table.integrity.len == 0 and table.integrity_commands.len == 0 and table.dag_owners.len == 0 and
+            table.relational_activation == null and table.relational_retirement == null and
+            table.relational_index_maintenance == null and table.commit_requires != .direct_enrichments) return;
+        const entry = try self.tables.getOrPut(alloc, route.table_id);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .table = table.table_name };
+        if (!std.mem.eql(u8, entry.value_ptr.table, table.table_name)) return error.TopologyChanged;
+        if (required != .rows) {
+            entry.value_ptr.authority = required;
+            self.authority = required;
+        }
+    }
+
+    pub fn needsAuthority(self: *const @This()) bool {
+        return self.authority != .rows;
+    }
+
+    pub fn intent(self: *const @This()) policy.Intent {
+        return self.authority;
+    }
+
+    /// A logical request owns exactly one source on one table. Its
+    /// authority may be co-located or reside on separate voting groups.
+    /// Validate both fresh plans and recovered manifests against this rule.
+    pub fn claimedTable(manifest: anytype, group: u64) !u64 {
+        if (manifest.len == 0) return error.GraphConstraintNotReady;
+        const first = manifest[0];
+        var captured = false;
+        for (manifest) |part| {
+            if (part.route.table_id != first.route.table_id or !std.mem.eql(u8, part.table_name, first.table_name))
+                return error.TopologyChanged;
+            const dag = part.dag orelse return error.TopologyChanged;
+            if (!dag.capturesSource()) continue;
+            if (captured or part.route.route.group_id != group) return error.TopologyChanged;
+            captured = true;
+        }
+        if (!captured) return error.GraphConstraintNotReady;
+        return first.route.table_id;
+    }
+
+    /// Validate the fresh, measured cohort before BEGIN. Every table must
+    /// still be present, including ordinary rows and predicate-only inputs.
+    /// A different source cannot spend a reservation, even if the original
+    /// group still votes as an authority. Prior decisions bypass planning.
+    pub fn validate(self: *@This(), manifest: anytype, claim: ?Claim) !void {
+        if (!self.needsAuthority()) return error.GraphConstraintNotReady;
+        if (claim) |owner| if (try claimedTable(manifest, owner.group) != owner.table) return error.TopologyChanged;
+        var required = self.tables.valueIterator();
+        while (required.next()) |entry| {
+            entry.seen = false;
+            entry.captured = false;
+        }
+        for (manifest) |part| {
+            const table = part.route.table_id;
+            const entry = self.tables.getPtr(table) orelse return error.TopologyChanged;
+            if (!std.mem.eql(u8, part.table_name, entry.table)) return error.TopologyChanged;
+            entry.seen = true;
+            const dag = part.dag orelse continue;
+            if (entry.authority != .reserve_graph) return error.GraphConstraintNotReady;
+            if (!dag.capturesSource()) continue;
+            entry.captured = true;
+        }
+        var requirements = self.tables.valueIterator();
+        while (requirements.next()) |entry| {
+            if (!entry.seen) return error.TopologyChanged;
+            if (entry.authority != .rows and !entry.captured) return error.GraphConstraintNotReady;
+        }
+    }
+};
+
+pub fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
+    return constraintsFor(req).coordinated();
+}
+
+pub fn identifiedDocument(tables: []const distributed_txn.TableCommitRequest, sync: db_mod.types.SyncLevel) !db_mod.types.BatchRequest {
+    if (tables.len != 1 or sync != .write or requiresCoordinatedBatch(tables[0]) or tables[0].predicates.len != 0)
+        return error.IdentifiedBatchUnsupported;
+    var rows = routedDocumentBatch(tables[0], sync);
+    rows.seed_report = null;
+    if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+    return rows;
+}
+
+/// Derive exactly the same identity for linked and in-process owners.
+pub const IdentifiedDocument = struct {
+    rows: db_mod.types.BatchRequest,
+    receipt: db_mod.types.ClientReceipt,
+};
+pub fn identifyDocument(
+    alloc: std.mem.Allocator,
+    tables: []const distributed_txn.TableCommitRequest,
+    sync: db_mod.types.SyncLevel,
+    identity: @import("operation.zig").ShardWriteIdentity,
+) !IdentifiedDocument {
+    const rows = try identifiedDocument(tables, sync);
+    if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+    const table = tables[0].table_name;
+    const digest = try @import("batch_internal.zig").identifiedFingerprint(alloc, table, rows);
+    return .{
+        .rows = rows,
+        .receipt = try db_mod.types.ClientReceipt.init(table, identity.group, identity.id, digest),
+    };
 }
 
 pub fn boundFastBatchRequest(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) ?db_mod.types.BatchRequest {
@@ -1526,27 +1703,7 @@ pub fn boundFastBatchRequest(table: distributed_txn.TableCommitRequest, sync_lev
     };
 }
 
-pub fn boundConflict(table: distributed_txn.TableCommitRequest, err: anyerror) distributed_txn.CommitConflict {
-    if (table.predicates.len > 0) {
-        return .{
-            .table_name = table.table_name,
-            .key = table.predicates[0].key,
-            .message = "version conflict",
-            .phase = .prepare,
-        };
-    }
-    const message = switch (err) {
-        error.IntentConflict => "intent conflict",
-        else => "transaction conflict",
-    };
-    if (table.writes.len > 0) {
-        return .{ .table_name = table.table_name, .key = table.writes[0].key, .message = message, .phase = .prepare };
-    }
-    if (table.deletes.len > 0) {
-        return .{ .table_name = table.table_name, .key = table.deletes[0], .message = message, .phase = .prepare };
-    }
-    return .{ .table_name = table.table_name, .key = "", .message = message, .phase = .prepare };
-}
+pub const boundConflict = @import("distributed_txn_contract.zig").boundConflict;
 
 pub fn deleteArtifactEnrichmentFromDbByName(
     alloc: std.mem.Allocator,

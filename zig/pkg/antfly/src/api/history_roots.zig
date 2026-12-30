@@ -500,8 +500,9 @@ pub const Source = struct {
                 std.mem.writeInt(u64, namespace[0..8], table.table_id, .big);
                 std.mem.writeInt(u64, namespace[8..16], shard, .big);
                 std.mem.writeInt(u64, namespace[16..24], range_id, .big);
-                const route: catalog_api.CatalogGroupRoute = .{ .group_id = range.group_id, .range_id = range_id, .identity_namespace = .{ .table_id = table.table_id, .shard_id = shard, .range_id = range_id } };
-                const fence: metadata.CatalogRouteFence = .{ .metadata_group_id = session.snapshot.value.metadata_group_id, .metadata_incarnation = session.snapshot.value.metadata_incarnation, .catalog_revision = session.snapshot.value.catalog_revision, .table_id = table.table_id, .topology_epoch = view.topology_epoch, .route = route };
+                const fence = try session.fenceForGroup(view.table_id, range.group_id, budget);
+                if (fence.topology_epoch != view.topology_epoch or fence.route.range_id != range_id or
+                    fence.route.identity_namespace.shard_id != shard) return error.TopologyChanged;
                 try fence.validate();
                 roots[offset] = .{ .namespace = namespace, .physical_range_id = range.range_id, .table_name = table.name, .table_binding = expected.binding, .fence = fence };
                 offset += 1;
@@ -941,19 +942,37 @@ pub fn prepareRoot(client: *MetadataClient, policy: anytype, a: A, id: control.I
 }
 
 pub fn driveRoot(client: *MetadataClient, policy: anytype, a: A, state: control.State, namespace: control.Namespace, request: Context) !void {
-    const item = state.roots[try state.rootIndex(namespace)];
+    const ordinal = try state.rootIndex(namespace);
+    const item = state.roots[ordinal];
     const pending = item.pending_control.?;
     const driver_outcome = @import("../metadata/root_control_outcome.zig");
     const command = (try driver_outcome.validateRequest(a, state, namespace, pending.payload)).input.command;
     const progress = command == .renew or command == .acknowledge;
+    const tracing = comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    const mono = @import("antfly_platform").time.monotonicNs;
+    const started = if (tracing) mono() else 0;
+    var initial: []const u8 = "unset";
+    var deferred: []const u8 = "none";
+    var final: []const u8 = "unset";
+    errdefer if (tracing) {
+        std.log.warn("changefeed control deferred root={d} command={s} sequence={d} stage={s} initial={s} deferred={s} final={s} elapsed_ms={d}", .{
+            ordinal, @tagName(command), pending.sequence, @tagName(pending.stage), initial, deferred, final, (mono() -| started) / std.time.ns_per_ms,
+        });
+    };
     var result = if (pending.stage == .dispatching)
         try enrollment.reconcile(client, policy, policy.source.grants, a, state.id, namespace, request)
     else
         try enrollment.drive(client, policy, policy.source.controls, a, state.id, namespace, request);
+    if (tracing) {
+        initial = @tagName(result.status);
+        if (result.deferred_error) |cause| deferred = @errorName(cause);
+    }
     if (progress and pending.stage == .dispatching and result.status == .unproven)
         result = try enrollment.resumeProgress(client, policy, policy.source.controls, a, state.id, namespace, pending.sequence, request);
     if ((command == .enroll or command == .capture_bootstrap or progress) and (result.status == .accepted or result.status == .superseded))
         result = try enrollment.reconcile(client, policy, policy.source.grants, a, state.id, namespace, request);
+    result = result.forPending(pending);
+    if (tracing) final = @tagName(result.status);
     switch (result.status) {
         .settled => {
             const effect = result.settlement.?.effect;

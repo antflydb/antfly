@@ -287,7 +287,7 @@ fn identity(id: staging.Id, source_id: u64, ordinal: u64, domain: []const u8) u6
 /// All modes use isolated fresh generations. Overwrite includes the exact old
 /// generation as a CAS expectation; it does not destructively drop a live table.
 /// Skipping a dependency cannot silently bind a restored FK to unrelated data.
-pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: staging.Digest, sources: []const SourceTable, current_tables: []const metadata.TableRecord, current_ranges: []const metadata.RangeRecord, mode: []const u8) !Selection {
+pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: staging.Digest, sources: []const SourceTable, current_tables: []const metadata.TableRecord, current_ranges: []const metadata.RangeRecord, mode: []const u8, deployment: local_sources.common_config.DeploymentMode) !Selection {
     if (!std.mem.eql(u8, mode, "fail_if_exists") and !std.mem.eql(u8, mode, "skip_if_exists") and !std.mem.eql(u8, mode, "overwrite")) return error.InvalidRestoreMode;
     if (sources.len == 0 or sources.len > 128) return error.InvalidRestoreStaging;
     try validateSelection(arena, sources);
@@ -365,8 +365,9 @@ pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: stagin
             target.catalog_binding.?.id = table_id;
             target.catalog_binding.?.storage_name = target.table.name;
         }
-        const trigger_root = try std.json.parseFromSliceLeaky(std.json.Value, arena, target.table.schema_json, .{});
-        if (trigger_root == .object and trigger_root.object.contains("sql_triggers")) {
+        var schema = try local_sources.schema_mod.parseValidatedTableSchema(arena, target.table.schema_json);
+        defer schema.deinit(arena);
+        if (schema.sql_triggers != null) {
             if (manifest.sql_column_identities_json.len == 0) return error.RestoreSourceProofMissing;
             var columns = try @import("antfly_local_sources").system_catalog_column_identities.State.decode(arena, manifest.sql_column_identities_json);
             defer columns.deinit();
@@ -414,6 +415,11 @@ pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: stagin
         if (target.schema_only_snapshot != null) if (target.replace) |old| {
             target.graph_retirement_digest = try staging.graphRetirementDigest(arena, old.table.table_id, target.table.table_id, old.table.indexes_json);
         };
+        // Catalogs also assign relation OIDs to document tables. A restored
+        // document needs its own timeline even when replacing such a binding.
+        target.table.requires_statement_timeline = !deployment.isStandalone() and try target.documentTimeline(&schema);
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+            std.log.info("statement destination staged policy={} oid={} native={} persistence={} eligible={} required={}", .{ !deployment.isStandalone(), source.destination_relation_oid != null, source.native_descriptor != null, manifest.persistence_kind != null, target.table.eligibleForFreshTimeline(), target.table.requires_statement_timeline });
         try targets.append(arena, target);
     }
     if (targets.items.len == 0) return .{ .plan = null, .skipped = skipped.items };
@@ -469,17 +475,23 @@ test "restore staging driver shares stable identities and existing destination m
     const manifest: backup.TableBackupManifest = .{ .format = .native, .backup_id = "daily", .table_name = "docs", .description = "", .schema_json = "{}", .read_schema_json = "", .indexes_json = "{}", .replication_sources_json = "[]", .shards = &.{.{ .group_id = 301, .start_key = "", .snapshot_path = "daily/301" }} };
     const sources = [_]SourceTable{.{ .source_table_id = 9, .manifest = &manifest }};
     const id = try staging.idForAttempt(7, 1);
-    const first = try buildPlan(a, id, @splat(3), &sources, &.{}, &.{}, "fail_if_exists");
-    const retry = try buildPlan(a, id, @splat(3), &sources, &.{}, &.{}, "fail_if_exists");
+    const first = try buildPlan(a, id, @splat(3), &sources, &.{}, &.{}, "fail_if_exists", .distributed);
+    const retry = try buildPlan(a, id, @splat(3), &sources, &.{}, &.{}, "fail_if_exists", .distributed);
     try std.testing.expectEqual(first.plan.?.targets[0].table.table_id, retry.plan.?.targets[0].table.table_id);
     try std.testing.expect(first.plan.?.targets[0].table.table_id != 9);
+    try std.testing.expect(first.plan.?.targets[0].table.awaitingStatementTimeline());
+    const lite = try buildPlan(a, id, @splat(3), &sources, &.{}, &.{}, "fail_if_exists", .standalone);
+    try std.testing.expect(!lite.plan.?.targets[0].table.requires_statement_timeline);
+    try first.plan.?.requireDistributedTimelines(std.testing.allocator);
+    try std.testing.expectError(error.InvalidRestoreStaging, lite.plan.?.requireDistributedTimelines(std.testing.allocator));
+    try std.testing.expect(!std.meta.eql(try first.plan.?.digest(a), try lite.plan.?.digest(a)));
     const copied = try buildPlan(a, id, @splat(3), &.{.{
         .source_table_id = 9,
         .manifest = &manifest,
         .existing_name = "copy",
         .destination_name = "copy",
         .catalog_binding = .{ .kind = .table, .id = 9, .sql_relation_id = 3, .parent_id = 2, .name = "copy", .storage_name = "copy" },
-    }}, &.{.{ .table_id = 9, .name = "docs", .schema_json = "{}" }}, &.{}, "fail_if_exists");
+    }}, &.{.{ .table_id = 9, .name = "docs", .schema_json = "{}" }}, &.{}, "fail_if_exists", .distributed);
     try std.testing.expectEqualStrings("copy", copied.plan.?.targets[0].table.name);
     try std.testing.expectEqualStrings("docs", manifest.table_name);
     try std.testing.expect(copied.plan.?.targets[0].replace == null);
@@ -491,9 +503,17 @@ test "restore staging driver shares stable identities and existing destination m
         .destination_name = "copy",
         .destination_relation_oid = 17,
         .catalog_binding = .{ .kind = .table, .id = 9, .sql_relation_id = 3, .parent_id = 2, .name = "copy", .storage_name = "copy" },
-    }}, &.{}, &.{}, "fail_if_exists");
+    }}, &.{}, &.{}, "fail_if_exists", .distributed);
     try std.testing.expectEqual(@as(u64, 17), assigned.plan.?.targets[0].catalog_binding.?.effectiveLogicalRelationId());
     try std.testing.expect(assigned.plan.?.targets[0].table.table_id != 9);
+    try std.testing.expect(assigned.plan.?.targets[0].table.awaitingStatementTimeline());
+    var relational = manifest;
+    relational.schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const sql = try buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &relational }}, &.{}, &.{}, "fail_if_exists", .distributed);
+    try std.testing.expect(!sql.plan.?.targets[0].table.requires_statement_timeline);
+    try sql.plan.?.requireDistributedTimelines(std.testing.allocator);
     const catalog = @import("antfly_local_sources").system_catalog_domain;
     const qualified = try catalog.restoreStorageNameAlloc(a, "table:" ++ z17RepeatString("a", 32), .{
         .database = z17RepeatString("d", 128),
@@ -506,7 +526,7 @@ test "restore staging driver shares stable identities and existing destination m
         .existing_name = qualified,
         .destination_name = qualified,
         .catalog_binding = .{ .kind = .table, .id = 0, .parent_id = 2, .name = z17RepeatString("t", 255), .storage_name = qualified },
-    }}, &.{}, &.{}, "fail_if_exists");
+    }}, &.{}, &.{}, "fail_if_exists", .distributed);
     const long_plan = long_copy.plan.?;
     const long_target = long_plan.targets[0];
     const bootstrap: @import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap = .{
@@ -527,12 +547,25 @@ test "restore staging driver shares stable identities and existing destination m
     try bootstrap.validate();
     var name_key: [2048]u8 = undefined;
     _ = try staging.nameKey(&name_key, 1, qualified);
-    const old: metadata.TableRecord = .{ .table_id = 99, .name = "docs", .schema_json = "{}" };
+    const old: metadata.TableRecord = .{
+        .table_id = 99,
+        .name = "docs",
+        .schema_json = "{}",
+        .requires_statement_timeline = true,
+        .statement_timeline = try metadata.TableRecord.StatementTimeline.derive(@splat('7'), 99, 1),
+    };
     const old_ranges = [_]metadata.RangeRecord{.{ .table_id = 99, .group_id = 401, .start_key = "" }};
-    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, id, @splat(3), &sources, &.{old}, &old_ranges, "fail_if_exists"));
-    const skipped = try buildPlan(a, id, @splat(3), &sources, &.{old}, &old_ranges, "skip_if_exists");
+    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, id, @splat(3), &sources, &.{old}, &old_ranges, "fail_if_exists", .distributed));
+    const skipped = try buildPlan(a, id, @splat(3), &sources, &.{old}, &old_ranges, "skip_if_exists", .distributed);
     try std.testing.expect(skipped.plan == null and skipped.skipped.len == 1);
-    const replaced = try buildPlan(a, id, @splat(3), &sources, &.{old}, &old_ranges, "overwrite");
+    var overwrite = sources[0];
+    overwrite.catalog_binding = .{ .kind = .table, .id = 99, .sql_relation_id = 16, .parent_id = 2, .name = "docs", .storage_name = "docs" };
+    overwrite.destination_relation_oid = 17;
+    const replaced = try buildPlan(a, id, @splat(3), &.{overwrite}, &.{old}, &old_ranges, "overwrite", .distributed);
+    const replacement = replaced.plan.?.targets[0];
+    try std.testing.expect(replacement.table.awaitingStatementTimeline());
+    try std.testing.expectEqualDeep(old.statement_timeline, replacement.replace.?.table.statement_timeline);
+    try std.testing.expectEqual(@as(u64, 17), replacement.catalog_binding.?.effectiveLogicalRelationId());
     try std.testing.expectEqual(@as(u64, 99), replaced.plan.?.targets[0].replace.?.table.table_id);
     try std.testing.expectEqual(@as(u64, 401), replaced.plan.?.targets[0].replace.?.ranges[0].group_id);
 }
@@ -563,7 +596,7 @@ test "restore staging repository companion carries context producers to the hidd
     };
     var source = try repositorySource(a, &manifest);
     source.destination_name = "restored-docs";
-    const selection = try buildPlan(a, try staging.idForAttempt(7, 1), @splat(3), &.{source}, &.{}, &.{}, "fail_if_exists");
+    const selection = try buildPlan(a, try staging.idForAttempt(7, 1), @splat(3), &.{source}, &.{}, &.{}, "fail_if_exists", .distributed);
     const plan = selection.plan.?;
     const target = plan.targets[0];
     const bootstrap = try staging.ownerBootstrapForRangeIndex(a, plan, try plan.digest(a), target, 0);
@@ -650,14 +683,15 @@ test "restore staging driver retains migration pair without source coverage" {
     const a = arena.allocator();
     var manifest: backup.TableBackupManifest = .{ .format = .native, .backup_id = "daily", .table_name = "docs", .description = "", .schema_json = "{\"version\":2}", .read_schema_json = "{\"version\":0}", .indexes_json = "{}", .replication_sources_json = "[]", .shards = &.{.{ .group_id = 301, .start_key = "", .snapshot_path = "daily/301" }} };
     const id = try staging.idForAttempt(7, 1);
-    const selected = try buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists");
+    const selected = try buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists", .standalone);
     try std.testing.expectEqualStrings(manifest.read_schema_json, selected.plan.?.targets[0].table.read_schema_json);
+    try std.testing.expectError(error.InvalidRestoreMigrationState, buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists", .distributed));
     const before = try selected.plan.?.digest(a);
     manifest.read_schema_json = "{\"version\":1}";
-    const changed = try buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists");
+    const changed = try buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists", .standalone);
     try std.testing.expect(!std.mem.eql(u8, &before, &try changed.plan.?.digest(a)));
     manifest.read_schema_json = manifest.schema_json;
-    try std.testing.expectError(error.InvalidRestoreMigrationState, buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists"));
+    try std.testing.expectError(error.InvalidRestoreMigrationState, buildPlan(a, id, @splat(3), &.{.{ .source_table_id = 9, .manifest = &manifest }}, &.{}, &.{}, "fail_if_exists", .standalone));
 }
 
 test "restore staging cohort proof binds every source identity and durable seal" {
@@ -672,18 +706,18 @@ test "restore staging cohort proof binds every source identity and durable seal"
     var manifest: backup.TableBackupManifest = .{ .format = .native, .backup_id = "daily-docs", .table_name = "docs", .table_id = 9, .description = "", .schema_json = "{}", .read_schema_json = "", .indexes_json = "{}", .replication_sources_json = "[]", .shards = &.{.{ .group_id = 301, .start_key = "", .snapshot_path = "artifact/301", .artifact_size_bytes = 19, .artifact_sha256 = z17RepeatString("ab", 32) }} };
     const source = try cohortSource(a, proof, &manifest);
     try std.testing.expect(source.namespaces[0].eql(fence.namespace));
-    const selected = try buildPlan(a, try staging.idForAttempt(11, 1), @splat(9), &.{source}, &.{}, &.{}, "fail_if_exists");
+    const selected = try buildPlan(a, try staging.idForAttempt(11, 1), @splat(9), &.{source}, &.{}, &.{}, "fail_if_exists", .distributed);
     try std.testing.expectEqual(receipt.handle.digest, selected.plan.?.targets[0].source_artifacts[0].cohort_seal.?.digest);
     manifest.format = .portable;
     try std.testing.expectError(error.BackupIntegrityFailure, cohortSource(a, proof, &manifest));
     proof.artifact_format = .portable;
     const missing_admissions = try cohortSource(a, proof, &manifest);
-    try std.testing.expectError(error.RestoreSourceProofMissing, buildPlan(a, try staging.idForAttempt(11, 1), @splat(9), &.{missing_admissions}, &.{}, &.{}, "fail_if_exists"));
+    try std.testing.expectError(error.RestoreSourceProofMissing, buildPlan(a, try staging.idForAttempt(11, 1), @splat(9), &.{missing_admissions}, &.{}, &.{}, "fail_if_exists", .distributed));
     const portable_shards = try a.dupe(@typeInfo(@TypeOf(manifest.shards)).pointer.child, manifest.shards);
     portable_shards[0].accepted_generation_summary_digest = try @import("antfly_local_sources").storage_portable_backup.sourceGenerationAdmissionSummaryDigest(fence.namespace, &.{});
     manifest.shards = portable_shards;
     const portable_source = try cohortSource(a, proof, &manifest);
-    const portable_selected = try buildPlan(a, try staging.idForAttempt(11, 1), @splat(9), &.{portable_source}, &.{}, &.{}, "fail_if_exists");
+    const portable_selected = try buildPlan(a, try staging.idForAttempt(11, 1), @splat(9), &.{portable_source}, &.{}, &.{}, "fail_if_exists", .distributed);
     try std.testing.expectEqual(.portable, portable_selected.plan.?.targets[0].source_artifacts[0].format);
     proof.seals = &.{};
     try std.testing.expectError(error.BackupIntegrityFailure, cohortSource(a, proof, &manifest));
@@ -750,9 +784,10 @@ test "restore staging driver shares stable identities and existing destination m
     const descriptor: @import("antfly_local_sources").system_catalog_domain.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 2, .generation_instance = @splat(3), .data_generation = 1 };
     source.native_descriptor = descriptor;
     source.catalog_binding = .{ .id = 0, .kind = .table, .parent_id = 2, .name = "scratch", .storage_name = "scratch" };
-    const selected = try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{}, &.{}, "fail_if_exists");
+    const selected = try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{}, &.{}, "fail_if_exists", .distributed);
     const target = selected.plan.?.targets[0];
     try std.testing.expect(target.empty_generation);
+    try std.testing.expect(!target.table.requires_statement_timeline);
     try std.testing.expect(descriptor.eql(target.table.sql_persistence.?));
     try std.testing.expectEqual(@as(usize, 0), target.source_artifacts.len);
     try std.testing.expect(target.native_reset == null);
@@ -770,27 +805,27 @@ test "restore staging driver shares stable identities and existing destination m
     source.catalog_binding.?.sql_owner = .bootstrap;
     source.destination_relation_oid = 22;
     // The single-table adapter's internal mode is not a cluster grant.
-    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "overwrite"));
+    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "overwrite", .distributed));
     source.schema_only_overwrite = true;
-    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "fail_if_exists"));
-    const skipped = try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "skip_if_exists");
+    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "fail_if_exists", .distributed));
+    const skipped = try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "skip_if_exists", .distributed);
     try std.testing.expect(skipped.plan == null and skipped.skipped.len == 1);
-    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{old}, &old_ranges, "overwrite"));
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{old}, &old_ranges, "overwrite", .distributed));
     var temporary = before;
     temporary.sql_persistence.?.kind = .temporary;
     temporary.sql_persistence.?.owner = .{ .connection_id = @splat(8), .wire_epoch = @splat(1), .execution_instance = @splat(9), .connection_generation = 1, .principal_digest = @splat(2) };
     try temporary.sql_persistence.?.validate();
-    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{temporary}, &old_ranges, "overwrite"));
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{temporary}, &old_ranges, "overwrite", .distributed));
     var exhausted = before;
     exhausted.sql_persistence.?.data_generation = std.math.maxInt(u64);
-    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{exhausted}, &old_ranges, "overwrite"));
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{exhausted}, &old_ranges, "overwrite", .distributed));
     var stale = source;
     stale.catalog_binding.?.id += 1;
-    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{stale}, &.{before}, &old_ranges, "overwrite"));
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{stale}, &.{before}, &old_ranges, "overwrite", .distributed));
     stale = source;
     stale.destination_relation_oid = source.catalog_binding.?.sql_relation_id;
-    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{stale}, &.{before}, &old_ranges, "overwrite"));
-    var replacement = (try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "overwrite")).plan.?;
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{stale}, &.{before}, &old_ranges, "overwrite", .distributed));
+    var replacement = (try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "overwrite", .distributed)).plan.?;
     var targets = try a.dupe(staging.Target, replacement.targets);
     const fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .transition_id = std.mem.readInt(u64, (@as([16]u8, @splat(1)))[0..8], .little), .attempt = std.mem.readInt(u64, (@as([16]u8, @splat(1)))[8..16], .little), .admission_epoch = 1, .owner_group_id = 401, .peer_group_id = 401, .role = .rewrite_source, .namespace = .{ .table_id = 19, .shard_id = 401, .range_id = 401 }, .catalog_digest = @splat(4) };
     targets[0].replace.?.fences = &.{fence};

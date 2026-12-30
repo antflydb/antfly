@@ -949,6 +949,15 @@ pub fn create(b: *std.Build) ?Artifacts {
         .link_libc = link_libc,
     }) }));
     error_identity_step.dependOn(&error_status_run.step);
+    const storage_status_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/runtime_failure_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    error_identity_step.dependOn(&b.addRunArtifact(storage_status_tests).step);
     const provider_failure_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod.import_table.get("antfly_inference_provider_failure").?,

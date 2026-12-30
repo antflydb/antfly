@@ -55,6 +55,7 @@ from conftest import (
     DEFAULT_ANTFLY_BIN,
     E2E_BACKUP_CONNECTION,
     REPO_ROOT,
+    TableCreateReadiness,
     _e2e_backup_connections,
     _isolate_owner_workspace,
     _read_log_tail,
@@ -69,6 +70,7 @@ from conftest import (
     wait_for_server,
 )
 from e2e_scheduler import e2e_resource
+from store_root_fixture import enroll_store_root_once as _enroll_store_root_once
 from encrypted_volumes import record_volume_evidence
 from helpers import (
     assert_created_index,
@@ -1127,130 +1129,6 @@ def _enroll_scaling_roots(cluster):
         _enroll_store_root_once(requests, None, proof, resolve_api_url=current_url)
 
 
-def _enroll_store_root_once(
-    client, api_url, proof, *, timeout_s=30.0, resolve_api_url=None
-):
-    """Retry proven non-application and confirm the exact identity through status."""
-    identity = proof["identity"]
-    started = time.monotonic()
-    deadline = started + timeout_s
-    history = []
-
-    def record(phase, target, result):
-        # A final status timeout must not obscure the admission response.
-        # Do not include the enrollment proof, credentials or response body.
-        if isinstance(result, requests.Response):
-            outcome = result.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            label = f"{result.status_code}/{outcome}" if outcome else result.status_code
-        else:
-            label = type(result).__name__
-        elapsed = time.monotonic() - started
-        history.append(f"{elapsed:.2f}s {phase}@{urlsplit(target).port}={label}")
-
-    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-
-    def current_url(remaining):
-        if resolve_api_url is None:
-            return api_url
-        try:
-            return resolve_api_url(remaining)
-        except (requests.Timeout, requests.ConnectionError):
-            return None
-
-    # A missing or ambiguous reply switches to observation. Only the
-    # authority's explicit non-application outcome permits another POST.
-    not_applied = None
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if not_applied is not None:
-                raise AssertionError(
-                    f"store-root enrollment was not applied: {not_applied.text}"
-                )
-            raise AssertionError("store-root enrollment route unavailable")
-        target = current_url(remaining)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            continue
-        if target is None:
-            time.sleep(min(0.1, remaining))
-            continue
-        try:
-            response = client.post(
-                f"{target}/store-roots/enroll",
-                json=proof,
-                auth=auth,
-                timeout=min(5.0, remaining),
-            )
-        except (requests.Timeout, requests.ConnectionError) as error:
-            record("enroll", target, error)
-            response = None
-            break
-        record("enroll", target, response)
-        if (
-            response.status_code != 503
-            or response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            != "not-applied-v1"
-        ):
-            break
-        not_applied = response
-        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
-    if response is not None:
-        if response.ok:
-            assert response.json() == identity, response.text
-            assert time.monotonic() <= deadline, (
-                "store-root enrollment response exceeded deadline"
-            )
-        else:
-            try:
-                failure = response.json()
-            except ValueError:
-                failure = response.text.strip()
-            uncertain = (
-                failure == "MetadataMutationOutcomeUnknown"
-                if isinstance(failure, str)
-                else isinstance(failure, dict)
-                and any(
-                    failure.get(key) == "MetadataMutationOutcomeUnknown"
-                    for key in ("code", "error")
-                )
-            )
-            if response.status_code != 503 or not uncertain:
-                _check_response(response)
-    while (remaining := deadline - time.monotonic()) > 0:
-        target = current_url(remaining)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if target is None:
-            time.sleep(min(0.1, remaining))
-            continue
-        try:
-            status = client.post(
-                f"{target}/store-roots/enrollment-status",
-                json=identity,
-                auth=auth,
-                timeout=min(5.0, remaining),
-            )
-        except (requests.Timeout, requests.ConnectionError) as error:
-            record("status", target, error)
-        else:
-            record("status", target, status)
-            if status.ok:
-                assert status.json() == identity, status.text
-                assert time.monotonic() <= deadline, (
-                    "store-root enrollment observation exceeded deadline"
-                )
-                return
-            # A conflicting identity or authorization error is permanent.
-            assert status.status_code in (404, 503, 504), history
-        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-    raise AssertionError(
-        f"store-root enrollment was not confirmed for node={identity.get('node_id')}: "
-        + ", ".join(history)
-    )
-
-
 def _backup_entry_public_name(entry: dict) -> str:
     target = entry.get("catalog_target")
     return target["table"] if target is not None else entry["name"]
@@ -1768,6 +1646,7 @@ def _create_cluster_table_when_admitted(
     timeout_s=30.0,
     namespace_path="",
     offline_metadata: int | None = None,
+    allow_pending_statement: bool = False,
 ) -> dict:
     # Leader observations do not reserve mutation authority. Replay only an
     # explicit pre-admission rejection; an unknown outcome may have committed.
@@ -1835,7 +1714,7 @@ def _create_cluster_table_when_admitted(
         result.setdefault("ttl_duration_ns", 0)
         return result
 
-    def canonical_indexes(indexes):
+    def canonical_indexes(indexes, *, request=False):
         assert isinstance(indexes, dict), "observed table indexes mismatch"
         normalized = {}
         for name, index in indexes.items():
@@ -1843,6 +1722,19 @@ def _create_cluster_table_when_admitted(
                 "observed table index name mismatch"
             )
             normalized[name] = {**index, "name": name}
+            # Schema derivation is a create instruction. The public table
+            # projection replaces it with the aggregate format version.
+            # Keep all recipes and options in the exact comparison.
+            if (
+                request
+                and index.get("type") == "algebraic"
+                and index.get("derive_from_schema") is True
+                and "version" not in index
+                and isinstance(index.get("aggregates"), list)
+                and index["aggregates"]
+            ):
+                del normalized[name]["derive_from_schema"]
+                normalized[name]["version"] = 2
         # Compare the whole configuration, including the external flag and
         # nested algorithm options. JSON keeps true distinct from integer 1.
         return json.dumps(normalized, sort_keys=True, allow_nan=False)
@@ -1873,8 +1765,12 @@ def _create_cluster_table_when_admitted(
                 and "full_text_index_v0" not in requested
             ):
                 requested = {**requested, "full_text_index_v0": {"type": "full_text"}}
-            assert canonical_indexes(observed) == canonical_indexes(requested), (
-                "observed table indexes mismatch"
+            assert canonical_indexes(observed) == canonical_indexes(
+                requested, request=True
+            ), "observed table indexes mismatch"
+        if "tablespace_name" in definition:
+            assert table.get("tablespace_name") == definition["tablespace_name"], (
+                "observed table placement mismatch"
             )
         assert (table.get("description") or "") == definition.get("description", ""), (
             "observed table description mismatch"
@@ -1891,6 +1787,11 @@ def _create_cluster_table_when_admitted(
         last_observation = session.get(table_url, timeout=remaining)
         assert_survivors()
         return last_observation
+
+    readiness = TableCreateReadiness()
+
+    def statement_ready(table):
+        return readiness.observe(table) or allow_pending_statement
 
     def await_observed_create(*, verify_definition, expected_table_id=None):
         while True:
@@ -1910,8 +1811,9 @@ def _create_cluster_table_when_admitted(
                         assert int(table["table_id"]) == expected_table_id, (
                             "observed table does not match the reserved publication"
                         )
-                    return remember_table(table)
-                if observed.status_code not in (404, 503):
+                    if statement_ready(table):
+                        return remember_table(table)
+                elif observed.status_code not in (404, 503):
                     _check_response(observed)
                     raise AssertionError("unexpected table create observation")
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
@@ -2030,6 +1932,8 @@ def _create_cluster_table_when_admitted(
                 }
             if not retryable:
                 result = _check_response(last_response)
+                if not statement_ready(result):
+                    return await_observed_create(verify_definition=False)
                 return remember_table(result)
             # This response advertises Retry-After: 1. Keep backoff and every
             # subsequent request within the original create request budget.
@@ -2755,7 +2659,6 @@ class ThreeByThreeBackupCluster:
     voter_generation = None
     quorum_ranked_sql = False
     auth_enabled = False
-    enroll_quepaxa_roots = False
     index_storage_workspace: Path | None = None
 
     @property
@@ -2790,7 +2693,6 @@ class ThreeByThreeBackupCluster:
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
         shared_bootstrap_admin: bool = False,
-        enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
         metadata_peer_stack: ExitStack | None = None,
         repair_placements: bool = False,
@@ -2819,7 +2721,6 @@ class ThreeByThreeBackupCluster:
         self.data_node_ids = range(4, 4 + data_voters)
         self.additional_data_ports: dict[int, tuple[int, ...]] = {}
         self.metadata_auth_enabled = metadata_auth_enabled
-        self.enroll_store_roots = enroll_store_roots
         self.catalog_compact_after_entries = catalog_compact_after_entries
         self.repair_placements = repair_placements or self.repair_placements
         self.default_shards_per_table = default_shards_per_table
@@ -3347,14 +3248,9 @@ class ThreeByThreeBackupCluster:
                 "data nodes did not register on every metadata node\n"
                 f"{self.debug_logs()}"
             )
-        if self.backend == "quepaxa" and (
-            self.enroll_store_roots
-            or self.enroll_quepaxa_roots
-            or self.automatic_split_bytes is not None
-        ):
-            self._enroll_store_roots()
-        if self.backend == "raft":
-            self._enroll_store_roots(nodes=self.snapshot_enrollment_nodes)
+        # Native tables require enrolled owners. Only tests exercising a
+        # missing verifier restrict the initial set of roots.
+        self._enroll_store_roots(nodes=self.snapshot_enrollment_nodes)
 
     @property
     def metadata_ready_path(self) -> str:
@@ -3630,7 +3526,10 @@ class ThreeByThreeBackupCluster:
         node_ids: Iterable[int] | None = None,
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(self.data_node_ids if node_ids is None else node_ids)
+        if node_ids is None:
+            node_ids = getattr(self, "data_node_ids", range(4, 7))
+        expected_node_ids = set(node_ids)
+        backend = getattr(self, "data_backend", getattr(self, "backend", "raft"))
         expected_count = (
             len(expected_node_ids) if replica_count is None else replica_count
         )
@@ -3689,7 +3588,7 @@ class ThreeByThreeBackupCluster:
             # The initial admission file survives voter retirement. When
             # moving replicas, use the current voter reports for the exact
             # placement on every catalog replica instead.
-            if self.data_backend == "quepaxa" and not self.repair_placements:
+            if backend == "quepaxa" and not self.repair_placements:
                 if not all(
                     (
                         self.data_volumes[node_id - 4]
@@ -3701,10 +3600,8 @@ class ThreeByThreeBackupCluster:
                 ):
                     return None
             elif set(statuses) != group_ids or any(
-                status.get("leader_known") is not (self.data_backend == "raft")
-                or (
-                    self.data_backend == "quepaxa" and not status.get("voter_set_known")
-                )
+                status.get("leader_known") is not (backend == "raft")
+                or (backend == "quepaxa" and not status.get("voter_set_known"))
                 or status.get("voter_count_known") is not True
                 or int(status.get("voter_count", 0)) != expected_count
                 or int(status.get("healthy_voter_reports", 0)) < expected_count
@@ -4430,7 +4327,6 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
     """Transactional relation generations are owned by metadata sessions."""
 
     auth_enabled = True
-    enroll_quepaxa_roots = True
     session_limits = None
 
     def _write_config(self):
@@ -5293,7 +5189,10 @@ def test_cluster_backup_restore_round_trip(backup_api):
 def test_three_by_three_online_merge_explicitly_disabled(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    _exercise_online_document_merge(three_by_three_backup_cluster, expect_online=False)
+    # The online-merge switch controls the legacy protocol only.
+    _exercise_online_document_merge(
+        three_by_three_backup_cluster, expect_statement=True
+    )
 
 
 def _seed_online_merge_setup_docs(cluster, session, table_name, documents):
@@ -6125,13 +6024,78 @@ def test_manual_split_lost_reply_observes_the_next_attempt_only(monkeypatch):
     assert calls == ["submit", 1, 0, 1]
 
 
+def _statement_merge_observer(
+    initial, table_id, donor, receiver, voters, *, transition_id=None
+):
+    """Check nomination and atomic publication against the original two parents."""
+
+    def timeline(snapshot):
+        (table,) = (
+            row for row in snapshot["tables"] if int(row["table_id"]) == table_id
+        )
+        assert table["requires_statement_timeline"] is True
+        assert table["statement_timeline"]["activation_epoch"] > 0
+        return table["statement_timeline"]
+
+    def bounds(snapshot):
+        ranges = [row for row in snapshot["ranges"] if int(row["table_id"]) == table_id]
+        cover = {
+            int(row["group_id"]): (row["start_key"], row["end_key"]) for row in ranges
+        }
+        assert len(cover) == len(ranges), "duplicate serving group"
+        return cover
+
+    original = timeline(initial)
+    before = bounds(initial)
+    left, right = sorted((before[donor], before[receiver]), key=lambda pair: pair[0])
+    assert left[1] == right[0]
+    after = {**before, receiver: (left[0], right[1])}
+    del after[donor]
+
+    def observe(snapshot):
+        assert timeline(snapshot) == original
+        cover = bounds(snapshot)
+        assert cover in (before, after), cover
+        assert _placement_rosters(snapshot, before) == {
+            group: set(voters) if group in cover else set() for group in before
+        }
+        records = [
+            record
+            for record in snapshot["merge_transitions"]
+            if int(record["transition_id"]) == transition_id
+            or int(record["donor_group_id"]) in before
+            or int(record["receiver_group_id"]) in before
+        ]
+        if not records:
+            # Publication can retire the terminal row before the first poll.
+            return "finalized" if cover == after else None
+        (record,) = records
+        if transition_id is not None:
+            assert int(record["transition_id"]) == transition_id, record
+            assert record["allow_doc_identity_reassignment"] is True, record
+        assert int(record["donor_group_id"]) == donor, record
+        assert int(record["receiver_group_id"]) == receiver, record
+        assert record.get("online") is None, record
+        assert record.get("rollback_reason") is None, record
+        if cover == after:
+            assert record["phase"] == "finalized", record
+        else:
+            assert record["phase"] in ("prepare", "cutover_pending"), record
+        return record["phase"]
+
+    if transition_id is not None:
+        assert observe(initial) is None
+    return observe
+
+
 def _exercise_online_document_merge(
     cluster,
     *,
     restore_before_merge=False,
     after_accept=None,
     before_merge=None,
-    expect_online=True,
+    expect_online=None,
+    expect_statement=False,
     expected_online_version=None,
     expect_quepaxa_ineligible=False,
     reverse_merge=False,
@@ -6144,6 +6108,13 @@ def _exercise_online_document_merge(
     request_auth=None,
     offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
+    # Select the contract in the test. A missing timeline or online scope
+    # must fail its own case instead of silently selecting the other path.
+    if expect_statement:
+        assert expect_online is None and expected_online_version is None
+        assert not expect_quepaxa_ineligible
+    elif expect_online is None:
+        expect_online = True
     if expect_quepaxa_ineligible:
         assert cluster.backend == "quepaxa" and not expect_online
         assert not restore_before_merge and after_accept is None
@@ -6171,11 +6142,12 @@ def _exercise_online_document_merge(
         )
     if timings:
         timings.mark("parent.create")
-    assert wait_until(
+    topology = wait_until(
         lambda: cluster.fully_replicated_topology(table_name) or None,
         timeout_s=90.0,
         interval_s=0.5,
-    ), cluster.debug_logs()
+    )
+    assert topology, cluster.debug_logs()
     if timings:
         timings.mark("parent.replicated_topology")
     if schema and (schema.get("unique_constraints") or schema.get("foreign_keys")):
@@ -6202,12 +6174,35 @@ def _exercise_online_document_merge(
     _seed_cluster_docs_when_writable(
         cluster, session, table_name, {"0:large": documents["0:large"]}
     )
+    restored = _backup_source_docs() if restore_before_merge else {}
+    if expect_statement:
+        # The setup writes commit independently. Observe each whole batch
+        # before using its token as the floor for the next publication.
+        first = {**restored, "0:large": documents["0:large"]}
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table_name,
+            topology[1],
+            first,
+            previous=restored,
+        )
     _seed_online_merge_setup_docs(
         cluster,
         session,
         table_name,
         {key: value for key, value in documents.items() if key != "0:large"},
     )
+    if expect_statement:
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table_name,
+            topology[1],
+            {**restored, **documents},
+            floor=floor,
+            previous=first,
+        )
     if timings:
         timings.mark("parent.seed")
     if before_merge is not None:
@@ -6263,8 +6258,23 @@ def _exercise_online_document_merge(
         assert expected_range["end_key"] is None or key < expected_range["end_key"]
     if timings:
         timings.mark("merge.discover_donor_receiver")
-    # This fixture exclusively owns its unique table and donor/receiver pair.
-    # A lost reply converges through that durable identity, not another POST.
+    nomination = {
+        "donor_group_id": donor,
+        "receiver_group_id": receiver,
+        "allow_doc_identity_reassignment": True,
+    }
+    if expect_statement:
+        assert topology == (table_id, {int(item["group_id"]) for item in ranges})
+        nomination["transition_id"] = time.time_ns()
+        statement_phase = _statement_merge_observer(
+            snapshot,
+            table_id,
+            donor,
+            receiver,
+            cluster.data_node_ids,
+            transition_id=nomination["transition_id"],
+        )
+    # A lost reply converges through the admitted pair or its exact successor.
 
     def submit_merge(remaining):
         nonlocal next_route
@@ -6274,11 +6284,7 @@ def _exercise_online_document_merge(
         return session.post(
             f"{cluster.metadata_admin_urls[route]}/internal/v1/tables/{physical_name}/merge",
             headers=internal_service_headers(),
-            json={
-                "donor_group_id": donor,
-                "receiver_group_id": receiver,
-                "allow_doc_identity_reassignment": True,
-            },
+            json=nomination,
             timeout=min(20, remaining),
         )
 
@@ -6293,6 +6299,8 @@ def _exercise_online_document_merge(
         if response.status_code in (503, 504):
             return False
         snapshot = _check_response(response)
+        if expect_statement:
+            return statement_phase(snapshot) is not None
         return any(
             int(value["donor_group_id"]) == donor
             and int(value["receiver_group_id"]) == receiver
@@ -6325,6 +6333,13 @@ def _exercise_online_document_merge(
             time.sleep(0.1)
             continue
         _, snapshot = current
+        if expect_statement:
+            last_observed_phase = statement_phase(snapshot)
+            if last_observed_phase == "finalized":
+                saw_completed = True
+                break
+            time.sleep(0.1)
+            continue
         transitions = [
             value
             for value in snapshot.get("merge_transitions", [])
@@ -6411,9 +6426,12 @@ def _exercise_online_document_merge(
         if timings:
             timings.mark("merge.rolled_back")
     else:
+        protocol = "online" if expect_online else "guarded"
+        if expect_statement:
+            protocol = "statement"
         assert saw_completed, (
-            f"{'online' if expect_online else 'guarded'} merge did not release source: "
-            f"{last_transition!r}\n{cluster.debug_logs()}"
+            f"{protocol} merge did not release source: "
+            f"{last_transition!r} {last_observed_phase=}\n{cluster.debug_logs()}"
         )
         assert donor not in remaining and receiver in remaining and len(remaining) == 2
         if timings:
@@ -6426,7 +6444,24 @@ def _exercise_online_document_merge(
                 if int(intent["record"]["group_id"]) == group
             } == set(cluster.data_node_ids)
     if restore_before_merge:
-        documents = {**_backup_source_docs(), **documents}
+        documents = {**restored, **documents}
+    if expect_statement:
+        # Every catalog voter must publish exactly the same successor.
+        merged = wait_until(
+            lambda: cluster.fully_replicated_topology(table_name, shard_count=2),
+            timeout_s=90,
+        )
+        assert merged == (table_id, remaining), cluster.debug_logs()
+        for replica in cluster.last_metadata_snapshots:
+            assert statement_phase(replica) == "finalized"
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table_name,
+            remaining,
+            documents,
+            floor=floor,
+        )
     for key, expected in documents.items():
         actual = wait_until(
             lambda key=key: _lookup_doc_from_url(
@@ -6467,7 +6502,7 @@ def _exercise_online_document_merge(
                 except (requests.RequestException, ValueError) as exc:
                     observations.append({"url": api_url, "error": repr(exc)[:256]})
             assert matches, (
-                f"restored online row mismatch {key!r}: {observations}\n{cluster.debug_logs()}"
+                f"merge row mismatch {key!r}: {observations}\n{cluster.debug_logs()}"
             )
     if restore_before_merge:
         # The receiver now owns a wider range than its restore reservation.
@@ -6491,11 +6526,22 @@ def _exercise_online_document_merge(
             offline_metadata=0,
         )
         assert counts is not None and counts["inserted"] == len(updates)
-        documents.update(updates)
+        previous = documents
+        documents = {**documents, **updates}
         for endpoint in cluster.data_api_urls[:2]:
             assert_workload_state(
                 session, endpoint, table_name, table_id, rows=documents
             )
+            if expect_statement:
+                _restored_split_statement(
+                    session,
+                    endpoint,
+                    table_name,
+                    remaining,
+                    documents,
+                    floor=floor,
+                    previous=previous,
+                )
     if timings:
         timings.mark("verify.parent_rows")
     session.close()
@@ -6532,7 +6578,9 @@ both_replication_backends = _replication_backends()
 
 
 @pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(snapshot_enrollment_nodes=())],
+    indirect=True,
 )
 def test_manual_split_requires_enrolled_quorum_before_reservation(
     three_by_three_backup_cluster,
@@ -6540,12 +6588,25 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
     cluster = three_by_three_backup_cluster
     name = f"enrolled_split_{time.time_ns()}"
     with requests.Session() as client:
-        _create_cluster_table_when_admitted(cluster, client, name, {"num_shards": 1})
+        # Placement can converge before statement activation. This test
+        # deliberately withholds every root until the split is rejected.
+        # Leave time to observe the committed table after the server's
+        # entire 30-second write-quorum observation window elapses.
+        pending = _create_cluster_table_when_admitted(
+            cluster,
+            client,
+            name,
+            {"num_shards": 1},
+            timeout_s=60,
+            allow_pending_statement=True,
+        )
+        assert pending["statement_ready"] is False
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
         )
         assert topology, cluster.debug_logs()
         table_id, (source,) = topology
+        assert table_id == int(pending["table_id"])
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
         physical = next(
             row["name"] for row in snapshot["tables"] if row["table_id"] == table_id
@@ -6558,6 +6619,9 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
             timeout=10,
         )
         assert response.status_code == 409, (response.text, cluster.debug_logs())
+        assert response.text.strip() == (
+            "split requires store root enrollment for a voter quorum"
+        )
         assert response.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
         assert response.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] == "true"
         for current in cluster.metadata_snapshots(request_timeout_s=5):
@@ -6566,6 +6630,17 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
                 row["source_group_id"] == source for row in current["split_transitions"]
             )
         cluster._enroll_store_roots()
+
+        def activated():
+            cluster.assert_processes_alive()
+            result = client.get(f"{cluster.data_api_urls[0]}/tables/{name}", timeout=5)
+            if result.status_code == 503:
+                return False
+            table = _check_response(result)
+            assert int(table["table_id"]) == table_id
+            return table["statement_ready"] is True
+
+        assert wait_until(activated, timeout_s=90), cluster.debug_logs()
         _admit_table_split(
             client,
             cluster.metadata_admin_urls,
@@ -6585,7 +6660,9 @@ def test_manual_split_requires_enrolled_quorum_before_reservation(
         assert transition["phase"] == "finalized"
 
 
-@_replication_backends(auth_enabled=True, metadata_auth_enabled=False)
+@_replication_backends(
+    auth_enabled=True, metadata_auth_enabled=False, snapshot_enrollment_nodes=(5, 6)
+)
 def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     incarnation = cluster.metadata_snapshot(0)["status"]["metadata_incarnation"]
@@ -6609,13 +6686,10 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
     with LostReply() as session:
         # A consistent miss is a completed observation. Retrying that miss as
         # a failed connection would block every gateway until its RPC deadline.
-        # The fixture can already have enrolled its current root during
-        # bootstrap. Select an unused incarnation in the same catalog.
-        missing = dict(proof["identity"])
-        missing["root_incarnation"] = "2" if missing["root_incarnation"] == "1" else "1"
+        # Node 4 was deliberately left out of initial enrollment.
         pending = session.post(
             cluster.data_api_urls[2] + "/store-roots/enrollment-status",
-            json=missing,
+            json=proof["identity"],
             auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=5,
         )
@@ -6644,7 +6718,6 @@ def test_store_root_enrollment_survives_cold_catalog(three_by_three_backup_clust
 def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "initial_placement_spreads"
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
@@ -7752,19 +7825,24 @@ def _exercise_graph_split_routes(cluster):
         )
 
 
-def _wait_for_graph_publication(cluster, group):
-    # Full-index acknowledgement can precede a follower's final rename.
-    # Observe two matching generations before deliberately killing the cohort.
-    # The stopped inventory still rejects any unfinished file left by the crash.
+def _wait_for_index_publication(cluster, groups, required):
+    # Query visibility and full-index acknowledgement can both precede a
+    # follower's final rename. Observe the entire cohort in two matching
+    # generations before SIGKILL. The stopped inventory remains strict.
+    primaries = [
+        cluster.data_volumes[node - 4] / f"data-{node}-replicas/group-{group}/table-db"
+        for node in cluster.data_node_ids
+        for group in groups
+    ]
+    assert primaries
     previous = None
 
     def stable():
         nonlocal previous
         generation = {}
         try:
-            for node in cluster.data_node_ids:
-                primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
-                if not any(primary.rglob("indexes/links")):
+            for primary in primaries:
+                if not any(primary.rglob(required)):
                     previous = None
                     return False
                 for path in primary.rglob("*"):
@@ -7873,7 +7951,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                     )
                     destinations.update(probe)
                 assert wait_until(checkpointed, timeout_s=30), cluster.debug_logs()
-            _wait_for_graph_publication(cluster, group)
+            _wait_for_index_publication(cluster, [group], "indexes/links")
             previous = _restart_index_voters(
                 cluster,
                 group,
@@ -8983,7 +9061,7 @@ def test_three_by_three_automatically_admits_online_document_merge(
 ) -> None:
     cluster = three_by_three_backup_cluster
     if cluster.backend != "quepaxa":
-        _exercise_online_document_merge(cluster)
+        _exercise_online_document_merge(cluster, expect_statement=True)
         return
 
     _exercise_encrypted_document_merge(cluster)
@@ -9071,7 +9149,9 @@ def _exercise_encrypted_document_merge(cluster):
         "8:base": {"title": terms[2]},
         "z:untouched": {"title": terms[3]},
     }
-    table = _exercise_online_document_merge(cluster, documents=documents)
+    table = _exercise_online_document_merge(
+        cluster, documents=documents, expect_statement=True
+    )
     merged = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=2),
         timeout_s=90,
@@ -9098,12 +9178,26 @@ def _exercise_encrypted_document_merge(cluster):
         else:
             assert observed == stores
 
-    def cold_reopen(voters):
+    def cold_reopen(voters, floor):
+        _wait_for_index_publication(
+            cluster, merged[1], "indexes/full_text_index_v0/segments/*.seg"
+        )
         cluster.restart_cold_majority(
             metadata=False, voters=voters, inspect_stopped=audit
         )
         _assert_group_local_rows(cluster, merged, documents, voters=voters)
         verify_index(voters)
+        # Each new voter must serve the full post-merge cover at or above
+        # the revision obtained before killing the previous majority.
+        for voter in voters:
+            _restored_split_statement(
+                session,
+                cluster.data_api_urls[voter],
+                table,
+                merged[1],
+                documents,
+                floor=floor,
+            )
 
     def verify_index(voters):
         _assert_document_terms(cluster, session, table, voters, terms, documents)
@@ -9111,7 +9205,11 @@ def _exercise_encrypted_document_merge(cluster):
     with requests.Session() as session:
         verify_index(all_voters)
         cluster.assert_processes_alive()
-        cold_reopen(first)
+        floor = _restored_split_statement(
+            session, cluster.data_api_urls[0], table, merged[1], documents
+        )
+        cold_reopen(first, floor)
+        previous = documents.copy()
         # Rewrite a former donor row and the untouched range in one batch.
         # Retired terms must stay absent even after reopening old generations.
         updates = {}
@@ -9123,13 +9221,22 @@ def _exercise_encrypted_document_merge(cluster):
         )
         documents.update(updates)
         verify_index(first)
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            merged[1],
+            documents,
+            floor=floor,
+            previous=previous,
+        )
         cluster.assert_processes_alive(offline_data=laggards)
         if laggards:
             # Only one voter overlaps the committing majority. Require both
             # laggards to catch up locally before the full roster restarts.
-            cold_reopen((first[-1], *laggards))
+            cold_reopen((first[-1], *laggards), floor)
             cluster.assert_processes_alive(offline_data=first[:-1])
-        cold_reopen(all_voters)
+        cold_reopen(all_voters, floor)
 
 
 def _assert_group_local_rows(
@@ -9758,7 +9865,9 @@ def _assert_local_rows_at(
 def test_three_by_three_explicitly_enables_online_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    _exercise_online_document_merge(three_by_three_backup_cluster)
+    _exercise_online_document_merge(
+        three_by_three_backup_cluster, expect_statement=True
+    )
 
 
 @_replication_backends(
@@ -9786,6 +9895,13 @@ def test_three_by_three_automatically_merges_undersized_shards(
             ),
             key=lambda shard: shard["start_key"],
         )
+        statement_phase = _statement_merge_observer(
+            snapshot,
+            table_id,
+            int(donor["group_id"]),
+            int(receiver["group_id"]),
+            cluster.data_node_ids,
+        )
         donor_key = donor["start_key"] + "preserved"
         donor_document = {"title": "document in the donor range"}
         _seed_cluster_docs_when_writable(
@@ -9797,6 +9913,8 @@ def test_three_by_three_automatically_merges_undersized_shards(
         )
         assert merged, cluster.debug_logs()
         assert merged == (table_id, {int(receiver["group_id"])}), merged
+        for replica in cluster.last_metadata_snapshots:
+            assert statement_phase(replica) == "finalized"
         kept_key = donor["start_key"] + "after"
         kept_document = {"title": "write into the merged range"}
         _seed_cluster_docs_when_writable(
@@ -9955,6 +10073,49 @@ def _prepare_oversized_split(
     return split, rows
 
 
+def _restored_split_statement(
+    session, endpoint, table, groups, rows, *, floor=None, previous=None
+):
+    """Require one complete, ordered read on the restored parent's timeline."""
+    from test_hourly_statement import (
+        exact_hourly_total,
+        hourly_query_result,
+        statement_read_time,
+    )
+
+    minimum, token = floor or (0, None)
+    body = {
+        "profile": True,
+        "order_by": [{"field": "_id"}],
+        "limit": max(len(rows), len(previous or {})) + 1,
+    }
+    mode = "published" if token is None else "at_least"
+    if token is not None:
+        body["consistency"] = {"mode": mode, "minimum_revision_token": token}
+
+    def read():
+        reply = session.post(f"{endpoint}/tables/{table}/query", json=body, timeout=30)
+        assert reply.status_code == 200, reply.text[:256]
+        result, issue = hourly_query_result(reply.json())
+        assert issue is None and result["status"] == 200, (issue, reply.text[:256])
+        instant = statement_read_time(result, len(groups), mode, minimum=minimum)
+        assert {item["group_id"] for item in result["shard_reads"]} == groups
+        hits = [(hit["_id"], hit["_source"]) for hit in result["hits"]["hits"]]
+        assert exact_hourly_total(result, len(hits)), result["hits"]["total"]
+        # A write-level acknowledgement does not fence a published read.
+        # Only the entire old batch may lag, never an error or a mixed view.
+        if previous is not None and hits == sorted(previous.items()):
+            return None
+        assert hits == sorted(rows.items())
+        if previous is not None:
+            assert instant > minimum
+        return instant, result["revision_token"]
+
+    observed = wait_until(read, timeout_s=30, interval_s=0.25)
+    assert observed is not None, "restored split did not expose the cross-range write"
+    return observed
+
+
 def _exercise_cold_split_writes(
     cluster: ThreeByThreeBackupCluster,
     *,
@@ -10027,6 +10188,12 @@ def _exercise_cold_split_writes(
         changes = {
             key: {**rows[key], "updated_after_restart": True} for key in update_keys
         }
+
+        # Carry the published cut from the voter that will stay offline.
+        if restored:
+            floor = _restored_split_statement(
+                session, cluster.data_api_urls[-1], table, split[1], rows
+            )
 
         # Reopen both split ranges on a cold data majority. In the
         # first-write scenario, also reopen the catalog on a cold majority
@@ -10128,6 +10295,11 @@ def _exercise_cold_split_writes(
                 recovery_endpoints[index % len(recovery_endpoints)], key, expected
             )
 
+        if restored:
+            floor = _restored_split_statement(
+                session, recovery_endpoints[0], table, split[1], rows, floor=floor
+            )
+
         read_set = []
         if cold_catalog:
             for key in update_keys:
@@ -10185,6 +10357,19 @@ def _exercise_cold_split_writes(
                 check_row(endpoint, key, expected)
             for key in deletes:
                 check_row(endpoint, key, None)
+
+        if restored:
+            after = {key: row for key, row in rows.items() if key not in deletes}
+            after.update(changes)
+            _restored_split_statement(
+                session,
+                recovery_endpoints[-1],
+                table,
+                split[1],
+                after,
+                floor=floor,
+                previous=rows,
+            )
 
         if rotate_quorum:
             # Reopen both former laggards with just one member of the
@@ -10983,8 +11168,6 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
     chunked = kind == "chunked"
     generated = kind != "leann"
     leann = mixed or kind == "leann"
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     table = f"vectors_{time.time_ns()}"
     definition = {"num_shards": 1}
     if leann:
@@ -18187,6 +18370,7 @@ def _exercise_relational_merge(cluster):
         cluster,
         table_name=table,
         schema=_indexed_body_with_payload_schema(),
+        expect_online=True,
         documents=rows,
     )
     merged = wait_until(
@@ -19705,7 +19889,6 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         _assert_archive_cluster_device(tmp_path, cluster)
     binary = cluster.cli_binary
     table = "multi_roster_archive"
-    cluster._enroll_store_roots()
     documents = {
         f"{prefix}:{i:04d}": {
             "title": secrets.token_hex(24),
@@ -22267,7 +22450,7 @@ def _backup_source_docs() -> dict:
 @both_replication_backends
 def test_published_restore_merges_online(three_by_three_backup_cluster):
     _exercise_online_document_merge(
-        three_by_three_backup_cluster, restore_before_merge=True
+        three_by_three_backup_cluster, restore_before_merge=True, expect_statement=True
     )
 
 
@@ -22310,9 +22493,12 @@ def _three_by_three_cluster_backup_restore(
     overwrite: bool = False,
     cold_restart_after_backup: bool = False,
     session: requests.Session | None = None,
+    table_name: str | None = None,
+    table_config: dict | None = None,
+    seed=None,
 ) -> tuple[str, int]:
     cluster = three_by_three_backup_cluster
-    table_name = f"metadata_leader_backup_{time.time_ns()}"
+    table_name = table_name or f"metadata_leader_backup_{time.time_ns()}"
     backup_id = f"metadata-leader-backup-{time.time_ns()}"
     if session is None:
         session = requests.Session()
@@ -22320,8 +22506,6 @@ def _three_by_three_cluster_backup_restore(
     session.headers["Connection"] = "close"
 
     data_api_url = cluster.data_api_urls[0]
-    if spread:
-        cluster._enroll_store_roots()
     create = (
         _create_cluster_table_when_admitted if spread else _create_full_roster_table
     )
@@ -22330,7 +22514,7 @@ def _three_by_three_cluster_backup_restore(
         cluster,
         session,
         table_name,
-        {"num_shards": 3, "description": "backup and restore docs"},
+        table_config or {"num_shards": 3, "description": "backup and restore docs"},
     )
 
     original_topology = wait_until(
@@ -22351,7 +22535,9 @@ def _three_by_three_cluster_backup_restore(
         ), source_rosters
 
     source_docs = _backup_source_docs()
-    batch = _seed_cluster_docs_when_writable(cluster, session, table_name, source_docs)
+    batch = (seed or _seed_cluster_docs_when_writable)(
+        cluster, session, table_name, source_docs
+    )
     if batch is not None:
         assert batch["inserted"] == len(source_docs)
     assert wait_until(
@@ -22970,7 +23156,6 @@ def _three_by_three_cluster_backup_restore(
 )
 def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     table, table_id = _three_by_three_cluster_backup_restore(cluster)
     topology = wait_until(
         lambda: cluster.fully_replicated_topology(table), timeout_s=30
@@ -22998,7 +23183,6 @@ def test_quepaxa_drain_after_encrypted_restore_takeover(
     three_by_three_backup_cluster, record_property
 ):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     restore = {}
 
     def capture(name, value):
@@ -23032,7 +23216,6 @@ def test_quepaxa_drain_after_encrypted_restore_takeover(
 )
 def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     table = f"relocate_split_{time.time_ns()}"
     with requests.Session() as session:
         topology, rows = _prepare_oversized_split(cluster, session, table)
@@ -23067,7 +23250,6 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
 @pytest.mark.parametrize("disjoint", [False, True], ids=["single", "disjoint"])
 def test_quepaxa_drain_relocates_split_restore(three_by_three_backup_cluster, disjoint):
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         table, table_id = _three_by_three_cluster_backup_restore(
             cluster, session=session
@@ -24268,9 +24450,11 @@ def test_encrypted_lost_volume_recovery(
     indirect=True,
 )
 @pytest.mark.parametrize("scope", ["table", "cluster", "forwarded-table"])
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
 def test_quepaxa_first_backup_requires_decoder_activation(
     three_by_three_backup_cluster,
     scope,
+    storage_mode,
 ):
     cluster = three_by_three_backup_cluster
     table = "first_backup"
@@ -24281,7 +24465,10 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         "location": _file_location(repository),
     }
     with requests.Session() as session, ExitStack() as stack:
-        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        definition = {"num_shards": 1}
+        if storage_mode == "relational":
+            definition["schema"] = _indexed_body_schema()
+        _create_cluster_table_when_admitted(cluster, session, table, definition)
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
@@ -24290,8 +24477,14 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         docs = {"row": {"body": "first backup"}}
         _seed_cluster_docs_when_writable(cluster, session, table, docs)
         _assert_group_local_rows(cluster, topology, docs)
-        # A gateway outside the placement must preserve the owner's
-        # explicit pre-proposal refusal, even after a forwarding hop.
+        # Document CREATE has already installed the ordered backup decoder.
+        # The relational control still needs its first all-voter barrier.
+        installed = storage_mode == "document"
+        if installed:
+            _restored_split_statement(
+                session, cluster.data_api_urls[0], table, topology[1], docs, previous={}
+            )
+        # A gateway outside the placement must preserve the owner's result.
         base = cluster.data_api_urls[0]
         if scope == "forwarded-table":
             base, _, _ = stack.enter_context(cluster.additional_data_frontend())
@@ -24301,31 +24494,35 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         url = (
             f"{base}/backup" if scope == "cluster" else f"{base}/tables/{table}/backup"
         )
-        payload = {**connection, "backup_id": "unactivated", "format": "portable"}
+        payload = {**connection, "backup_id": "first", "format": "portable"}
         if scope == "cluster":
             payload["table_names"] = [table]
         response = session.post(url, json=payload, timeout=30)
-        assert response.status_code == 503, (
+        expected = 200 if scope == "cluster" else 201
+        assert response.status_code == (expected if installed else 503), (
             response.status_code,
             response.text[:180],
             cluster.debug_logs(),
         )
-        assert response.json()["code"] == "backup_decoder_unavailable"
-        listed = _check_response(
-            session.get(f"{base}/backups", params=connection, timeout=10)
-        )
-        assert listed["backups"] == []
+        if installed:
+            if scope == "cluster":
+                assert response.json()["status"] == "completed"
+            payload["backup_id"] = "second"
+        else:
+            assert response.json()["code"] == "backup_decoder_unavailable"
+            listed = _check_response(
+                session.get(f"{base}/backups", params=connection, timeout=10)
+            )
+            assert listed["backups"] == []
         cluster.restart_crashed_node(metadata=False, index=2)
         _assert_group_local_rows(cluster, topology, docs)
-        # The first attempt must leave the table writable and release its
-        # reservation before a fresh request can activate the decoder.
+        # Reuse a rejected reservation only. Exercise a new backup after
+        # a successful first cut, and require writes on both paths.
         _batch_cluster_docs_when_writable(
             cluster, session, table, inserts={"another": {"body": "recovered"}}
         )
         completed = session.post(url, json=payload, timeout=45)
-        assert completed.status_code == (200 if scope == "cluster" else 201), (
-            completed.text[:180]
-        )
+        assert completed.status_code == expected, completed.text[:180]
         if scope == "cluster":
             assert completed.json()["status"] == "completed"
 
@@ -24349,7 +24546,7 @@ def test_released_plaintext_raft_rolling_upgrade(
     shard_count,
     ingress,
 ):
-    """Require the original plaintext roster to recover before migrating bytes."""
+    """Verify the original roster and migrate released documents by backup."""
     from encrypted_volumes import encrypted_image
 
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -24638,6 +24835,85 @@ def test_released_plaintext_raft_verifier_upgrade(
     record_volume_evidence(request)
 
 
+def _released_document_archive(work, released, session, table, shard_count):
+    # The released catalog has no statement lineage. Keep it on its own
+    # binary and hand off only its archive to the upgraded roster.
+    directory = work / "released-document-backup"
+    directory.mkdir()
+    repository = {
+        "backup_id": "released-documents",
+        "connection": BACKUP_CONNECTION,
+        "location": _file_location(directory),
+    }
+    source = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
+    try:
+        _create_cluster_table_when_admitted(
+            source, session, table, {"num_shards": shard_count}
+        )
+        topology = wait_until(
+            lambda: source.fully_replicated_topology(table, shard_count=shard_count),
+            timeout_s=90,
+        )
+        assert topology, source.debug_logs()
+        prefixes = ("",) if shard_count == 1 else ("0:", "8:", "z:")
+        rows = {
+            prefix + name: {"body": "released_" + secrets.token_hex(24)}
+            for prefix in prefixes
+            for name in ("before", "released")
+        }
+        _seed_cluster_docs_when_writable(source, session, table, rows)
+        _assert_group_local_rows(source, topology, rows)
+        backup = _create_native_archive(
+            source,
+            session,
+            {**repository, "table_names": [table], "format": "native"},
+        )
+        assert backup["status"] == "completed", backup
+    finally:
+        source.stop()
+    assert not source.root.exists()
+    return repository, rows
+
+
+def _restore_documents_after_roll(
+    cluster, session, table, control, archive, changes, rejected
+):
+    repository, original = archive
+    completed = _restore_fresh_tables(
+        cluster, session, repository, request_key="released-documents"
+    )
+    assert completed["result"]["committed_table_count"] == 1, completed
+    assert wait_until(lambda: cluster.refresh_table_identity(table), timeout_s=30)
+
+    def restored():
+        return cluster.fully_replicated_topology(table, shard_count=len(control[1]))
+
+    topology = wait_until(restored, timeout_s=90)
+    assert topology, cluster.debug_logs()
+    assert topology[0] != control[0] and topology[1].isdisjoint(control[1])
+    _assert_group_local_rows(cluster, topology, original)
+    endpoint = cluster.data_api_urls[0]
+    floor = _restored_split_statement(session, endpoint, table, topology[1], original)
+    # Preserve one release value per shard and replace the other with the
+    # exact progress made by the relational control during the roll.
+    assert len(original.keys() & changes.keys()) == len(topology[1])
+    _seed_cluster_docs_when_writable(cluster, session, table, changes)
+    rows = {**original, **changes}
+    floor = _restored_split_statement(
+        session, endpoint, table, topology[1], rows, floor=floor, previous=original
+    )
+    _cold_restart_raft_roster(cluster)
+    assert wait_until(restored, timeout_s=90) == topology, cluster.debug_logs()
+    _assert_group_local_rows(
+        cluster, topology, {**rows, **dict.fromkeys(rejected)}, consistency="read_index"
+    )
+    for endpoint in cluster.data_api_urls:
+        _restored_split_statement(
+            session, endpoint, table, topology[1], rows, floor=floor
+        )
+    return rows
+
+
 @contextmanager
 def _rolled_plaintext_raft(
     work,
@@ -24654,12 +24930,20 @@ def _rolled_plaintext_raft(
     roll_evidence=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
+    assert storage_mode in ("document", "relational")
     with requests.Session() as session:
+        # Mixed-version writes require a schema supported by every voter.
+        # Admit document rows only when the whole new roster is available.
+        requested = table
+        archive = None
+        if storage_mode == "document":
+            archive = _released_document_archive(
+                work, released, session, requested, shard_count
+            )
+            table = f"{requested}_control"
         cluster = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
         try:
-            definition = {"num_shards": shard_count}
-            if storage_mode == "relational":
-                definition["schema"] = _indexed_body_schema()
+            definition = {"num_shards": shard_count, "schema": _indexed_body_schema()}
             _create_cluster_table_when_admitted(cluster, session, table, definition)
 
             def topology():
@@ -24883,15 +25167,14 @@ def _rolled_plaintext_raft(
 
             def verify_roll():
                 check_rows()
-                if storage_mode == "relational":
-                    version = _check_response(
-                        session.get(
-                            f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
-                        )
-                    )["schema"]["version"]
-                    _assert_indexed_relational_rows(
-                        cluster, session, table, version, retained, fields=("body",)
+                version = _check_response(
+                    session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
                     )
+                )["schema"]["version"]
+                _assert_indexed_relational_rows(
+                    cluster, session, table, version, retained, fields=("body",)
+                )
 
             verify_roll()
             # Remove every in-memory copy at once. Only the original
@@ -24919,6 +25202,16 @@ def _rolled_plaintext_raft(
                     rejected_rows_per_voter=len(rejected_rows),
                     incumbents=incumbents,
                     steps=steps,
+                )
+            if archive is not None:
+                retained = _restore_documents_after_roll(
+                    cluster,
+                    session,
+                    requested,
+                    original,
+                    archive,
+                    retained,
+                    rejected_rows,
                 )
             yield cluster, retained, rejected_rows
         except pytest.fail.Exception as exc:
@@ -25931,10 +26224,10 @@ def _cross_backend_table_recovery(
                     indexes.backfill(source, source_topology[1])
                 _assert_group_local_rows(source, source_topology, documents)
             if lose_source_volume:
-                if source_backend == "quepaxa":
-                    # The first backup may require an all-voter decoder
-                    # barrier. Activate it before losing a member, then remove
-                    # that export so only a new quorum cut can recover.
+                if source_backend == "quepaxa" and storage_mode == "relational":
+                    # Only the relational control needs a first backup barrier.
+                    # A document table must use the decoder installed at CREATE
+                    # to back up with a voter missing and no prior export.
                     with tempfile.TemporaryDirectory(dir=work) as warm:
                         warm_root = Path(warm)
                         repo = warm_root / "repo"
@@ -26015,8 +26308,26 @@ def _cross_backend_table_recovery(
                     source, source_topology, documents, voters=(0, 1)
                 )
             source_primaries = list(source.root.rglob("table-db"))
+            source_groups = shard_count
+            if roll_order and storage_mode == "document":
+                # The control and the restored table must have distinct stores.
+                groups = {
+                    int(row["group_id"])
+                    for row in source.last_metadata_snapshots[0]["ranges"]
+                    if int(row["table_id"])
+                    in {source.table_ids[table], source.table_ids[f"{table}_control"]}
+                }
+                assert len(groups) == 2 * shard_count
+                source_groups = len(groups)
+                assert set(source_primaries) == {
+                    source._data_volume(node)
+                    / f"data-{node}-replicas/group-{group}/table-db"
+                    for node in source.data_node_ids
+                    for group in groups
+                }
             assert (
-                len(source_primaries) == (2 if lose_source_volume else 3) * shard_count
+                len(source_primaries)
+                == (2 if lose_source_volume else 3) * source_groups
             ), source.debug_logs()
             assert all(
                 (path / "directory.key").is_file() == source_encrypted
@@ -26229,8 +26540,6 @@ def _cross_backend_table_recovery(
                 archive.unlink()
                 recovery.unlink()
             else:
-                if released_raft_binary is not None and target_backend == "quepaxa":
-                    target._enroll_store_roots()
                 completed = _restore_fresh_tables(
                     target,
                     session,

@@ -1366,6 +1366,34 @@ fn exerciseColdRead(limit: ?std.Io.Limit) !void {
     try std.testing.expectEqual(@as(u64, 0), try sink.appliedIndex(group_id));
     try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readBarrier(&sink, rng.random(), 1, 64));
     try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
+    // Validate the same pinned hash as a second entry is learned. Both
+    // writer admission failures must leave the durable cursor unchanged.
+    // Retrying the proof should apply the entry exactly once.
+    const Contended = struct {
+        inner: *antfly.quepaxa.Apply,
+        attempts: usize = 0,
+
+        pub fn appliedIndex(self: *const @This(), group: u64) !u64 {
+            return self.inner.appliedIndex(group);
+        }
+
+        pub fn applyEntry(self: *@This(), entry: anytype) !void {
+            self.attempts += 1;
+            switch (self.attempts) {
+                1 => return error.RaftApplyWriterUnavailable,
+                2 => return error.StorageOwnerAdmissionPending,
+                else => try self.inner.applyEntry(entry),
+            }
+        }
+    };
+    var contended: Contended = .{ .inner = &sink };
+    for (0..2) |_| {
+        try std.testing.expectError(error.ReadUnavailable, reader.validateRetainedPrefix(&contended, retained, rng.random(), 1, 64));
+        try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
+    }
+    try reader.validateRetainedPrefix(&contended, retained, rng.random(), 1, 64);
+    try std.testing.expectEqual(3, contended.attempts);
+    try std.testing.expectEqual(@as(u64, 2), try sink.appliedIndex(group_id));
     try std.testing.expectEqual(@as(u64, 2), try reader.readBarrier(&sink, rng.random(), 1, 64));
     const rows = try store.groupState(a, group_id);
     defer {
@@ -2060,6 +2088,8 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
     try electReturnedRaftLeader(&returned, 0);
     try expectReturnedRaftReplay(&returned[0], command, canonical);
     for (returned[1..]) |*voter| {
+        const receipts: antfly.raft.Host.ReturnedHistory = .{ .host = voter.managed.?.http_host.host, .group = group_id, .id = 11 };
+        try std.testing.expectError(error.NotLeader, receipts.lookup());
         try std.testing.expectError(error.ProposalDropped, voter.managed.?.http_host.host.propose(group_id, command));
         try std.testing.expectError(error.NotLeader, voter.managed.?.http_host.host.proposeIdentified(group_id, .{
             .request_id = 11,
@@ -2283,10 +2313,18 @@ fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8, cano
     const before = try voter.durable().storage().lastIndex();
     const replay = try host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = command });
     try std.testing.expectEqual(1, try replay.replayed.requireSuccess());
-    const logical = (try host.replayReturnedRequest(group_id, 11, canonical)) orelse return error.MissingReturnReceipt;
-    try std.testing.expectEqual(1, try logical.requireSuccess());
-    try std.testing.expectError(error.RequestConflict, host.replayReturnedRequest(group_id, 11, command));
-    try std.testing.expect((try host.replayReturnedRequest(group_id, 99, canonical)) == null);
+    const history: antfly.raft.Host.ReturnedHistory = .{ .host = host, .group = group_id, .id = 11 };
+    const record = (try history.lookup()) orelse return error.MissingReturnReceipt;
+    try std.testing.expectEqual(antfly.replication.request_identity.digest(canonical), record.fingerprint.?);
+    try std.testing.expectEqual(1, try record.outcome.requireSuccess());
+    var resolver: antfly.db.types.mutation_admission.ReceiptResolver = .{
+        .fingerprint = antfly.replication.request_identity.digest(canonical),
+        .submission = null,
+    };
+    try std.testing.expectEqual(1, (try resolver.resolve(.sealed, history)) orelse return error.MissingReturnReceipt);
+    try std.testing.expect(try resolver.resolve(.sealed, antfly.raft.Host.ReturnedHistory{ .host = host, .group = group_id, .id = 99 }) == null);
+    resolver.fingerprint = antfly.replication.request_identity.digest(command);
+    try std.testing.expectError(error.RequestConflict, resolver.resolve(.sealed, history));
     try std.testing.expectError(error.RequestConflict, host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = "put:retained=bad" }));
     try std.testing.expectError(error.ReturnRequestIdentityRequired, host.propose(group_id, command));
     var first: ?u64 = null;
@@ -3153,10 +3191,39 @@ fn exerciseTypedOutcome(compact: bool) !void {
     const dir = cluster.dir.dir;
     const cp = "quepaxa-applied.v1";
     const journal = if (compact) "quepaxa-results.v2" else "quepaxa-results.v1";
+    const Capture = struct {
+        peer: *Group,
+        proof: Group.AppliedPrefix = undefined,
+
+        pub fn open(self: *@This(), index: u64) !void {
+            self.proof = try self.peer.appliedPrefixLocked(index);
+        }
+    };
+    var capture = Capture{ .peer = p };
+    var first: Group.AppliedPrefix = undefined;
+    var second: Group.AppliedPrefix = undefined;
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .create, observer);
         defer sink.deinit();
-        try std.testing.expectEqual(@as(u64, 1), try p.submitResult(1, "success", rng.random(), 32, &sink, 2));
+        try std.testing.expectEqual(@as(u64, 0), try p.readSnapshot(&sink, rng.random(), 2, 32, &capture));
+        first = capture.proof;
+        const result = try p.submitAtPrefix(first, 1, "success", rng.random(), 32, &sink, 2);
+        try std.testing.expectEqual(@as(u64, 1), result.cut.index);
+        try std.testing.expectEqual(@as(u64, 1), try p.readSnapshot(&sink, rng.random(), 2, 32, &capture));
+        second = capture.proof;
+        try std.testing.expectEqualDeep(result, second);
+        // Even at the same numeric slot, a different history or owner
+        // configuration cannot authorize a new mutation.
+        var stale = second;
+        stale.cut.hash[0] ^= 1;
+        try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        stale = second;
+        stale.config.application += 1;
+        try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        stale = second;
+        stale.config.incarnation = @as([32]u8, @splat(1));
+        try std.testing.expectError(error.PrefixChanged, p.submitAtPrefix(stale, 2, "reject", rng.random(), 32, &sink, 2));
+        try std.testing.expectEqual(@as(u64, 1), p.log.committed);
         try dir.rename(cp, dir, "previous", io);
         try dir.createDir(io, cp, .default_dir);
         if (p.submitResult(2, "reject", rng.random(), 32, &sink, 2)) |_| return error.ExpectedCheckpointFailure else |_| {}
@@ -3216,6 +3283,15 @@ fn exerciseTypedOutcome(compact: bool) !void {
         defer sink.deinit();
         try std.testing.expectEqual(@as(u64, 3), try p.submitResult(3, "later", rng.random(), 32, &sink, 1));
         try std.testing.expectEqual(3, watch.applications);
+        // Simulate a lost reply for both outcomes. A fresh caller with only
+        // the admitted predecessor, ID and payload can resolve the original
+        // outcome after reopen and a later write, without a new round.
+        try std.testing.expectEqual(@as(u64, 1), (try p.submitAtPrefix(first, 1, "success", rng.random(), 0, &sink, 0)).cut.index);
+        try std.testing.expectError(error.IntentConflict, p.submitAtPrefix(second, 2, "reject", rng.random(), 0, &sink, 0));
+        try std.testing.expectError(error.PrefixChanged, p.submitResultAfter(2, 2, "reject", rng.random(), 0, &sink, 0));
+        try std.testing.expectError(error.RequestConflict, p.submitAtPrefix(first, 1, "changed", rng.random(), 0, &sink, 0));
+        try std.testing.expectEqual(@as(u64, 3), p.log.committed);
+        try std.testing.expectEqual(3, watch.applications);
         try file.writePositionalAll(io, "bad", 0);
         try std.testing.expectError(error.InvalidApplicationResult, sink.raftReturnOutcome(group_id, 1, Log.digest(1, "success"), try p.log.prefixHash(1)));
         var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 0 };
@@ -3224,6 +3300,34 @@ fn exerciseTypedOutcome(compact: bool) !void {
     }
     try file.setLength(io, end);
     try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+
+    // Resolve the same lost replies on a different voter with an independent
+    // checkpoint and no connection to the original submitter.
+    cluster.stop(0);
+    cluster.stop(2);
+    try cluster.recover(2);
+    const cold = &cluster.peers[2];
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    var recovered: Watch = .{};
+    var other_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    var replica = try Cursor.openWithResults(io, other.dir, cold.log, other_machine.stateMachine(), .create, .{
+        .native_policy = .allow_native,
+        .ptr = &recovered,
+        .apply = Watch.apply,
+        .rejection = Watch.rejection,
+    });
+    defer replica.deinit();
+    if (cold.log.committed < second.cut.index) {
+        try std.testing.expectError(error.MissingCommittedPrefix, cold.submitAtPrefix(second, 2, "reject", rng.random(), 0, &replica, 0));
+    }
+    var cold_capture = Capture{ .peer = cold };
+    try std.testing.expectEqual(@as(u64, 3), try cold.readSnapshot(&replica, rng.random(), 3, 64, &cold_capture));
+    try std.testing.expectEqual(3, recovered.applications);
+    try std.testing.expectEqual(@as(u64, 1), (try cold.submitAtPrefix(first, 1, "success", rng.random(), 0, &replica, 0)).cut.index);
+    try std.testing.expectError(error.IntentConflict, cold.submitAtPrefix(second, 2, "reject", rng.random(), 0, &replica, 0));
+    try std.testing.expectEqual(3, recovered.applications);
+    try std.testing.expectEqual(@as(u64, 3), cold.log.committed);
 }
 
 test "QuePaxa HTTP retries receipt and checkpoint disk exhaustion without reapplying a command" {
@@ -3434,11 +3538,19 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         try std.testing.expectEqual(2, try restored.appliedIndex(group_id));
         try std.testing.expectEqual(1, try peer.submitResult(1, "success", random.random(), 32, &restored, 0));
         try std.testing.expectError(error.IntentConflict, peer.submitResult(2, "reject", random.random(), 32, &restored, 0));
+        // A lost reply can be resolved after recovery only from the exact
+        // checkpointed command. These two requests use explicit IDs.
+        const late = try peer.commandResult(1, 1, "success", &restored);
+        try std.testing.expectEqual(1, try late.requireSuccess());
+        try std.testing.expectError(error.WrongApplicationResult, peer.commandResult(1, 2, "success", &restored));
+        try std.testing.expectError(error.WrongApplicationResult, peer.commandResult(1, 1, "different", &restored));
+        const rejected = try peer.commandResult(2, 2, "reject", &restored);
+        try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
         // An identified receipt cannot resolve a slot-bound invocation.
         try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(1, 1, "success", &restored));
         const rejection = try restored.commandResult(group_id, 2, Log.digest(2, "reject"), try peer.log.prefixHash(2));
         try std.testing.expect(rejection.primary_effect_absent);
-        try std.testing.expectEqual(3, try peer.submitResult(3, "later", random.random(), 32, &restored, 1));
+        try std.testing.expectEqual(3, try peer.submitSlotBoundResultAfter(2, 73, "later", random.random(), 32, &restored, 1));
     }
     try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
     try std.testing.expectEqual(3, app.installs);
@@ -3446,6 +3558,18 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
         defer advanced.deinit();
         try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+        // A timed-out restore uses a slot-bound receipt. After reopening the
+        // journal, the slot, nonce and bytes must still agree. A busy peer
+        // cannot be queued behind when the original deadline has elapsed.
+        {
+            try peer.mutex.lock(io);
+            defer peer.mutex.unlock(io);
+            try std.testing.expectError(error.ReadUnavailable, peer.trySlotBoundCommandResult(3, 73, "later", &advanced));
+        }
+        const receipt = try peer.trySlotBoundCommandResult(3, 73, "later", &advanced);
+        try std.testing.expectEqual(3, try receipt.requireSuccess());
+        try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 74, "later", &advanced));
+        try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(3, 73, "different", &advanced));
         try std.testing.expectEqual(4, try peer.submitSlotBoundResultAfter(3, 11, "success", random.random(), 32, &advanced, 1));
         try std.testing.expectError(error.IntentConflict, peer.submitSlotBoundResultAfter(4, 12, "reject", random.random(), 32, &advanced, 1));
     }

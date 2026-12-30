@@ -199,6 +199,7 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
         },
         .apply_sql_prepared_transaction => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
+            if (wire.requiresStatementTransaction(bytes)) break :blk topology_protocol.statement_version;
             if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
             if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
             const publication = wire.sqlPreparedPublicationDecoder(bytes) orelse break :blk null;
@@ -250,6 +251,7 @@ pub fn isNativeRelationDecoder(version: u16) bool {
 }
 
 pub fn topologyActivationDecoder(version: u16) ?u16 {
+    if (version == topology_protocol.statement_version) return version;
     if (@import("catalog_lifecycle.zig").supportsDecoder(version) or isNativeRelationDecoder(version)) return version;
     return if (version <= table_topology_version)
         0
@@ -721,6 +723,7 @@ const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
 const unpublished_fk_cancel_decoder_key = "quepaxa/catalog-unpublished-fk-cancel-v1";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
+const statement_decoder_key = "quepaxa/catalog-statement-decoder-v1";
 const job_state_decoder_key = "quepaxa/catalog-job-state-decoder-v1";
 
 const split_five_voter_decoder_key = "quepaxa/catalog-split-cutover-five-voters-v1";
@@ -730,11 +733,126 @@ fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
     return if (source_epoch == null) split_cutover_decoder_key else split_successor_cutover_decoder_key;
 }
 
+// An enrolled roster can reuse its proof. The conditional proposal still
+// checks live decoder support for the exact voters at the chosen cut.
+pub fn prepareStatementActivation(group: anytype, request: RequestContext) !void {
+    try request.ensureActive();
+    if (try group.mountedSuccessorReady()) return;
+    try group.ensureMountedSuccessorActivation(request);
+}
+
+test "QuePaxa split planning reuses only a matching mounted activation and enrollment" {
+    const Fixture = struct {
+        ready: bool = true,
+        checks: usize = 0,
+        attempts: usize = 0,
+
+        fn mountedSuccessorReady(self: *@This()) !bool {
+            self.checks += 1;
+            return self.ready;
+        }
+
+        fn ensureMountedSuccessorActivation(self: *@This(), _: RequestContext) !void {
+            self.attempts += 1;
+            return error.ApplicationDecoderUnavailable;
+        }
+    };
+    var group = Fixture{};
+    var canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, prepareStatementActivation(&group, .{ .cancellation = .fromAtomic(&canceled) }));
+    try std.testing.expectEqual(0, group.checks);
+    try prepareStatementActivation(&group, .{});
+    try std.testing.expectEqual(0, group.attempts);
+    group.ready = false;
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareStatementActivation(&group, .{}));
+    try std.testing.expectEqual(1, group.attempts);
+}
+
+test "QuePaxa split planning and a fresh transaction require the same statement decoder" {
+    const a = std.testing.allocator;
+    const wire = @import("schema_reader_wire.zig");
+    const service = @import("service.zig");
+    const version = topology_protocol.statement_version;
+    // Exercise all three catalog operations that can introduce a marked
+    // roster or commit its assigned time before the table's first split.
+    for ([_][]const u8{
+        \\{"operation":{"admit":{"participants":[{"route":{"statement_timeline":null}},{"route":{"statement_timeline":{"lineage":[1]}}}]}}}
+        ,
+        \\{"operation":{"cancel_admission":{"original":{"participants":[{"route":{"statement_timeline":{}}}]}}}}
+        ,
+        \\{"operation":{"advance":{"action":{"prepare_statement":{"mask":3}}}}}
+        ,
+    }) |bytes| {
+        const command: storage.TransitionCommand = .{ .apply_sql_prepared_transaction = bytes };
+        try std.testing.expect(wire.requiresStatementTransaction(bytes));
+        try std.testing.expectEqual(@as(?u16, version), try preparedCatalogDecoder(a, command));
+        try std.testing.expectEqual(version, try service.transitionRequiredCoordinatedDecoderVersion(a, command));
+    }
+    for ([_][]const u8{
+        \\{"operation":{"admit":{"participants":[{"route":{"statement_timeline":null}}]}}}
+        ,
+        \\{"operation":{"replication_admit":{"participants":[{"route":{"statement_timeline":{}}}]}}}
+        ,
+        \\{"operation":{"advance":{"action":{"prepare":{}}}},"value":"prepare_statement"}
+        ,
+    }) |bytes| try std.testing.expect(!wire.requiresStatementTransaction(bytes));
+}
+
+test "QuePaxa split planning rejects fresh unmarked documents without blocking recovery or relational owners" {
+    const Table = @import("table_manager.zig").TableRecord;
+    const Catalog = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        metadata_group_id: u64 = 21,
+        table: Table = .{ .table_id = 7, .name = "docs" },
+
+        pub fn projectedStore(self: *@This()) ?*@This() {
+            return self;
+        }
+
+        pub fn getTable(self: *@This(), _: std.mem.Allocator, group: u64, id: u64) !?Table {
+            try std.testing.expectEqual(self.metadata_group_id, group);
+            try std.testing.expectEqual(self.table.table_id, id);
+            return self.table;
+        }
+
+        pub fn statementSplitBasis(_: *@This(), _: u64, _: u64, _: anytype) !?@import("storage/raft_apply_contract.zig").SplitBasis {
+            return .{ .mounted = true, .activation = @splat(1), .generation = 2, .active = false, .ranges = 1 };
+        }
+    };
+    const plan = @import("service.zig").MetadataHttpService.statementSplitCommand;
+    var owner = Catalog{};
+    const row: @import("transition_state.zig").SplitTransitionRecord = .{
+        .transition_id = 3,
+        .attempt_epoch = 1,
+        .source_group_id = 101,
+        .destination_group_id = 102,
+        .split_key = "m",
+        .table_contract = .{ .table_id = owner.table.table_id, .table_name = owner.table.name },
+    };
+    for ([_]bool{ false, true }) |marked| {
+        owner.table.requires_statement_timeline = marked;
+        try std.testing.expectError(error.InvalidTableTransitionFence, plan(&owner, row, null, .prepare, .{}));
+        try std.testing.expect(try plan(&owner, row, .prepare, .bootstrap_peer, .{}) == null);
+    }
+    owner.table.statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 3 };
+    const command = try plan(&owner, row, null, .prepare, .{}) orelse return error.ExpectedStatementSplit;
+    try std.testing.expect(command == .advance_statement_split and command.advance_statement_split.mounted_reservation);
+
+    // The same compact contract carries no information about storage mode.
+    owner.table.statement_timeline = null;
+    owner.table.requires_statement_timeline = false;
+    owner.table.schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    try std.testing.expect(try plan(&owner, row, null, .prepare, .{}) == null);
+}
+
 fn reservedJobAuthorityKey(key: []const u8) bool {
     return std.mem.eql(u8, key, ranked.key) or std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, raft_restore_placement_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
+        std.mem.eql(u8, key, statement_decoder_key) or
         std.mem.eql(u8, key, split_five_voter_decoder_key) or
         std.mem.eql(u8, key, online_merge_work_decoder_key) or std.mem.eql(u8, key, job_state_decoder_key) or
         std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key) or std.mem.eql(u8, key, hidden_fk_placement_key);
@@ -865,6 +983,7 @@ pub fn Group(comptime Peer: type) type {
         const Self = @This();
         peer: *Peer,
         store: *storage.ApplyStore,
+        split_rounds: @import("service.zig").MetadataHttpService.SplitRounds = .{},
         max_entries: usize = 128,
         max_rounds: usize = 128,
         replica_transport: ?@import("managed_cohort_coordinator.zig").ReplicaTransport = null,
@@ -916,6 +1035,11 @@ pub fn Group(comptime Peer: type) type {
                 try self.peer.applyThrough(index, self, self.max_entries);
             }
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            // Reopening a timeline requires its decoder even if this peer
+            // can replay the underlying rows.
+            const floor = try self.store.statementProtocol(cfg.group, .{});
+            if (floor.format == .native and self.peer.config.decoder_version < topology_protocol.statement_version)
+                return error.ApplicationDecoderUnavailable;
         }
 
         pub fn readBarrier(self: *Self) !u64 {
@@ -1130,7 +1254,7 @@ pub fn Group(comptime Peer: type) type {
             return self.captureReadCut(&combined);
         }
 
-        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: placement.Backend, request: RequestContext) !?u64 {
+        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: ?placement.Backend, request: RequestContext) !?u64 {
             const Driver = struct {
                 group: *Self,
                 peer: *Peer,
@@ -1479,7 +1603,7 @@ pub fn Group(comptime Peer: type) type {
             // Admission and decoder activation still require the certified
             // read position. Only the choice of proposal slot is relaxed.
             if (request_id == activation_request) return error.ReservedCatalogActivation;
-            try self.validateUserProposal(cut.index, command, false);
+            try self.admitUserProposal(cut.index, command, false);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             return self.submitEncoded(null, request_id, encoded, submitted, .{});
@@ -1677,7 +1801,7 @@ pub fn Group(comptime Peer: type) type {
             try request.ensureActive();
             const cut = try self.readWorkCut(token);
             if (expected) |observed| if (!std.meta.eql(cut, observed)) return error.PrefixChanged;
-            try self.validateUserProposal(cut.index, command, true);
+            try self.admitUserProposal(cut.index, command, true);
             try self.applyObservedAfterInContext(cut, command, request);
         }
 
@@ -1726,11 +1850,11 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool, submitted: ?*bool) !CommittedReceipt {
-            try self.validateUserProposal(prefix, command, owns_work);
+            try self.admitUserProposal(prefix, command, owns_work);
             return self.proposeAtObserved(prefix, request_id, command, submitted);
         }
 
-        fn validateUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
+        fn admitUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
             if (command == .remove_job_state_if_matches or
                 (command == .compare_and_set_job_state and jobs.isAgentStateKey(command.compare_and_set_job_state.key)))
             {
@@ -1758,6 +1882,19 @@ pub fn Group(comptime Peer: type) type {
                 .complete_replication_source_retirement,
                 => if (!owns_work or prefix == null) return error.NotLeader,
                 else => {},
+            }
+            // Both journaled and ordinary mutations can reserve a timeline.
+            // Enrollment consumes a slot without submitting the user's CREATE.
+            // Require its caller to rederive authorization at the new cut.
+            if (try command.reservesStatementTimeline(self.peer.alloc)) {
+                const index = prefix orelse return error.ApplicationDecoderUnavailable;
+                const version = topology_protocol.statement_version;
+                // Encoding still checks the current capability and a live quorum.
+                // Only an absent or stale membership needs an enrollment cut.
+                if (try self.decoderCapabilityReady(statement_decoder_key, version)) return;
+                const cut = try self.cutAt(index);
+                if (try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, version))
+                    return error.PrefixChanged;
             }
         }
 
@@ -1804,6 +1941,73 @@ pub fn Group(comptime Peer: type) type {
             );
         }
 
+        // Enroll before taking the first irreversible table fence. A new
+        // work owner can recover with a quorum in the same configuration.
+        fn mountedSuccessorActivation(self: *const Self) topology_protocol.Activation {
+            var value = self.topologyActivation(topology_protocol.statement_version);
+            value.statement_decoder_v1 = true;
+            return value;
+        }
+
+        /// Install decoder readiness before proposing a reservation. The
+        /// caller still compares its original catalog prefix at admission.
+        /// A capability append invalidates that prefix like any other write.
+        pub fn ensureMountedSuccessorActivation(self: *Self, request: RequestContext) !void {
+            try request.ensureActive();
+            const activation = self.mountedSuccessorActivation();
+            const cut = try self.readCut();
+            const enrolled = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, activation.version);
+            if (try self.store.topologyActivation(cut.group)) |prior| {
+                if (prior.satisfies(activation)) return;
+            }
+            const observed = if (enrolled) try self.readCut() else cut;
+            const bytes = try std.json.Stringify.valueAlloc(self.peer.alloc, activation, .{});
+            defer self.peer.alloc.free(bytes);
+            try self.applyObservedAfterInContext(observed, .{ .activate_topology_protocol = bytes }, request);
+            try request.ensureActive();
+            if (!try self.mountedSuccessorReady()) return error.ApplicationDecoderUnavailable;
+        }
+
+        pub fn mountedSuccessorReady(self: *Self) !bool {
+            const activation = self.mountedSuccessorActivation();
+            const applied = try self.store.topologyActivation(self.peer.log.config.group) orelse return false;
+            return applied.satisfies(activation) and try self.decoderCapabilityReady(statement_decoder_key, activation.version);
+        }
+
+        pub fn planSplitReservation(self: *Self, arena: std.mem.Allocator, record: @import("transition_state.zig").SplitTransitionRecord, expected: u64, request: RequestContext) !storage.TransitionCommand {
+            const service = @import("service.zig");
+            const Planner = struct {
+                group: *Self,
+                alloc: std.mem.Allocator,
+                metadata_group_id: u64,
+
+                pub fn projectedStore(planner: *@This()) ?*storage.ApplyStore {
+                    return planner.group.store;
+                }
+
+                pub fn ensureMountedSuccessorActivation(planner: *@This(), ctx: RequestContext) !void {
+                    try prepareStatementActivation(planner.group, ctx);
+                }
+            };
+            if (record.attempt_epoch == 0 or record.attempt_epoch - 1 != expected) return error.InvalidSplitAdmission;
+            var planner = Planner{ .group = self, .alloc = self.peer.alloc, .metadata_group_id = self.peer.log.config.group };
+            const command = try service.MetadataHttpService.statementSplitCommand(&planner, record, null, .prepare, request) orelse
+                return .{ .admit_split_transition = .{ .record = record, .expected_source_epoch = expected } };
+            // The mounted source adapter cannot drive a coordinated
+            // referential-integrity cut. Never reserve an unserviceable job.
+            if (!command.advance_statement_split.mounted_reservation or record.table_contract.integrity_protocol != .none)
+                return error.InvalidSplitAdmission;
+            return service.bindSplitParents(&planner, arena, command, request);
+        }
+
+        pub fn ensureStatementReady(self: *Self, token: jobs.WorkToken) !void {
+            const cut = try self.readWorkCut(token);
+            // encodeProposalAt checks the live quorum when publishing.
+            // Only a missing or stale enrollment needs another probe here.
+            if (try self.decoderCapabilityReady(statement_decoder_key, topology_protocol.statement_version)) return;
+            _ = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.statement_version);
+        }
+
         pub fn enrollRaftRestorePlacementAt(self: *Self, cut: ReadCut) !bool {
             return self.enrollDecoderCapabilityAt(cut, raft_restore_placement_key, topology_protocol.quepaxa_raft_restore_placement_version);
         }
@@ -1843,6 +2047,19 @@ pub fn Group(comptime Peer: type) type {
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), unpublished_fk_cancel_decoder_key, version);
         }
 
+        /// Only decoder observations precede this error. The user's command
+        /// hasn't been submitted and a missing reply is not a version mismatch.
+        fn requireProofDecoders(self: *Self, version: u16, comptime threshold: enum { every, quorum }) !void {
+            const result = switch (threshold) {
+                .every => self.peer.requireProofDecoderVersion(version),
+                .quorum => self.peer.requireProofDecoderQuorum(version),
+            };
+            result catch |err| switch (err) {
+                error.DecoderProbeUnavailable => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+        }
+
         // An unreachable voter cannot prove the cluster needs an upgrade.
         // Both forms of initial enrollment require all voters to answer.
         fn requireNewDecoder(self: *Self, version: u16) !void {
@@ -1863,14 +2080,19 @@ pub fn Group(comptime Peer: type) type {
             const expected = self.decoderCapability(version);
             const previous = try self.store.getJobState(a, cfg.group, key);
             defer if (previous) |bytes| a.free(bytes);
+            const statement = std.mem.eql(u8, key, statement_decoder_key);
             if (previous) |bytes| {
                 if (std.mem.eql(u8, bytes, &expected)) {
-                    if (need == .required) try self.peer.requireDecoderQuorum(version);
+                    if (need == .required) {
+                        if (statement) try self.requireProofDecoders(version, .quorum) else try self.peer.requireDecoderQuorum(version);
+                    }
                     return false;
                 }
             }
             switch (need) {
-                .required => try self.requireNewDecoder(version),
+                .required => {
+                    if (statement) try self.requireProofDecoders(version, .every) else try self.requireNewDecoder(version);
+                },
                 .opportunistic => if (try self.peer.decoderSupport(version) != .supported) return false,
             }
             const previous_digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
@@ -1892,6 +2114,25 @@ pub fn Group(comptime Peer: type) type {
 
         fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
+            const needs_statement_activation = switch (command) {
+                .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => true,
+                .apply_sql_prepared_transaction => |bytes| @import("schema_reader_wire.zig").requiresStatementTransaction(bytes),
+                else => false,
+            };
+            if (needs_statement_activation or command == .prepare_statement_timeline or command == .activate_statement_timeline or
+                try command.reservesStatementTimeline(self.peer.alloc))
+            {
+                const version = topology_protocol.statement_version;
+                if (prefix == null) return error.ApplicationDecoderUnavailable;
+                const ready = if (needs_statement_activation) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
+                if (!ready) return error.ApplicationDecoderUnavailable;
+                // A new split binds every parent. One successful full-roster
+                // probe also proves quorum. Recovery uses its durable activation.
+                if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
+                    if (command.advance_statement_split.parents.len == 0) return error.InvalidSplitAdmission;
+                    try self.requireProofDecoders(version, .every);
+                } else try self.requireProofDecoders(version, .quorum);
+            }
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             try storage.validateTransitionCommandDataGroupIds(command);
@@ -1923,10 +2164,21 @@ pub fn Group(comptime Peer: type) type {
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
                 defer parsed.deinit();
                 const activation = parsed.value;
+                // Only mountedSuccessorActivation can certify statement support
+                // on this backend. Numeric activation cannot confer it.
+                if (activation.statement_decoder_v1 and
+                    !std.meta.eql(activation, self.mountedSuccessorActivation())) return error.WrongCatalogCut;
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
-                    if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
-                    try self.requireNewDecoder(decoder);
+                    if (prefix == null) return error.WrongCatalogCut;
+                    if (activation.statement_decoder_v1) {
+                        if (!try self.decoderCapabilityReady(statement_decoder_key, activation.version)) return error.ApplicationDecoderUnavailable;
+                    } else if (!std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
+                    if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {
+                        // No proposal has been encoded or dispatched. A failed
+                        // probe must reacquire a cut, never lower the proof floor.
+                        try self.requireProofDecoders(decoder, .every);
+                    } else try self.requireNewDecoder(decoder);
                 }
             }
             if (lostNativeSettlement(command) or (command == .apply_restore_staging and try @import("catalog_lifecycle.zig").hasNativeDropReservation(self.peer.alloc, command))) {
@@ -1989,6 +2241,11 @@ pub fn Group(comptime Peer: type) type {
                         const version = topology_protocol.consensus_proof_version;
                         if (!try self.decoderCapabilityReady(split_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
                         try self.peer.requireDecoderQuorum(version);
+                    } else if (try self.mountedSuccessorReady()) {
+                        // The mounted enrollment already covers every voter
+                        // of this incarnation. Continue accepted placements
+                        // after failover with a live decoder quorum.
+                        try self.peer.requireDecoderQuorum(topology_protocol.statement_version);
                     } else {
                         try self.peer.requireDecoderVersion(topology_protocol.quepaxa_split_placement_version);
                     }
@@ -2173,14 +2430,13 @@ pub fn Group(comptime Peer: type) type {
             if (command == .apply_transaction_sessions) return error.NotLeader;
             // Journaled proposals have a request identity but no worker
             // assignment. Enforce the same admission rules before sending.
-            try self.validateUserProposal(cut.index, command, false);
+            try self.admitUserProposal(cut.index, command, false);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const nonce = random.int(u64);
-            if (submitted) |observed| observed.* = true;
-            const index = try self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds);
+            const index = try self.submitAfterObserved(cut.index, .{ .journal = nonce }, encoded, random, submitted);
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
             return self.captureReceipt(index, null, value);
         }
@@ -2205,18 +2461,32 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             try context.ensureActive();
-            if (submitted) |observed| observed.* = true;
             const index = if (prefix) |cut|
-                self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds) catch |err| {
-                    // PrefixChanged proves a different command won this slot.
-                    if (err == error.PrefixChanged) if (submitted) |sent| {
-                        sent.* = false;
-                    };
-                    return err;
-                }
-            else
-                try self.peer.submit(request_id, encoded, random, self.max_rounds);
+                try self.submitAfterObserved(cut, .{ .identified = request_id }, encoded, random, submitted)
+            else blk: {
+                if (submitted) |sent| sent.* = true;
+                break :blk try self.peer.submit(request_id, encoded, random, self.max_rounds);
+            };
             return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));
+        }
+
+        const ProposalId = union(enum) { journal: u64, identified: u128 };
+
+        fn submitAfterObserved(self: *Self, cut: u64, id: ProposalId, encoded: []const u8, random: std.Random, submitted: ?*bool) !u64 {
+            const prior = if (submitted) |sent| sent.* else false;
+            if (submitted) |sent| sent.* = true;
+            const result = switch (id) {
+                .journal => |nonce| self.peer.submitSlotBoundAfter(cut, nonce, encoded, random, self.max_rounds),
+                .identified => |request_id| self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds),
+            };
+            return result catch |err| {
+                // A different value won this slot. Preserve uncertainty from
+                // any earlier attempt even if the cut moved after preflight.
+                if (err == error.PrefixChanged) if (submitted) |sent| {
+                    sent.* = prior;
+                };
+                return err;
+            };
         }
 
         fn captureReceipt(self: *Self, index: u64, request_id: ?u128, value: u256) !CommittedReceipt {

@@ -73,9 +73,23 @@ pub const planCheckpointApply = @import("merge_contract.zig").planCheckpointAppl
 /// the receiver. They cannot be enrolled by a later baseline or worker.
 /// Only the exact retired donor interval is excluded, never a live base row.
 pub fn retainedAfterRollback(alloc: std.mem.Allocator, txn: anytype, document: []const u8) !bool {
+    return excludeWork(alloc, txn, document, false);
+}
+
+/// A statement receiver writes a hidden image before it owns the rows.
+/// Its copy fence disappears on rollback, but the abandoned rows remain
+/// out of bounds until scrubbed. Baseline and repair must also skip them.
+/// Legacy withdrawal authority still requires the exact rollback record.
+pub fn deferProducerWork(alloc: std.mem.Allocator, txn: anytype, document: []const u8) !bool {
+    return excludeWork(alloc, txn, document, true);
+}
+
+fn excludeWork(alloc: std.mem.Allocator, txn: anytype, document: []const u8, comptime scheduling: bool) !bool {
     const ranges = @import("range_state.zig");
     const recorded = txn.get(ranges.range_key) catch |err| if (err == error.NotFound) return false else return err;
     if ((try ranges.decodeRangeBorrowed(recorded)).contains(document)) return false;
+    if (scheduling and !@import("group_source_identity.zig").isAnchor(document) and
+        try @import("../statement_range.zig").hasInstalledTimeline(txn)) return true;
     const raw = txn.get(key) catch |err| if (err == error.NotFound) return false else return err;
     var state = try decodeAlloc(alloc, raw);
     defer state.deinit(alloc);

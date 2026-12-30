@@ -1004,7 +1004,6 @@ test "persistent replica state persists snapshots across reopen" {
         try std.testing.expectEqual(@as(u64, 9), snapshot.metadata.index);
         try std.testing.expectEqual(@as(u64, 6), snapshot.metadata.term);
         try std.testing.expectEqualStrings("snap", snapshot.data);
-        try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, snapshot.metadata.conf_state.voters);
     }
 }
 

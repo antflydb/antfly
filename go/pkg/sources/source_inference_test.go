@@ -33,7 +33,7 @@ import (
 )
 
 func TestSourceInference(t *testing.T) {
-	for _, mode := range []string{"ask", "answer", "bad_index", "bad_citation", "revoked", "live_disabled", "too_low", "changed_before_generation", "bad_threshold"} {
+	for _, mode := range []string{"ask", "answer", "bad_index", "bad_citation", "revoked", "live_disabled", "too_low", "changed_before_generation", "viewer_decision", "viewer_generation", "bad_threshold"} {
 		t.Run(mode, func(t *testing.T) {
 			var changed atomic.Bool
 			var decisions, generations atomic.Int32
@@ -48,7 +48,7 @@ func TestSourceInference(t *testing.T) {
 					if r.Header.Get("Authorization") != "Bearer judge" || !strings.Contains(string(body), "rejected") || !strings.Contains(string(body), "accepted") {
 						t.Error("decision request")
 					}
-					if mode == "changed_before_generation" {
+					if mode == "changed_before_generation" || mode == "viewer_decision" {
 						changed.Store(true)
 					}
 					i := 1
@@ -61,7 +61,7 @@ func TestSourceInference(t *testing.T) {
 					if r.Header.Get("Authorization") != "Bearer agent" || strings.Contains(string(body), "rejected") || !strings.Contains(string(body), "accepted") || !strings.Contains(string(body), `"queries":[]`) || !strings.Contains(string(body), `"name":"source_search"`) {
 						t.Error("unfiltered or invalid agent request")
 					}
-					if mode == "revoked" {
+					if mode == "revoked" || mode == "viewer_generation" {
 						changed.Store(true)
 					}
 					if mode == "bad_citation" {
@@ -77,9 +77,13 @@ func TestSourceInference(t *testing.T) {
 			config := &SourceInference{AllowLive: mode != "live_disabled", DecisionModel: "fixture", DecisionsToken: "judge", DecisionsURL: backend.URL + "/ai/v1/decisions", AgentToken: "agent", AgentURL: backend.URL + "/db/v1/agents/retrieval", Generator: json.RawMessage(`{"model":"local-generator","provider":"antfly"}`)}
 			resolve := func(context.Context) ([]SearchTarget, error) {
 				target := fixtureTarget("chat", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
-					return RankedPage{Hits: []management.RankedHit{{ItemId: "a", Title: "rejected"}, {ItemId: "b", Title: "accepted", Uri: "private-link"}}}, nil
+					p := RankedPage{Hits: []management.RankedHit{{ItemId: "a", Title: "rejected"}, {ItemId: "b", Title: "accepted", Uri: "private-link"}}}
+					if strings.HasPrefix(mode, "viewer_") {
+						p.proofs = []viewerProof{{items: []ViewerItem{{FileID: "a"}, {FileID: "b"}}, check: func(context.Context, []ViewerItem) ([]bool, error) { return []bool{true, !changed.Load()}, nil }}}
+					}
+					return p, nil
 				}))
-				if changed.Load() {
+				if changed.Load() && !strings.HasPrefix(mode, "viewer_") {
 					target.Fence = "revoked"
 				}
 				return []SearchTarget{target}, nil
@@ -102,11 +106,17 @@ func TestSourceInference(t *testing.T) {
 			}
 			out, err := f.RankedSearch(ctx, q)
 			switch mode {
-			case "revoked", "changed_before_generation", "bad_threshold":
+			case "revoked", "changed_before_generation", "viewer_decision", "viewer_generation", "bad_threshold":
 				require.Error(t, err)
 				require.Empty(t, out.Hits)
 				require.Empty(t, out.Answer)
-				if mode != "revoked" {
+				if mode == "viewer_generation" {
+					require.Equal(t, int32(1), generations.Load())
+				}
+				if mode == "viewer_decision" {
+					require.Equal(t, int32(1), decisions.Load())
+				}
+				if mode != "revoked" && mode != "viewer_generation" {
 					require.Zero(t, generations.Load())
 				}
 				return

@@ -19,6 +19,9 @@ const callbacks = @import("../runtime_callback_abi.zig");
 const types = @import("db/types.zig");
 
 pub const View = struct {
+    /// Coordinated scans report the number of owner cursors actually opened.
+    /// Do not infer it from matching rows or reopen the catalog for profiling.
+    groups_queried: usize = 0,
     /// Acknowledgement of an exact unranked text selection. Missing proof is
     /// never permission to run a primary scan for a requested text predicate.
     text_filter_digest: ?[32]u8 = null,
@@ -124,6 +127,13 @@ pub const View = struct {
         pub fn bind(self: *Controlled, owner: *anyopaque, methods: *const Methods, text: ?[32]u8, indexes: ?[32]u8) View {
             self.* = .{ .owner = owner, .methods = methods };
             return .{ .ptr = self, .vtable = &local, .text_filter_digest = text, .required_indexes_digest = indexes };
+        }
+        /// A local cleanup may absorb only its own controlled owners.
+        /// A foreign boundary or another owner's methods must close itself.
+        pub fn ownerFor(view: View, methods: *const Methods) ?*anyopaque {
+            if (view.boundary_dispatch != Abi.local_dispatch or view.vtable != &local) return null;
+            const slot = cast(view.ptr);
+            return if (slot.methods == methods) slot.owner else null;
         }
         fn cast(raw: *anyopaque) *Controlled {
             return @ptrCast(@alignCast(raw));

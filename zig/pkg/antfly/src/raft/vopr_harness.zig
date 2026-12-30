@@ -38,13 +38,7 @@ const data_mod = @import("../data/mod.zig");
 const data_shard_state_store = @import("../data/storage/shard_state_store.zig");
 const backend_runtime_mod = @import("antfly_local_sources").storage_background_runtime;
 
-const simulation_transition_table_contract: metadata_mod.TransitionTableContract = .{
-    .table_id = 1,
-    .table_name = "docs",
-    .indexes_json = "{}",
-    .source_identity = .{ .shard_id = 1, .range_id = 1 },
-    .target_identity = .{ .shard_id = 1, .range_id = 1 },
-};
+const simulation_transition_table_contract = service.test_transition_table_contract;
 
 fn applySimulationMetadataCommands(
     store: *metadata_mod.RaftApplyStore,

@@ -173,7 +173,7 @@ func (s *SourceInference) generate(ctx context.Context, question string, hits []
 	return text
 }
 
-func (f Federation) infer(ctx context.Context, r management.RankedRequest, selected []SearchTarget, out management.RankedResponse) (management.RankedResponse, error) {
+func (f Federation) infer(ctx context.Context, r management.RankedRequest, selected []SearchTarget, pages []RankedPage, out management.RankedResponse) (management.RankedResponse, error) {
 	if len(out.Hits) == 0 {
 		if r.Task == "answer" {
 			out.AnswerStatus = "insufficient_evidence"
@@ -202,8 +202,21 @@ func (f Federation) infer(ctx context.Context, r management.RankedRequest, selec
 		threshold = *r.Threshold
 	}
 	checked := func() bool {
-		ts, rev, err := f.resolve(ctx)
-		return err == nil && len(ts) > 0 && rev == r.Revision && ctx.Err() == nil && current()
+		failures, err := f.verifyPages(ctx, pages, func(ts []SearchTarget, rev string) error {
+			if len(ts) == 0 || rev != r.Revision || !current() {
+				return management.Failure(409, "access_changed")
+			}
+			return nil
+		})
+		if err != nil {
+			return false
+		}
+		for _, failure := range failures {
+			if failure != nil {
+				return false
+			}
+		}
+		return ctx.Err() == nil
 	}
 	denied := func() (management.RankedResponse, error) {
 		return management.RankedResponse{}, management.Failure(409, "access_changed")

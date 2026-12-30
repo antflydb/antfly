@@ -17,7 +17,6 @@
 const std = @import("std");
 const checkpoint_storage = @import("replication_checkpoint");
 const handoff = @import("handoff.zig");
-const request_identity = @import("request_identity.zig");
 const return_image = @import("return_image.zig");
 
 pub const Destination = struct {
@@ -179,6 +178,7 @@ fn localHistory(alloc: std.mem.Allocator, log: anytype, application: anytype, de
     plan.source_voters = try owned.dupe(u64, plan.source_voters);
     plan.target_voters = try owned.dupe(u64, plan.target_voters);
     var rows: std.ArrayList(handoff.ReplayReceipt) = .empty;
+    var scoped: handoff.ScopedOutcomes = .{};
     var hash = try log.prefixHash(offset);
     while (offset < index) {
         const entry = (try log.next(alloc, offset)) orelse return error.IncompleteHandoff;
@@ -188,15 +188,12 @@ fn localHistory(alloc: std.mem.Allocator, log: anytype, application: anytype, de
         hash = entry.extendPrefix(hash);
         if (entry.disposition != .execute) continue;
         const outcome = try application.raftReturnOutcome(group, offset, entry.value, hash);
-        try rows.append(owned, .{
-            .index = offset,
-            .request = entry.content.request,
-            .value = entry.value,
-            .outcome = try owned.dupe(u8, &outcome),
-            .request_digest = try request_identity.fromAdmitted(entry.content.bytes()),
-        });
+        var row = (try scoped.observe(entry, &outcome)) orelse continue;
+        row.outcome = try owned.dupe(u8, row.outcome);
+        try rows.append(owned, row);
     }
     if (!std.mem.eql(u8, &hash, &prefix)) return error.ConflictingHandoff;
+    plan.scoped_outcomes_sha256 = scoped.finish();
     plan.receipts_sha256 = try plan.receiptHash(rows.items);
     return .{ .arena = arena, .plan = plan, .receipts = rows.items };
 }
@@ -295,7 +292,7 @@ test "QuePaxa protected native return pins the exact capture across restart and 
     };
     const root: [32]u8 = @splat(12);
     const key = handoff.voterKey(root, cfg.group, cfg.node);
-    const command = try request_identity.addToBatch(a, @splat(8), "{\"table\":\"docs\"}");
+    const command = try @import("request_identity.zig").addToBatch(a, @splat(8), "{\"table\":\"docs\"}");
     defer a.free(command);
     const value = Log.digest(5, command);
     var wal: qp.testing.MemoryWal = .{ .allocator = a };

@@ -567,10 +567,12 @@ fn tryAppendDirectBulkWal(backend: anytype, state: anytype) !bool {
     return true;
 }
 
-pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable) !void {
+pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *ActiveMemTable, ordered: bool) !void {
     if (incoming.entryCount() == 0) return;
     if (comptime @TypeOf(backend.mutable) == ActiveMemTable) {
-        var candidate = if (@hasDecl(@TypeOf(backend.*), "prepareAndAppendWalForMutable"))
+        var candidate = if (@hasDecl(@TypeOf(backend.*), "prepareMutableCommit"))
+            try backend.prepareMutableCommit(incoming, ordered)
+        else if (@hasDecl(@TypeOf(backend.*), "prepareAndAppendWalForMutable"))
             try backend.prepareAndAppendWalForMutable(incoming)
         else blk: {
             var prepared = try backend.mutable.preparePublication(allocator, incoming);
@@ -578,11 +580,15 @@ pub fn publishMutableWithWal(backend: anytype, allocator: Allocator, incoming: *
             try backend.appendWalForMutable(incoming);
             break :blk prepared;
         };
-        defer candidate.deinit(allocator);
-        if (@hasDecl(@TypeOf(backend.*), "invalidateMutableReadSnapshot")) backend.invalidateMutableReadSnapshot();
+        // Snapshot invalidation reconciles the backend's shared memory charge.
+        // Keep the candidate reservation until the new root is visible to that
+        // accounting pass. Readers cannot enter during this locked handoff.
+        @import("../db/write_stall_trace.zig").sourcePhase("lsm_root_swap");
         backend.mutable.publishPrepared(&candidate);
+        candidate.deinit(allocator);
         incoming.deinit(allocator);
         incoming.* = .{ .ordered_enabled = false };
+        if (@hasDecl(@TypeOf(backend.*), "invalidateMutableReadSnapshot")) backend.invalidateMutableReadSnapshot();
     } else {
         try backend.appendWalForMutable(incoming);
         if (@hasDecl(@TypeOf(backend.*), "invalidateMutableReadSnapshot")) backend.invalidateMutableReadSnapshot();
@@ -734,6 +740,18 @@ pub fn lockBackend(comptime BackendType: type, backend: *BackendType) bool {
         return true;
     }
     return false;
+}
+
+// The Raft driver can yield only before the batch has acquired resources
+// or submitted work. Keep the normal lock and durability rules after open.
+fn lockForBatchOpen(comptime BackendType: type, backend: *BackendType, options: backend_types.BatchOptions) error{WriterLocked}!bool {
+    if (!options.try_write_gate) return lockBackend(BackendType, backend);
+    if (!@hasField(BackendType, "mu")) return false;
+    if (!backend.mu.tryLock()) {
+        @import("../db/write_stall_trace.zig").deferred("lsm_batch_open", 0, 0);
+        return error.WriterLocked;
+    }
+    return true;
 }
 
 pub fn unlockBackend(comptime BackendType: type, backend: *BackendType, locked: bool) void {
@@ -1169,6 +1187,8 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         source_blocks: []SourceBlockLease,
         source_run_leases: []?*RunSourceLease = &.{},
         source_result_retention: []ResultBlockRetention = &.{},
+        // Ordinals in the current run's TableIndex, valid only while the
+        // corresponding source block is leased. A spill or run change clears both.
         source_block_indices: []?usize,
         source_table_indices: []?*const lsm_table_file.TableIndex,
         source_table_index_handles: []?cache_mod.Handle,
@@ -1185,6 +1205,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         current_key: ?[]const u8 = null,
         test_full_forward_seek: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
         test_seek_sources: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+        test_leased_block_hits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
         current_visible_source: ?usize = null,
         upper_bound: ?[]const u8 = null,
         forward_positions_stale: bool = false,
@@ -1498,14 +1519,74 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         fn skipForwardTo(self: *@This(), target: []const u8) !void {
             if (self.source_heap_len == 0) return;
             if (byte_copy.orderBytes(self.source_entries[self.source_heap[0]].?.key, target) != .lt) return;
-            const stable_target = try self.allocator.dupe(u8, target);
-            defer self.allocator.free(stable_target);
+            var small: [128]u8 = undefined;
+            const stable_target = if (target.len <= small.len) small[0..target.len] else try self.allocator.alloc(u8, target.len);
+            defer if (target.len > small.len) self.allocator.free(stable_target);
+            @memcpy(stable_target, target);
             while (self.source_heap_len != 0) {
                 const source = self.source_heap[0];
                 if (byte_copy.orderBytes(self.source_entries[source].?.key, stable_target) != .lt) break;
-                try self.setSourceAtOrAfter(source, stable_target, true);
+                if (!self.seekAdjacent(source, stable_target))
+                    try self.setSourceAtOrAfter(source, stable_target, true);
                 self.updateForwardHeapSource(source);
             }
+        }
+
+        /// Both the current entry and its successor must fit in one lease.
+        /// A reverse probe can leave a different block loaded for this source.
+        fn leasedBlockForNext(self: *@This(), source: usize, index: *const lsm_table_file.TableIndex, following: usize) ?usize {
+            const ordinal = self.source_block_indices[source] orelse return null;
+            if (ordinal >= index.blockCount() or self.source_blocks[source] == .none) return null;
+            const block = &index.blocks[ordinal];
+            if (following <= block.first_entry_index or following - block.first_entry_index >= block.entry_count) return null;
+            if (comptime builtin.is_test) self.test_leased_block_hits += 1;
+            return ordinal;
+        }
+
+        /// Sequential prefix scans often skip one adjacent entry (for
+        /// example a document's expiry). Reuse the ordered snapshot or
+        /// already leased block. Never probe another block, move a mutable
+        /// cursor, or disturb a source until we know its exact lower bound.
+        fn seekAdjacent(self: *@This(), source: usize, target: []const u8) bool {
+            const following = (self.positions[source] orelse return false) + 1;
+            const state: ?*const State = if (source == 0) blk: {
+                if (comptime MutableType != State) return false;
+                break :blk self.mutable;
+            } else if (self.immutableForSource(source)) |immutable| immutable else blk: {
+                const run = if (self.run_spans[source].descriptor) |*desc| desc else return false;
+                break :blk if (run.state) |*loaded| loaded else null;
+            };
+            if (state) |ordered| {
+                var idx = following;
+                while (idx < @min(following + 2, ordered.entryCount())) : (idx += 1) {
+                    const entry = if (source == 0) self.mutable_entry_cursor.at(ordered, idx) else ordered.entryAt(idx);
+                    if (compareNamespace(namespaceOf(entry), self.namespace) != .eq) return false;
+                    if (byte_copy.orderBytes(entry.key, target) == .lt) continue;
+                    self.positions[source] = idx;
+                    self.source_entries[source] = .{ .namespace_name = namespaceOf(entry).name, .key = entry.key, .value = entry.value, .tombstone = entry.tombstone };
+                    return true;
+                }
+                return false;
+            }
+            const index = self.source_table_indices[source] orelse return false;
+            const block_index = self.leasedBlockForNext(source, index, following) orelse return false;
+            const block = index.blocks[block_index];
+            const offset = block.relative_offset;
+            const bytes = self.source_blocks[source].bytes() orelse return false;
+            var idx = following;
+            while (idx <= @min(following + 1, block.lastEntryIndex())) : (idx += 1) {
+                const pos = index.entryStartInBlock(idx, block_index);
+                if (pos < offset) return false;
+                // Leave decoding errors to the regular lower-bound path.
+                // It may legitimately skip a value below the requested key.
+                const entry = parseEntryAtWithStats(self.backend, bytes, pos - offset) catch return false;
+                if (compareNamespace(.{ .name = entry.namespace_name }, self.namespace) != .eq) return false;
+                if (byte_copy.orderBytes(entry.key, target) == .lt) continue;
+                self.positions[source] = idx;
+                self.source_entries[source] = .{ .namespace_name = entry.namespace_name, .key = entry.key, .value = entry.value, .tombstone = entry.tombstone };
+                return true;
+            }
+            return false;
         }
 
         pub fn seekAtOrBefore(self: *@This(), key: []const u8) !?backend_adapter.Entry {
@@ -2438,7 +2519,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             block_index: usize,
         ) ![]const u8 {
             if (self.source_block_indices[source_index]) |loaded_index| {
-                if (loaded_index == window.relative_offset) {
+                if (loaded_index == block_index) {
                     self.backend.recordCursorBlockReuse();
                     return self.source_blocks[source_index].bytes().?;
                 }
@@ -2472,7 +2553,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             if (comptime @hasDecl(BackendType, "retainCachedRunSource")) {
                 if (self.source_run_leases.len != 0 and self.source_run_leases[source_index] == null) self.source_run_leases[source_index] = self.backend.retainCachedRunSource(run.path.?);
             }
-            self.source_block_indices[source_index] = window.relative_offset;
+            self.source_block_indices[source_index] = block_index;
             try self.prefetchNextSourceBlock(source_index, run, index, block_index);
             return bytes;
         }
@@ -2493,7 +2574,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
             const next_window = index.blockWindow(next_block_index);
             if (self.source_block_indices[source_index]) |loaded_index| {
-                if (loaded_index == next_window.relative_offset) return;
+                if (loaded_index == next_block_index) return;
             }
             var handle = try loadRunTableBlockHandle(self.backend, run, index, next_window, self.namespace.retainDataBlocks());
             defer handle.release();
@@ -2609,13 +2690,16 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         ) !?lsm_table_file.BorrowedDecoded.PositionedEntry {
             const index = try self.tableIndexForRunSource(source_index, run);
             if (current + 1 >= index.entryCount()) return null;
-            const scan_prefix = if (self.source_entries[source_index]) |entry|
+            // The current key already proves its prefix occurs in this block.
+            // Keep the normal decode, namespace, upper bound and reuse accounting.
+            const resident = self.leasedBlockForNext(source_index, index, current + 1);
+            const scan_prefix = if (resident != null) null else if (self.source_entries[source_index]) |entry|
                 self.boundedScanPrefix(index, entry.key)
             else
                 null;
 
             try requireTableBlocks(index);
-            var block_index = index.findBlockIndexForEntry(current) orelse return error.RunStateUnavailable;
+            var block_index = resident orelse (index.findBlockIndexForEntry(current) orelse return error.RunStateUnavailable);
             var idx = current + 1;
             while (block_index < index.blockCount()) : (block_index += 1) {
                 const block = index.blocks[block_index];
@@ -4119,7 +4203,8 @@ fn releaseWriteReader(comptime BackendType: type, backend: *BackendType, kind: a
     }
 }
 
-fn finalizeWriteReader(comptime BackendType: type, backend: *BackendType, kind: anytype) !void {
+fn finalizeWriteReader(comptime BackendType: type, backend: *BackendType, kind: anytype, ordered: bool) !void {
+    if (@hasDecl(BackendType, "finalizeOrderedWriteReader") and ordered) return backend.finalizeOrderedWriteReader(kind);
     if (@hasDecl(BackendType, "finalizeWriteReaderReleaseKind")) {
         try backend.finalizeWriteReaderReleaseKind(kind);
     } else if (@hasDecl(BackendType, "finalizeWriteReaderRelease")) {
@@ -4948,6 +5033,15 @@ pub fn BoundProbeCursor(comptime BackendType: type) type {
     };
 }
 
+// Cost depends only on the transaction's overlay and immutable options.
+// Walk the keys before taking a late publication lease. The writer still
+// admits this credit against current manifest debt under the backend lock.
+fn estimateCommitCredit(batch: anytype) !u64 {
+    if (comptime !@hasDecl(@TypeOf(batch.backend.*), "prepareManifestCredit")) return 0;
+    @import("../db/write_stall_trace.zig").sourcePhase("lsm_manifest_estimate");
+    return batch.backend.prepareManifestCredit(&batch.mutable, &batch.bulk_appends);
+}
+
 pub fn BoundWriteTxn(comptime BackendType: type) type {
     const LocalCursor = MergeCursor(BackendType, State);
     return struct {
@@ -4968,6 +5062,9 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         cursor_levels: []RunLevel = &.{},
         held_values: PointResultValues = .empty,
         batch_options: backend_types.BatchOptions = .{},
+        // Valid only after a late reservation refusal, until the next
+        // mutation. This is a size bound, never a retained admission.
+        deferred_credit: ?u64 = null,
         cursor_reader_retained: bool = false,
         closed: bool = false,
 
@@ -4976,25 +5073,36 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         }
 
         pub fn openWithOptions(backend: *BackendType, namespace: backend_types.Namespace, options: backend_types.BatchOptions) !@This() {
-            const locked = lockBackend(BackendType, backend);
+            if (options.reservesAtOpen()) {
+                if (!@hasDecl(BackendType, "tryReserveMetadata")) return error.Unsupported;
+                if (!backend.tryReserveMetadata()) {
+                    @import("../db/write_stall_trace.zig").deferred("lsm_publication", @intFromPtr(backend), 0);
+                    return error.WriterLocked;
+                }
+            }
+            errdefer if (@hasDecl(BackendType, "releaseMetadata") and options.reservesAtOpen()) backend.releaseMetadata();
+            const locked = try lockForBatchOpen(BackendType, backend, options);
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
             errdefer releaseWriteReader(BackendType, backend, .write_txn);
-            backend.beginBatchMode(options);
-            errdefer backend.finishBatchMode(options);
+            const effective = if (@hasDecl(BackendType, "storageBatchOptions")) backend.storageBatchOptions(options) else options;
+            backend.beginBatchMode(effective);
+            errdefer backend.finishBatchMode(effective);
             return .{
                 .allocator = backend.allocator,
                 .metadata_allocator = runtimeScratchAllocator(backend.allocator),
                 .backend = backend,
                 .namespace = namespace,
                 .mutable = .{ .ordered_enabled = false },
-                .batch_options = options,
+                .batch_options = effective,
             };
         }
 
         pub fn abort(self: *@This()) void {
             if (self.closed) return;
             const backend = self.backend;
+            const close = self.batch_options.reservesAtOpen();
+            defer if (@hasDecl(BackendType, "releaseMetadata") and close) backend.releaseMetadata();
             self.bulk_index.deinit(self.allocator);
             self.prefix_index.deinit(self.allocator);
             self.mutable.deinit(self.allocator);
@@ -5017,8 +5125,38 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         /// write is already durable or visible; public callers classify such
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
+            if (self.closed) return error.TransactionClosed;
+            const trace = @import("../db/write_stall_trace.zig");
+            const previous = trace.currentBatch();
+            if (trace.enabled() and previous == null and self.batch_options.write_domain == .projection)
+                _ = trace.enter(platform_time.monotonicNs());
+            defer _ = trace.enter(previous);
+            defer trace.sourcePhase("lsm_commit_end");
+            const wire_credit = self.deferred_credit orelse try estimateCommitCredit(self);
+            trace.sourcePhase("lsm_publication_admission");
+            const primary = self.batch_options.write_domain == .primary;
+            const early = self.batch_options.reservesAtOpen();
+            if (primary and !early) {
+                if (!@hasDecl(BackendType, "tryReserveMetadata")) return error.Unsupported;
+                const reserved = if (self.batch_options.worker_publication and @hasDecl(BackendType, "reserveWorkerPublication"))
+                    self.backend.reserveWorkerPublication()
+                else
+                    self.backend.tryReserveMetadata();
+                if (!reserved) {
+                    self.deferred_credit = wire_credit;
+                    trace.deferred("lsm_late_publication", @intFromPtr(self.backend), 0);
+                    return error.WriterLocked;
+                }
+            }
+            self.deferred_credit = null;
+            if (@hasDecl(BackendType, "enterOrdinaryCommit") and !primary) self.backend.enterOrdinaryCommit();
+            defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) {
+                // An early lease belongs to the batch until commit or abort.
+                // A late lease belongs only to this publication attempt.
+                if (!primary) self.backend.leaveOrdinaryCommit() else if (!early or self.closed) self.backend.releaseMetadata();
+            };
             var maybe_applied = false;
-            self.commitTracked(&maybe_applied) catch |err| {
+            self.commitTracked(wire_credit, &maybe_applied) catch |err| {
                 if (maybe_applied) {
                     if (backend_types.commit_progress) |progress| progress.maybe_applied = true;
                     noteFailedAppliedCommit(self.backend);
@@ -5027,15 +5165,16 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             };
         }
 
-        fn commitTracked(self: *@This(), maybe_applied: *bool) !void {
-            if (self.closed) return error.TransactionClosed;
+        fn commitTracked(self: *@This(), wire_credit: u64, maybe_applied: *bool) !void {
             defer if (self.closed) {
                 self.bulk_index.deinit(self.allocator);
                 self.prefix_index.deinit(self.allocator);
             };
-            const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
+            const trace = @import("../db/write_stall_trace.zig");
+            trace.sourcePhase("lsm_commit_lock");
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
+            trace.sourcePhase("lsm_commit_admission");
             // Pressure relief inside the append can unlock the backend, so a
             // concurrent commit may also move this counter. That only makes
             // an early failure read as unknown, never the reverse.
@@ -5043,20 +5182,23 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
             errdefer if (writePublicationAttempts(self.backend) != publication_attempts_before) {
                 maybe_applied.* = true;
             };
-            var release_on_error = true;
-            errdefer if (release_on_error) {
+            var batch_active = true;
+            errdefer if (!self.closed) {
                 self.mutable.deinit(self.allocator);
                 self.mutable = .{};
                 self.bulk_appends.deinit(self.allocator);
                 self.bulk_appends = .{};
                 self.invalidateCursorSnapshotLocked();
                 releaseHeldValues(&self.held_values, self.allocator);
-                self.backend.finishBatchMode(self.batch_options);
+                if (batch_active) self.backend.finishBatchMode(self.batch_options);
                 if (self.cursor_reader_retained) releaseWriteReader(BackendType, self.backend, .current_scan);
                 releaseWriteReader(BackendType, self.backend, .write_txn);
                 self.closed = true;
             };
-            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
+            if (comptime @hasDecl(BackendType, "admitYieldableWrite")) {
+                if (self.batch_options.try_write_gate) try self.backend.admitYieldableWrite(&self.mutable, &self.bulk_appends);
+            }
+            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit, self.batch_options.try_write_gate) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
             defer if (comptime @hasDecl(BackendType, "admitCommit")) {
                 if (comptime @hasDecl(BackendType, "admitPreparedCommit")) {
                     if ((self.mutable.entryCount() == 0 and self.bulk_appends.entryCount() == 0) or
@@ -5071,11 +5213,17 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 const mutated = self.mutable.entryCount() > 0;
                 committed_write = committed_write or mutated;
                 if (mutated) {
-                    try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_admission");
+                    if (@hasDecl(BackendType, "admitOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.admitOrderedMutable(&self.mutable)
+                    else
+                        try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_prepare");
                     try prepareMutableForWrite(self.backend);
                 }
                 if (@hasDecl(BackendType, "appendWalForMutable")) {
-                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_publish");
+                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable, self.batch_options.try_write_gate);
                 } else if (@hasDecl(BackendType, "appendWalForState")) {
                     var sorted = try self.mutable.toStateMove(self.allocator);
                     defer sorted.deinit(self.allocator);
@@ -5089,21 +5237,31 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 // Published to the memtable: visible, and durable when WAL is on.
                 if (mutated) maybe_applied.* = true;
                 if (mutated or direct_ingested_bulk_appends) notePotentialMaintenanceDebtLocked(self.backend);
+                trace.sourcePhase("lsm_live_inventory");
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
-                    try self.backend.maybeFlushMutable();
-                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
+                    if (@hasDecl(BackendType, "finishOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.finishOrderedMutable()
+                    else
+                        try self.backend.maybeFlushMutable();
+                    trace.sourcePhase("lsm_commit_flush_done");
+                    // Only flush can change the inventory after the charge above.
+                    if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 }
-                if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             } else {
                 committed_write = true;
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             }
-            if (committed_write) finishCommittedWalAppend(self.backend);
+            if (committed_write) {
+                if (@hasDecl(BackendType, "finishWalPublication"))
+                    self.backend.finishWalPublication(self.batch_options.try_write_gate)
+                else
+                    finishCommittedWalAppend(self.backend);
+            }
             self.backend.finishBatchMode(self.batch_options);
+            batch_active = false;
             try self.backend.finalizeExitedBatchMode(self.batch_options);
-            release_on_error = false;
             self.closed = true;
             self.invalidateCursorSnapshotLocked();
             releaseHeldValues(&self.held_values, self.allocator);
@@ -5112,7 +5270,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 releaseWriteReader(BackendType, self.backend, .current_scan);
                 self.cursor_reader_retained = false;
             }
-            finalizeWriteReader(BackendType, self.backend, .write_txn) catch |err| {
+            finalizeWriteReader(BackendType, self.backend, .write_txn, self.batch_options.try_write_gate) catch |err| {
                 finalize_err = err;
             };
             if (finalize_err) |err| return err;
@@ -5120,6 +5278,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         fn drainBulkAppendsToMutable(self: *@This()) !void {
             if (self.bulk_appends.entryCount() == 0) return;
+            self.deferred_credit = null;
             try state_mod.applyStateMoveToMutable(&self.mutable, self.allocator, &self.bulk_appends);
             self.bulk_index.clear();
         }
@@ -5371,6 +5530,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
             if (self.closed) return error.TransactionClosed;
+            self.deferred_credit = null;
             try self.drainBulkAppendsToMutable();
             try self.mutable.upsert(self.allocator, self.namespace, key, value, false);
             self.invalidateCursorSnapshot();
@@ -5379,6 +5539,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         pub fn appendPut(self: *@This(), key: []const u8, value: []const u8) !void {
             if (self.closed) return error.TransactionClosed;
+            self.deferred_credit = null;
             if (self.batch_options.mode == .bulk_ingest and self.mutable.entryCount() == 0) {
                 try self.bulk_index.append(self.allocator, &self.bulk_appends, self.namespace, key, value);
                 self.invalidateCursorSnapshot();
@@ -5392,6 +5553,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
 
         pub fn delete(self: *@This(), key: []const u8) !void {
             if (self.closed) return error.TransactionClosed;
+            self.deferred_credit = null;
             try self.drainBulkAppendsToMutable();
             try self.mutable.upsert(self.allocator, self.namespace, key, "", true);
             self.invalidateCursorSnapshot();
@@ -5465,6 +5627,10 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         }
 
         fn invalidateCursorSnapshot(self: *@This()) void {
+            // ensureCursorSnapshot installs the transaction-private overlay
+            // with the complete pin set. A retained reader alone survives
+            // invalidation until commit/abort and needs no per-key release.
+            if (self.cursor_overlay == null) return;
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
             self.invalidateCursorSnapshotLocked();
@@ -5566,6 +5732,14 @@ pub fn NamespaceReadTxn(comptime BackendType: type) type {
         held_values: PointResultValues = .empty,
         planning_scratch: BatchScratch.ProbeScratch = .{},
 
+        borrowed: bool = false,
+
+        /// Borrow only immutable state. The root transaction must outlive
+        /// this reader. Every cursor, block pin and scratch buffer is private.
+        pub fn forkRead(self: *@This()) !@This() {
+            return .{ .allocator = self.allocator, .metadata_allocator = self.metadata_allocator, .backend = self.backend, .mutable_snapshot = self.mutable_snapshot, .immutable_memtables = self.immutable_memtables, .read_view = self.read_view, .runs = self.runs, .l0_groups = self.l0_groups, .levels = self.levels, .borrowed = true };
+        }
+
         pub fn open(backend: *BackendType) !@This() {
             const locked = lockBackend(BackendType, backend);
             defer unlockBackend(BackendType, backend, locked);
@@ -5616,6 +5790,10 @@ pub fn NamespaceReadTxn(comptime BackendType: type) type {
             if (self.snapshot) |*snapshot| snapshot.deinit(self.allocator);
             releaseHeldBlocks(&self.held_blocks, self.allocator);
             releaseHeldValues(&self.held_values, self.allocator);
+            if (self.borrowed) {
+                self.* = undefined;
+                return;
+            }
             const locked = lockBackend(BackendType, backend);
             defer unlockBackend(BackendType, backend, locked);
             self.read_view.release(backend);
@@ -9468,18 +9646,19 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         }
 
         pub fn openWithOptions(backend: *BackendType, options: backend_types.BatchOptions) !@This() {
-            const locked = lockBackend(BackendType, backend);
+            const locked = try lockForBatchOpen(BackendType, backend, options);
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
             errdefer releaseWriteReader(BackendType, backend, .write_txn);
-            backend.beginBatchMode(options);
-            errdefer backend.finishBatchMode(options);
+            const effective = if (@hasDecl(BackendType, "storageBatchOptions")) backend.storageBatchOptions(options) else options;
+            backend.beginBatchMode(effective);
+            errdefer backend.finishBatchMode(effective);
             return .{
                 .allocator = backend.allocator,
                 .metadata_allocator = runtimeScratchAllocator(backend.allocator),
                 .backend = backend,
                 .mutable = .{ .ordered_enabled = false },
-                .batch_options = options,
+                .batch_options = effective,
             };
         }
 
@@ -9511,8 +9690,15 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         /// write is already durable or visible; public callers classify such
         /// failures as unknown rather than "not applied".
         pub fn commit(self: *@This()) !void {
+            if (self.closed) return error.TransactionClosed;
+            const trace = @import("../db/write_stall_trace.zig");
+            defer trace.sourcePhase("lsm_commit_end");
+            const wire_credit = try estimateCommitCredit(self);
+            trace.sourcePhase("lsm_publication_admission");
+            if (@hasDecl(BackendType, "enterOrdinaryCommit")) self.backend.enterOrdinaryCommit();
+            defer if (@hasDecl(BackendType, "leaveOrdinaryCommit")) self.backend.leaveOrdinaryCommit();
             var maybe_applied = false;
-            self.commitTracked(&maybe_applied) catch |err| {
+            self.commitTracked(wire_credit, &maybe_applied) catch |err| {
                 if (maybe_applied) {
                     if (backend_types.commit_progress) |progress| progress.maybe_applied = true;
                     noteFailedAppliedCommit(self.backend);
@@ -9521,17 +9707,18 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             };
         }
 
-        fn commitTracked(self: *@This(), maybe_applied: *bool) !void {
-            if (self.closed) return error.TransactionClosed;
+        fn commitTracked(self: *@This(), wire_credit: u64, maybe_applied: *bool) !void {
             defer if (self.closed) {
                 self.bulk_index.deinit(self.allocator);
                 self.prefix_index.deinit(self.allocator);
                 self.batch_scratch.deinit(self.metadata_allocator);
                 self.probe_scratch.deinit(self.metadata_allocator);
             };
-            const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
+            const trace = @import("../db/write_stall_trace.zig");
+            trace.sourcePhase("lsm_commit_lock");
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
+            trace.sourcePhase("lsm_commit_admission");
             // Pressure relief inside the append can unlock the backend, so a
             // concurrent commit may also move this counter. That only makes
             // an early failure read as unknown, never the reverse.
@@ -9539,8 +9726,8 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             errdefer if (writePublicationAttempts(self.backend) != publication_attempts_before) {
                 maybe_applied.* = true;
             };
-            var release_on_error = true;
-            errdefer if (release_on_error) {
+            var batch_active = true;
+            errdefer if (!self.closed) {
                 self.mutable.deinit(self.allocator);
                 self.mutable = .{};
                 self.bulk_appends.deinit(self.allocator);
@@ -9548,12 +9735,15 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 self.invalidateCursorSnapshotLocked();
                 releaseHeldBlocks(&self.held_blocks, self.allocator);
                 releaseHeldValues(&self.held_values, self.allocator);
-                self.backend.finishBatchMode(self.batch_options);
+                if (batch_active) self.backend.finishBatchMode(self.batch_options);
                 if (self.cursor_reader_retained) releaseWriteReader(BackendType, self.backend, .current_scan);
                 releaseWriteReader(BackendType, self.backend, .write_txn);
                 self.closed = true;
             };
-            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
+            if (comptime @hasDecl(BackendType, "admitYieldableWrite")) {
+                if (self.batch_options.try_write_gate) try self.backend.admitYieldableWrite(&self.mutable, &self.bulk_appends);
+            }
+            const admission = if (comptime @hasDecl(BackendType, "admitPreparedCommit")) try self.backend.admitPreparedCommit(&self.mutable, &self.bulk_appends, wire_credit, self.batch_options.try_write_gate) else if (comptime @hasDecl(BackendType, "admitCommit")) try self.backend.admitCommit(&self.mutable, &self.bulk_appends) else {};
             defer if (comptime @hasDecl(BackendType, "admitCommit")) {
                 if (comptime @hasDecl(BackendType, "admitPreparedCommit")) {
                     if ((self.mutable.entryCount() == 0 and self.bulk_appends.entryCount() == 0) or
@@ -9568,11 +9758,17 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 const mutated = self.mutable.entryCount() > 0;
                 committed_write = committed_write or mutated;
                 if (mutated) {
-                    try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_admission");
+                    if (@hasDecl(BackendType, "admitOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.admitOrderedMutable(&self.mutable)
+                    else
+                        try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_prepare");
                     try prepareMutableForWrite(self.backend);
                 }
                 if (@hasDecl(BackendType, "appendWalForMutable")) {
-                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_publish");
+                    try publishMutableWithWal(self.backend, self.allocator, &self.mutable, self.batch_options.try_write_gate);
                 } else if (@hasDecl(BackendType, "appendWalForState")) {
                     var sorted = try self.mutable.toStateMove(self.allocator);
                     defer sorted.deinit(self.allocator);
@@ -9586,21 +9782,31 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 // Published to the memtable: visible, and durable when WAL is on.
                 if (mutated) maybe_applied.* = true;
                 if (mutated or direct_ingested_bulk_appends) notePotentialMaintenanceDebtLocked(self.backend);
+                trace.sourcePhase("lsm_live_inventory");
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
                     @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
-                    try self.backend.maybeFlushMutable();
-                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
+                    if (@hasDecl(BackendType, "finishOrderedMutable") and self.batch_options.try_write_gate)
+                        try self.backend.finishOrderedMutable()
+                    else
+                        try self.backend.maybeFlushMutable();
+                    trace.sourcePhase("lsm_commit_flush_done");
+                    // Only flush can change the inventory after the charge above.
+                    if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 }
-                if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             } else {
                 committed_write = true;
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             }
-            if (committed_write) finishCommittedWalAppend(self.backend);
+            if (committed_write) {
+                if (@hasDecl(BackendType, "finishWalPublication"))
+                    self.backend.finishWalPublication(self.batch_options.try_write_gate)
+                else
+                    finishCommittedWalAppend(self.backend);
+            }
             self.backend.finishBatchMode(self.batch_options);
+            batch_active = false;
             try self.backend.finalizeExitedBatchMode(self.batch_options);
-            release_on_error = false;
             self.closed = true;
             self.invalidateCursorSnapshotLocked();
             releaseHeldBlocks(&self.held_blocks, self.allocator);
@@ -9610,7 +9816,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 releaseWriteReader(BackendType, self.backend, .current_scan);
                 self.cursor_reader_retained = false;
             }
-            finalizeWriteReader(BackendType, self.backend, .write_txn) catch |err| {
+            finalizeWriteReader(BackendType, self.backend, .write_txn, self.batch_options.try_write_gate) catch |err| {
                 finalize_err = err;
             };
             if (finalize_err) |err| return err;
@@ -9888,6 +10094,10 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         }
 
         fn invalidateCursorSnapshot(self: *@This()) void {
+            // ensureCursorSnapshot installs the transaction-private overlay
+            // with the complete pin set. A retained reader alone survives
+            // invalidation until commit/abort and needs no per-key release.
+            if (self.cursor_overlay == null) return;
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
             self.invalidateCursorSnapshotLocked();
@@ -9914,6 +10124,60 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
             self.cursor_runs = &.{};
         }
     };
+}
+
+test "lsm writers finish bulk mode once when deferred work fails after publication" {
+    const TestBackend = struct {
+        allocator: Allocator,
+        mu: std.atomic.Mutex = .unlocked,
+        mutable: ActiveMemTable = .{},
+        readers: usize = 0,
+        finishes: usize = 0,
+
+        pub fn retainReader(self: *@This()) void {
+            self.readers += 1;
+        }
+
+        pub fn releaseReader(self: *@This()) void {
+            self.readers -= 1;
+        }
+
+        fn beginBatchMode(_: *@This(), _: backend_types.BatchOptions) void {}
+
+        fn finishBatchMode(self: *@This(), _: backend_types.BatchOptions) void {
+            self.finishes += 1;
+        }
+
+        pub fn appendWalForMutable(_: *@This(), _: *const ActiveMemTable) !void {}
+
+        fn maybeFlushMutable(_: *@This()) !void {}
+
+        fn finalizeExitedBatchMode(_: *@This(), _: backend_types.BatchOptions) !void {
+            return error.InjectedFinalizationFailure;
+        }
+    };
+
+    inline for (.{ true, false }) |bound| {
+        var backend = TestBackend{ .allocator = std.testing.allocator };
+        defer backend.mutable.deinit(backend.allocator);
+        const options = backend_types.BatchOptions{ .mode = .bulk_ingest, .write_domain = .projection };
+        var txn = if (bound)
+            try BoundWriteTxn(TestBackend).openWithOptions(&backend, .{}, options)
+        else
+            try NamespaceWriteTxn(TestBackend).openWithOptions(&backend, options);
+        defer txn.abort();
+        if (bound) try txn.put("doc", "value") else try txn.put(.{}, "doc", "value");
+        var progress: backend_types.CommitProgress = .{};
+        const previous = backend_types.commit_progress;
+        backend_types.commit_progress = &progress;
+        defer backend_types.commit_progress = previous;
+        try std.testing.expectError(error.InjectedFinalizationFailure, txn.commit());
+        try std.testing.expect(progress.maybe_applied);
+        try std.testing.expect(txn.closed);
+        try std.testing.expectEqual(@as(usize, 1), backend.finishes);
+        try std.testing.expectEqual(@as(usize, 0), backend.readers);
+        try std.testing.expectEqual(@as(usize, 1), backend.mutable.entryCount());
+    }
 }
 
 test "lsm namespace write txn keeps merged mutable state when flush fails after ownership transfer" {
@@ -10778,6 +11042,56 @@ test "lsm cold optimization mixed batch owns immutable values before releasing i
     try std.testing.expect(values[1] == null);
 }
 
+test "lsm writer mutations avoid backend acquisition without a cursor snapshot" {
+    const CountingBackend = struct {
+        allocator: Allocator = std.testing.allocator,
+        mu: std.atomic.Mutex = .unlocked,
+        mutable: State = .{},
+        releases: usize = 0,
+        readers: usize = 0,
+
+        pub fn unlockWithReclamation(self: *@This()) void {
+            self.releases += 1;
+            self.mu.unlock();
+        }
+
+        pub fn retainReader(self: *@This()) void {
+            self.readers += 1;
+        }
+
+        pub fn releaseReader(self: *@This()) void {
+            self.readers -= 1;
+        }
+
+        fn beginBatchMode(_: *@This(), _: backend_types.BatchOptions) void {}
+        fn finishBatchMode(_: *@This(), _: backend_types.BatchOptions) void {}
+    };
+    var backend: CountingBackend = .{};
+    const ns: backend_types.Namespace = .{ .name = "docs" };
+    for ([_]backend_types.BatchOptions{ .{}, .{ .mode = .bulk_ingest } }) |options| {
+        {
+            var bound = try BoundWriteTxn(CountingBackend).openWithOptions(&backend, ns, options);
+            defer bound.abort();
+            const opened = backend.releases;
+            try std.testing.expect(opened > 0);
+            try bound.appendPut("a", "one");
+            try bound.put("b", "two");
+            try bound.delete("a");
+            try std.testing.expectEqual(opened, backend.releases);
+        }
+        {
+            var many = try NamespaceWriteTxn(CountingBackend).openWithOptions(&backend, options);
+            defer many.abort();
+            const opened = backend.releases;
+            try many.appendPut(ns, "a", "one");
+            try many.put(ns, "b", "two");
+            try many.delete(ns, "a");
+            try std.testing.expectEqual(opened, backend.releases);
+        }
+        try std.testing.expectEqual(0, backend.readers);
+    }
+}
+
 test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
     const B = @import("../lsm_backend.zig").Backend;
     const Budget = @import("../lite/test_allocator.zig").BudgetAllocator;
@@ -10811,6 +11125,12 @@ test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
     try state_mod.applyState(&copied, a, &backend.mutable);
     const copy_extra = count.peak - old_live;
     copied.deinit(a);
+    try write.put("overlay", "changed");
+    try std.testing.expect(write.cursor_overlay == null and write.cursor_read_view == null);
+    try std.testing.expect(write.cursor_base_mutable == null and write.cursor_immutable_memtables.len == 0);
+    try write.put("overlay", "changed again");
+    try write.ensureCursorSnapshot();
+    try std.testing.expectEqualStrings("changed again", try write.cursor_overlay.?.get(.{ .name = "docs" }, "overlay"));
     write.invalidateCursorSnapshot();
     const warm_live = count.live;
     count.peak = warm_live;
@@ -10831,9 +11151,13 @@ test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
     try std.testing.expect(ns_write.mutable.ordered_enabled);
     try std.testing.expect(ns_write.cursor_overlay.?.ordered_root == ns_write.mutable.ordered.root);
     try std.testing.expectEqualStrings("v", try ns_write.cursor_overlay.?.get(.{ .name = "graph" }, "edge"));
+    try ns_write.delete(.{ .name = "graph" }, "edge");
+    try std.testing.expect(ns_write.cursor_overlay == null and ns_write.cursor_read_view == null);
+    try std.testing.expect(ns_write.cursor_base_mutable == null and ns_write.cursor_immutable_memtables.len == 0);
+    try ns_write.put(.{ .name = "graph" }, "edge", "new");
     var cursor = try ns_write.openCursor(.{ .name = "graph" });
     defer cursor.close();
-    try std.testing.expectEqualStrings("v", (try cursor.seekAtOrAfter("edge")).?.value);
+    try std.testing.expectEqualStrings("new", (try cursor.seekAtOrAfter("edge")).?.value);
 }
 
 test "lsm remaining wins async candidate cursor preserves precedence without pair storage" {
@@ -13368,6 +13692,108 @@ test "lsm presence probes avoid value copies across source tiers (#1095)" {
             }
         }
     }
+}
+
+test "lsm merge cursor reuses leased block ordinals on adjacent seeks and next" {
+    const Backend = @import("../lsm_backend.zig").Backend;
+    const a = std.testing.allocator;
+    var storage = storage_io.MemoryStorage.init(a);
+    defer storage.deinit();
+    var cache = cache_mod.Cache.init(a, 1024 * 1024);
+    defer cache.deinit();
+    var backend = try Backend.open(a, "/leased-block-ordinal", .{ .storage = storage.storage(), .flush_threshold = 1, .cache = &cache, .table_prefix_extractor = .first_separator });
+    defer backend.close();
+    const ns: backend_types.Namespace = .{ .name = "docs" };
+    {
+        // Isolate the short keys in a block with a nonzero byte offset.
+        const pad: [lsm_table_file.default_block_size]u8 = @splat('p');
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        try write.put(ns, "a", &pad);
+        for ([_][]const u8{ "b:0", "b:1", "b:2", "c" }) |key| try write.put(ns, key, key);
+        try write.put(ns, "d", &pad);
+        try write.put(ns, "e", "end");
+        try write.put(.{ .name = "other" }, "z", "foreign");
+        try write.commit();
+    }
+    while (try backend.runMaintenanceStep()) {}
+    var read = try backend.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor(ns);
+    defer cursor.close();
+    try std.testing.expectEqualStrings("a", (try cursor.first()).?.key);
+    try std.testing.expectEqualStrings("b:0", (try cursor.next()).?.key);
+    try std.testing.expectEqual(0, cursor.test_leased_block_hits);
+    const before = backend.snapshotReadStats();
+    try std.testing.expectEqualStrings("b:2", (try cursor.seekAtOrAfter("b:2")).?.value);
+    try std.testing.expectEqual(1, cursor.test_leased_block_hits);
+    try std.testing.expectEqualStrings("c", (try cursor.next()).?.value);
+    try std.testing.expectEqual(2, cursor.test_leased_block_hits);
+    const after = backend.snapshotReadStats();
+    try std.testing.expectEqual(before.cursor_block_loads, after.cursor_block_loads);
+    try std.testing.expectEqual(before.cursor_block_readaheads, after.cursor_block_readaheads);
+    try std.testing.expectEqual(3, after.table_entry_parses - before.table_entry_parses);
+    try std.testing.expectEqual(1, after.cursor_block_reuses - before.cursor_block_reuses);
+    try std.testing.expectEqual(1, after.cursor_table_index_hits - before.cursor_table_index_hits);
+
+    try std.testing.expectEqualStrings("d", (try cursor.seekAtOrAfter("d")).?.key);
+    try std.testing.expectEqualStrings("end", (try cursor.next()).?.value);
+    try std.testing.expectEqual(2, cursor.test_leased_block_hits);
+    try std.testing.expect((try cursor.next()) == null);
+    try std.testing.expect((try cursor.next()) == null);
+    try std.testing.expectEqualStrings("c", (try cursor.seekAtOrAfter("c")).?.key);
+    try std.testing.expectEqualStrings("b:0", (try cursor.seekAtOrAfter("b:0")).?.key);
+    cursor.setUpperBound("b:2");
+    try std.testing.expectEqualStrings("b:1", (try cursor.next()).?.key);
+    try std.testing.expect((try cursor.next()) == null);
+}
+
+test "lsm merge cursor falls back after a spill and keeps pinned precedence" {
+    const Backend = @import("../lsm_backend.zig").Backend;
+    const a = std.testing.allocator;
+    var storage = storage_io.MemoryStorage.init(a);
+    defer storage.deinit();
+    var backend = try Backend.open(a, "/leased-block-spill", .{ .storage = storage.storage(), .flush_threshold = 1, .compact_threshold_runs = 100 });
+    defer backend.close();
+    const ns: backend_types.Namespace = .{ .name = "docs" };
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        for ([_][]const u8{ "a", "b", "c", "d" }) |key| try write.put(ns, key, key);
+        try write.commit();
+    }
+    while (try backend.runMaintenanceStep()) {}
+    var original = try backend.beginRead();
+    defer original.abort();
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        try write.delete(ns, "b");
+        try write.put(ns, "c", "new");
+        try write.commit();
+    }
+    while (try backend.runMaintenanceStep()) {}
+    try std.testing.expectEqual(2, backend.runs.count());
+    var updated = try backend.beginRead();
+    defer updated.abort();
+    for ([_]bool{ false, true }) |bounded| {
+        var cursor = try updated.openCursor(ns);
+        defer cursor.close();
+        if (bounded) cursor.boundPersistedRunBlockResidency();
+        try std.testing.expectEqualStrings("a", (try cursor.first()).?.key);
+        // The newer tombstone wins at b. The older source must advance
+        // without borrowing a block it lost when the winner changed.
+        try std.testing.expectEqualStrings("new", (try cursor.next()).?.value);
+        try std.testing.expectEqualStrings("d", (try cursor.next()).?.value);
+        try std.testing.expect((try cursor.next()) == null);
+        try std.testing.expectEqualStrings("a", (try cursor.seekAtOrAfter("a")).?.key);
+        try std.testing.expectEqualStrings("new", (try cursor.seekAtOrAfter("b")).?.value);
+    }
+    var prior = try original.openCursor(ns);
+    defer prior.close();
+    try std.testing.expectEqualStrings("a", (try prior.first()).?.key);
+    try std.testing.expectEqualStrings("b", (try prior.seekAtOrAfter("b")).?.value);
+    try std.testing.expectEqualStrings("c", (try prior.next()).?.value);
 }
 
 test "lsm length-only forward cursor uses spilled lengths and retains the advancing block" {

@@ -9305,7 +9305,7 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertNotIn("returnkeys", recovery)
         inspect = function_flow(shared, "verifyBackendTransferKeys")
         for gate in (
-            "input.inspectReturn(a,group,check,index,witness.len!=0)",
+            "input.inspectReturn(a,backend,group,check,index,witness.len!=0)",
             "origin.requirement.require(",
         ):
             self.assertLess(

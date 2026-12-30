@@ -38,17 +38,20 @@ pub fn normalizeOrderedApplyError(err: anyerror) anyerror {
     };
 }
 
+/// The owner control worker must distinguish a missing publication plan
+/// from ordinary writer contention on both ordered batch entry points.
+pub fn normalizeOrderedBatchApplyError(err: anyerror, req: ?*const types.BatchRequest) anyerror {
+    if (err == error.StorageOwnerAdmissionPending and req != null and types.needsApplyCatalogRefresh(req.?.*)) return err;
+    return normalizeOrderedApplyError(err);
+}
+
 pub fn applyOrdered(
     owner: anytype,
     req: types.BatchRequest,
     identity: types.OrderedApplyReceipt,
 ) anyerror!void {
-    return applyOrderedInternal(owner, req, identity) catch |err| {
-        // The owner control worker must distinguish a missing publication
-        // plan from ordinary writer contention across the storage ABI.
-        if (err == error.StorageOwnerAdmissionPending and types.appliesArtifactPublication(req)) return err;
-        return normalizeOrderedApplyError(err);
-    };
+    return applyOrderedInternal(owner, req, identity) catch |err|
+        return normalizeOrderedBatchApplyError(err, &req);
 }
 
 fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types.OrderedApplyReceipt) anyerror!void {

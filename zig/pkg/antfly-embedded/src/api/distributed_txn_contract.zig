@@ -33,6 +33,12 @@ pub const pre_decision_server_response_reserve_ms: u32 = 50;
 /// Relative budget for a linearizable participant-status observation. The
 /// receiving leader applies this same budget to its quorum read barrier.
 pub const status_remaining_ms_header = "X-Antfly-Txn-Status-Remaining-Ms";
+// A split successor carries both the mounted range and its signed prefix.
+pub const max_split_install_reply_bytes: usize = 1536;
+// The ordinary owner receipts stay small. Only authenticated bounded
+// donor page reads can carry a full document or document-key cursor.
+pub const max_merge_page_request_bytes: usize = 6 * 1024 * 1024;
+pub const max_merge_page_reply_bytes: usize = 23 * 1024 * 1024;
 pub const max_status_server_budget_ms: u32 = 5_000;
 /// Time retained by the caller after the server's read-barrier budget for
 /// response encoding, scheduling, and transport back to the coordinator.
@@ -79,7 +85,23 @@ pub const DagOwnerPrepare = struct {
 };
 
 /// Resolution retains its exact authority through routing and native callbacks.
+pub const DecisionReceipt = @import("../metadata/catalog_route_contract.zig").CatalogRouteFence.DecisionReceipt;
+
 pub const TxnResolveRequest = struct {
+    /// Borrowed only while a joined, successful delivery waits for indexes.
+    /// The RPC encoder deliberately omits this process-local observation.
+    delivered_route: ?*const @import("../metadata/catalog_route_contract.zig").CatalogRouteFence = null,
+    /// Optional in-process output, never supplied by request JSON. Only a
+    /// confirmed coordinator commit can populate the response.
+    decision_receipt: ?*?DecisionReceipt = null,
+    /// Process-local monotonic admission limit. Never encode on the wire
+    /// or include in the replicated decision.
+    admission_deadline_ns: ?u64 = null,
+    /// Routing hint only. A missing follower re-reads the sealed roster
+    /// and terminal abort from this group's authenticated leader.
+    statement_abort_group: u64 = 0,
+    /// Exact registry decision on a marked participant. Independent of the external version.
+    statement_time: ?[16]u8 = null,
     route_fence: ?@import("../metadata/catalog_route_contract.zig").CatalogRouteFence = null,
     restore_staging_scope: ?[32]u8 = null,
     restore_staging_plan_id: ?[16]u8 = null,
@@ -219,3 +241,39 @@ pub const CommitOutcome = union(enum) {
     committed: ExecuteResult,
     conflict: CommitConflict,
 };
+
+pub fn boundConflict(table: TableCommitRequest, err: anyerror) CommitConflict {
+    return rowConflict(table.table_name, null, table.writes, table.deletes, table.predicates, err);
+}
+
+/// A prepare rejection names its participant, not a predicate ordinal.
+/// A guard can conflict with a live intent even when its version matches.
+/// Only a failed version comparison permits version diagnostics.
+pub fn rowConflict(
+    table_name: []const u8,
+    group_id: ?u64,
+    writes: []const db_types.TransactionWrite,
+    deletes: []const []const u8,
+    predicates: []const db_types.TransactionVersionPredicate,
+    cause: anyerror,
+) CommitConflict {
+    const version = cause == error.VersionConflict and predicates.len != 0;
+    const intent = cause == error.IntentConflict;
+    const guard = if (predicates.len == 1) predicates[0].key else "";
+    const intent_key = if (writes.len == 1 and deletes.len == 0 and predicates.len == 0)
+        writes[0].key
+    else if (deletes.len == 1 and writes.len == 0 and predicates.len == 0)
+        deletes[0]
+    else if (writes.len == 0 and deletes.len == 0)
+        guard
+    else
+        "";
+    return .{
+        .table_name = table_name,
+        .group_id = group_id,
+        .phase = .prepare,
+        .key = if (version) guard else if (intent) intent_key else "",
+        .message = if (version) "version conflict" else if (intent) "intent conflict" else "transaction conflict",
+        .retryable = intent,
+    };
+}

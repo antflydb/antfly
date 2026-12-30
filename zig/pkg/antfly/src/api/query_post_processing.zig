@@ -72,8 +72,8 @@ pub const GraphMetricScoreReader = struct {
 
 pub const RelationAggregationReader = struct {
     ctx: *anyopaque,
-    /// Runs `aggregations_json` over the documents `ids` names.
-    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
+    /// Runs `aggregations_json` over the selected rows in relation order.
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
 };
 
 pub const GraphMetricScores = struct {
@@ -319,10 +319,10 @@ pub fn applyRelationAggregations(
     var total = meta.aggregation_results.len;
     errdefer for (batches[0..ready]) |batch| db_mod.aggregations.deinitResults(alloc, batch);
     for (groups.keys(), groups.values()) |from, aggregations| {
-        const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
+        const rows = try relationRowsAlloc(arena, from, result, runtime_cfg.source_table);
         const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
         if (req.derived_release) |release| try release.revalidate();
-        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, ids, aggregations_json);
+        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, rows, aggregations_json);
         batches[ready] = read;
         ready += 1;
         if (req.derived_release) |release| try release.revalidate();
@@ -344,11 +344,11 @@ pub fn applyRelationAggregations(
     meta.aggregation_results = combined;
 }
 
-fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) ![]const []const u8 {
+fn relationRowsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) !db_mod.types.RelationMembers.View {
     if (std.mem.eql(u8, from, "$query_results")) {
         const ids = try arena.alloc([]const u8, result.hits.len);
         for (result.hits, ids) |hit, *id| id.* = hit.id;
-        return ids;
+        return .{ .ids = ids, .artifacts = try db_mod.types.RelationMembers.artifactMask(arena, result.hits) };
     }
     if (std.mem.startsWith(u8, from, "$graph_results.")) {
         const name = from["$graph_results.".len..];
@@ -360,11 +360,13 @@ fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const d
                 if (node.table) |table| if (!std.mem.eql(u8, table, source_table)) continue;
                 try ids.append(arena, node.key);
             }
-            return ids.items;
+            return .{ .ids = ids.items };
         }
         return error.InvalidQueryRequest;
     }
-    return result.relationMembers(from) orelse error.UnsupportedQueryRequest;
+    for (result.relation_members) |members| if (std.mem.eql(u8, members.name, from))
+        return .{ .ids = members.ids, .artifacts = members.artifacts };
+    return error.UnsupportedQueryRequest;
 }
 
 fn resolveQueryReranker(
@@ -872,7 +874,8 @@ test "artifact graph expansion rechecks score and relation owners before accepti
             return .{ .scores = try alloc.dupe(?f64, &.{0.5}) };
         }
 
-        fn aggregate(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, _: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+        fn aggregate(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, _: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+            const ids = rows.ids;
             try revoke(ptr, ids);
             return &.{};
         }
@@ -926,7 +929,8 @@ test "artifact graph expansion withholds all relation aggregations on late revoc
             if (self.checks == self.deny_at) return error.Forbidden;
         }
 
-        fn aggregate(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, _: []const u8) anyerror![]Aggregate {
+        fn aggregate(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, _: []const u8) anyerror![]Aggregate {
+            const ids = rows.ids;
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.reads += 1;
             const batch = try alloc.alloc(Aggregate, 1);

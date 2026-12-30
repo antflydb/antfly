@@ -217,6 +217,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const applyDenseArtifactCounterDelta = materialization.applyDenseArtifactCounterDelta;
         pub const artifactMaterializationsReady = materialization.artifactMaterializationsReady;
         pub const batchContext = commit.batchContext;
+        pub const batchContextForRows = commit.batchContextForRows;
         pub const batchInternalPrepared = commit.batchInternalPrepared;
         pub const batchInternalWithPreparationAllocator = commit.batchInternalWithPreparationAllocator;
         pub const captureGeneratedWriteReadSnapshot = preparation.captureGeneratedWriteReadSnapshot;
@@ -271,6 +272,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const loadDenseArtifactTargetCounter = materialization.loadDenseArtifactTargetCounter;
         pub const lockApplyForPortableRuntime = commit.lockApplyForPortableRuntime;
         pub const tryLockApplyForPortableRuntime = commit.tryLockApplyForPortableRuntime;
+        pub const lockOrderedApply = commit.lockOrderedApply;
         pub const maintenanceRequiresOrderedApply = commit.maintenanceRequiresOrderedApply;
         pub const markPrecomputedEnrichmentAppliedForSync = commit.markPrecomputedEnrichmentAppliedForSync;
         pub const maybeFinalizePendingRowPolicyPublication = commit.maybeFinalizePendingRowPolicyPublication;
@@ -290,7 +292,9 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const replicationMutationBarrier = commit.replicationMutationBarrier;
         pub const resolveClosedLegacyTerminalInternal = commit.resolveClosedLegacyTerminalInternal;
         pub const sealPreparedTransactionDagSource = commit.sealPreparedTransactionDagSource;
+        pub const sealPreparedTransactionDagSourceAt = commit.sealPreparedTransactionDagSourceAt;
         pub const resolveExternalTransactionIntents = commit.resolveExternalTransactionIntents;
+        pub const resolveTimelineDecision = commit.resolveTimelineDecision;
         pub const resolveTransactionIntentsInternal = commit.resolveTransactionIntentsInternal;
         pub const resolveTransactionIntentsInternalScoped = commit.resolveTransactionIntentsInternalScoped;
         pub const resolveTransactionIntentsPrepared = commit.resolveTransactionIntentsPrepared;
@@ -382,15 +386,12 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const appendUniqueOwnedKeyIndexed = materialization.appendUniqueOwnedKeyIndexed;
         pub const appendUniqueReplayRecordHint = materialization.appendUniqueReplayRecordHint;
         pub const appendUniqueReplayRecordKeyWithSet = materialization.appendUniqueReplayRecordKeyWithSet;
+        pub const checkMergeAuthoredVectors = commit.checkMergeAuthoredVectors;
         pub const appliedSequenceUpdatesWithConfigHashes = commit.appliedSequenceUpdatesWithConfigHashes;
         pub const applyArtifactRepairability = materialization.applyArtifactRepairability;
         pub const applyCommittedBatchToShadow = commit.applyCommittedBatchToShadow;
         pub const applyCommittedBatchToShadowOrdered = commit.applyCommittedBatchToShadowOrdered;
         pub const applyDerivedBacklogPressureContext = materialization.applyDerivedBacklogPressureContext;
-        pub const applyDerivedBatchContextProfiled = materialization.applyDerivedBatchContextProfiled;
-        pub const applyDerivedBatchProfiled = materialization.applyDerivedBatchProfiled;
-        pub const applyDerivedBatchTargetsContextProfiled = materialization.applyDerivedBatchTargetsContextProfiled;
-        pub const applyDerivedBatchTargetsProfiled = materialization.applyDerivedBatchTargetsProfiled;
         pub const applyDerivedBatchToIndexContext = materialization.applyDerivedBatchToIndexContext;
         pub const applyDerivedBatchToIndexContextProfiled = materialization.applyDerivedBatchToIndexContextProfiled;
         pub const InlineTextPublication = materialization.InlineTextPublication;
@@ -592,7 +593,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const hierarchyNavigationBlockValueAlloc = materialization.hierarchyNavigationBlockValueAlloc;
         pub const hierarchyNavigationDigestIsValid = materialization.hierarchyNavigationDigestIsValid;
         pub const hierarchyNavigationSummaryValueAlloc = materialization.hierarchyNavigationSummaryValueAlloc;
-        pub const indexNameInSlice = materialization.indexNameInSlice;
         pub const indexPendingArtifactWrites = materialization.indexPendingArtifactWrites;
         pub const injectGraphEndpointResolutions = materialization.injectGraphEndpointResolutions;
         pub const isMergeArtifactKey = materialization.isMergeArtifactKey;

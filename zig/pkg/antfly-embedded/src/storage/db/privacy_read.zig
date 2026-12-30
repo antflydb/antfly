@@ -75,6 +75,14 @@ pub fn servingVersion(db: anytype, a: A) ![64]u8 {
     return if (policy != null and policy.?.prepared.policy.mode != .monitor) policy.?.prepared.version else @splat(0);
 }
 
+/// Raw primary rows cannot serve a protected projection. A row-policy
+/// lease does not fence changes to the privacy enrichment catalog.
+pub fn requireUnprotectedPrimary(db: anytype, a: A) !void {
+    if (try capture(db, a)) |policy| {
+        if (policy.prepared.policy.mode != .monitor) return error.DenseSnapshotNeedsPrimary;
+    }
+}
+
 pub fn requireExpected(a: A, expected: ?[64]u8, actual: ?PolicySnapshot) !void {
     _ = a;
     const version = expected orelse return;

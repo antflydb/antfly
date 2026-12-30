@@ -55,6 +55,9 @@ test {
     _ = @import("api/protected_future.zig");
     _ = @import("api/sql/testing/graph_overlay_test.zig");
     _ = @import("api/graph_execution.zig");
+    _ = @import("api/mutation_constraints.zig");
+    _ = @import("api/generated_graph_publication.zig");
+    _ = @import("api/sql/session/prepared_coordinator.zig");
     _ = @import("api/graph_statement_source.zig");
     _ = @import("api/retained_read_client.zig").consumer_tests;
     _ = @import("api/sql/session/connection_record.zig");
@@ -243,6 +246,8 @@ test {
     _ = @import("api/native_query_repository.zig");
     _ = @import("api/lake_query_metrics.zig");
     _ = @import("api/lake_index_native_text.zig");
+    _ = @import("api/lake_index_native_files.zig");
+    _ = @import("antfly_local_sources").serverless_query_lake_parquet_cursor;
     _ = @import("api/lake_index_text_query.zig");
     _ = @import("api/lake_index_ordered_rows.zig");
     _ = @import("api/lake_index_sort_stream.zig");
