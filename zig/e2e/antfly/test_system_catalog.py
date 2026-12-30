@@ -4143,6 +4143,20 @@ def _assert_constraint_drop_rejection(api, scoped, *, cluster=None):
             assert read_committed_document(api, path + "/documents/row") == {"id": 1}
         assert range_identities() == original_ranges
     ordinary = root + "/ordinary_" + suffix
+    if cluster is not None:
+        # The two relational tables did not enroll a document decoder. A
+        # fresh document timeline needs the missing voter to vote as well.
+        # Prove a failed admission leaves the name free before retrying it.
+        blocked = api._request("POST", ordinary, {})
+        assert blocked.status_code == 503, blocked.text
+        assert (
+            blocked.headers.get("X-Antfly-Metadata-Mutation-Not-Admitted") == "true"
+            or blocked.headers.get("X-Antfly-Raft-Mutation-Outcome") == "not-applied-v1"
+        ), (blocked.headers, blocked.text)
+        assert api._request("GET", ordinary).status_code == 404
+        cluster.restart_crashed_node(metadata=True, index=0)
+        cluster.restart_crashed_node(metadata=False, index=0)
+        cluster.assert_processes_alive()
     api.post(ordinary, {})
     api.delete(ordinary)
     assert api._request("GET", ordinary).status_code == 404
