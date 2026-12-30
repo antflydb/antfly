@@ -129,6 +129,14 @@ def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
                 )
 
             share, extra = divmod(count, len(starts))
+            window_counts = [share + int(i < extra) for i in range(len(starts))]
+            if read_clocks:
+                # This writer confirms evenly over ten seconds. Count each
+                # reader's dispatches independently of the replay algorithm.
+                window_counts = [0] * len(starts)
+                for ns in metrics["read_samples_ns"][route]["start"]:
+                    completed = ns * rounds // 10_000_000_000
+                    window_counts[completed // 200] += 1
             parts[route] = dict(
                 **progress_samples(count),
                 windows=[
@@ -137,7 +145,7 @@ def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
                         through_batch=min(start + 200, rounds),
                         reads_advanced=4,
                         stalled_with_new_target=0,
-                        **progress_samples(share + int(i < extra)),
+                        **progress_samples(window_counts[i]),
                     )
                     for i, start in enumerate(starts)
                 ],
@@ -419,7 +427,8 @@ class ComparisonTests(unittest.TestCase):
                 if failure == "overlap":
                     result["competing_zig_by_batch"] = {"522": 1}
                 if failure == "tail":
-                    normal["client"][:4] = [101_000_000] * 4
+                    # Miss the strict limit without overlapping the next slot.
+                    normal["client"][:4] = [100_000_000] * 4
                 if failure == "timeout":
                     result["admission"]["counts"]["read_index_timeout"] = 1
                 if failure == "start":
@@ -429,11 +438,22 @@ class ComparisonTests(unittest.TestCase):
                 for route in result["read_samples_ns"].values():
                     del route["delivery"]
             result["p99_observations"] = compare.p99_observations(result)
+            if len(self.launches) == 3 and failure in ("client", "admission"):
+                del normal[failure]
             return result
 
         self.report = report
         with patch.dict(compare.SIZES, release=(120000, 16, 100)):
-            for failure in ("clean", "overlap", "tail", "timeout", "start", "delivery"):
+            for failure in (
+                "clean",
+                "overlap",
+                "tail",
+                "timeout",
+                "start",
+                "delivery",
+                "client",
+                "admission",
+            ):
                 self.launches.clear()
                 result = self.invoke(
                     failure,
@@ -450,6 +470,18 @@ class ComparisonTests(unittest.TestCase):
                     result["order"], ["main", "fresh", "fresh", "main", "fresh", "main"]
                 )
                 self.assertEqual(result["three_clean_candidates"], failure == "clean")
+                self.assertEqual(len(result["runs"]), 6)
+                rejected = result["runs"][2]
+                if failure in ("client", "admission"):
+                    self.assertEqual(
+                        rejected["workload_mismatches"], ["release_window"]
+                    )
+                    self.assertFalse(rejected["issued_p99"])
+                    self.assertNotIn("release", rejected)
+                if failure == "tail":
+                    self.assertEqual(
+                        rejected["release"]["unmet_targets"], ["materialized"]
+                    )
                 self.assertEqual(result["performance_review"], "pending")
                 self.assertEqual(
                     result["runs"][1]["unmet_targets"], ["acquisition", "materialized"]
@@ -461,6 +493,73 @@ class ComparisonTests(unittest.TestCase):
                     ],
                     300,
                 )
+
+    def test_release_series_reuses_main_and_replays_all_six_dispatch_windows(self):
+        args = ("--native-main", "--size", "release")
+        self.invoke("stage", *args, "--build-main-only", disabled=None, expected=0)
+        self.report = lambda arm: release_report(
+            arm, rounds=1200, paced=True, read_clocks=True
+        )
+        series = self.invoke(
+            "series",
+            *args,
+            "--reuse-main",
+            str(self.root / "stage"),
+            "--release-series",
+            "--reader-period-ms",
+            "100",
+            disabled=None,
+            expected=0,
+        )
+        self.assertEqual(self.builds, ["main", "fresh"])
+        self.assertEqual(series["optimize"], "fast")
+        self.assertTrue(series["complete"])
+        self.assertTrue(series["three_clean_candidates"])
+        self.assertEqual(len(series["runs"]), 6)
+        for run in series["runs"]:
+            self.assertEqual(len(run["metrics"]["receipts"]), 1200)
+            self.assertEqual(run["issued_p99"], run["metrics"]["p99_observations"])
+
+        report = series["runs"][1]["metrics"]
+        windows = report["revision_progress"]["by_route"]["forced/scan"]["windows"]
+        # The dispatch exactly at confirmation 600 belongs to window four.
+        # Moving one sample back preserves every route and shard total.
+        for i, delta in ((2, 1), (3, -1)):
+            windows[i]["worst_gap_revisions_per_reply"]["samples"] += delta
+            windows[i]["shard_gap_revisions"]["samples"] += 16 * delta
+        self.assertEqual(
+            compare.workload_mismatches(series, "fresh", report), ["revision_progress"]
+        )
+
+    def test_release_reader_concurrency_includes_validation_and_all_normal_routes(self):
+        report = release_report("fresh", paced=True, read_clocks=True)
+        period = report["reader_period_ns"]
+        raw = report["read_samples_ns"]
+
+        def valid():
+            return compare.release_window_ok(report, period, require_read_clocks=True)
+
+        # HTTP delivery is immediate, but the only forced reader is still
+        # validating when the next slot starts. The 200 ms target still holds.
+        forced = raw["forced/scan"]
+        forced["client"][0] = 150_000_000
+        self.assertFalse(valid())
+        forced["start"][1] += 50_000_000
+        forced["dispatch_delay"][1] = 50_000_000
+        self.assertTrue(valid())
+
+        # Move one normal read to a fallback route. The other two readers
+        # can use the next slot immediately, but neither can use it twice.
+        normal = raw["normal/materialized_temporal"]
+        fallback = raw["normal/scan_stale_temporal_index"] = {
+            key: [values.pop(0)] for key, values in normal.items()
+        }
+        fallback["client"][0] = period + 100
+        report["pacing_by_intent"]["normal"]["on_time"] -= 1
+        for delay, expected in ((0, False), (99, False), (100, True)):
+            normal["start"][0] = period + delay
+            normal["dispatch_delay"][0] = delay
+            self.assertEqual(valid(), expected)
 
     def test_release_read_clocks_preserve_dispatch_and_drain_boundaries(self):
         report = release_report("fresh", paced=True, read_clocks=True)
@@ -475,6 +574,8 @@ class ComparisonTests(unittest.TestCase):
             ("start", (-1, True, 0, 99 * period + 1)),
             ("admission", (True, 0, 21)),
             ("delivery", (None, 9, 21)),
+            ("client", (None, True, 0, 19)),
+            ("dispatch_delay", (None, False, 1, period)),
         ):
             original = forced[field].pop()
             self.assertFalse(valid())

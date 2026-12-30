@@ -95,6 +95,20 @@ def native_manifest(series=False):
             ms = 1 + i + ((j // 200) / 10 if j % 2 == 0 else 0)
             ns = round(ms * 1e6) if j else 10**9
             receipt.update(start_ns=end - ns, confirmed_ns=ns)
+        # This run deliberately changes the receipt cadence. Rebuild the
+        # per-route counts at those confirmation boundaries, including reads
+        # which are still draining when the writer stops.
+        for key, route in report["revision_progress"]["by_route"].items():
+            start = 0
+            for window in route["windows"]:
+                last = report["receipts"][window["through_batch"] - 1]
+                end = last["start_ns"] + last["confirmed_ns"]
+                count = sum(
+                    start <= t < end for t in report["read_samples_ns"][key]["start"]
+                )
+                window["worst_gap_revisions_per_reply"]["samples"] = count
+                window["shard_gap_revisions"]["samples"] = count * 16
+                start = end
         report.update(
             writer_seconds=elapsed / 1e9,
             seconds=elapsed / 1e9,

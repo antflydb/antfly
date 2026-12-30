@@ -27,7 +27,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_right
 from collections import Counter
+from heapq import heapreplace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -542,7 +544,7 @@ def timing_exclusions(metrics, *, compiler_overlap=False):
     return reasons
 
 
-def release_progress_ok(report, shards, rounds):
+def release_progress_ok(report, shards, rounds, *, replay_dispatch=False):
     """Reject stale, partial or mismatched fresh evidence before comparing p99."""
     evidence = report.get("revision_progress", {})
     rows = report.get("seed_rows_by_range", ())
@@ -570,16 +572,31 @@ def release_progress_ok(report, shards, rounds):
         return n
 
     starts = range(0, rounds, 200)
+    if replay_dispatch:
+        # release_window_ok already checked the writer and reader clocks.
+        # A dispatch exactly at confirmation belongs to the next window,
+        # even if an earlier query on the same route finishes after it.
+        raw = report["read_samples_ns"]
+        if routes.keys() != raw.keys():
+            return False
+        boundaries = [
+            r["start_ns"] + r["confirmed_ns"] for r in report["receipts"][199::200]
+        ]
     completed = 0
     for label, route in routes.items():
         windows = route.get("windows", ())
         if len(windows) != len(starts):
             return False
+        if replay_dispatch:
+            dispatched = Counter(
+                bisect_right(boundaries, ns) for ns in raw[label]["start"]
+            )
         total = 0
-        for start, window in zip(starts, windows):
+        for i, (start, window) in enumerate(zip(starts, windows)):
             count = samples(window)
             if (
                 count is None
+                or (replay_dispatch and count != dispatched[i])
                 or window.get("after_confirmed") != start
                 or window.get("through_batch") != min(start + 200, rounds)
             ):
@@ -600,13 +617,15 @@ def release_progress_ok(report, shards, rounds):
 def release_read_clocks_ok(report, period, end):
     """Replay the native fixture's dispatch slots and final response clock."""
     readers = Counter(stream["kind"] for stream in report["reader_streams"])
-    occupied = Counter()
+    intervals = {kind: [] for kind in readers}
     last = end
     raw = report.get("read_samples_ns")
-    if not period or not raw:
+    if not period or not isinstance(raw, dict) or not raw:
         return False
     for route, samples in raw.items():
-        kind = route.partition("/")[0]
+        kind, _, path = route.partition("/")
+        if kind not in readers or not path or not isinstance(samples, dict):
+            return False
         keys = ("start", "dispatch_delay", "admission", "delivery", "client")
         clocks = [samples.get(key) for key in keys]
         if any(not isinstance(t, list) or len(t) != len(clocks[0]) for t in clocks):
@@ -619,10 +638,20 @@ def release_read_clocks_ok(report, period, end):
             if not 0 <= start < end or not 0 < admission <= delivery <= client:
                 return False
             slot, offset = divmod(start, period)
-            occupied[kind, slot] += 1
-            if delay != offset or occupied[kind, slot] > readers[kind]:
+            if delay != offset:
                 return False
+            # The reader must finish validation and wait for the next slot.
+            # Only the client finish, not the next slot, counts toward drain.
+            intervals[kind].append((start, max(start + client, (slot + 1) * period)))
             last = max(last, start + client)
+    # Route buckets have no reader IDs. Replay all routes for each intent
+    # together, assigning each dispatch to the earliest available reader.
+    for kind, spans in intervals.items():
+        available = [0] * readers[kind]
+        for start, ready in sorted(spans):
+            if start < available[0]:
+                return False
+            heapreplace(available, ready)
     # The final receipt closes dispatch. In-flight clients can still finish
     # at or after that instant and the last reply determines the drain.
     return last == round(report["seconds"] * 1e9) and last - end == round(
@@ -776,6 +805,7 @@ def workload_mismatches(manifest, arm, metrics):
     rows, shards, rounds = SIZES[manifest["size"]]
     period = manifest["reader_period_ms"] * 1_000_000
     profile = fixture_arm(arm)
+    require_read_clocks = profile == "fresh" and manifest.get("release_series")
     expected = dict(
         arm=profile,
         size=manifest["size"],
@@ -820,15 +850,18 @@ def workload_mismatches(manifest, arm, metrics):
         if metrics.get("seed_rows_by_range") != seed:
             mismatches.append("seed_rows_by_range")
         if not release_window_ok(
-            metrics,
-            period,
-            require_read_clocks=profile == "fresh" and manifest.get("release_series"),
+            metrics, period, require_read_clocks=require_read_clocks
         ):
             mismatches.append("release_window")
     if (
         profile == "fresh"
         and manifest["size"] == "release"
-        and not release_progress_ok(metrics, shards, rounds)
+        and not release_progress_ok(
+            metrics,
+            shards,
+            rounds,
+            replay_dispatch=require_read_clocks and not mismatches,
+        )
     ):
         mismatches.append("revision_progress")
     return mismatches
@@ -1503,7 +1536,12 @@ def main():
                     "Too many missed reader slots to compare paced p99", arm, flush=True
                 )
                 failed = True
-            if profile == "fresh":
+            # Keep the rejected report and continue the series. Missing clock
+            # arrays cannot be replayed safely or supply a release verdict.
+            if profile == "fresh" and not (
+                args.release_series
+                and (proc.returncode or run.get("workload_mismatches"))
+            ):
                 run["unmet_targets"] = unmet_targets(metrics)
                 run["workload_checks"] = workload_checks(metrics)
                 run["release"] = release_assessment(metrics)
