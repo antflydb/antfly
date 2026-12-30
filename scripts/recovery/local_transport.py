@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import encryption_qualification as migration
 from . import loopback_storage
 from .authority import digest_pinned, pin_file
 from .evidence import canonical_json_sha256, file_generation, unique_fields
@@ -385,6 +386,7 @@ VOLUME_FOCUSES = (
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    migration.FOCUS,
     STATEMENT_FOCUS,
     SECONDARY_FOCUS,
     SESSION_FOCUS,
@@ -906,6 +908,9 @@ FOCUSED = {
             f"test_encrypted_{case}": tuple(variants)
             for case, variants in SECONDARY_PROFILES.items()
         },
+    },
+    migration.FOCUS: {
+        "test_encryption_qualification": {migration.TEST: tuple(migration.CASES)}
     },
     STATEMENT_FOCUS: {
         "test_replication_conformance": {
@@ -1712,6 +1717,10 @@ def query_revocation_steps(test):
             "ranked-filter": ("403:200:200",),
             "graph-filter": ("403:200:200",),
             "embedding-filter": ("403:200:200",),
+            # Warm read, withheld owner page after regrant, fresh read,
+            # withheld page after withdrawal, rejected retry and control.
+            "remote-sql-document": ("200:403:200:403:401:200",),
+            "remote-sql-relational": ("200:403:200:403:401:200",),
         }
     if name == "test_shuffle_join_rechecks_right_row_grants":
         return {
@@ -1790,10 +1799,23 @@ def query_revocation_steps(test):
             "promoted-digest-index": ("200:200:403:403",),
         }
     if name == "test_standby_promotion_preserves_statement_grants":
-        # Both seeded and streamed manifests require a selector grant. The
-        # credential withdrawn in the live stream cannot read either table.
+        # The seed exercises SQL grants. In active HA, SQL POST is fenced
+        # before auth. Only the document and row projections can establish
+        # that the live withdrawal survived replay and promotion.
         return {
             "selector-regrant": ("200:403:200",),
+            "seed-sql-document": ("200:403:200",),
+            "seed-sql-relational": ("200:403:200",),
+            "streamed-document-projection": ("200",),
+            "streamed-relational-projection": ("200",),
+            "primary-document-projection": ("200:401",),
+            "primary-relational-projection": ("200:401",),
+            "promoted-document-projection": ("200:401",),
+            "promoted-relational-projection": ("200:401",),
+            "primary-sql-guard-document": ("503:503",),
+            "primary-sql-guard-relational": ("503:503",),
+            "promoted-sql-guard-document": ("503:503",),
+            "promoted-sql-guard-relational": ("503:503",),
             "primary-statement": ("200:200:403:403:401",),
             "promoted-statement": ("200:200:403:403:401",),
             "primary-digest-index": ("200:200:403:403",),
@@ -2427,6 +2449,7 @@ def managed_rotation_progress(receipts):
 # entire report so duplicate or misplaced evidence cannot hide alongside
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
+    "encryption_migration": "encryption migration",
     "released_roll": "released roll",
     "released_transfer": "released transfer",
     "relay_": "relay",
@@ -2599,6 +2622,16 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         if name in RELEASE_TRANSFER_CASES:
             timings.setdefault("released_transfers", {})[name] = released_transfer(
                 case, name, pending["released_transfer"]
+            )
+        if name in migration.NODES:
+            observation = release_observation(
+                case,
+                "encryption_migration",
+                pending["encryption_migration"],
+                f"missing or invalid encryption migration evidence: {name}",
+            )
+            timings.setdefault("encryption_migrations", {})[name] = migration.validate(
+                name, observation
             )
         if name in STATEMENT_CASES:
             facts = case.findall("./properties/property[@name='statement_recovery']")
@@ -3055,6 +3088,7 @@ def qualify_focused(
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
+        migration.FOCUS,
         STATEMENT_FOCUS,
         SECONDARY_FOCUS,
         RESTORE_FOCUS,

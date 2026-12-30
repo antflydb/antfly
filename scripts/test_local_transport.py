@@ -335,6 +335,113 @@ def successor_evidence(restore):
     )
 
 
+def migration_evidence(name):
+    backend, mode = local.migration.NODES[name]
+    standby = backend == "hot_standby"
+    index = "recovery_text" if standby else "full_text"
+    generation = f"restored-{mode}"
+    steps = dict(
+        backup=dict(
+            sha256="8" * 64,
+            cipher="aes256-gcm",
+            wrapping_key_id="archive" if standby else "recovery",
+        ),
+        cancellation=dict(job_id="131", published_tables=0),
+        interruption=dict(job_id="137", attempt_id=1),
+        resume=dict(job_id="137", attempt_id=2),
+        indexes=dict(
+            index_name="by_body" if mode == "relational" else index,
+            rows=3 if standby else 4,
+        ),
+    )
+    if standby:
+        steps.update(
+            plaintext=dict(rows=3, raw_marker=True, metadata_unenrolled=True),
+            restore=dict(
+                rows=3,
+                wrong_key_rejected=True,
+                encrypted_volume=True,
+                metadata_verified=True,
+            ),
+            journals=dict(files=3, encrypted_volume=True),
+            checkpoints=dict(generation=generation, sha256="a" * 64, size_bytes=821),
+            artifacts=dict(
+                authenticated=True,
+                metadata_key_id="metadata",
+                workflow_key_id="workflow",
+            ),
+            enrollment=dict(
+                stores=2, cluster_id=1, table_id=2, shard_id=3, timeline_id=4, epoch=2
+            ),
+            seed=dict(generation=generation, checkpoint_lsn=4, rows=3),
+            replay=dict(lsn=5, rows=4),
+            acknowledgement=dict(
+                lsn=5, sync_mode="remote_apply", changed_policy_rejected=True
+            ),
+            promotion=dict(switch_lsn=6, timeline_id=5, epoch=3),
+            restart=dict(durable_lsn=6, rows=4, indexed_rows=4),
+            fencing=dict(primary_id="primary-a", fence_sha256="b" * 64),
+            rotation=dict(
+                stores=2,
+                predecessor="metadata",
+                primary_successor="metadata-primary",
+                standby_successor="metadata-standby",
+            ),
+            independent_keys=dict(
+                primary_scope_id="c" * 32,
+                standby_scope_id="d" * 32,
+                wrong_keys_rejected=True,
+            ),
+            retained=dict(dependencies=4, key_reference="metadata"),
+            archives=dict(generation=generation, sha256="a" * 64, copies=2),
+            retirement=dict(
+                status="retirement_dependency",
+                live_stores_rewrapped=2,
+                retained_seeds=2,
+                omitted_seeds_rejected=True,
+            ),
+        )
+    else:
+        steps.update(
+            plaintext=dict(rows=3, raw_marker=True, stores=9),
+            restore=dict(
+                rows=3, wrong_key_rejected=True, encrypted_volume=True, stores=42
+            ),
+            journals=dict(groups=3, voters=3),
+            checkpoints=dict(
+                groups=3, priming_rows=6 if backend == "raft" else 3, sha256="a" * 64
+            ),
+            artifacts=dict(
+                groups=3,
+                kind="graph_dense_sparse"
+                if mode == "document"
+                else "relational_secondary",
+            ),
+            enrollment=dict(voters=3, stores=21),
+            rotation=dict(
+                stores=21,
+                cancelled_stores=18 if backend == "quepaxa" else 0,
+                predecessor="migration",
+                successor="successor",
+            ),
+            restart=dict(voters=3, rows=4),
+            retained=dict(dependencies=7, key_reference="migration", sha256="f" * 64),
+            retirement=dict(blocked_before_rewrap=28, verified_copies=28),
+            replacement=dict(
+                departing=6, incoming=7, groups=3, stores=14, sha256="a" * 64
+            ),
+            rejoin=dict(
+                node=7, rows=13 if backend == "raft" else 10, missed=3, sha256="a" * 64
+            ),
+        )
+        if backend == "quepaxa":
+            steps["cancelled_owners"] = dict(
+                plan_blake3="d" * 64, revision=3, groups=3, assignments=9
+            )
+            steps["retained"]["dependencies"] = 13
+    return dict(version=1, backend=backend, mode=mode, observations=steps)
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -356,6 +463,13 @@ def results(path, names, *, volume=False):
                     name="quepaxa_restore_successors",
                     value=json.dumps(successor_evidence(restore)),
                 )
+        if name in local.migration.NODES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="encryption_migration",
+                value=json.dumps(migration_evidence(name)),
+            )
         if name in local.STATEMENT_CASES:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -4181,6 +4295,116 @@ def test_released_roll_subset_requires_complete_evidence(tmp_path, fault):
         local.verify_results(path, matrix, selection=[name])
 
 
+def test_encryption_contract_matches_current_writers_and_released_backends():
+    matrix = local.FOCUSED[local.migration.FOCUS]
+    cases = local.expected_cases(matrix)
+    assert sorted(cases) == collected_cases("test_encryption_qualification.py")
+    assert cases == local.migration.NODES.keys()
+    assert cases <= local.VOLUME_ONLY_CASES
+    assert set(local.migration.NODES.values()) == {
+        (backend, mode)
+        for backend in ("raft", "quepaxa", "hot_standby")
+        for mode in ("document", "relational")
+    }
+    for focus in local.RELEASE_FOCUSES:
+        released = local.expected_cases(local.FOCUSED[focus])
+        assert released and not released.intersection(cases)
+        assert not any("quepaxa" in node for node in released)
+    for focus in (
+        local.RAFT_UPGRADE_FOCUS,
+        local.ROLL_UPGRADE_FOCUS,
+        local.RESTORE_UPGRADE_FOCUS,
+        local.INDEX_UPGRADE_FOCUS,
+        local.TRANSFER_UPGRADE_FOCUS,
+    ):
+        assert all(
+            "plaintext_raft" in node
+            for node in local.expected_cases(local.FOCUSED[focus])
+        )
+    assert local.expected_cases(local.FOCUSED[local.STANDBY_UPGRADE_FOCUS]) == {
+        "test_standby.py::test_released_plaintext_standby_verifier_upgrade"
+    }
+
+
+@pytest.mark.parametrize("node", sorted(local.migration.NODES))
+def test_encryption_contract_requires_every_matching_capability(node, tmp_path):
+    matrix = local.FOCUSED[local.migration.FOCUS]
+    path = tmp_path / "result.xml"
+    suite = results(path, [node], volume=True)
+    _, timings = local.verify_results(path, matrix, selection=[node])
+    expected = migration_evidence(node)
+    assert timings["encryption_migrations"] == {node: expected}
+    prop = suite.find(".//property[@name='encryption_migration']")
+    for missing in expected["observations"]:
+        row = migration_evidence(node)
+        del row["observations"][missing]
+        prop.set("value", json.dumps(row))
+        ET.ElementTree(suite).write(path)
+        with pytest.raises(ValueError, match="missing encryption observations"):
+            local.verify_results(path, matrix, selection=[node])
+    for other in local.migration.NODES:
+        if node != other:
+            with pytest.raises(ValueError):
+                local.migration.validate(node, migration_evidence(other))
+    prop.set("value", json.dumps(expected))
+    suite.find(".//testcase/properties").append(prop)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encryption migration"):
+        local.verify_results(path, matrix, selection=[node])
+
+
+@pytest.mark.parametrize(
+    "step,field,value",
+    [
+        ("interruption", "job_id", "131"),
+        ("resume", "job_id", "131"),
+        ("resume", "attempt_id", True),
+        ("cancellation", "published_tables", 1),
+        ("restore", "wrong_key_rejected", False),
+        ("backup", "cipher", "plaintext"),
+        ("enrollment", "stores", 0),
+        ("indexes", "rows", 0),
+        ("retained", "dependencies", 0),
+        ("rejoin", "node", 6),
+        ("rejoin", "missed", 0),
+        ("rejoin", "rows", 4),
+        ("rejoin", "sha256", "f" * 64),
+        ("replacement", "stores", 13),
+        ("replacement", "departing", 7),
+        ("replacement", "sha256", "0" * 64),
+        ("restart", "indexed_rows", 3),
+        ("checkpoints", "priming_rows", 4),
+        ("cancelled_owners", "assignments", 8),
+        ("cancelled_owners", "revision", 0),
+        ("cancelled_owners", "plan_blake3", "0" * 64),
+        ("rotation", "cancelled_stores", 1),
+        ("retirement", "blocked_before_rewrap", 27),
+        ("replacement", "groups", 1),
+        ("retirement", "verified_copies", 6),
+        ("acknowledgement", "lsn", 4),
+        ("acknowledgement", "sync_mode", "local"),
+        ("rotation", "standby_successor", "metadata-primary"),
+        ("independent_keys", "standby_scope_id", "c" * 32),
+        ("fencing", "fence_sha256", "0" * 64),
+        ("promotion", "epoch", 2),
+        ("archives", "sha256", "e" * 64),
+        ("retirement", "omitted_seeds_rejected", False),
+        ("restart", "durable_lsn", 5),
+    ],
+)
+def test_encryption_contract_rejects_inconsistent_receipts(step, field, value):
+    tested = 0
+    for node in local.migration.NODES:
+        report = migration_evidence(node)
+        facts = report["observations"].get(step)
+        if facts and field in facts:
+            tested += 1
+            facts[field] = value
+            with pytest.raises(ValueError):
+                local.migration.validate(node, report)
+    assert tested
+
+
 def test_recovery_qualification_keeps_the_original_consensus_backend():
     assert set(local.TENANT_STORAGE_ROUTES.values()) == {
         ("raft", "raft"),
@@ -4557,6 +4781,16 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "point-filter",
             [403, 404, 200, 200],
         ),
+        *(
+            (
+                local.REMOTE_DOCUMENT_FOCUS,
+                f"remote_document_grant_revocation[{backend}]",
+                f"remote-sql-{mode}",
+                [200, 403, 200, 403, 401, 200],
+            )
+            for backend in ("raft", "quepaxa")
+            for mode in ("document", "relational")
+        ),
         (
             local.REMOTE_DOCUMENT_FOCUS,
             "remote_document_grant_revocation[quepaxa]",
@@ -4707,6 +4941,23 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "standby_promotion_preserves_statement_grants",
             "selector-regrant",
             [200, 403, 200],
+        ),
+        *(
+            (
+                local.STANDBY_FOCUS,
+                "standby_promotion_preserves_statement_grants",
+                step,
+                statuses,
+            )
+            for mode in ("document", "relational")
+            for step, statuses in (
+                (f"seed-sql-{mode}", [200, 403, 200]),
+                (f"streamed-{mode}-projection", [200]),
+                (f"primary-{mode}-projection", [200, 401]),
+                (f"promoted-{mode}-projection", [200, 401]),
+                (f"primary-sql-guard-{mode}", [503, 503]),
+                (f"promoted-sql-guard-{mode}", [503, 503]),
+            )
         ),
         (
             local.STANDBY_FOCUS,
@@ -5030,3 +5281,122 @@ def test_separate_client_cannot_qualify_other_channels(tools, monkeypatch):
     )
     with pytest.raises(ValueError, match="separate TLS client"):
         local.qualify_focused(tools[0], local.PEER_FOCUS, client_binary=tools[1])
+
+
+def _engine_results():
+    from recovery import encryption_qualification as gate
+
+    return {
+        name: f"1/1 fixture.test.{name}...\nwarning: owner shutting down\nOK\n"
+        for name in (*gate.READER_TESTS.values(), gate.PROOF_TEST, *gate.STORAGE_TESTS)
+    }
+
+
+def test_encryption_release_requires_executed_readers_and_scale():
+    from recovery import encryption_release as gate
+
+    checks = _engine_results()
+    assert gate.engine_checks("".join(checks.values()).splitlines()) == sorted(checks)
+    for required in checks:
+        other = "".join(row for name, row in checks.items() if name != required)
+        for bad in (
+            "",
+            f'driver --filter "{required}"\nOK\n',
+            f"1/1 fixture.test.{required} extra...\nOK\n",
+            f"1/1 fixture.test.{required}...\nwarning: unrelated operation...OK\n",
+            f"1/1 fixture.test.{required}...\n1/1 fixture.test.something else...OK\n",
+            f"1/1 fixture.test.{required}...SKIP\nOK\n",
+            f"1/1 fixture.test.{required}...\nFAIL\nOK\n",
+        ):
+            with pytest.raises(ValueError):
+                gate.engine_checks((other + bad).splitlines())
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong-binary",
+        "absent-migration",
+        "duplicate-case",
+        "absent-reader",
+        "replayed-evidence",
+        "partial-enrollment",
+        "skipped-volume",
+        "selected",
+        "omitted-compaction",
+        "wrong-voter",
+        "substituted-log",
+    ],
+)
+def test_encryption_release_requires_both_complete_matrices(
+    tmp_path, monkeypatch, fault
+):
+    from recovery import encryption_release as gate
+
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"this candidate")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    log = tmp_path / "components.log"
+    checks = list(_engine_results().values())
+    log.write_text("".join(checks[1:] if fault == "absent-reader" else checks))
+    cases = list(local.migration.NODES)
+    auxiliary = list(gate.rolling.CASES)
+    migration = dict(
+        scope=f"local-loopback/{local.migration.FOCUS}",
+        passed=cases.copy(),
+        sha256={"antfly": digest},
+        volume_recovery={"verified_cases": len(cases)},
+        encryption_migrations={case: migration_evidence(case) for case in cases},
+    )
+    enrollment = dict(
+        scope=gate.rolling.FOCUS,
+        complete=True,
+        passed=auxiliary.copy(),
+        sha256={"antfly": digest},
+        quepaxa_enrollment={
+            case: gate.rolling._observations(*gate.rolling.CASES[case], "b" * 64)
+            for case in auxiliary
+        },
+    )
+    if fault == "wrong-binary":
+        enrollment["sha256"]["antfly"] = "a" * 64
+    elif fault == "absent-migration":
+        del migration["encryption_migrations"][cases[-1]]
+    elif fault == "duplicate-case":
+        migration["passed"].append(cases[0])
+    elif fault == "replayed-evidence":
+        migration["encryption_migrations"][cases[0]] = migration_evidence(cases[1])
+    elif fault == "partial-enrollment":
+        enrollment["complete"] = False
+    elif fault == "skipped-volume":
+        migration["volume_recovery"]["verified_cases"] -= 1
+    elif fault == "selected":
+        migration["selection"] = {"requested": cases}
+    elif fault == "omitted-compaction":
+        del enrollment["quepaxa_enrollment"]["quepaxa-document-compacted"]
+    elif fault == "wrong-voter":
+        enrollment["quepaxa_enrollment"][auxiliary[0]]["cold_roster"] = [103, 104, 104]
+
+    def process(candidate, focus):
+        assert candidate == binary and focus == local.migration.FOCUS
+        if fault == "substituted-log":
+            alternate = log.with_suffix(".new")
+            alternate.write_text(log.read_text())
+            os.replace(alternate, log)
+        return migration
+
+    def enroll(candidate, pin):
+        assert candidate == binary and pin == digest
+        return enrollment
+
+    monkeypatch.setattr(local, "qualify_focused", process)
+    monkeypatch.setattr(gate.rolling, "qualify", enroll)
+    if fault is not None:
+        with pytest.raises(ValueError):
+            gate.qualify(binary, log)
+    else:
+        report = gate.qualify(binary, log)
+        assert report["passed"] == cases + auxiliary
+        assert report["sha256"]["antfly"] == digest
+        assert set(report["engine_checks"]) == _engine_results().keys()

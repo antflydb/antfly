@@ -47,6 +47,7 @@ from conftest import (
     wait_for_listener,
     wait_for_server,
 )
+import retained_statement_qualification as statements
 from port_reservations import LoopbackPortReservations
 from recovery_files import BLOCK, assert_same_contents, file_sha256
 from replication_recovery_workload import (
@@ -168,6 +169,7 @@ class HAStandaloneNode:
         self.admin_token = admin_token
         self.proc: subprocess.Popen[str] | None = None
         self.extra_runtime_args: list[str] = []
+        self.metadata_keyring: Path | None = None
 
     @property
     def node_root(self) -> Path:
@@ -314,6 +316,8 @@ class HAStandaloneNode:
     def _launch(self, command):
         command.extend(self.extra_runtime_args)
         env = os.environ.copy()
+        if self.metadata_keyring is not None:
+            env["ANTFLY_STANDALONE_METADATA_KEYRING"] = str(self.metadata_keyring)
         if self.admin_token_env is not None:
             command.extend(["--admin-token-env", self.admin_token_env])
             assert self.admin_token is not None
@@ -4261,6 +4265,57 @@ def _check_statement_index(client, documents, *, allowed, downstream=False):
     return found, counted
 
 
+def _standby_projection(client, case, credential, *, revoked=False):
+    """Read every seeded and streamed key through the supported HA projection."""
+    relational = case.mode == "relational"
+    path = "rows/query" if relational else "documents"
+    response = requests.post(
+        f"{client.url}/tables/{case.table}/{path}",
+        json={"fields": ["body"], "limit": len(case.rows) + 2},
+        headers={"Authorization": f"Bearer {credential['encoded']}"},
+        timeout=30,
+    )
+    if revoked:
+        assert "X-Antfly-Version" not in response.headers
+        _assert_query_withheld(
+            response,
+            (
+                '"_id"',
+                '"row"',
+                '"body"',
+                '"version"',
+                '"later"',
+                *case.rows,
+                *(row["body"] for row in case.rows.values()),
+                case.later["body"],
+            ),
+            (401,),
+        )
+        return response
+    assert response.status_code == 200, (case.mode, response.status_code)
+    actual = {}
+    for line in response.text.splitlines():
+        item = json.loads(line)
+        key = item.pop("_id")
+        assert key not in actual, "duplicate standby projection"
+        actual[key] = item["row"] if relational else item
+    case.assert_rows(actual, include_later=True)
+    return response
+
+
+def _standby_sql_guard(client, case, credential):
+    # This POST can also carry mutations. HA rejects it before credential
+    # dispatch, so a 503 here cannot prove key withdrawal.
+    response = statements.fetch(client, case, credential)
+    assert response.status_code == 503, (case.mode, response.status_code)
+    assert response.json() == {
+        "error": "mutation is not continuously replicated while HA is active",
+        "code": "ha_mutation_not_replicated",
+        "surface": "unclassified_non_get",
+    }
+    return response
+
+
 def _check_standby_statement_grants(
     request, cluster, monkeypatch, echo_generator, *, cypher
 ):
@@ -4341,9 +4396,29 @@ def _check_standby_statement_grants(
         "no_selector",
         [("outputs", "read"), ("inputs", "read"), ("reports", "read"), *extra_grants],
     )
+    # Keep the SQL workload on the authenticated statement listener. Both
+    # tables and their grants must exist before the standalone seed is cut.
+    cases = () if cypher else statements.cases()
+    for case in cases:
+        # Seed creation runs outside HA. The standalone single-shard default
+        # owns vectors separately, which neither standby role can replicate.
+        definition = statements.definition(case)
+        definition["storage"] = {"dense_embeddings": "primary_lsm"}
+        api.create_table(case.table, definition)
+        storage = api.get(f"/tables/{case.table}")["storage"]
+        assert storage["dense_embeddings"] == "primary_lsm", case.mode
+        api.batch_write(case.table, {"inserts": case.rows, "sync_level": "full_index"})
+        api.post(permissions, statements.grant(case))
     keys = "/auth/v1/users/both_tables/api-keys"
     reader = api.post(keys, {"name": "regranted"})
     retired = api.post(keys, {"name": "withdraw-after-stream"})
+    for case in cases:
+        before = statements.allowed(case, statements.fetch(api, case, reader))
+        statements.withdraw(api, permissions, case)
+        blocked = statements.denied(case, statements.fetch(api, case, reader), 403)
+        api.post(permissions, statements.grant(case))
+        restored = statements.allowed(case, statements.fetch(api, case, reader))
+        _record_revocation(request, f"seed-sql-{case.mode}", before, blocked, restored)
     retained = {}
     digests = {}
 
@@ -4489,6 +4564,10 @@ def _check_standby_statement_grants(
         extra_grants=extra_grants,
     )
     publish("streamed", replicated=True)
+    for case in cases:
+        write(case.table, "later", case.later, replicated=True)
+        live = _standby_projection(api, case, retired)
+        _record_revocation(request, f"streamed-{case.mode}-projection", live)
     echo_generator.stop()
     # Order the credential withdrawal after the streamed publication and
     # wait for its replay before restarting the receiver with no generator.
@@ -4506,6 +4585,18 @@ def _check_standby_statement_grants(
 
     def verify(client):
         role = "primary" if client is api else "promoted"
+        for case in cases:
+            current = _standby_projection(client, case, reader)
+            rejected = _standby_projection(client, case, retired, revoked=True)
+            _record_revocation(
+                request, f"{role}-{case.mode}-projection", current, rejected
+            )
+            _record_revocation(
+                request,
+                f"{role}-sql-guard-{case.mode}",
+                _standby_sql_guard(client, case, reader),
+                _standby_sql_guard(client, case, retired),
+            )
         use(client, reader)
         reports = [check(client, key, allowed=True) for key in documents]
         results = _check_statement_index(

@@ -821,6 +821,11 @@ if __name__ == "__main__":
             ):
                 if str(exc).startswith(diagnostic + ":"):
                     reason = diagnostic
+                    # Identify the affected shard without disclosing absolute
+                    # paths, index names, request keys or ring locations.
+                    group = re.search(r"/group-([0-9]{1,20})/table-db/", str(exc))
+                    if group:
+                        reason += " for group " + group[1]
                     break
         if isinstance(exc, OSError):
             reason += f" errno={exc.errno}"

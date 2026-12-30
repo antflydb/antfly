@@ -1105,12 +1105,31 @@ def test_encrypted_pending_increment_retains_original_acknowledgement(
 ):
     """Recover one committed increment under the original standby policy."""
     backend = encrypted_replication_backend
-    cluster = backend.owner
-    primary, standby = cluster.primary, cluster.standby
     backend.seed({"source": {"counter": 0}})
-    initial = ha._primary_lsn(cluster)
     key = "pending-increment"
     batch = _increment()
+    lsn, committed, response = _recover_pending_standby_batch(
+        backend, monkeypatch, key, batch, "source", {"counter": 1}
+    )
+    receipt = _committed(response)
+    backend.restart()
+    assert backend.lookup("source", mounting=True) == committed
+    _assert_replay(backend, key, receipt, committed[0])
+    _restart_promoted_receipt(backend, monkeypatch, lsn, key, batch, receipt)
+    assert backend.lookup("source") == committed
+    request.node.user_properties.append(
+        (
+            "statement_recovery",
+            "hot_standby:original-electorate-retry-promotion-restart",
+        )
+    )
+
+
+def _recover_pending_standby_batch(backend, monkeypatch, key, batch, row_key, expected):
+    """A changed electorate must never acknowledge the original commitment."""
+    cluster = backend.owner
+    primary, standby = cluster.primary, cluster.standby
+    initial = ha._primary_lsn(cluster)
 
     def require_pending():
         response = backend.batch(batch, key=key)
@@ -1121,8 +1140,8 @@ def test_encrypted_pending_increment_retains_original_acknowledgement(
 
     standby.stop()
     require_pending()
-    committed = backend.lookup("source")
-    assert committed[0] == {"counter": 1}
+    committed = backend.lookup(row_key)
+    assert committed[0] == expected
     lsn = ha._primary_lsn(cluster)
     assert lsn > initial
     distributed._assert_archive_device(
@@ -1136,13 +1155,12 @@ def test_encrypted_pending_increment_retains_original_acknowledgement(
 
     def reopen():
         primary.restart()
-        assert backend.lookup("source", mounting=True) == committed
+        assert backend.lookup(row_key, mounting=True) == committed
         standby.restart()
         ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
         ha._wait_for_primary_slot_applied(cluster, "standby-a", lsn)
         assert (
-            ha._wait_for_standby_lookup(cluster, backend.table, "source")
-            == committed[0]
+            ha._wait_for_standby_lookup(cluster, backend.table, row_key) == committed[0]
         )
         assert ha._primary_lsn(cluster) == lsn
 
@@ -1164,25 +1182,15 @@ def test_encrypted_pending_increment_retains_original_acknowledgement(
             assert gate["action"] == "acknowledge", gate
             assert gate["durability"]["progress_lsn"] >= lsn
         require_pending()
-        assert backend.lookup("source") == committed
+        assert backend.lookup(row_key) == committed
         assert ha._primary_lsn(cluster) == lsn
 
     standby.stop()
     reopen()
-    receipt = _committed(backend.batch(batch, key=key))
-    assert backend.lookup("source") == committed
+    response = backend.batch(batch, key=key)
+    assert backend.lookup(row_key) == committed
     assert ha._primary_lsn(cluster) == lsn
-    backend.restart()
-    assert backend.lookup("source", mounting=True) == committed
-    _assert_replay(backend, key, receipt, committed[0])
-    _restart_promoted_receipt(backend, monkeypatch, lsn, key, batch, receipt)
-    assert backend.lookup("source") == committed
-    request.node.user_properties.append(
-        (
-            "statement_recovery",
-            "hot_standby:original-electorate-retry-promotion-restart",
-        )
-    )
+    return lsn, committed, response
 
 
 @pytest.mark.parametrize(

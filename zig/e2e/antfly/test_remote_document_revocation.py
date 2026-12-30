@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 import requests
+import retained_statement_qualification as statements
 from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
 from helpers import wait_until
 from test_auth import AuthApi
@@ -204,6 +205,93 @@ def remote_document_cluster(request, monkeypatch, tmp_path):
             )
         cleanup.callback(cluster.stop)
         yield cluster, reads
+
+
+def _check_remote_statement(cluster, reads, request, case):
+    # Resolve placement per table. A second table need not use the same
+    # three owners as the earlier document and graph checks.
+    with requests.Session() as seed:
+        seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            cluster, seed, case.table, statements.definition(case)
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                case.table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, case.mode
+        _, groups = topology
+        (group,) = groups
+        owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
+        (gateway,) = set(cluster.data_node_ids) - owners
+        gateway_url = cluster.data_api_urls[cluster.data_node_ids.index(gateway)]
+        _seed_cluster_docs_when_writable(
+            cluster, seed, case.table, case.rows, sync_level="full_index"
+        )
+
+    api = AuthApi(gateway_url, cluster)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = f"sql_{case.mode}"
+    _create_user(api, reader, [(case.table, "read")])
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    key = api.post(keys, {"name": "retained"})
+    control = api.post(keys, {"name": "control"})
+    prefix = f"/internal/v1/groups/{group}/tables/"
+
+    def owner_page(path, body):
+        return (
+            path.startswith(prefix)
+            and path.endswith("/retained-read")
+            and reads.exchange.operation == "next"
+            and sorted(_retained_row_ids(body)) == sorted(case.rows)
+        )
+
+    def fetch():
+        return statements.fetch(api, case, key)
+
+    def ready():
+        result = fetch()
+        if result.status_code in (409, 503) and result.json().get("retryable") is True:
+            return None
+        return statements.allowed(case, result)
+
+    def regrant():
+        statements.withdraw(api, permissions, case)
+        api.post(permissions, statements.grant(case))
+
+    def withdraw():
+        api.delete(f"{keys}/{key['key_id']}")
+
+    def intercept(change):
+        result = reads.during(owner_page, change, fetch, 200, "POST", at_reply=True)
+        return statements.denied(case, result, 403)
+
+    initial = wait_until(ready, timeout_s=30)
+    assert initial is not None, case.mode
+    replaced = intercept(regrant)
+    restored = statements.allowed(case, fetch())
+    revoked = intercept(withdraw)
+    retry, dispatched = reads.observe_during(
+        lambda path, _: path.startswith(prefix) and path.endswith("/retained-read"),
+        lambda: None,
+        fetch,
+    )
+    statements.denied(case, retry, 401)
+    assert not dispatched.done(), case.mode
+    current = statements.allowed(case, statements.fetch(api, case, control))
+    _record_revocation(
+        request,
+        f"remote-sql-{case.mode}",
+        initial,
+        replaced,
+        restored,
+        revoked,
+        retry,
+        current,
+    )
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -749,3 +837,5 @@ def test_remote_document_grant_revocation(
     check("join_unfiltered", filtered=False)
     check("graph_reply", filtered=False)
     check("embedding_reply", filtered=False)
+    for case in statements.cases():
+        _check_remote_statement(cluster, reads, request, case)

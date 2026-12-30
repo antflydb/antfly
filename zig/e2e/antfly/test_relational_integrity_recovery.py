@@ -3374,7 +3374,7 @@ def test_truncate_child_retires_external_parent_references(
 
 
 def _replace_and_reopen_relation(cluster, stack, groups):
-    drain = backups._QuePaxaDrain(cluster, groups)
+    drain = backups._VoterDrain(cluster, groups)
     base, _, _ = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
     # Reopen the catalog that authorized the replacement, then force
     # the new voter to participate in every data quorum.

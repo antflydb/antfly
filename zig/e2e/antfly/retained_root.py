@@ -343,12 +343,8 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     """Pin the captured stream, stopped primary, installed store and a rewrapped copy."""
     from recovery_files import file_sha256
 
-    scripts = Path(__file__).resolve().parents[3] / "scripts"
     owner = "antfly/standalone/metadata/v1"
-    primary, installed = stores
-    assert primary != installed
-    assert installed.parents[3].name == "live-generations"
-    activation = installed.parents[4]
+    _, installed = stores
     rotated = shutil.copytree(
         installed,
         base / "rewrapped/metadata/local-state/metadata-apply-store",
@@ -368,14 +364,42 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
         capture_output=True,
         timeout=60,
     )
-    roots = [primary, installed, rotated]
+    assert file_sha256(installed / "directory.key") != file_sha256(
+        rotated / "directory.key"
+    )
+    audit_standby_metadata_retirement(
+        binary,
+        base,
+        retained,
+        stores,
+        ring,
+        {rotated: ("metadata-next", successor)},
+        rotated=rotated,
+    )
+
+
+def audit_standby_metadata_retirement(
+    binary, base, retained, stores, ring, successors, *, rotated=None
+):
+    """Reconcile immutable captures with every installed and rewrapped directory."""
+    from recovery_files import file_sha256
+
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    owner = "antfly/standalone/metadata/v1"
+    primary, installed = stores
+    assert primary != installed
+    assert installed.parents[3].name == "live-generations"
+    activation = installed.parents[4]
+    roots = [primary, installed]
+    if rotated is not None:
+        roots.append(rotated)
+        assert set(successors) == {rotated}
+    else:
+        assert set(successors) == set(roots)
     envelopes = {
         str(key): dict(owner=owner, sha256=file_sha256(key).hex(), use="retained")
         for key in (root / "directory.key" for root in roots)
     }
-    assert file_sha256(installed / "directory.key") != file_sha256(
-        rotated / "directory.key"
-    )
     register = base / "standby-register.json"
     register.write_text(json.dumps(dict(version=1, envelopes=envelopes)))
     register_digest = file_sha256(register).hex()
@@ -415,7 +439,7 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     for root in roots:
         key = root / "directory.key"
         assert copies[key]["format"] == "directory_key"
-        expected[key] = "metadata-next" if root == rotated else "metadata"
+        expected[key] = successors[root][0] if root in successors else "metadata"
         controls[root] = []
         for member, kind in (
             ("wal.protection", "wal_protection"),
@@ -440,32 +464,57 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     assert len(copies) == len(inventory["copies"])
     profiles = ring.parent / "metadata-profiles.json"
     profiles.touch(mode=0o600, exist_ok=False)
-    profiles.write_text(json.dumps({"next": {"keyring": str(successor)}}))
+    by_key = {key_id: {"keyring": str(path)} for key_id, path in successors.values()}
+    assert len(by_key) == len(successors) and "metadata" not in by_key
+    profiles.write_text(json.dumps(by_key))
     for path, key_id in expected.items():
         assert copies[path]["sha256"] == file_sha256(path).hex()
-        if key_id == "metadata-next":
-            copies[path]["recovery_profile"] = "next"
+        if key_id in by_key:
+            copies[path]["recovery_profile"] = key_id
     manifest = base / "standby-retirement.json"
     manifest.write_text(json.dumps(inventory))
-    audit = subprocess.run(
-        [
-            sys.executable,
-            scripts / "verify_retained_backup_keys.py",
-            manifest,
-            "--antfly",
-            binary,
-            "--require-key-descriptors",
-            *(arg for root in roots for arg in ("--directory-envelope-root", root)),
-            "--standalone-metadata-keyring",
-            ring,
-            "--keyring-profiles",
-            profiles,
-            "--retiring-key",
-            "metadata",
-        ],
-        capture_output=True,
-        timeout=90,
-    )
+
+    def audit_inventory(path):
+        return subprocess.run(
+            [
+                sys.executable,
+                scripts / "verify_retained_backup_keys.py",
+                path,
+                "--antfly",
+                binary,
+                "--require-key-descriptors",
+                *(arg for root in roots for arg in ("--directory-envelope-root", root)),
+                "--standalone-metadata-keyring",
+                ring,
+                "--keyring-profiles",
+                profiles,
+                "--retiring-key",
+                "metadata",
+            ],
+            capture_output=True,
+            timeout=90,
+        )
+
+    if rotated is None:
+        # Both live directories have successor keys. Dropping the only
+        # predecessor references must fail inventory reconciliation.
+        omitted = base / "standby-missing-seeds.json"
+        omitted.write_text(
+            json.dumps(
+                {
+                    **inventory,
+                    "copies": [
+                        row
+                        for row in inventory["copies"]
+                        if row["format"] != "metadata_seed"
+                    ],
+                }
+            )
+        )
+        refused = audit_inventory(omitted)
+        assert refused.returncode == 2 and not refused.stdout
+        assert b"incomplete or changed standby capture inventory" in refused.stderr
+    audit = audit_inventory(manifest)
     assert audit.returncode == 1, (audit.stdout, audit.stderr)
     result = json.loads(audit.stdout)
     assert result["status"] == "retirement_dependency"
@@ -496,8 +545,9 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
         }
         for key in proof["key_index"]
     } == {(key, None): uses for key, uses in refs.items()}
-    for secret_path in (ring, successor):
+    for secret_path in (ring, *(path for _, path in successors.values())):
         assert str(secret_path) not in json.dumps([inventory, result, proof])
+    return refs
 
 
 def _check_standby_metadata_controls(result, controls, copies, expected, owner):
@@ -511,12 +561,14 @@ def _check_standby_metadata_controls(result, controls, copies, expected, owner):
         assert all(
             rows[ref]["object_id"] == envelope["object_id"] for ref in controls[root]
         )
-    source, restored, replacement = (
+    source, restored, *replacements = (
         rows[copies[r / "directory.key"]["ref"]] for r in controls
     )
     assert source["object_id"] != restored["object_id"]
-    assert restored["object_id"] == replacement["object_id"]
-    refs = {"metadata": set(), "metadata-next": set()}
+    if replacements:
+        (replacement,) = replacements
+        assert restored["object_id"] == replacement["object_id"]
+    refs = {key: set() for key in expected.values()}
     for path, key_id in expected.items():
         row = rows[copies[path]["ref"]]
         refs[key_id].add(row["ref"])

@@ -804,6 +804,7 @@
   ],
   "antfly/src/storage/kernel_owner_test.zig": [
     ["checkQuePaxaEnrollment", "writeFile", "writeFile", "writeFile"],
+    ["checkRaftEnrollment", "openFile", "writeFile", "writeFile", "writeFile"],
     ["exerciseNativePrimaryReopen", "writeFile"]
   ],
   "antfly/src/storage/quepaxa_metadata_migration.zig": [
