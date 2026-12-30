@@ -27,7 +27,13 @@ from pathlib import Path
 
 from .authority import pin_file, read_verified_document
 from .evidence import canonical_json_sha256 as document_digest
-from .evidence import process_ids, string_set, timestamp, unique_fields
+from .evidence import (
+    process_ids,
+    remaining_seconds,
+    string_set,
+    timestamp,
+    unique_fields,
+)
 from .generations import scratch_environment
 from .key_dependency import require_descriptors, valid_nonempty_pin, valid_source_pin
 from .manifest_trust import match_trust, policy_binding, trust_pin
@@ -44,17 +50,42 @@ def verification_timeout(args):
     return verification_deadline(args, now) - now
 
 
-def native_report(command, timeout, *, request=None, scratch=None):
+def run_command(command, *, deadline, timeout=None, **options):
+    """Keep the per-command cap and charge every process to the same turn."""
+    if deadline is None:
+        if timeout is None:
+            raise ValueError("native command requires a time limit")
+        return subprocess.run(command, timeout=timeout, **options)
+    left = remaining_seconds(deadline)
+    timeout = left if timeout is None else min(timeout, left)
+    try:
+        result = subprocess.run(command, timeout=timeout, **options)
+    except subprocess.TimeoutExpired:
+        # The lifecycle journal only exposes the classified error to operators.
+        raise TimeoutError("native command expired") from None
+    # Process creation and final output collection can exceed communicate's
+    # timeout. A late mutation is reconciled from disk by the next turn.
+    remaining_seconds(deadline)
+    return result
+
+
+def native_report(command, timeout=None, *, request=None, scratch=None, deadline=None):
     env = None
-    if scratch is not None and timeout > 0:
+    if scratch is not None and (timeout is None or timeout > 0):
         # A filesystem probe on the staging mount can block before dispatch.
+        if deadline is not None:
+            remaining_seconds(deadline)
         start = time.monotonic()
         env = scratch_environment(scratch)
-        timeout -= time.monotonic() - start
-    if timeout <= 0:
+        if timeout is not None:
+            timeout -= time.monotonic() - start
+    if timeout is not None and timeout <= 0:
+        if deadline is not None:
+            raise TimeoutError("native command expired")
         raise subprocess.TimeoutExpired(command, timeout)
-    run = subprocess.run(
+    run = run_command(
         command,
+        deadline=deadline,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
         env=env,
@@ -67,7 +98,7 @@ def native_report(command, timeout, *, request=None, scratch=None):
 
 
 def verify_directory_control(
-    binary, path, envelope, owner, ring, kind, digest, envelope_digest
+    binary, path, envelope, owner, ring, kind, digest, envelope_digest, *, deadline=None
 ):
     """Authenticate a direct directory control against its exact pinned envelope."""
     report = native_report(
@@ -84,6 +115,7 @@ def verify_directory_control(
             "0",
         ],
         30,
+        deadline=deadline,
     )
     validate_directory_control(report, kind, digest, envelope_digest)
 

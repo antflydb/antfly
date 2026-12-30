@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -416,13 +417,48 @@ def test_reconfirm_before_each_write_and_resume_after_lost_reply(operation):
     assert op.run()["progress"]["files"] == 3
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_expired_writer_reconciles_claimed_batch_before_retry(
+    operation, monkeypatch, committed
+):
+    execute_ready(operation)
+    native = subprocess.run
+    commands = []
+
+    def expire(command, **options):
+        assert 0 < options["timeout"] <= 5
+        commands.append(command[2])
+        if command[2] != "rewrap-directory-primary":
+            return native(command, **options)
+        if committed:
+            native(command, **options)
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", expire)
+        with pytest.raises(operations.OperationFailed) as failure:
+            operation.run(deadline=time.monotonic() + 5)
+    report = failure.value.report
+    assert report["phase"] == "execute" and report["claimed"]
+    assert report["error"] == "deadline" and not report["evidence"]
+    assert commands[-1] == "rewrap-directory-primary"
+    assert len(operation.voter.writes) == int(committed)
+    resumed = operation.run(expected=report["checkpoint_sha256"])
+    # A committed but unacknowledged envelope consumes this turn. Otherwise
+    # the same authorized batch may begin from the last durable prefix.
+    size = 1 if committed else 2
+    assert resumed["progress"]["files"] == size
+    assert operation.voter.writes == operation.voter.paths[:size]
+    assert resumed["error"] is None and not resumed["claimed"]
+
+
 def test_crash_pause_resume_and_cancel_partial_batch(operation, monkeypatch):
     op = operation
     execute_ready(op)
     native = rotate.rewrap
 
-    def interrupted(*args):
-        native(*args)
+    def interrupted(*args, **options):
+        native(*args, **options)
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:

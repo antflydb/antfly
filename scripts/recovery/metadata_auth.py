@@ -33,6 +33,7 @@ from .evidence import (
     unique_fields,
     validate_data_root,
 )
+from .native import run_command
 from .quepaxa import (
     CATALOG_APP,
     CATALOG_STORES,
@@ -290,7 +291,9 @@ class AuthMount:
             mount_pins={} if pins is None else pins,
         )
 
-    def verify_independent(self, binary, rings, pins, *, family="catalog"):
+    def verify_independent(
+        self, binary, rings, pins, *, family="catalog", deadline=None
+    ):
         """Exclude both rotation generations without using the separate auth key."""
         self.check_publication(pins)
         self.validate(pins)
@@ -298,11 +301,12 @@ class AuthMount:
         pins[path] = file_generation(path.lstat())
         _, digest = pin_inventory_file(path, pins[path], {})
         for ring in rings:
-            result = subprocess.run(
+            result = run_command(
                 verification_command(binary, self.root, self.owner, ring),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=30,
+                deadline=deadline,
                 check=False,
             )
             require(
@@ -318,13 +322,14 @@ class AuthMount:
         # a positive receipt and cold recovery under the independent key.
         return digest
 
-    def verify(self, binary, ring, receipt):
+    def verify(self, binary, ring, receipt, *, deadline=None):
         # Verify the actual users and policies using the same owner derivation
         # as the host. A matching wrapping key alone cannot prove this.
-        result = subprocess.run(
+        result = run_command(
             [binary, "storage", "verify-auth-store", self.root, ring],
             check=True,
             timeout=60,
+            deadline=deadline,
             stdin=subprocess.DEVNULL,
             capture_output=True,
         )

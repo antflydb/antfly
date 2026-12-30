@@ -497,7 +497,11 @@ def rotate_locked(args, root, fd, pins, auth=None):
         if separate:
             # Failed primary probes cannot attest a readable account database.
             digest = auth.verify_independent(
-                args.antfly, (args.current, args.successor), pins, family="data"
+                args.antfly,
+                (args.current, args.successor),
+                pins,
+                family="data",
+                deadline=deadline,
             )
             independent = verify(
                 args.antfly,
@@ -505,6 +509,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 auth.owner,
                 args.auth_keyring,
                 (auth_ring["id"],),
+                deadline=deadline,
             )
             require(
                 independent["sha256"] == digest, "changed independent auth envelope"
@@ -516,8 +521,9 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 args.auth_keyring,
                 digest,
                 controls[auth.root],
+                deadline=deadline,
             )
-            auth.verify(args.antfly, args.auth_keyring, independent)
+            auth.verify(args.antfly, args.auth_keyring, independent, deadline=deadline)
             spec["independent_auth"] = dict(
                 keyring=auth_ring,
                 profile=args.auth_profile,
@@ -532,7 +538,14 @@ def rotate_locked(args, root, fd, pins, auth=None):
             check_deadline(deadline)
             envelope = path / "directory.key"
             _, digest = pin_inventory_file(envelope, history_pins[envelope], {})
-            row = verify(args.antfly, path, owner, args.retained_keyring, retained_ids)
+            row = verify(
+                args.antfly,
+                path,
+                owner,
+                args.retained_keyring,
+                retained_ids,
+                deadline=deadline,
+            )
             require(row["sha256"] == digest, "retained receipt differs from disk")
             retained[path] = row
             if replica_table_store(path) or path.name == "change_journal":
@@ -546,6 +559,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                     args.retained_keyring,
                     digest,
                     controls[path],
+                    deadline=deadline,
                 )
                 retained_controls[str(path.relative_to(root))] = {
                     kind: pin for kind, (_, pin) in controls[path].items()
@@ -640,10 +654,14 @@ def rotate_locked(args, root, fd, pins, auth=None):
             new,
             before[name] if args.plan is not None else None,
             after_write=after_write,
+            deadline=deadline,
         )
         if name == "auth":
             auth.verify(
-                args.antfly, args.current if needs_rewrap else args.successor, row
+                args.antfly,
+                args.current if needs_rewrap else args.successor,
+                row,
+                deadline=deadline,
             )
         if needs_rewrap:
             pending.append(name)
@@ -675,7 +693,9 @@ def rotate_locked(args, root, fd, pins, auth=None):
         path = paths[name]
         owner = auth.owner if name == "auth" else selected[path]
         check()
-        rewrap(args.antfly, path, owner, args.current, args.successor)
+        rewrap(
+            args.antfly, path, owner, args.current, args.successor, deadline=deadline
+        )
         # The replacement changes the primary directory timestamp. Check
         # its archive membership before accepting that one expected change.
         if path.name == "table-db":

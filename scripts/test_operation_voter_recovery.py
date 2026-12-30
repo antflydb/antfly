@@ -327,16 +327,14 @@ def test_missing_native_evidence_blocks_publication_and_retries(
 
     def fail(command, **options):
         result = original(command, **options)
-        if command[1] == "-B":
-            result.returncode = 2
-        else:
-            row = json.loads(result.stdout)
-            row["store_id"] = "bb" * 16
-            result.stdout = json.dumps(row)
+        row = json.loads(result.stdout)
+        row["store_id"] = "bb" * 16
+        result.stdout = json.dumps(row)
         return result
 
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "run", fail)
+        patch.setattr(detached, "_run_audit", lambda *_: 2)
         with pytest.raises(operations.OperationFailed):
             recovery.run()
     report = recovery.run("status")
@@ -346,8 +344,9 @@ def test_missing_native_evidence_blocks_publication_and_retries(
     assert not case.voter.writes
 
 
+@pytest.mark.parametrize("fault", ["reader", "checkpoint"])
 def test_deadline_between_native_reads_replays_only_the_incomplete_batch(
-    case, monkeypatch
+    case, monkeypatch, fault
 ):
     recovery = _recovery(case)
     recovery.advance_to("execute")
@@ -356,13 +355,13 @@ def test_deadline_between_native_reads_replays_only_the_incomplete_batch(
     original = subprocess.run
 
     def read(command, **kwargs):
-        reply = original(command, **kwargs)
-        if command[1] != "-B":
-            observed.append(command[3])
-        return reply
+        observed.append(command[3])
+        if fault == "reader" and len(observed) == 1:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return original(command, **kwargs)
 
     def check():
-        if observed:
+        if observed and fault == "checkpoint":
             raise TimeoutError("interrupted between enrolled stores")
 
     monkeypatch.setattr(subprocess, "run", read)

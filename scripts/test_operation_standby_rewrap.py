@@ -638,8 +638,9 @@ def test_lost_rename_reply_is_recovered_under_a_new_observation(
 
     with monkeypatch.context() as changed:
         changed.setattr(standby.subprocess, "run", drop)
-        with pytest.raises(operations.OperationFailed):
+        with pytest.raises(operations.OperationFailed) as failure:
             op.run()
+        assert failure.value.report["error"] == "deadline"
     assert op.run("status")["claimed"] and len(op.written) == 1
     op.peer.fence["held"] = True
     with pytest.raises(operations.OperationFailed):
@@ -658,6 +659,31 @@ def test_lost_rename_reply_is_recovered_under_a_new_observation(
         op.node.start()
         assert op.run()["finished"]
     assert len(op.written) == 1
+
+
+def test_promotion_during_scratch_setup_blocks_stopped_writer(operation, monkeypatch):
+    op = operation
+    execute(op)
+    dispatch = standby._native_action
+    temporary = standby.TemporaryFile
+
+    def changed(**options):
+        output = temporary(**options)
+        op.peer.fence["held"] = True
+        return output
+
+    def before_write(ctx, guard, command, *, deny=False):
+        if deny:
+            return dispatch(ctx, guard, command, deny=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(standby, "TemporaryFile", changed)
+            return dispatch(ctx, guard, command)
+
+    monkeypatch.setattr(standby, "_native_action", before_write)
+    with pytest.raises(operations.OperationFailed):
+        op.run()
+    assert op.peer.fence["held"] and not op.written
+    assert op.run("status")["phase"] == "execute"
 
 
 def test_live_admission_is_reacquired_immediately_before_replace(operation):

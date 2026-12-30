@@ -47,6 +47,7 @@ from .generations import (
     scratch_identity,
 )
 from .key_dependency import EnvelopeDependency, valid_nonempty_pin
+from .native import run_command
 from .operations import Step, require
 from .standby_inventory import _identifier, discover
 from .standby_seed import SEEDS
@@ -88,12 +89,13 @@ def _positive(value):
 def _native(ctx, spec, scratch, *args):
     # No remote defaults or admin tokens are allowed in a local WAL read.
     env = dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch))
-    ctx.check()
+    remaining_seconds(ctx.deadline)
     # A seed receipt can enumerate every archive chunk. Bound the
     # controller allocation before decoding any native output.
     limit = min(16 * 1024**2 + 1, ctx.memory_bytes // 16)
     with TemporaryFile(dir=scratch) as output:
-        subprocess.run(
+        ctx.check()
+        run_command(
             [spec[_BINARY], *args],
             stdin=subprocess.DEVNULL,
             stdout=output,
@@ -101,7 +103,7 @@ def _native(ctx, spec, scratch, *args):
             check=True,
             cwd=scratch,
             env=env,
-            timeout=remaining_seconds(ctx.deadline),
+            deadline=ctx.deadline,
         )
         ctx.check()
         require(os.fstat(output.fileno()).st_size <= limit, "oversized standby receipt")

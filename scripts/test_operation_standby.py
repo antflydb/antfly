@@ -456,20 +456,22 @@ def test_promoted_archive_cannot_authorize_preseed_restore(scenario, operation):
 
 
 def test_timeout_during_materialization_can_retry(scenario, monkeypatch):
-    original = standby._native
+    original = standby.subprocess.run
 
-    def fail(ctx, spec, scratch, *args):
-        if args[:3] == ("standby", "artifact", "restore"):
+    def fail(command, **options):
+        if command[1:4] == ["standby", "artifact", "restore"]:
+            scratch = options["cwd"]
             (scratch / "recovered").mkdir()
             (scratch / "recovered" / "partial").write_bytes(b"private")
-            raise TimeoutError
-        return original(ctx, spec, scratch, *args)
+            raise standby.subprocess.TimeoutExpired(command, options["timeout"])
+        return original(command, **options)
 
     with monkeypatch.context() as m:
-        m.setattr(standby, "_native", fail)
+        m.setattr(standby.subprocess, "run", fail)
         with pytest.raises(operations.OperationFailed) as error:
             scenario.run(turns=6)
         assert error.value.report["claimed"]
+        assert error.value.report["error"] == "deadline"
         assert error.value.report["phase"] == "execute"
     assert not list(scenario.scratch.iterdir())
     assert scenario.run(turns=4)["phase"] == "complete"

@@ -20,8 +20,10 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,6 +103,13 @@ def case(voter, tmp_path, monkeypatch):
                     with locked_voter_root(voter.root):
                         pytest.fail("missing detached writer lease")
             return native(command, **options)
+        pytest.fail("audit reader requires its own process group")
+
+    @contextmanager
+    def reader(command, **options):
+        assert options["start_new_session"] is True
+        (lease,) = options["pass_fds"]
+        assert os.path.samestat(voter.root.lstat(), os.fstat(lease))
         with pytest.raises(InvalidRotation, match="still open"):
             with locked_voter_root(voter.root):
                 pytest.fail("missing detached verification lease")
@@ -108,7 +117,7 @@ def case(voter, tmp_path, monkeypatch):
         assert command[command.index("--retiring-key") + 1] == "old"
         assert command.count("--directory-envelope-root") == 3
         assert "--require-key-descriptors" in command
-        assert 0 < options["timeout"] <= 60
+        assert 0 < int(command[command.index("--timeout") + 1]) <= 60
         profiles = json.loads(
             command[command.index("--keyring-profiles") + 1].read_bytes()
         )
@@ -147,9 +156,15 @@ def case(voter, tmp_path, monkeypatch):
             inventory_sha256=_hash(command[3]),
         )
         options["stdout"].write(json.dumps(report).encode())
-        return SimpleNamespace(returncode=int(old))
+
+        def wait(*, timeout):
+            assert 0 < timeout <= 0.25
+            return int(old)
+
+        yield SimpleNamespace(wait=wait)
 
     monkeypatch.setattr(subprocess, "run", verify)
+    monkeypatch.setattr(subprocess, "Popen", reader)
 
     def run(action="advance", **kwargs):
         return operations.run(
@@ -363,6 +378,95 @@ def test_interrupt_checks_before_each_new_envelope(case):
     assert len(case.voter.writes) == 1
     assert case.run()["progress"]["files"] == len(case.voter.writes) == 1
     assert case.run()["progress"]["files"] == 3
+
+
+@pytest.mark.parametrize("fault", ["deadline", "interrupted", "shutdown", "stale"])
+def test_interrupted_audit_stops_descendants_under_the_copy_lease(
+    case, monkeypatch, fault
+):
+    before = case.advance_to("prepare")
+    events = []
+    child = object()
+
+    def current():
+        if events:
+            if fault == "deadline":
+                raise TimeoutError("turn expired")
+            raise InterruptedError("control withdrawn")
+
+    @contextmanager
+    def held(command, **options):
+        (lease,) = options["pass_fds"]
+        assert options["start_new_session"] is True
+        assert os.path.samestat(case.voter.root.lstat(), os.fstat(lease))
+
+        def wait(*, timeout):
+            assert 0 < timeout <= 0.25
+            events.append("waiting")
+            if fault == "shutdown":
+                raise KeyboardInterrupt
+            if fault == "stale":
+                # Keep the signed intent byte-identical. The displaced worker
+                # must still release the verifier and leave the new file alone.
+                replacement = case.checkpoint.with_suffix(".new")
+                shutil.copyfile(case.checkpoint, replacement)
+                replacement.chmod(0o600)
+                replacement.replace(case.checkpoint)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        try:
+            yield SimpleNamespace(pid=child, wait=wait)
+        finally:
+            events.append("reaped")
+
+    def stop(group, sig):
+        assert group is child and sig == signal.SIGKILL
+        with pytest.raises(InvalidRotation, match="still open"):
+            with locked_voter_root(case.voter.root):
+                pytest.fail("lease released before shutdown")
+        events.append("stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", held)
+        patch.setattr(os, "killpg", stop)
+        failure = {"stale": ValueError, "shutdown": KeyboardInterrupt}.get(
+            fault, operations.OperationFailed
+        )
+        with pytest.raises(
+            failure, match="checkpoint changed" if fault == "stale" else None
+        ):
+            case.run(check_current=current)
+    assert events == ["waiting", "stopped", "reaped"]
+    failed = case.run("status")
+    assert failed["phase"] == "prepare" and failed["claimed"]
+    assert failed["error"] == (None if fault in ("shutdown", "stale") else fault)
+    assert failed["progress"] == before["progress"] and not failed["evidence"]
+    assert list(case.checkpoint.parent.iterdir()) == [case.checkpoint]
+    if fault == "interrupted":
+        assert case.run("cancel")["phase"] == "cancelled"
+    else:
+        assert case.run()["phase"] == "execute"
+    assert not case.voter.writes
+
+
+def test_changed_control_during_audit_staging_prevents_launch(case, monkeypatch):
+    case.advance_to("prepare")
+    original = Path.write_bytes
+    inventory = case.inventory.read_bytes()
+
+    def stage(path, raw):
+        size = original(path, raw)
+        if path.name == "profiles.json":
+            original(case.inventory, b"changed")
+        return size
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", stage)
+        with pytest.raises(operations.OperationFailed):
+            case.run()
+    assert not case.audits and not case.voter.writes
+    case.inventory.write_bytes(inventory)
+    assert case.run()["phase"] == "execute"
 
 
 def test_directory_swap_after_preflight_does_not_count_as_a_receipt(case):

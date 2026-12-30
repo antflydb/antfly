@@ -26,10 +26,11 @@ can be minted by this adapter.
 import hashlib
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -214,7 +215,40 @@ def _encode(document):
     ).encode()
 
 
-def _audit(ctx, directory, binary, raw, roots, profile, keyring, old, expected_code):
+def _run_audit(ctx, guard, command, output):
+    # The inventory reader launches one native verifier per artifact. A
+    # per-copy timeout alone would let later copies run past the turn. Keep
+    # the stopped-root lease in the reader if the controller exits first.
+    guard.check_lease()
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        pass_fds=(guard.lease[1],),
+    ) as reader:
+        try:
+            while True:
+                try:
+                    return reader.wait(
+                        timeout=min(0.25, remaining_seconds(ctx.deadline))
+                    )
+                except subprocess.TimeoutExpired:
+                    # Recheck the claim and control pins without rescanning
+                    # every retained file on each poll.
+                    guard.check_lease()
+        except BaseException:
+            # Stop the entire private session before removing the inputs
+            # or allowing another operation to acquire the stopped root.
+            with suppress(ProcessLookupError):
+                os.killpg(reader.pid, signal.SIGKILL)
+            raise
+
+
+def _audit(
+    ctx, guard, directory, binary, raw, roots, profile, keyring, old, expected_code
+):
     """Use a fresh process with exactly one recovery keyring and a bounded reply."""
     ctx.check()
     with TemporaryDirectory(dir=directory, prefix="detached-") as work:
@@ -223,7 +257,9 @@ def _audit(ctx, directory, binary, raw, roots, profile, keyring, old, expected_c
         manifest.write_bytes(raw)
         profiles.write_bytes(_encode({profile: {"keyring": keyring}}))
         with TemporaryFile(dir=work) as out:
-            result = subprocess.run(
+            code = _run_audit(
+                ctx,
+                guard,
                 [
                     sys.executable,
                     "-B",
@@ -249,14 +285,11 @@ def _audit(ctx, directory, binary, raw, roots, profile, keyring, old, expected_c
                         for part in ("--directory-envelope-root", root)
                     ),
                 ],
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=subprocess.DEVNULL,
-                timeout=remaining_seconds(ctx.deadline),
+                out,
             )
             ctx.check()
             require(
-                result.returncode == expected_code
+                code == expected_code
                 and 0 < os.fstat(out.fileno()).st_size <= ctx.memory_bytes // 16,
                 "unverified detached recovery",
             )
@@ -349,6 +382,7 @@ class RetainedCohort:
         raw = _encode(document)
         report = _audit(
             ctx,
+            self.guard,
             self.state,
             self.spec["antfly"],
             raw,
@@ -584,14 +618,18 @@ class _Guard:
             self.envelopes[path] = pins[-1][1]
         self.check()
 
-    def check(self):
-        a = self.adapter
+    def check_lease(self):
         self.ctx.check()
         require(
             current_generations(self.pins)
-            and os.path.samestat(a.root.lstat(), os.fstat(self.lease[1])),
+            and os.path.samestat(self.adapter.root.lstat(), os.fstat(self.lease[1])),
             "changed detached inputs or lease",
         )
+        remaining_seconds(self.ctx.deadline)
+
+    def check(self):
+        a = self.adapter
+        self.check_lease()
         current = capture_copy(
             a.root, a.donor, a.stopped.approved, a.limits, deadline=self.ctx.deadline
         )

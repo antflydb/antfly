@@ -45,7 +45,7 @@ from .authority import digest_pinned, pin_file, read_bytes
 from .evidence import canonical_json_sha256 as digest, remaining_seconds, unique_fields
 from .generations import current_generations, root_generation, scratch_identity
 from .key_dependency import EnvelopeDependency, valid_nonempty_pin
-from .native import validate_directory_control
+from .native import run_command, validate_directory_control
 from .operation_observer import Observer, plan_digest
 from .operation_standby import (
     _IDENTITY,
@@ -429,19 +429,22 @@ def _keys(spec):
 def _native_action(ctx, guard, command, *, deny=False):
     # The caller may lose the native acknowledgement after an atomic rename.
     # Only the next authenticated cold inspection can recover that outcome.
-    ctx.check()
+    remaining_seconds(ctx.deadline)
     with (
         TemporaryFile(dir=guard.scratch) as out,
         TemporaryFile(dir=guard.scratch) as err,
     ):
-        process = subprocess.run(
+        # A blocked scratch mount can outlive the observer's admission.
+        # Sample the serving peer after setup, just before replacing a key.
+        ctx.check()
+        process = run_command(
             command,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=err,
             cwd=guard.scratch,
             env=dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(guard.scratch)),
-            timeout=remaining_seconds(ctx.deadline),
+            deadline=ctx.deadline,
             check=False,
         )
         if deny:

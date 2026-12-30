@@ -35,7 +35,7 @@ from .evidence import (
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
 from .managed_generations import JOURNAL_LOCKS, require_idle
-from .native import verify_directory_control
+from .native import run_command, verify_directory_control
 from .staging import sync_directory
 from .quepaxa import (
     CATALOG_STORES,
@@ -219,11 +219,12 @@ def rewrap_command(binary, path, owner, current, successor):
     ]
 
 
-def verify(binary, path, owner, keyring, allowed_ids):
-    result = subprocess.run(
+def verify(binary, path, owner, keyring, allowed_ids, *, deadline=None):
+    result = run_command(
         verification_command(binary, path, owner, keyring),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        deadline=deadline,
         timeout=30,
         check=True,
     )
@@ -233,8 +234,10 @@ def verify(binary, path, owner, keyring, allowed_ids):
     return row
 
 
-def verified_successor(binary, path, owner, current, successor, old, new, before):
-    row = verify(binary, path, owner, successor, (new["id"],))
+def verified_successor(
+    binary, path, owner, current, successor, old, new, before, *, deadline=None
+):
+    row = verify(binary, path, owner, successor, (new["id"],), deadline=deadline)
     EnvelopeDependency.directory_rotation(
         before,
         row,
@@ -243,10 +246,11 @@ def verified_successor(binary, path, owner, current, successor, old, new, before
         predecessor=old["id"],
         successor=new["id"],
     )
-    denied = subprocess.run(
+    denied = run_command(
         verification_command(binary, path, owner, current),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        deadline=deadline,
         timeout=30,
         check=False,
     )
@@ -255,11 +259,12 @@ def verified_successor(binary, path, owner, current, successor, old, new, before
     return row
 
 
-def rewrap(binary, path, owner, current, successor):
-    subprocess.run(
+def rewrap(binary, path, owner, current, successor, *, deadline=None):
+    run_command(
         rewrap_command(binary, path, owner, current, successor),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        deadline=deadline,
         timeout=60,
         check=True,
     )
@@ -323,7 +328,9 @@ def storage_controls(path, pins, *, require_logged=False):
     }
 
 
-def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
+def authenticate_controls(
+    binary, path, owner, ring, envelope_digest, controls, *, deadline=None
+):
     for kind, (source, digest) in controls.items():
         verify_directory_control(
             binary,
@@ -334,6 +341,7 @@ def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
             kind,
             digest,
             envelope_digest,
+            deadline=deadline,
         )
 
 
@@ -350,6 +358,7 @@ def inspect_rotation(
     before,
     *,
     after_write=False,
+    deadline=None,
 ):
     """Recover progress from an authenticated predecessor or successor on disk."""
     _, digest = pin_inventory_file(path / "directory.key", generation, {})
@@ -357,15 +366,17 @@ def inspect_rotation(
     if pending:
         require(not after_write, "rewrap left predecessor in place")
         ring = current
-        row = verify(binary, path, owner, current, (old["id"],))
+        row = verify(binary, path, owner, current, (old["id"],), deadline=deadline)
         require(before is None or row == before, "predecessor receipt changed")
     else:
         ring = successor
         row = verified_successor(
-            binary, path, owner, current, successor, old, new, before
+            binary, path, owner, current, successor, old, new, before, deadline=deadline
         )
     require(row["sha256"] == digest, "directory receipt differs from disk")
-    authenticate_controls(binary, path, owner, ring, digest, controls)
+    authenticate_controls(
+        binary, path, owner, ring, digest, controls, deadline=deadline
+    )
     if not pending and not after_write:
         # The previous native writer may have exited between rename and
         # directory sync. Resume skips that writer, so repeat its publication

@@ -21,6 +21,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from types import SimpleNamespace
 
@@ -875,8 +876,8 @@ def test_restore_release_is_pinned_between_envelope_writes(voter, monkeypatch):
     source, _ = released_restore(voter)
     rewrap = rotate.rewrap
 
-    def change_scope(*args):
-        rewrap(*args)
+    def change_scope(*args, **options):
+        rewrap(*args, **options)
         (source / "restore-source.released").write_bytes(bytes(32))
 
     monkeypatch.setattr(rotate, "rewrap", change_scope)
@@ -2162,6 +2163,42 @@ def approve_data_auth(voter, options):
     ]
 
 
+@pytest.mark.parametrize("managed", [False, True])
+def test_auth_controls_and_writes_share_remaining_turn_budget(
+    voter, monkeypatch, managed
+):
+    common, options, _ = data_auth_command(voter, monkeypatch, independent=True)
+    command = approve_data_auth(voter, [*common, *options])
+    native = rotate.subprocess.run
+    seen = set()
+    clock = 100.0
+    deadline = 110.0 if managed else None
+
+    def measured(argv, **opts):
+        nonlocal clock
+        operation = argv[2]
+        seen.add((operation, opts["check"]))
+        standalone = (
+            60 if operation in ("rewrap-directory-primary", "verify-auth-store") else 30
+        )
+        expected = deadline - clock if managed else standalone
+        assert opts["timeout"] == pytest.approx(expected)
+        clock += 0.01
+        return native(argv, **opts)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    monkeypatch.setattr(rotate.subprocess, "run", measured)
+    result = rotate.run([*command, "--max-envelopes", "1"], deadline=deadline)
+    assert result["phase"] == "rewrapping" and len(voter.writes) == 1
+    assert seen == {
+        ("verify-directory-key", True),
+        ("verify-directory-key", False),
+        ("verify-directory-manifest", True),
+        ("verify-auth-store", True),
+        ("rewrap-directory-primary", True),
+    }
+
+
 @pytest.mark.parametrize(
     "independent,custom", [(False, False), (True, False), (True, True), (False, True)]
 )
@@ -2438,8 +2475,8 @@ def test_data_auth_rewrap_only_permits_new_empty_writer_lease(
     command = approve_data_auth(voter, [*common, *options])
     real = rotate.rewrap
 
-    def unexpected(*args):
-        real(*args)
+    def unexpected(*args, **options):
+        real(*args, **options)
         if args[1] == auth:
             (auth / extra).write_bytes(b"unexpected")
 
