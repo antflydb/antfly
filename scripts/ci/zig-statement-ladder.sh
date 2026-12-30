@@ -57,6 +57,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-test-filter=selected owner readiness compiled"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
+        "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply")
     release_checks+=(
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
@@ -92,6 +93,8 @@ if [[ "$stage" == release ]]; then
         "committed owner apply queues one catalog refresh for a blocked statement publication"
         "committed owner apply resumes the historical open after serving refresh"
         "committed owner apply restricts a retired graph replay to the covered receipt"
+        "source owner graph replay prepares its pinned index catalog"
+        "source owner graph replay lets a prepared decision drain before graph admission"
         "QuePaxa successor publishes a retained cross-shard commit after coordinator loss"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
         "db ordered timeline merge charges both replay pages and recovers every donor row"
@@ -238,6 +241,10 @@ if [[ "$stage" == release ]]; then
         "storage.db snapshot admission orders document retirement and preserves the original source receipt after restart"
         "storage.db snapshot admission orders document truncate cancellation and durable handoff seals"
         "db ordered timeline DAG activation records stale plans and resumes without changing row visibility"
+        "db graph transaction effects atomically recover source rows edges and endpoint guards across cold commit abort and lost reply"
+        "db graph schema NONE protected prepare pins actual absence through cold atomic resolution"
+        "db DAG catalog activation admits a fresh graph while a read-only vote holds its schema"
+        "db DAG catalog activation on a fresh root enforces field edges after reopen"
         "db ordered timeline DAG catalog races persist only the source fence and withdrawal decisions"
         "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
@@ -953,7 +960,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     if [[ "$stage" == release ]]; then
         ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting graph-authority test_graph
         ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_reports_preexisting_cycle graph-cycle test_graph
-        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_dag_activation_drains_a_prepared_follower graph-follower test_graph
+        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_dag_activation_drains_a_prepared_follower graph-follower test_graph 2
         run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2

@@ -2627,7 +2627,10 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
 
 
 @pytest.mark.fresh_antfly_process
-def test_dag_activation_drains_a_prepared_follower(request, monkeypatch, tmp_path):
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+def test_dag_activation_drains_a_prepared_follower(
+    request, monkeypatch, tmp_path, restart
+):
     """The new graph cannot certify its input before the older decision drains."""
     if os.getenv("ANTFLY_HOURLY_RETIREMENT") != "1" or os.getenv("ANTFLY_STATEFUL_URL"):
         pytest.skip("requires a test-owned process with delivery faults")
@@ -2635,17 +2638,24 @@ def test_dag_activation_drains_a_prepared_follower(request, monkeypatch, tmp_pat
     monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
     api = request.getfixturevalue("dag_raft_api")
     assert api.uses_stateful_raft
-    _activate_over_cycle(api, marker)
+    _activate_over_cycle(api, marker, restart=restart)
 
 
-def _activate_over_cycle(api, marker=None):
+def _activate_over_cycle(api, marker=None, *, restart=False):
     table = f"dag_cycle_{time.time_ns()}"
-    _create_stateful_table(api, table, num_shards=2)
+    # Exercise both a vote over no graphs and a cold vote that must
+    # preserve an existing graph while the new DAG waits for certification.
+    links = {"type": "graph", "edge_types": [{"name": "parent", "field": "parents"}]}
+    _create_stateful_table(
+        api, table, num_shards=2, indexes={"links": links} if restart else None
+    )
     rows = {
         "00-node": {"parents": "f0-node"},
         "f0-node": {"parents": "00-node"},
     }
     if marker is not None:
+        log = api._server.data_log_path
+        offset = log.stat().st_size
         marker.touch()
     try:
         if marker is None:
@@ -2655,6 +2665,17 @@ def _activate_over_cycle(api, marker=None):
             # cycle is invisible until the other shard materializes its vote.
             receipt = api.batch_write(table, inserts=rows, sync_level="propose")
             assert receipt["status"] == "committed_pending", receipt
+            assert receipt["revision_token"].startswith("rev3_")
+
+            def intercepted():
+                with log.open("rb") as stream:
+                    stream.seek(offset)
+                    return (
+                        b"statement_test_delivery held=ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY"
+                        in stream.read()
+                    )
+
+            assert wait_until(intercepted, timeout_s=20), "missing delivery fault"
         _create_index(
             api,
             table,
@@ -2666,9 +2687,14 @@ def _activate_over_cycle(api, marker=None):
                 ],
             },
         )
+        if restart:
+            api._server.pause(crash=True)
+            api.s.close()
     finally:
         if marker is not None:
             marker.unlink()
+    if restart:
+        api.resume_server()
 
     def failure():
         response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
@@ -2693,6 +2719,49 @@ def _activate_over_cycle(api, marker=None):
     )
     assert taxonomy["status"]["milestones"] == status["milestones"]
     assert taxonomy["status"]["error"] == status["error"]
+    if marker is not None:
+        from test_hourly_statement import require_retirement
+
+        _assert_prepared_graph_rows(
+            api, table, receipt["revision_token"], rows, restart
+        )
+        require_retirement(api, 1)
+
+
+def _assert_prepared_graph_rows(api, table, token, rows, with_links):
+    from test_hourly_statement import statement_read_time
+
+    query = {
+        "query": {"match_all": {}},
+        "fields": ["parents"],
+        "profile": True,
+        "consistency": {"mode": "at_least", "minimum_revision_token": token},
+    }
+
+    def check(expected):
+        response = api._request("POST", f"/tables/{table}/query", query)
+        response.raise_for_status()
+        (page,) = response.json()["responses"]
+        assert page["status"] == 200, response.text
+        statement_read_time(page, 2, "at_least")
+        hits = page["hits"]["hits"]
+        assert len(hits) == len(expected)
+        assert {hit["_id"]: hit["_source"] for hit in hits} == expected
+
+    check(rows)
+    if with_links:
+        for key, node in rows.items():
+            query["filter_query"] = {
+                "reachable": {
+                    "index": "links",
+                    "start": {"keys": [key]},
+                    "edge_types": ["parent"],
+                    "direction": "out",
+                    "max_depth": 1,
+                }
+            }
+            target = node["parents"]
+            check({target: rows[target]})
 
 
 def test_stateful_incoming_traversals_preserve_path_enumeration(stateful_api):

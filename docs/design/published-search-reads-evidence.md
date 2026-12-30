@@ -231,6 +231,15 @@ no owner, concurrent reservation or contended owner mutex.
 The proposal had already been accepted. Waiting for the new DAG at
 resolution can block the very intent drain needed for certification.
 
+The forced control used the c05aa09e80 server and ebcb41556b test.
+Hold recovery on the remote participant, issue one cross-range proposal,
+observe `committed_pending`, declare the graph and release recovery.
+The old server missed the same 120-second deadline. The release test
+also requires proof the fault fired, a single logical commit that retires
+and both rows at or above the returned revision. The restart variant
+preserves the preexisting unconstrained graph and checks traversal in
+both directions even after the new DAG correctly rejects the cycle.
+
 ## Main runs 2127m93 onward
 
 Use the bounded wrapper in the Zig directory. Each build uses

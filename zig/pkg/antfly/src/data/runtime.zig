@@ -13849,6 +13849,9 @@ pub const DataServer = struct {
             error.FileNotFound => return,
             else => return err,
         };
+        // Test-only evidence. An accepted proposal alone does not prove
+        // that fault injection actually intercepted the delivery.
+        std.debug.print("statement_test_delivery held={s}\n", .{variable});
         return error.ReadUnavailable;
     }
 

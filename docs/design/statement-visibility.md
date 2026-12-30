@@ -483,9 +483,18 @@ During DAG activation the index can first be opened only after the
 source fence and activation certificate are installed. Decode each
 ordered effect before requesting graph readers. The isolated control
 records that create the certificate can run without the new index.
-Votes, row postimages, decisions, graph release and merge pages still
-require the applicable catalog. A rejected mutation must leave an
-ordered rejection proof before apply advances past it.
+A native participant decision contains the outcome and votes. Materialize
+or discard its durable intents under the prepared graph definitions.
+Storage validates the required generations and definition digests. The
+decision still invalidates speculative row projections. Requiring a DAG
+declared after PREPARE would make the decision wait for certification
+while certification waits for that decision to remove its intents.
+
+New votes, row postimages, registry resolutions, receipt release and
+merge pages require the applicable catalog. The metadata registry
+holds the participant tables against definition changes until handoff.
+Its resolutions can also carry DAG effects. A rejected mutation must
+leave an ordered rejection proof before apply advances past it.
 
 ## Replicated storage owner boundary
 
