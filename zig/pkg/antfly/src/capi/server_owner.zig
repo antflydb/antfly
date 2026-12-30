@@ -7962,7 +7962,11 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
 pub fn storageOwnerStatementParent(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementParentResult) callconv(.c) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if ((request.operation != .probe and request.operation != .replay_probe) or std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
+    switch (request.operation) {
+        .history_probe => if (!std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument,
+        .probe, .replay_probe => if (std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument,
+        else => return .invalid_argument,
+    }
     return readStatementProgress(owner, request, &out.progress, out);
 }
 
@@ -8015,7 +8019,8 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
         return .ok;
     }
     const progress = switch (request.operation) {
-        .probe, .replay_probe => blk: {
+        .probe, .replay_probe, .history_probe => blk: {
+            if (request.operation == .history_probe and parent == null) return .invalid_argument;
             if (parent != null and request.operation == .probe) {
                 const point = handle.db.captureOrderedTimelineParent(.{ .lineage = request.lineage, .incarnation = domain }, request.bounds) catch |err| switch (err) {
                     // Distinguish transient apply admission from a durable
@@ -8064,6 +8069,7 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
             receipt.plan = seal.plan;
             receipt.bounds = seal.bounds;
             receipt.copy = seal.copy;
+            if (seal.drain) |cut| cut.encode(&receipt.drain);
         }
     }
     result.term = progress.position.term;

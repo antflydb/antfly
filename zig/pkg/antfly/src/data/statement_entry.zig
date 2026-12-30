@@ -975,7 +975,9 @@ pub const SealCommand = struct {
             break :release held;
         } else try split.Frozen.expectedSeal(plan, parent, sequence);
         switch (action) {
-            .freeze => if (point.seal != null) return error.TimelineSealed,
+            .freeze => if (point.seal) |held| {
+                if (!expected.finishesDrain(held) or group != plan.source or !merging) return error.TimelineSealed;
+            },
             .release => if (!std.meta.eql(point.seal orelse return error.InvalidTimelineOwner, expected)) return error.InvalidTimelineOwner,
         }
         const command = SealCommand{
@@ -1000,6 +1002,9 @@ pub const SealCommand = struct {
         try self.seal.validate();
         if (self.predecessor.term == 0 or self.predecessor.index == 0 or std.mem.allEqual(u8, &self.prior_cut, 0))
             return error.InvalidTimelineRecord;
+        if (self.seal.drain) |cut| {
+            if (!self.merge or cut.receiver == group) return error.InvalidTimelineRecord;
+        }
         if (self.merge) {
             if (self.split != null or std.mem.allEqual(u8, &self.seal.copy, 0)) return error.InvalidTimelineRecord;
             return;
@@ -1470,6 +1475,7 @@ pub const Owned = struct {
     control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error) = null,
     topology_body: ?[]u8 = null,
     owner_control_body: ?[]u8 = null,
+    permits_history_drain: bool = false,
     merge_copy: ?MergeCopy.Prefix = null,
     merge_copy_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
@@ -2660,7 +2666,13 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
         const expected = wire.catalog.project(target.descriptor);
         var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
         defer control.deinit();
-        return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
+        return .{
+            .stamp = wire.statement_v1,
+            .rows = null,
+            .owner_control_body = try a.dupe(u8, body),
+            .permits_history_drain = control == .history_control and control.history_control.value().history_control.command.permitsMergeDrain(),
+            .operation_tag = "owner_control",
+        };
     }
     if (payload == .topology) {
         if (action != null) return error.InvalidTimelineRecord;

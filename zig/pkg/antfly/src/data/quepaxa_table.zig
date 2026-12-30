@@ -2449,11 +2449,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return .{ .ineligible = try Activation.Split.CopyProof.signPrefix(.ineligible, 0, input.digest, prior.table, group, before.voter, binding.root, before.point, signer) };
             } else transfer.Step{};
             var chosen = before;
-            if (input.retire or point.seal == null) {
+            if (input.retire or point.seal == null or point.seal.?.drain != null) {
                 const inner = step.stage orelse if (input.retire and point.seal == null)
                     try entries.encode(a, admission, .{ .close = point.closed }, null)
                 else
-                    try (try entries.SealCommand.forParent(&plan.?, group, step.sequence, step.copy, point, if (input.retire) .release else .freeze, if (input.retire) binding.root else null)).encode(a, admission);
+                    try (try step.sealCommand(&plan.?, group, point, input.retire, binding.root)).encode(a, admission);
                 const source_abort = input.retire and (early or authorization.frozen.split.kind == .split) and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
                 const bytes = if (source_abort) try (entries.SourceControl{
                     .transition = if (early) authorization.aborting.header.transition else authorization.frozen.split.transition,
@@ -2477,7 +2477,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 chosen = try self.checkedSplitPrefix(group, applied);
                 if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
                     !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
-                if (step.stage != null or (input.retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination))
+                if (step.stage != null or step.start_drain or (input.retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination))
                     return error.StatementMergeAdvanced;
             }
 
@@ -4598,6 +4598,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         .predecessor = input.maintenance.predecessor,
                     } else null,
                     .control = if (input == .control) input.control else null,
+                    .evidence = if (input == .control and input.control.command == .history and input.control.command.history.permitsMergeDrain()) .history else .decision,
                     .deadline_ns = until_ns,
                     .cancellation = quorum.cancellation,
                 };
@@ -4610,7 +4611,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const now = try admission.Admission.atPrefix(group, timeline, cut.proof);
                 if (input == .control) {
                     const observed = cut.observed.progress;
-                    if (!try admission.admitsProposal(&bound, cut.proof, observed.binding, observed.progress, now)) return error.ReadUnavailable;
+                    if (!try admission.admitsOwnerControl(&bound, cut.proof, observed.binding, observed.progress, now, input.control.command)) return error.ReadUnavailable;
                     const body = try input.control.command.encode(a, table, proposal.descriptor, protocol.statement_version);
                     defer a.free(body);
                     const encoded = try commands.encodeOwnerControl(a, proposal, body);

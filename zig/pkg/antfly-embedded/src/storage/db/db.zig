@@ -11061,12 +11061,25 @@ pub const DB = struct {
         if (!std.meta.eql(domain, entry.owner.incarnation)) return error.InvalidTimelineOwner;
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
+        const prior_drain = if (install == .seal and install.seal.action == .freeze and install.seal.value.drain == null) blk: {
+            const prior = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
+            break :blk if (prior.seal) |held| held.drain else null;
+        } else null;
         const disposition = switch (install) {
             .seal => |cut| try apply_receipts.stageSeal(&txn, entry, cut.prior_term, cut.action, cut.value),
             .initial => |instant| try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant }),
             .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, bounds, cut.parents, cut.receiver),
         };
         if (disposition == .apply and install == .seal and install.seal.action == .freeze) {
+            const namespace = @import("online_source_contract.zig").namespaceBytes(binding.namespace);
+            if (install.seal.value.drain) |cut| {
+                if (try MergeHistoryCut.admissionFenced(&txn)) return error.HistoryResynchronizationRequired;
+                try MergeHistoryCut.stageSeal(&txn, namespace, cut.transition, cut.receiver, entry.term, entry.index, self.core.root_generation);
+                try MergeHistoryCut.requireDrain(&txn, namespace, cut.transition, cut.receiver, self.core.root_generation);
+            } else if (prior_drain) |cut| {
+                try MergeHistoryCut.requireDrain(&txn, namespace, cut.transition, cut.receiver, self.core.root_generation);
+                if (try MergeHistoryCut.drainPending(self.alloc, &txn, namespace)) return error.InvalidTimelinePosition;
+            }
             if (try TimelineCopy.load(self.alloc, &txn)) |held| {
                 var copy = held;
                 defer copy.deinit(self.alloc);
@@ -32884,7 +32897,12 @@ pub const DB = struct {
         if (prior) |copy| {
             if (!std.meta.eql(copy.scope(self.core.identity_namespace), scope)) return error.MergeCopyFenced;
         }
-        return self.requireTimelineMergeRange(&txn, range, scope);
+        var cohort = try self.requireTimelineMergeRange(&txn, range, scope);
+        if (scope.donor.eql(self.core.identity_namespace)) {
+            const namespace = @import("online_source_contract.zig").namespaceBytes(scope.donor);
+            cohort.history_pending = try MergeHistoryCut.drainPending(alloc, &txn, namespace);
+        }
+        return cohort;
     }
 
     pub fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) !?TimelineCopy {
@@ -37691,7 +37709,7 @@ pub const DB = struct {
         const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
         if (self.core.identity_namespace.table_id == 0) return error.HistoryAuthorityRequired;
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const pending = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding());
+        const pending = try metadata.prepareHistoryControl(self.core.store, entry, self.statementBinding(), lineage, command);
         const markers = pending orelse {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
@@ -189313,6 +189331,92 @@ test "db ordered timeline merge preserves the floor of a fully deleted donor at 
     const versions = [_]types.BatchWrite{.{ .key = f.doc, .value = F.payload }};
     const next = try ttl_mod.nextDocumentVersion(db.core.store, a, 1, &versions, &.{});
     try std.testing.expectEqual(f.version_floor + 1, next.?);
+}
+
+test "db ordered timeline merge drains only the existing history consumer across a cold term change" {
+    const F = TimelineMergeTest;
+    const consumers = @import("../history_consumer.zig");
+    const history = @import("../committed_history.zig");
+    const namespace = @import("online_source_contract.zig").namespaceBytes(F.namespace);
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-history-cut");
+    defer dir.cleanup();
+    const f = F.init(true);
+    const lease: consumers.Grant = .{
+        .namespace = namespace,
+        .authority = @splat(1),
+        .sequence = 1,
+        .consumer = @splat(2),
+        .definition = @splat(3),
+        .expires_at_seconds = 200,
+        .policy_revision = 1,
+    };
+    var held = try f.seal();
+    held.drain = .{ .transition = 19, .receiver = 12 };
+    var final = held;
+    final.drain = null;
+    var epoch: u64 = undefined;
+    const owner = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        const baseline = try f.start(&db);
+        const lineage = baseline.owner.lineage;
+        const policy = try db.applyOrderedHistoryConsumerControlAt(.{ .configure_policy = .{
+            .namespace = namespace,
+            .authority = lease.authority,
+            .previous_revision = 0,
+            .revision = 1,
+            .limit = history.default_limit,
+        } }, .{ .term = 1, .index = 2 }, true, lineage);
+        try std.testing.expect(policy == .applied);
+        const enrolled = try db.applyOrderedHistoryConsumerControlAt(.{ .enroll = lease }, .{ .term = 1, .index = 3 }, true, lineage);
+        try std.testing.expect(enrolled == .applied);
+        epoch = enrolled.applied.consumer.?.epoch;
+        try db.applyOrderedTimelineMutation(.{
+            .source_producer = .ordinary,
+            .writes = &.{.{ .key = "doc", .value = F.payload }},
+            .timestamp_ns = 70,
+            .document_version_scheme = .revision_v1,
+            .sync_level = .write,
+        }, .{ .term = 1, .index = 4 }, F.clock, false);
+        const begin: F.visibility.Entry = .{ .owner = baseline.owner, .term = 1, .index = 5, .predecessor = 4 };
+        for (0..2) |_| {
+            const frozen = try db.applyOrderedTimelineSeal(begin, 1, .freeze, held);
+            try std.testing.expectEqualDeep(held, frozen.progress.seal.?);
+        }
+        break :blk baseline.owner;
+    };
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    const after: F.visibility.Entry = .{ .owner = owner, .term = 2, .index = 6, .predecessor = 5 };
+    try std.testing.expectError(error.InvalidTimelinePosition, db.applyOrderedTimelineSeal(after, 1, .freeze, final));
+    const receipt: OrderedApplyReceipt = .{ .term = 2, .index = 6 };
+    try std.testing.expectError(error.TimelineSealed, db.applyOrderedHistoryConsumerControlAt(.{ .enroll = lease }, receipt, true, owner.lineage));
+    const ack: consumers.Command = .{ .acknowledge = .{
+        .reference = .{ .namespace = namespace, .authority = lease.authority, .consumer = lease.consumer, .epoch = epoch, .grant = 1, .definition = lease.definition },
+        .previous = 0,
+        .next = 1,
+    } };
+    for (0..2) |_| {
+        const recorded = try db.applyOrderedHistoryConsumerControlAt(ack, receipt, true, owner.lineage);
+        try std.testing.expect(recorded == .applied);
+        const observed = (try db.probeMountedTimeline(owner.lineage, held.bounds)).?.progress;
+        try std.testing.expectEqualDeep(held, observed.seal.?);
+        try std.testing.expectEqual(receipt, observed.position);
+    }
+    const retired = try db.applyOrderedHistoryConsumerControlAt(.{ .retire = .{
+        .namespace = namespace,
+        .authority = lease.authority,
+        .consumer = lease.consumer,
+        .definition = lease.definition,
+        .grant = 1,
+        .sequence = 2,
+    } }, .{ .term = 2, .index = 7 }, true, owner.lineage);
+    try std.testing.expect(retired == .applied);
+    const finish: F.visibility.Entry = .{ .owner = owner, .term = 2, .index = 8, .predecessor = 7 };
+    const frozen = try db.applyOrderedTimelineSeal(finish, 2, .freeze, final);
+    try std.testing.expectEqualDeep(final, frozen.progress.seal.?);
+    try std.testing.expectError(error.TimelineSealed, db.applyOrderedHistoryConsumerControlAt(ack, .{ .term = 2, .index = 9 }, true, owner.lineage));
 }
 
 test "db ordered timeline merge admission retains unresolved vote debt" {

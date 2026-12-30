@@ -2094,7 +2094,7 @@ pub const RaftTableApplyStateMachine = struct {
     storage_closing: bool = false,
     statement_server: ?*DataServer = null,
     // Borrowed only for one synchronous leader append under data_raft_mutex.
-    statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null, successor: ?@import("merge_membership_admission.zig").Successor = null } = null,
+    statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null, successor: ?@import("merge_membership_admission.zig").Successor = null, history: ?@import("merge_membership_admission.zig").StatementHead = null } = null,
 
     applied_mutex: std.atomic.Mutex = .unlocked,
     applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
@@ -2158,7 +2158,7 @@ pub const RaftTableApplyStateMachine = struct {
             break :blk p.bytes;
         } else null;
         phase = .authorize;
-        try admission.checkAuthorized(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null);
+        try admission.checkStatementPermit(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null, if (self.statement_permit) |p| p.history else null);
     }
 
     pub fn init(
@@ -28852,11 +28852,32 @@ pub const DataServer = struct {
         // A former leader can replay only a seal it already applied. It
         // cannot drain unresolved work, and asking it to do so indefinitely
         // hides the current leader. This response authorizes discovery only.
-        if (readback != null and head.seal == null) return error.TopologyChanged;
+        if (readback != null and (head.seal == null or head.seal.?.drain != null)) {
+            if (authorization.frozen.split.kind != .merge) return error.TopologyChanged;
+            // A cold election may have changed only the leader. The plan
+            // still names this exact, enrolled voter as its parent signer.
+            // A pending history drain cannot sign and cannot be abandoned
+            // just because a different voter won that election. Ask Raft
+            // for leadership, then start again with a fresh quorum read.
+            try request.ensureActive();
+            if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            const raft = self.data_raft orelse return error.ReadUnavailable;
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group) orelse return error.ReadUnavailable;
+            try before.requireMount(host.runtime_host.group_incarnations.get(group));
+            if (self.data_raft_apply != readback or before.term != status.hard.current_term or
+                !std.meta.eql(mounted, route) or status.id != route.placement.node or
+                !localRaftStatusIsVoter(status, status.id) or status.conf_state.voters_outgoing.len != 0 or
+                status.soft.role != .follower or status.soft.leader_id == null)
+                return error.ReadUnavailable;
+            try host.transferLeader(group, status.id);
+            return error.ReadUnavailable;
+        }
         const point = if (!retire) try verifier.drainedParent(lineage, route.bounds) else try verifier.rollbackHead(lineage, route.bounds, binding);
         if (!std.meta.eql(head.position, point.position) or !std.meta.eql(head.seal, point.seal)) return error.ReadUnavailable;
         const transfer = @import("statement_merge.zig");
-        if (!retire and point.seal != null) {
+        if (!retire and point.seal != null and point.seal.?.drain == null) {
             if (head.position.index > before.applied_index) return error.InvalidTimelinePosition;
             const sequence = try transfer.sealedSequence(a, verifier, authorization.frozen, &plan.?, route, point);
             const still = (try input.load(self, a, group, request)).descriptor;
@@ -28915,7 +28936,7 @@ pub const DataServer = struct {
             const inner = if (retire and point.seal == null)
                 try entries.encode(a, target, .{ .close = point.closed }, null)
             else
-                try (try entries.SealCommand.forParent(&plan.?, group, step.sequence, step.copy, point, if (sealing) .freeze else .release, if (retire) binding.root else null)).encode(a, target);
+                try (try step.sealCommand(&plan.?, group, point, retire, binding.root)).encode(a, target);
             const source_abort = retire and (early or authorization.frozen.split.kind == .split) and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
             const encoded = if (source_abort) try (entries.SourceControl{
                 .transition = if (early) authorization.aborting.header.transition else authorization.frozen.split.transition,
@@ -28932,7 +28953,7 @@ pub const DataServer = struct {
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
         const challenge = if (sealing) plan.?.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
         try self.applyStatementBarrier(a, group, before, apply, challenge, permit, try statementRequestBudget(request), null);
-        if (retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination)
+        if (step.start_drain or (retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination))
             return error.StatementMergeAdvanced;
         if (sealing) {
             const after = try store.observeMergeMembership(a, group);
@@ -38737,6 +38758,7 @@ pub const DataServer = struct {
         self: *DataServer,
         apply: *RaftTableApplyStateMachine,
         fence: *const antfly.metadata_api.CatalogRouteFence,
+        command: OrderedControl,
         sample: *const StatementWrite,
         bytes: []const u8,
     ) !void {
@@ -38749,8 +38771,15 @@ pub const DataServer = struct {
             return error.ReadUnavailable;
         const close = @import("statement_close.zig");
         const current = close.Admission.atRaftBarrier(group, fence.statement_timeline, proof, status.hard.commit_index, true);
-        if (!try close.admitsProposal(fence, sample.before, sample.probe.binding, sample.probe.progress, current)) return error.ReadUnavailable;
-        apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = bytes, .target = sample.route_digest };
+        if (!try close.admitsOwnerControl(fence, sample.before, sample.probe.binding, sample.probe.progress, current, command)) return error.ReadUnavailable;
+        const progress = sample.probe.progress;
+        apply.statement_permit = .{
+            .group = group,
+            .completed = proof.applied_index,
+            .bytes = bytes,
+            .target = sample.route_digest,
+            .history = if (progress.seal) |seal| .{ .position = progress.position, .seal = seal } else null,
+        };
     }
 
     fn submitNativeControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: NativeControlKind, command: NativeControlCommand(kind)) !ControlSubmission(kind) {
@@ -38868,7 +38897,8 @@ pub const DataServer = struct {
                 try self.waitForStatementObservation(&budget, err);
                 retry = null;
             }
-            const sample = if (stamped) self.prepareStatementWrite(alloc, group, table_name, &fence, descriptor, null, .decision, probe_deadline, fence.admission_cancellation, null) catch |err| {
+            const evidence: StatementEvidence = if (ordered == .history and ordered.history.permitsMergeDrain()) .history else .decision;
+            const sample = if (stamped) self.prepareStatementWrite(alloc, group, table_name, &fence, descriptor, null, evidence, probe_deadline, fence.admission_cancellation, null) catch |err| {
                 if (!retryStatementObservation(err)) return err;
                 retry = err;
                 continue;
@@ -38879,7 +38909,7 @@ pub const DataServer = struct {
             const status = raft.host.http_host.host.raftStatus(group) orelse return error.GroupLeaderUnavailable;
             try validateHistoryProposalAuthority(authority.term, status.hard.current_term, plan.conf_state_fingerprint, dataRaftConfStateFingerprint(status.conf_state), raft.host.http_host.host.isLocalLeader(group));
             if (sample) |*input| {
-                self.permitOwnerControlLocked(apply_sm, &fence, input, encoded) catch |err| {
+                self.permitOwnerControlLocked(apply_sm, &fence, ordered, input, encoded) catch |err| {
                     if (!retryStatementObservation(err)) return err;
                     retry = err;
                     continue;

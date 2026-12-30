@@ -95,7 +95,31 @@ pub fn admitsProposal(
     progress: visibility.Progress,
     now: Admission,
 ) !bool {
-    if (progress.seal != null) return false;
+    return admitsAtCut(fence, before, binding, progress, now, false);
+}
+
+pub fn admitsOwnerControl(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    command: @import("ordered_control.zig").Command,
+) !bool {
+    return admitsAtCut(fence, before, binding, progress, now, command == .history and command.history.permitsMergeDrain());
+}
+
+fn admitsAtCut(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    history_drain: bool,
+) !bool {
+    if (progress.seal) |seal| {
+        if (!history_drain or seal.drain == null) return false;
+    }
     const timeline = fence.statement_timeline orelse return false;
     try fence.validate();
     if (fence.route.execution != .replicated) return false;

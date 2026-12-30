@@ -388,6 +388,9 @@ pub const TimelineMergeScope = struct {
 };
 
 pub const TimelineCohort = struct {
+    // History is consumed at its original owner. It gates the final proof,
+    // but is not a component of the receiver's row and graph digest.
+    history_pending: bool = false,
     graph: ?[32]u8 = null,
     dag: ?[32]u8 = null,
 

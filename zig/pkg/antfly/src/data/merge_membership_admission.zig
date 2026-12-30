@@ -95,6 +95,18 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
 pub const Successor = enum { retained, destination };
 
 pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor) !void {
+    return checkStatementPermit(alloc, observed, context, permit, successor, null);
+}
+
+/// A typed history permit is issued only for an admitted drain control.
+/// Match its whole head and exact command bytes under the proposal lock.
+/// A new leader, a forwarded request or a different prefix must re-admit.
+pub fn checkStatementPermit(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor, history: ?StatementHead) !void {
+    if (history) |expected| {
+        if (successor != null or expected.seal == null or expected.seal.?.drain == null or
+            !std.meta.eql(expected, observed.statement_head orelse return error.MembershipChangeFenced))
+            return error.MembershipChangeFenced;
+    }
     if (successor != null and (context.proposed_entries.len != 1 or
         !@import("statement_route.zig").changesRoute(context.proposed_entries[0].data) or
         installs(context.proposed_entries[0].data))) return error.MembershipChangeFenced;
@@ -183,12 +195,15 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
             if (context.origin != .local or uncertain or pending_configuration or fenced) return error.MembershipChangeFenced;
             const action = @import("statement_entry.zig").sealAction(entry.data);
             if (action != null or @import("statement_entry.zig").sourceControl(entry.data)) {
-                if (observed.isSealed() != (action == .release) or lower != context.retained_entries.len)
+                // The handoff preflight checks the exact draining -> frozen
+                // transition before issuing a permit for the final seal.
+                const finishing = action == .freeze and observed.isSealed() and observed.statement_head.?.seal.?.drain != null;
+                if (history != null or observed.isSealed() != (action == .release or finishing) or lower != context.retained_entries.len)
                     return error.MembershipChangeFenced;
                 if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {
                     if (context.request_id != null) return error.MembershipChangeFenced;
                 }
-            } else if (observed.isSealed()) return error.MembershipChangeFenced;
+            } else if (observed.isSealed() and (history == null or lower != context.retained_entries.len)) return error.MembershipChangeFenced;
             // Every stamped command was checked against the leader's
             // current route. Never inherit that authority for another
             // member of a batch or for a forwarded proposal.

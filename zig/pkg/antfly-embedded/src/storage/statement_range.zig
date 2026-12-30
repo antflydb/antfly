@@ -540,8 +540,38 @@ pub const SourceSeal = struct {
     plan: [32]u8,
     bounds: [32]u8,
     copy: [32]u8 = @splat(0),
+    // A draining donor has an immutable row image but cannot attest to a
+    // successor yet. Only history acknowledgements may advance its position.
+    drain: ?Drain = null,
+
+    pub const Drain = struct {
+        transition: u64,
+        receiver: u64,
+
+        pub fn encode(self: Drain, out: *[16]u8) void {
+            std.mem.writeInt(u64, out[0..8], self.transition, .big);
+            std.mem.writeInt(u64, out[8..16], self.receiver, .big);
+        }
+
+        pub fn decode(bytes: *const [16]u8) Drain {
+            return .{
+                .transition = std.mem.readInt(u64, bytes[0..8], .big),
+                .receiver = std.mem.readInt(u64, bytes[8..16], .big),
+            };
+        }
+    };
+
+    pub fn finishesDrain(self: SourceSeal, prior: SourceSeal) bool {
+        if (self.drain != null or prior.drain == null) return false;
+        var completed = prior;
+        completed.drain = null;
+        return std.meta.eql(self, completed);
+    }
 
     pub fn validate(self: SourceSeal) !void {
+        if (self.drain) |cut| {
+            if (cut.transition == 0 or cut.receiver == 0 or std.mem.allEqual(u8, &self.copy, 0)) return error.InvalidTimelineOwner;
+        }
         if (std.mem.allEqual(u8, &self.plan, 0) or std.mem.allEqual(u8, &self.bounds, 0))
             return error.InvalidTimelineOwner;
     }
@@ -604,10 +634,12 @@ const State = struct {
     row_since: Time,
     seal: ?SourceSeal = null,
     const seal_size = size + 112;
+    const drain_size = seal_size + 16;
     const size = 148;
     const successor_size = size + @sizeOf(SuccessorRecord);
     fn recognizable(b: []const u8) bool {
         return (b.len == seal_size and (std.mem.eql(u8, b[0..4], "STF1") or std.mem.eql(u8, b[0..4], "STR1"))) or
+            (b.len == drain_size and (std.mem.eql(u8, b[0..4], "STH1") or std.mem.eql(u8, b[0..4], "STX1"))) or
             (b.len == successor_size and std.mem.eql(u8, b[0..4], "STL4")) or
             (b.len == size and std.mem.eql(u8, b[0..4], "STL3"));
     }
@@ -641,8 +673,7 @@ const State = struct {
         return bytes;
     }
 
-    fn encodeSeal(s: State, prior_term: u64, action: SealAction, seal: SourceSeal) [seal_size]u8 {
-        var bytes: [seal_size]u8 = undefined;
+    fn encodeSeal(s: State, prior_term: u64, action: SealAction, seal: SourceSeal, bytes: *[drain_size]u8) []const u8 {
         bytes[0 .. size - 8].* = s.encode()[0 .. size - 8].*;
         bytes[0..4].* = if (action == .freeze) "STF1".* else "STR1".*;
         std.mem.writeInt(u64, bytes[140..148], s.entry.predecessor, .big);
@@ -650,8 +681,13 @@ const State = struct {
         bytes[180..212].* = seal.bounds;
         bytes[212..244].* = seal.copy;
         std.mem.writeInt(u64, bytes[244..252], prior_term, .big);
-        std.mem.writeInt(u64, bytes[252..], std.hash.XxHash64.hash(0, bytes[0..252]), .big);
-        return bytes;
+        const end: usize = if (seal.drain) |cut| blk: {
+            bytes[0..4].* = if (action == .freeze) "STH1".* else "STX1".*;
+            cut.encode(bytes[252..268]);
+            break :blk drain_size - 8;
+        } else seal_size - 8;
+        std.mem.writeInt(u64, bytes[end..][0..8], std.hash.XxHash64.hash(0, bytes[0..end]), .big);
+        return bytes[0 .. end + 8];
     }
 
     fn decode(b: []const u8, owner: Owner) !State {
@@ -661,6 +697,12 @@ const State = struct {
             return error.InvalidTimelineRecord;
         if (!std.mem.eql(u8, b[4..20], &owner.lineage) or !std.mem.eql(u8, b[20..36], &owner.incarnation))
             return error.IncompatibleTimeline;
+        const encoded_seal: ?SourceSeal = if (b.len == seal_size or b.len == drain_size) .{
+            .plan = b[148..180].*,
+            .bounds = b[180..212].*,
+            .copy = b[212..244].*,
+            .drain = if (b.len == drain_size) .decode(b[252..268]) else null,
+        } else null;
         const s = State{
             .entry = .{
                 .owner = owner,
@@ -668,7 +710,7 @@ const State = struct {
                 .index = std.mem.readInt(u64, b[44..52], .big),
                 .predecessor = 0,
             },
-            .seal = if (b.len == seal_size and b[2] == 'F') .{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* } else null,
+            .seal = if (b[2] == 'F' or b[2] == 'H') encoded_seal else null,
             .row_position = std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
             .row_since = try decodeTime(b[124..140]),
@@ -677,12 +719,12 @@ const State = struct {
             .debts = std.mem.readInt(u64, b[92..100], .big),
             .oldest = try decodeTime(b[100..116]),
         };
-        if (b.len == seal_size) {
+        if (encoded_seal) |frozen| {
             const prior = std.mem.readInt(u64, b[140..148], .big);
             if (prior == 0 or prior >= s.entry.index or s.debts != 0) return error.InvalidTimelineRecord;
             const term = std.mem.readInt(u64, b[244..252], .big);
             if (term == 0 or term > s.entry.term) return error.InvalidTimelineRecord;
-            try (SourceSeal{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* }).validate();
+            try frozen.validate();
         }
         if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
             return error.InvalidTimelineRecord;
@@ -870,7 +912,7 @@ pub const MetadataReceipt = struct {
     // Provisional until the caller commits these writes. A duplicate
     // receipt must not report the current head as its own assignment.
     row_time: ?Time = null,
-    state: [State.size]u8 = undefined,
+    state: [State.drain_size]u8 = undefined,
     receipt: [16]u8 = undefined,
     writes: [2]@import("docstore.zig").KVPair = undefined,
 
@@ -964,7 +1006,18 @@ pub const MetadataReceipt = struct {
         return self.prepareTxn(txn, incoming, .{ .control = lineage }, binding);
     }
 
+    pub fn prepareHistoryControl(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: ReceiptPosition, binding: Binding, lineage: ?Id, command: @import("history_consumer.zig").Command) !?[]const @import("docstore.zig").KVPair {
+        self.row_time = null;
+        var read = try store.beginProbeTxn();
+        defer read.abort();
+        return self.prepareOrdered(&read, incoming, .{ .control = lineage }, binding, command.permitsMergeDrain());
+    }
+
     fn prepareTxn(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
+        return self.prepareOrdered(txn, incoming, effect, binding, false);
+    }
+
+    fn prepareOrdered(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding, history_drain: bool) !?[]const @import("docstore.zig").KVPair {
         const receipts = @import("db/apply_receipts.zig");
         const prior = try receipts.readOrderedApplyReceiptTxn(txn);
         const disposition = try receipts.orderedApplyDisposition(prior, incoming);
@@ -994,7 +1047,9 @@ pub const MetadataReceipt = struct {
         if (disposition == .already_applied) return null;
         self.writes[0] = receipts.orderedApplyReceiptWrite(incoming, &self.receipt);
         var head = current orelse return self.writes[0..1];
-        if (head.seal != null) return error.TimelineSealed;
+        if (head.seal) |seal| {
+            if (!history_drain or seal.drain == null or effect != .control) return error.TimelineSealed;
+        }
         if (incoming.term < head.entry.term) return error.InvalidTimelinePosition;
         head.entry = .{ .owner = head.entry.owner, .term = incoming.term, .index = incoming.index, .predecessor = prior.?.index };
         switch (effect) {
@@ -1022,8 +1077,11 @@ pub const MetadataReceipt = struct {
                 self.row_time = assigned;
             },
         }
-        self.state = head.encode();
-        self.writes[1] = .{ .key = &state_key, .value = &self.state };
+        const encoded = if (head.seal) |seal| head.encodeSeal(prior.?.term, .freeze, seal, &self.state) else blk: {
+            self.state[0..State.size].* = head.encode();
+            break :blk self.state[0..State.size];
+        };
+        self.writes[1] = .{ .key = &state_key, .value = encoded };
         return self.writes[0..];
     }
 };
@@ -1214,7 +1272,7 @@ pub fn bindReplicaSnapshot(
     source_root: ?u128,
     destination: Binding,
 ) !void {
-    var bytes: [@max(State.size, State.successor_size, State.seal_size)]u8 = undefined;
+    var bytes: [@max(State.size, State.successor_size, State.drain_size)]u8 = undefined;
     var size: usize = undefined;
     var previous: Owner = undefined;
     var next: Owner = undefined;
@@ -1301,18 +1359,21 @@ pub fn stageSeal(txn: anytype, entry: Entry, prior_term: u64, action: SealAction
     const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
     var state = try State.decode(bytes, entry.owner);
     state.entry = entry;
-    const encoded = state.encodeSeal(prior_term, action, seal);
+    var scratch: [State.drain_size]u8 = undefined;
+    const encoded = state.encodeSeal(prior_term, action, seal, &scratch);
     if (duplicate) {
-        if (!std.mem.eql(u8, bytes, &encoded)) return error.InvalidTimelinePosition;
+        if (!std.mem.eql(u8, bytes, encoded)) return error.InvalidTimelinePosition;
         return;
     }
     if (parent.position.index != entry.predecessor or parent.position.term != prior_term or prior_term > entry.term)
         return error.InvalidTimelinePosition;
     switch (action) {
-        .freeze => if (parent.seal != null) return error.TimelineSealed,
+        .freeze => if (parent.seal) |prior| {
+            if (!seal.finishesDrain(prior)) return error.TimelineSealed;
+        },
         .release => if (!std.meta.eql(parent.seal orelse return error.InvalidTimelineOwner, seal)) return error.InvalidTimelineOwner,
     }
-    try txn.put(&state_key, &encoded);
+    try txn.put(&state_key, encoded);
 }
 
 // A floor is not a handoff identity. Keep only the current installation
@@ -1390,6 +1451,7 @@ pub fn successorFloor(owner: Owner, parents: []const Progress) !Time {
     var floor = Time.tick(0);
     for (parents, 0..) |parent, i| {
         const seal = parent.seal orelse return error.InvalidTimelineOwner;
+        if (seal.drain != null) return error.InvalidTimelineOwner;
         try seal.validate();
         if (i != 0 and !std.meta.eql(seal.plan, parents[0].seal.?.plan)) return error.InvalidTimelineOwner;
         try parent.owner.validate();

@@ -972,7 +972,10 @@ pub fn driveRoot(client: *MetadataClient, policy: anytype, a: A, state: control.
     if ((command == .enroll or command == .capture_bootstrap or progress) and (result.status == .accepted or result.status == .superseded))
         result = try enrollment.reconcile(client, policy, policy.source.grants, a, state.id, namespace, request);
     result = result.forPending(pending);
-    if (tracing) final = @tagName(result.status);
+    if (tracing) {
+        final = @tagName(result.status);
+        if (result.deferred_error) |cause| deferred = @errorName(cause);
+    }
     switch (result.status) {
         .settled => {
             const effect = result.settlement.?.effect;

@@ -1812,7 +1812,7 @@ pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, req
 
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, history_probe, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),
@@ -1846,6 +1846,7 @@ pub const StatementParentResult = extern struct {
     plan: [32]u8 = @splat(0),
     bounds: [32]u8 = @splat(0),
     copy: [32]u8 = @splat(0),
+    drain: [16]u8 = @splat(0),
 };
 
 /// Internal Raft apply boundary. The host authenticates the complete

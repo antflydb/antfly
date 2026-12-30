@@ -3850,7 +3850,9 @@ pub const ApplyStore = struct {
                                 cmd.predecessor.term > entry.term or cmd.predecessor.index >= entry.index) return error.InvalidTimelinePosition;
                             switch (cmd.action) {
                                 .freeze => {
-                                    if (statement_seal != null) return error.TimelineSealed;
+                                    if (statement_seal) |held| {
+                                        if (!cmd.seal.finishesDrain(held)) return error.TimelineSealed;
+                                    }
                                     if (cmd.split) |split| {
                                         if (invalidate_projection or operations.items.len != 0) return error.SplitSourceProjectionNotReady;
                                         var txn = try owner.store.beginReadTxn();
@@ -3875,7 +3877,9 @@ pub const ApplyStore = struct {
                                     statement_seal = null;
                                 },
                             }
-                        } else if (statement_seal != null) return error.TimelineSealed;
+                        } else if (statement_seal) |held| {
+                            if (held.drain == null or !stamped.permits_history_drain) return error.TimelineSealed;
+                        }
                         if (stamped.merge_copy) |copy| {
                             // Never project a hidden donor page as a user write.
                             // A stale command only advances the ordered cursor.

@@ -47,6 +47,16 @@ pub const Step = struct {
     stage: ?[]const u8 = null,
     sequence: u64 = 0,
     copy: ?[32]u8 = null,
+    start_drain: bool = false,
+
+    pub fn sealCommand(step: Step, plan: *const Split.Prepared, group: u64, point: visibility.Progress, retire: bool, root: u128) !entries.SealCommand {
+        var command = try entries.SealCommand.forParent(plan, group, step.sequence, step.copy, point, if (retire) .release else .freeze, if (retire) root else null);
+        if (step.start_drain) {
+            if (retire or group != plan.source or plan.kind != .merge or point.seal != null) return error.InvalidTimelineOwner;
+            command.seal.drain = .{ .transition = plan.transition, .receiver = plan.destination };
+        }
+        return command;
+    }
 };
 
 fn interval(cut: Split, donor: bool) types.ByteRange {
@@ -329,14 +339,22 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
     };
     if (route.group == plan.source) {
         if (input.retire) return .{};
-        const copy = if (point.seal) |seal| seal.copy else blk: {
-            const source = interval(cut, true);
-            const cohort = try verifier.mergeCohort(a, source, scope);
-            break :blk cohort.bind(try verifier.mergeDigest(a, source, null, publication_mode));
-        };
+        if (point.seal) |seal| {
+            if (seal.drain) |pending| {
+                if (pending.transition != plan.transition or pending.receiver != plan.destination) return error.InvalidTimelineOwner;
+                const cohort = try verifier.mergeCohort(a, interval(cut, true), scope);
+                if (cohort.history_pending) return error.ReadUnavailable;
+            }
+            if (!std.meta.eql(point, try verifier.drainedParent(point.owner.lineage, route.bounds)))
+                return error.InvalidTimelinePosition;
+            return .{ .copy = seal.copy };
+        }
+        const source = interval(cut, true);
+        const cohort = try verifier.mergeCohort(a, source, scope);
+        const copy = cohort.bind(try verifier.mergeDigest(a, source, null, publication_mode));
         if (!std.meta.eql(point, try verifier.drainedParent(point.owner.lineage, route.bounds)))
             return error.InvalidTimelinePosition;
-        return .{ .copy = copy };
+        return .{ .copy = copy, .start_drain = cohort.history_pending };
     }
     const held = try verifier.mergeProgress(a);
     if (held == null) {

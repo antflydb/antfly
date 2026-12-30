@@ -12925,12 +12925,13 @@ pub const ProvisionedKernelOwnerSource = struct {
     // result will also supply a local projection barrier.
     pub const StatementEvidence = union(enum) {
         decision,
+        history,
         client: [32]u8,
         projection,
         external: [88]u8,
 
         fn read(self: @This(), timeline: anytype, lineage: [16]u8, id: [16]u8, sequence: *u64) !abi.StatementParticipantResult {
-            if (self == .external or self == .client) return error.InvalidTimelineOwner;
+            if (self == .external or self == .client or self == .history) return error.InvalidTimelineOwner;
             sequence.* = 0;
             return timeline.participantWithReplay(lineage, id, if (self == .projection) sequence else null);
         }
@@ -13046,6 +13047,12 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn observeLeasedStatement(lease: *Lease, group: u64, table: []const u8, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, controls: ReadControls) !StatementObservation {
         const timeline = try lease.owner().timelineOwner(table, group);
+        if (evidence == .history) {
+            if (id != null) return error.InvalidTimelineOwner;
+            const sample = try timeline.probeHistory(lineage);
+            try controls.check();
+            return .{ .progress = sample };
+        }
         if (evidence == .client) {
             if (id != null) return error.InvalidTimelineOwner;
             const sample = try timeline.probeAdmission(lineage, &evidence.client) orelse return error.RaftApplyWriterUnavailable;
