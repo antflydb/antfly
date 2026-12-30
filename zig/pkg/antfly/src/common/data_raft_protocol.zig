@@ -97,7 +97,10 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 // One exact discriminator for ordered installation, handoff and mounted
 // work. Both engines advertise this independently of generic batch support.
 // This marker covers the complete ordered language including schema and
-// index changes, owner retirement, predecessor and DAG fences. Earlier drafts
+// index changes, owner retirement, predecessor and DAG fences. Raft activation
+// also requires the independent statement audience reader on every replica.
+// Neither the generic batch floor nor snapshot support establishes this.
+// Earlier drafts
 // from 127 onward are not valid barriers.
 // It grants no permission to transfer a protected checkpoint.
 // A registry-owned transaction carries its reservation on prepare and

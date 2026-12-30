@@ -17873,10 +17873,16 @@ pub const DataServer = struct {
             break :blk try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, status.conf_state, host.cfg.local_node_id);
         };
         defer plan.deinit(a);
-        _ = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return false,
-            else => return err,
-        };
+        // The exact mounted profile checked every reader before its barrier.
+        // Rebuilding a context after a cold election must not require a second
+        // live response from every voter. A legacy group still needs the probe.
+        const durable = if (raft.host.owned_data_store != null) try self.durableDataRaftBatchProtocolVersion(group_id) else 0;
+        if (!protocol.isMountedStatementFloor(durable)) {
+            _ = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
+                error.TableTopologyProtocolUpgradeRequired => return false,
+                else => return err,
+            };
+        }
         try cancellation.token().check();
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
@@ -37752,7 +37758,8 @@ pub const DataServer = struct {
             if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (mounted and version != 0 and (version != plan.statement_carrier or
-                !protocol.isMountedStatementFloor(capabilities.statement_v1)))
+                !protocol.isMountedStatementFloor(capabilities.statement_v1) or
+                capabilities.artifact_effect_protocol < protocol.statement_audience_protocol))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
             common = @min(common, version);
@@ -39785,8 +39792,14 @@ pub const DataServer = struct {
                     };
                     if (fenced) return error.MergeSourceFenced;
                 }
+                const statement_packet = proposal_fence != null and proposal_fence.?.statement_timeline != null;
                 if (requirements.artifact_reader) |reader| {
-                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
+                    // The stamped path below requires the durable statement
+                    // barrier again under the proposal lock. Standby journal
+                    // readiness and non-statement reader gates stay independent.
+                    if (!statement_packet or reader != .statement_audience) {
+                        artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
+                    }
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
@@ -39822,7 +39835,6 @@ pub const DataServer = struct {
                 }
                 // Native mutations decide this from the observed receipt.
                 // Only unversioned internal batches need the earlier floor.
-                const statement_packet = proposal_fence != null and proposal_fence.?.statement_timeline != null;
                 const prepare_unstamped = if (comptime linked_storage) seed: {
                     if (statement_packet or route.write_identity != null or req.commit_requires == .direct_enrichments)
                         break :seed false;
@@ -39842,8 +39854,7 @@ pub const DataServer = struct {
                     required_protocol_version = @max(required_protocol_version, protocol.raft_portable_native_snapshot_protocol_version);
                 // Once installed, route ownership and the applied marker are the
                 // authority. A sealed group can never append a raw codec barrier.
-                const native = proposal_fence != null and proposal_fence.?.statement_timeline != null;
-                const probe_version = if (native) protocol.statement_version else self.registrationProtocolTarget(req, required_protocol_version, active, probe_after, now);
+                const probe_version = if (statement_packet) protocol.statement_version else self.registrationProtocolTarget(req, required_protocol_version, active, probe_after, now);
                 if (activation_entry.protocol_version.load(.acquire) >= probe_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
                 } else {
@@ -39886,7 +39897,7 @@ pub const DataServer = struct {
                     activation_entry.observeDurable(durable_version);
                     if (durable_version >= probe_version) {
                         protocol_preflight.activatable_version = durable_version;
-                    } else if (native) {
+                    } else if (statement_packet) {
                         return error.NativeSnapshotRequired;
                     } else if (artifact_preflight) |checked| {
                         protocol_preflight = checked;
@@ -83181,12 +83192,13 @@ fn consumerTests() type {
                 const profile = @import("../common/data_raft_protocol.zig").statement_version;
                 versions: [3]u16 = .{ cleanup, cleanup - 1, cleanup },
                 decoders: [3]u16 = .{ profile, profile, 0 },
+                readers: [3]u16 = @splat(@import("../common/data_raft_protocol.zig").statement_audience_protocol),
                 probes: [3]usize = @splat(0),
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     const index: usize = if (std.mem.startsWith(u8, request.uri, "http://peer-2/")) 0 else if (std.mem.startsWith(u8, request.uri, "http://peer-3/")) 1 else 2;
                     self.probes[index] += 1;
-                    return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"data_raft_batch_protocol_version\":{d},\"statement_v1\":{}}}", .{ self.versions[index], self.decoders[index] }) };
+                    return .{ .status = 200, .body = try std.fmt.allocPrint(allocator, "{{\"data_raft_batch_protocol_version\":{d},\"statement_v1\":{},\"artifact_effect_protocol\":{d}}}", .{ self.versions[index], self.decoders[index], self.readers[index] }) };
                 }
             };
             var fake: Fake = .{};
@@ -83262,6 +83274,10 @@ fn consumerTests() type {
                 try std.testing.expect(!mismatch.admitsStatementInstall(plan.conf_state_fingerprint));
             }
             fake.decoders[2] = Fake.profile;
+            fake.readers[2] -= 1;
+            const old_reader = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
+            try std.testing.expect(!old_reader.admitsStatementInstall(plan.conf_state_fingerprint));
+            fake.readers[2] += 1;
             const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expectEqual(linked_storage, ready.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
