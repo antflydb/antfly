@@ -9183,6 +9183,9 @@ test "native compatibility rejects unsupported companion GGUF tensor types" {
 }
 
 test "DiffusionGemma vision admission checks the GGUF backbone width" {
+    // The compatibility summary also probes the BERT family's admission.
+    try @import("../architectures/built.zig").skipUnless(.diffusion_gemma);
+    try @import("../architectures/built.zig").skipUnless(.bert);
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
