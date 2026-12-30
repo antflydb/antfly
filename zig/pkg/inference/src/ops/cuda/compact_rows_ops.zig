@@ -164,8 +164,25 @@ test "CUDA compact rows prepare heads at explicit positions and pool segments as
             defer a.free(expected);
             for (0..rows) |r| for (0..part.heads) |h| {
                 const src = input[r * stride + part.start + h * dim ..][0..dim];
-                reference(src, if (part.rotate) weight else null, part.rotate, if (dim == 512) 1e6 else 1e4, @floatFromInt(positions[r]), 1, 1e-6, expected);
-                for (expected, got[(r * part.heads + h) * dim ..][0..dim]) |e, g| try std.testing.expectApproxEqAbs(e, @as(f64, g), 2e-4 * @max(1, @abs(e)));
+                const theta: f64 = if (dim == 512) 1e6 else 1e4;
+                reference(src, if (part.rotate) weight else null, part.rotate, theta, @floatFromInt(positions[r]), 1, 1e-6, expected);
+                const half = dim / 2;
+                for (expected, got[(r * part.heads + h) * dim ..][0..dim], 0..) |e, g, c| {
+                    // The kernel forms each angle in F32, as the model's own
+                    // rotary does (an F32 inverse frequency times an F32
+                    // position): powf (4 ulp, the CUDA math library's bound),
+                    // the reciprocal and the product round it by up to 5 ulp,
+                    // an error of radius * angle * 5 * 2^-24 at large
+                    // positions (about 1.2e-3 for a unit pair at 4095 rad).
+                    // The F64 oracle forms the
+                    // angle exactly, so that rounding is allowed on top of
+                    // the arithmetic tolerance.
+                    const j = c % half;
+                    const angle = if (part.rotate) @as(f64, @floatFromInt(positions[r])) / std.math.pow(f64, theta, @as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(dim))) else 0;
+                    const radius = @sqrt(expected[j] * expected[j] + expected[half + j] * expected[half + j]);
+                    const rounding = radius * angle * 5.0 * std.math.pow(f64, 2, -24);
+                    try std.testing.expectApproxEqAbs(e, @as(f64, g), 2e-4 * @max(1, @abs(e)) + rounding);
+                }
             };
         }
     }
