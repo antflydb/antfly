@@ -11167,10 +11167,6 @@ fn cudaDensePrefetchEnabled(self: *const CudaCompute) bool {
     return cudaAutoDenseStreamEnabled(self);
 }
 
-fn cudaDensePrefetchProfileEnabled() bool {
-    return false;
-}
-
 fn cudaDenseHostPrefetchBudgetBytes() usize {
     const budget_mb: usize = 4096;
     return budget_mb * 1024 * 1024;
@@ -12189,14 +12185,6 @@ fn denseHostPrefetchProcess(ctx: *anyopaque, entry: *DenseHostPrefetchEntry) voi
     evictDenseHostPrefetchToBudgetLocked(self, entry.name, loaded.host.len);
     if (self.dense_host_prefetch_entries.get(entry.name) == entry) {
         self.stats.dense_prefetch_resident_bytes += loaded.host.len;
-        if (cudaDensePrefetchProfileEnabled()) {
-            std.log.info("cuda_dense_prefetch: loaded name={s} mb={d} read_ms={d} resident_mb={d}", .{
-                entry.name,
-                loaded.host.len / (1024 * 1024),
-                loaded.read_ns / 1_000_000,
-                self.stats.dense_prefetch_resident_bytes / (1024 * 1024),
-            });
-        }
     }
 }
 
@@ -12533,8 +12521,7 @@ pub fn copyFromHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, 
         // A separately admitted arena retires only its queued copies. Small
         // staging wraps must not drain later encoder/decoder work on SM121.
         // Host-admission denial retains the ordinary ring/arena fallback.
-        const event_eligible = true;
-        const arena = if (event_eligible and self.capability_profile == .lightonocr3) if (self.ctx.video_cache_budget.admission != null)
+        const arena = if (self.capability_profile == .lightonocr3) if (self.ctx.video_cache_budget.admission != null)
             try self.acquirePinnedMetadataArena()
         else
             &self.ocr_pinned_metadata_arena else null;

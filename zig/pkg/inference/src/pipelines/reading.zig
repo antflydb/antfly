@@ -640,7 +640,6 @@ pub const ReadingPipeline = struct {
         if (batch == 0) return try allocator.alloc(ReadResult, 0);
 
         resetLastReadTelemetry();
-        const debug_cuda_session = false;
         const img_size: u32 = @intCast(self.config.image_size);
         const ts: usize = @intCast(img_size);
         const per_image_side = std.math.mul(usize, ts, ts) catch return error.InvalidInputShape;
@@ -662,7 +661,7 @@ pub const ReadingPipeline = struct {
             batch,
             florence_cfg,
             &preparation,
-            debug_cuda_session,
+            false,
         );
     }
 

@@ -58,14 +58,6 @@ pub fn requested() bool {
     return true;
 }
 
-/// Frames on a backend whose frames hold buffers until submission (Metal).
-/// A segment then is one command buffer, as a Metal encoder frame is; an
-/// entry the frame refuses fails the segment, which reruns unframed. On by
-/// default; `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs segments unframed.
-fn carryFramesDisabled() bool {
-    return false;
-}
-
 fn holdingFrames() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_METAL_FRAMES") orelse return true;
     return !std.mem.eql(u8, value, "0");
@@ -314,7 +306,7 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     // Without recorded segment frames, command frames carry across borrowed
     // attention (Metal): one frame streams the forward instead of one each
     // way around every attention layer.
-    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = !carryFramesDisabled();
+    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = true;
     options.regions = regions;
     options.absorb_eval_tensor = streamed;
     // The resident encoders run here, and their eager forwards take no

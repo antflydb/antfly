@@ -1002,8 +1002,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     };
     defer cb.deinit();
 
-    const sliding_trim_forced = false;
-    const sliding_window_size = gpt_config.kvPoolSlidingWindowSize(sliding_trim_forced);
+    const sliding_window_size = gpt_config.kvPoolSlidingWindowSize(false);
     const pool_config: runtime.kv.pool.KvPoolConfig = .{
         .backend = backend_kind,
         .dtype = kv_dtype,

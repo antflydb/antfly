@@ -505,8 +505,7 @@ pub const Model = struct {
             weight_bytes += ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
-        const vendor = false;
-        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = vendor });
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = false });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.upload_f32_inputs = true;
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };

@@ -7729,7 +7729,7 @@ fn finishGemmaDenseNoPleFfnTail(
     debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - ffn_started_at);
 
     const ffn_residual = residual_blk: {
-        if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or true)) {
+        if (allowGemmaRmsNormAddResidualFusion(trace_sink)) {
             if (try applyGemmaFfnPostNormResidual(cb, allocator, config, ffn_out_raw, sa_out, layer, &name_buf)) |fused| {
                 break :residual_blk fused;
             }
@@ -9013,12 +9013,9 @@ fn decoderBlockImpl(
                 }
 
                 var layer_result_output_scaled = false;
-                const use_branch_output_scale = false;
                 norm_started_at = monotonicNowNs();
                 var layer_result = blk_parallel_post: {
-                    if (allowGemmaRmsNormAddResidualFusion(trace_sink) and
-                        (config.hasPle() or !use_branch_output_scale))
-                    {
+                    if (allowGemmaRmsNormAddResidualFusion(trace_sink)) {
                         if (try applyGemmaParallelFfnPostResidual(
                             cb,
                             allocator,
@@ -9044,10 +9041,7 @@ fn decoderBlockImpl(
                     const combined_normed = try applyGemmaFfnPostNorm(cb, allocator, config, combined, layer, &name_buf);
                     defer if (combined_normed != combined) freeTensorWithCleanup(cb, combined_normed, raw_overrides.cleanup);
                     try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-combined-post", combined_normed, hidden_size);
-                    break :blk_parallel_post if (config.hasPle() or !use_branch_output_scale)
-                        try cb.residualAdd(combined_normed, sa_out)
-                    else
-                        try addLayerOutputScaledBranch(cb, allocator, config, combined_normed, sa_out, total, hidden_size, layer);
+                    break :blk_parallel_post try cb.residualAdd(combined_normed, sa_out);
                 };
                 debug_timing_stats.norm_nanos += @intCast(monotonicNowNs() - norm_started_at);
                 freeTensorWithCleanup(cb, sa_out, raw_overrides.cleanup);
@@ -9062,7 +9056,7 @@ fn decoderBlockImpl(
                         layer_result = ple_result;
                     }
                 }
-                const scaled = if (layer_result_output_scaled or (!config.hasPle() and use_branch_output_scale)) layer_result else try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
+                const scaled = if (layer_result_output_scaled) layer_result else try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
                 try dumpLayerLastRowStats(cb, allocator, layer, scaled, hidden_size);
                 return scaled;
             }
@@ -9076,7 +9070,6 @@ fn decoderBlockImpl(
             const ffn_residual = residual_blk: {
                 const ffn_started_at = monotonicNowNs();
                 if (allowGemmaRmsNormAddResidualFusion(trace_sink) and
-                    (config.hasPle() or true) and
                     mlp_gate_slot != null and mlp_up_slot != null and mlp_down_slot != null)
                 {
                     if (try cb.runGatedFfnResidual(&.{
@@ -9105,7 +9098,7 @@ fn decoderBlockImpl(
                 debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - ffn_started_at);
 
                 if (block_ple == null) {
-                    if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or true)) {
+                    if (allowGemmaRmsNormAddResidualFusion(trace_sink)) {
                         if (try applyGemmaFfnPostNormResidual(cb, allocator, config, ffn_out_raw, sa_out, layer, &name_buf)) |fused| {
                             break :residual_blk fused;
                         }
@@ -9149,7 +9142,7 @@ fn decoderBlockImpl(
             }
             try maybeDumpGatedLayerStageStats(cb, allocator, layer, "ple", layer_result, hidden_size);
             try maybeCaptureActivationTrace(trace_sink, cb, allocator, "ple", layer, layer_result, hidden_size);
-            const scaled = if (layer_result_output_scaled or (!config.hasPle() and false)) layer_result else try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
+            const scaled = if (layer_result_output_scaled) layer_result else try applyLayerOutputScale(cb, allocator, config, layer_result, total, hidden_size, layer);
             try maybeDumpGatedLayerStageStats(cb, allocator, layer, "output-scale", scaled, hidden_size);
             try maybeCaptureActivationTrace(trace_sink, cb, allocator, "output_scale", layer, scaled, hidden_size);
             try dumpLayerLastRowStats(cb, allocator, layer, scaled, hidden_size);

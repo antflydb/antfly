@@ -12666,15 +12666,14 @@ test "execution scope KV metadata requires an attached cache and drain capabilit
         var scope = try pipeline.lockKvMetadata(&mutex);
         defer scope.deinit();
     }
-    const enabled = true;
-    try std.testing.expectEqual(@as(usize, if (enabled) 1 else 2), probe.entries);
-    try std.testing.expectEqual(@as(usize, if (enabled) 1 else 0), probe.drains);
+    try std.testing.expectEqual(@as(usize, 1), probe.entries);
+    try std.testing.expectEqual(@as(usize, 1), probe.drains);
     pipeline.cb.execution_batch_drain = null;
     {
         var scope = try pipeline.lockKvMetadata(&mutex);
         defer scope.deinit();
     }
-    try std.testing.expectEqual(@as(usize, if (enabled) 2 else 3), probe.entries);
+    try std.testing.expectEqual(@as(usize, 2), probe.entries);
     try std.testing.expect(mutex.tryLock());
     mutex.unlock();
 }

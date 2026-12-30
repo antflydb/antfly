@@ -824,27 +824,22 @@ fn encoderForwardTensorWhole(
         false;
     if (eager_mirrors) cb.preferEagerQuantMirrors(true);
     defer if (eager_mirrors) cb.preferEagerQuantMirrors(false);
-    const debug_cuda_session = false;
     const profile = readProfileEnabled();
-    if (debug_cuda_session) std.log.info("florence: encoder forward start batch={d} prompt_seq={d}", .{ batch, prompt_seq_len });
     const vision_start = nowNs();
     if (try visionEncoderForwardTensorTailMicrobatched(control_cb, allocator, config, pixel_values, batch)) |image_tensor| {
         if (profile) logFlorenceProfile("vision_total", vision_start);
-        if (debug_cuda_session) std.log.info("florence: device vision encoder done seq={d}", .{image_tensor.seq_len});
         defer cb.free(image_tensor.features);
 
         const total_seq = image_tensor.seq_len + prompt_seq_len;
         const embeddings_start = nowNs();
         const hidden = try applyEncoderImagePromptEmbeddingsTensor(cb, allocator, image_tensor, config, batch, prompt_input_ids, prompt_seq_len);
         if (profile) logFlorenceProfile("encoder_embeddings", embeddings_start);
-        if (debug_cuda_session) std.log.info("florence: encoder embeddings done total_seq={d}", .{total_seq});
 
         return runTextEncoderLayersTensor(control_cb, allocator, config, hidden, batch, total_seq);
     }
 
     const image = try visionEncoderForward(control_cb, allocator, config, pixel_values, batch);
     if (profile) logFlorenceProfile("vision_total", vision_start);
-    if (debug_cuda_session) std.log.info("florence: vision encoder done seq={d}", .{image.seq_len});
     defer allocator.free(image.features);
 
     const d_model: usize = config.d_model;
@@ -876,7 +871,6 @@ fn encoderForwardTensorWhole(
     const embeddings_start = nowNs();
     const hidden = try applyEncoderEmbeddings(cb, allocator, merged, config, batch, total_seq);
     if (profile) logFlorenceProfile("encoder_embeddings", embeddings_start);
-    if (debug_cuda_session) std.log.info("florence: encoder embeddings done total_seq={d}", .{total_seq});
     return runTextEncoderLayersTensor(control_cb, allocator, config, hidden, batch, total_seq);
 }
 

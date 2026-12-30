@@ -99,8 +99,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
 
-    const debug_cuda_session = false;
-    if (debug_cuda_session) std.log.info("read: load reader start model={s}", .{opts.model_dir});
     var reader = try readers_mod.LoadedReader.loadFromDir(
         allocator,
         opts.model_dir,
@@ -108,11 +106,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         &model_manager,
     );
     const load_ns = nowNs() - load_start_ns;
-    if (debug_cuda_session) std.log.info("read: load reader done model={s}", .{opts.model_dir});
     defer {
-        if (debug_cuda_session) std.log.info("read: reader deinit start model={s}", .{opts.model_dir});
         reader.deinit();
-        if (debug_cuda_session) std.log.info("read: reader deinit done model={s}", .{opts.model_dir});
     }
 
     if (opts.measure_iters != null) {
@@ -122,13 +117,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return;
     }
 
-    if (debug_cuda_session) std.log.info("read: inference start model={s}", .{opts.model_dir});
     var result = try reader.read(image_data, .{
         .prompt = opts.prompt,
         .max_tokens = opts.max_tokens,
         .cache_dtype = opts.cache_dtype,
     });
-    if (debug_cuda_session) std.log.info("read: inference done model={s}", .{opts.model_dir});
     defer result.deinit();
     try writeResultJson(allocator, io, opts.model_dir, result, false);
 }

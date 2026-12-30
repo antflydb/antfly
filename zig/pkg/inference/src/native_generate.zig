@@ -2719,11 +2719,7 @@ fn runRawDecodeBench(
     defer if (last_hidden) |hidden| cb.free(hidden);
     var last_token_tensor: ?ops.CT = null;
     defer if (last_token_tensor) |token| cb.free(token);
-    const include_greedy_token = false;
-    const scope = if (include_greedy_token)
-        "greedy_token_tensor_no_host_resolution"
-    else
-        "hidden_decode_no_lm_head_sampler";
+    const scope = "hidden_decode_no_lm_head_sampler";
 
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
     var offset: usize = 0;
@@ -2787,19 +2783,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2855,19 +2838,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,

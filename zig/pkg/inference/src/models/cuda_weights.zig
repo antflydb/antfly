@@ -850,8 +850,6 @@ pub fn prepareWithOptions(
         }
     }
 
-    const debug_cuda_session = false;
-    if (debug_cuda_session) std.log.info("cuda-session: prepare host weights start path={s}", .{model_path});
     // Every load drops the artifact from the file cache when it finishes, so
     // a start reads the weights from storage. The A4B load reads its sources
     // through its own staged pipeline.
@@ -870,7 +868,6 @@ pub fn prepareWithOptions(
     defer host_weights_owner.deinit();
     const source_task = sessionTaskForModelType(loaded_model.manifest.model_type, override);
     std.log.info("inference_model_load backend=cuda phase=host_prepare elapsed_ms={d}", .{(platform.time.monotonicNs() -| host_prepare_started_ns) / std.time.ns_per_ms});
-    if (debug_cuda_session) std.log.info("cuda-session: prepare host weights done path={s}", .{model_path});
     if (a4b_inference) |a4b| {
         try cuda_compute_mod.CudaCompute.preflightA4bPreparedPackInventory(
             allocator,
@@ -929,7 +926,6 @@ pub fn prepareWithOptions(
         &host_weights_owner.weights.resident_weights,
     );
 
-    if (debug_cuda_session) std.log.info("cuda-session: init cuda compute start path={s}", .{model_path});
     const device_init_started_ns = platform.time.monotonicNs();
     const cuda_compute = try backend_factory.createCuda(
         allocator,
@@ -944,9 +940,7 @@ pub fn prepareWithOptions(
         slot.* = null;
     }
     std.log.info("inference_model_load backend=cuda phase=device_init elapsed_ms={d}", .{(platform.time.monotonicNs() -| device_init_started_ns) / std.time.ns_per_ms});
-    if (debug_cuda_session) std.log.info("cuda-session: init cuda compute done path={s}", .{model_path});
 
-    if (debug_cuda_session) std.log.info("cuda-session: require profile {s}", .{@tagName(cuda_profile)});
     try cuda_compute.requireProfile(cuda_profile);
     if (cuda_profile == .causal_transformer and (model_manifest.memorilla_profile != null or required_profile_override == .causal_transformer) and
         !cuda_compute.kernels.hasQwen3GenerationPrimitives()) return error.UnsupportedCudaArchitecture;
@@ -1225,7 +1219,6 @@ pub fn prepareWithOptions(
             }
         }
     }
-    if (debug_cuda_session) std.log.info("cuda-session: uploaded resident weights count={d}", .{resident_uploads.items.len});
     if (cuda_compute.gliner.q8_f16_mirrors) {
         std.log.info("cuda: attached {d} decoded Q8 FP16 projection mirrors; raw Q8 and F32 heads retained; original_decide={any}", .{ cuda_compute.gliner.boundary_f16_mirrors.count(), cuda_compute.qualified_decide_q8 });
     }
