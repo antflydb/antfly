@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import tempfile
 import unittest
 from collections import Counter
@@ -6112,19 +6113,25 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         # has to execute each named test and report a passing outcome.
         zig = ROOT.parent
         ladder = (zig.parent / "scripts/ci/zig-statement-ladder.sh").read_text()
-        blocks = re.findall(
-            r"(?:release_checks\+=\(|for required in )(.+?)(?:\n    \)|; do)",
-            ladder,
-            re.DOTALL,
+        # Each call is one logical command, regardless of continuations.
+        calls = re.findall(
+            r'(?m)^[ \t]*require_tests_passed "\$reports/(\w+)\.log" (.+)$',
+            ladder.replace("\\\n", " "),
         )
-        self.assertTrue(blocks)
-        required = re.findall(
-            r'require_test_passed "\$reports/[^"]+" "([^"$]+)"', ladder
+        self.assertCountEqual(
+            [log for log, _ in calls], ["cli", "recovery", "component"]
         )
-        for block in blocks:
-            names = re.findall(r'(?m)^\s*"([^"\n]+)"', block)
-            self.assertTrue(names)
+        required = []
+        for log, arguments in calls:
+            if log == "component":
+                expansion = '${release_checks[@]+"${release_checks[@]}"}'
+                self.assertIn(expansion, arguments)
+                arguments = arguments.replace(expansion, "")
+            names = shlex.split(arguments)
+            self.assertTrue(names, log)
             required.extend(names)
+        release = ladder.split("release_checks+=(", 1)[1].split("\n    )", 1)[0]
+        required.extend(shlex.split(release))
         self.assertEqual(
             [key for key, count in Counter(required).items() if count > 1], []
         )

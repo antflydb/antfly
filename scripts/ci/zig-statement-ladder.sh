@@ -385,18 +385,12 @@ fi
 mkdir -p .zig-cache
 reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
 echo "Statement qualification reports in $reports"
-require_test_passed() {
-    local log=$1 required=$2
-    # The test runner prints warnings between the header and the result.
-    if ! awk -v required="$required" '
-        /^[0-9]+\/[0-9]+ / { selected = index($0, ".test." required "...") > 0 || index($0, " test." required "...") > 0 }
-        selected && ($0 == "OK" || /\.\.\.OK$/) { passed = 1 }
-        selected && /^(FAIL|SKIP)/ { selected = 0 }
-        END { exit !passed }
-    ' "$log"; then
-        echo "Missing passing regression in $log: $required" >&2
-        exit 1
-    fi
+require_tests_passed() {
+    local log=$1
+    shift
+    # Keep the full inventory off the process argument list and scan
+    # each build log just once, even for the complete release ladder.
+    printf '%s\n' "$@" | python3 -B ../scripts/recovery/zig_evidence.py "$log"
 }
 # Include the root "server" test so Zig discovers the listener regressions.
 # Use a separate invocation to keep the other suites' filters unchanged.
@@ -404,8 +398,9 @@ if [[ "$stage" == release ]]; then
     # The CLI inventory audits every requested filter. Runtime/storage
     # filters belong only to their own suites.
     "${build[@]}" antfly-cmd-test -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
-    require_test_passed "$reports/cli.log" "table create observes committed readiness without replay on both catalog paths"
-    require_test_passed "$reports/cli.log" "table create bounds a delayed status read and never accepts a replacement"
+    require_tests_passed "$reports/cli.log" \
+        "table create observes committed readiness without replay on both catalog paths" \
+        "table create bounds a delayed status read and never accepts a replacement"
     # Curated server and maintenance suites also check their own inventories.
     "${build[@]}" antfly-server-db-test antfly-producer-maintenance-test \
         -Dstatement-terminal-trace=true \
@@ -414,12 +409,10 @@ if [[ "$stage" == release ]]; then
     "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test \
         -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
-    for required in \
+    require_tests_passed "$reports/recovery.log" \
         "multi raft retryable async apply acknowledges only completed groups" \
         "multi raft completed append keeps heartbeats live while apply admission is blocked" \
-        "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds"; do
-        require_test_passed "$reports/recovery.log" "$required"
-    done
+        "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds"
     "${build[@]}" lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
 fi
 # Only stages that deliberately stop a worker or withhold delivery need
@@ -501,7 +494,7 @@ if [[ "$stage" == release ]]; then
 fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
-for required in \
+require_tests_passed "$reports/component.log" \
     ${release_checks[@]+"${release_checks[@]}"} \
     "completion live owner capture uses authoritative catalog and rejects replacement descriptors" \
     "metadata raft apply store query definition validates the physical record and releases failed projections" \
@@ -918,9 +911,7 @@ for required in \
     "retained read client search cohort cancels routing on the first lookup, refresh and retry" \
     "retained read client search cohort ordinary status keeps one deadline through admission and owner readback" \
     "statement participant protocol preflight skips busy voters inside one fenced observation" \
-    "statement decision protocol preflight reuses votes only across same-owner progress"; do
-    require_test_passed "$reports/component.log" "$required"
-done
+    "statement decision protocol preflight reuses votes only across same-owner progress"
 [[ "$stage" != component ]] || exit 0
 
 # Every role must use the binary built above and a disposable local endpoint.
@@ -1201,7 +1192,7 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
             ANTFLY_E2E_QUEPAXA=1 run_case "test_retained_query_finalizes_capture_replay_and_cursor_windows[$shards-$backend]" \
                 "finalize-cursor-$shards-$backend" test_distributed_query_finalization
             for stage_name in reranker pruner; do
-                ANTFLY_E2E_QUEPAXA=1 run_case "test_distributed_query_applies_$stage_name[$shards-$backend]" \
+                ANTFLY_E2E_QUEPAXA=1 run_case "test_distributed_query_applies_${stage_name}[$shards-$backend]" \
                     "finalize-$stage_name-$shards-$backend" test_distributed_query_finalization
             done
         done

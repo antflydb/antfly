@@ -5718,6 +5718,62 @@ def test_encryption_release_executes_every_shared_engine_case():
     assert not missing
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    (
+        "1/1 checks.test.another required...OK",
+        "1/1 checks.test.required alias...OK",
+        "1/1 checks.test.required...SKIP\nOK",
+        "1/1 checks.test.required...warning...FAIL\nOK",
+        "1/1 checks.test.required...FAIL (Unexpected)\nOK",
+        "1/1 checks.test.required...\nwarning...OK",
+        "1/1 checks.test.required...\n1/1 checks.test.other...OK",
+        "1/1 checks.test.required...\nBuild Summary: 1/1 steps succeeded\nOK",
+    ),
+)
+def test_release_ladder_rejects_incomplete_or_unrelated_outcomes(invalid):
+    from recovery.zig_evidence import require_passes
+
+    lines = [*invalid.splitlines(), "Build Summary: 1/1 steps succeeded"]
+    with pytest.raises(ValueError):
+        require_passes(iter(lines), ("required",))
+
+
+def test_release_ladder_matches_inline_and_delayed_outcomes_in_one_pass(tmp_path):
+    from recovery import zig_evidence
+
+    log = tmp_path / "component.log"
+    log.write_text(
+        "1/2 test.first...OK\n"
+        "2/2 a.b.test.second...warning: cleanup\nOK\n"
+        "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        "Build Summary: 10/10 steps succeeded\n"
+        "1/1 a.b.test.first...OK\n"
+        "Build Summary: 20/20 steps succeeded\n"
+    )
+    with log.open() as lines:
+        assert zig_evidence.require_passes(lines, ("second", "first")) == [
+            "first",
+            "second",
+        ]
+    for names, valid in (
+        ("second\nfirst\n", True),
+        ("first\nmissing\n", False),
+        ("first\nfirst\n", False),
+        ("", False),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-B", zig_evidence.__file__, log],
+            input=names,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert (result.returncode == 0) is valid, result.stderr
+        if not valid:
+            assert str(log) in result.stderr
+
+
 def test_encryption_release_requires_executed_readers_and_scale():
     from recovery import encryption_release as gate
 

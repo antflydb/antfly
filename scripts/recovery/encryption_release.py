@@ -21,70 +21,26 @@ release-specific fixtures. A selected-case report cannot satisfy this gate.
 
 import argparse
 import json
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import encryption_qualification as contract
 from . import local_transport as local
 from . import quepaxa_enrollment as rolling
+from .zig_evidence import require_passes
 
 
 def engine_checks(lines):
     """Only actual Zig runner results count, including warnings before OK."""
     if contract.READER_TESTS.keys() != contract.CAPABILITIES.keys():
         raise ValueError("missing retained-reader backend")
-    required = {
+    required = (
         contract.PROOF_TEST,
         *contract.READER_TESTS.values(),
         *contract.STORAGE_TESTS,
         *contract.AUTHORIZATION_TESTS,
-    }
-    remaining = required.copy()
-    current = None
-    pending = False
-    for line in lines:
-        line = line.rstrip("\r\n")
-        # A component log can concatenate several Zig invocations. Each
-        # required test must belong to a completed successful invocation.
-        # The runner also prints "failed command" after passing tests with
-        # stderr, so use its result counts and build summary instead.
-        if line.startswith("Build Summary:"):
-            summary = re.fullmatch(
-                r"Build Summary: ([1-9][0-9]*)/([1-9][0-9]*) steps succeeded", line
-            )
-            if not summary or summary[1] != summary[2] or current is not None:
-                raise ValueError("unsuccessful encryption component build")
-            pending = False
-            continue
-        result = re.fullmatch(
-            r"[0-9]+ passed; [0-9]+ skipped; ([0-9]+) failed; ([0-9]+) leaked\.", line
-        )
-        if (result and (result[1] != "0" or result[2] != "0")) or re.match(
-            r"^error: (?:[1-9][0-9]* compilation error|process exited|the following build command failed)",
-            line,
-        ):
-            raise ValueError("failed encryption component")
-        if re.match(r"^[1-9][0-9]*/[1-9][0-9]* ", line):
-            if current is not None:
-                raise ValueError(f"missing engine test outcome {current}")
-            pending = True
-            current = next(
-                (name for name in required if f".test.{name}..." in line), None
-            )
-        if current is not None:
-            if line == "OK" or line.endswith(f".test.{current}...OK"):
-                remaining.discard(current)
-                current = None
-            elif line.startswith(("FAIL", "SKIP")) or re.search(
-                r"\.\.\.(FAIL|SKIP)", line
-            ):
-                raise ValueError(f"required engine regression did not pass {current}")
-    if pending:
-        raise ValueError("missing successful encryption component build summary")
-    if remaining:
-        raise ValueError(f"missing engine evidence {sorted(remaining)}")
-    return sorted(required)
+    )
+    return require_passes(lines, required)
 
 
 def require_matrix(report, scope, pins, cases, key=None):
