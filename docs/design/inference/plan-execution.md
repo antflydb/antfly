@@ -19636,14 +19636,70 @@ max_dprob 0.006729 (679 tokens) and 0.006184 (8,192 tokens) on both
 builds, and every printed option probability is bit-identical between them
 (47 on the short set, 15 at 8,192 tokens); 56 passed, 1 skipped, 0 failed.
 
-The Triton SM121 vision projection images (`projection_{gelu,residual}_sm121_*`,
-`projection_top1_bf16_*`) stay LightOnOCR-3's GELU, residual and top-1
-path. Their lib/tile replacement (`bf16_weight_rows_mma`, bit-identical
-outputs) is on `plan-2106-standalonemove` and is not merged: the top-1 head
-reaches parity, but GELU at K 768 and K 1,024 is still 1.03 to 1.20 times
-Triton between 256 and 8,192 rows, and the residual on small grids (BF16
-K 4,096, 256 to 512 rows) 1.09 to 1.16. Until then the standalone naming
-test lists the three Triton producers as legacy.
+The Triton SM121 top-1 head images (`projection_top1_bf16_*`, three PTX
+files and their producer) are replaced by the lib/tile
+`bf16_weight_rows_mma` top-1 family (SM80+, no device gate). Tiles of 16
+and 32 F32 input rows round to BF16 in their loads; from 33 rows a
+`round_inputs` pass writes the BF16 copy once into the caller's `Scratch`
+and the 64- and 128-row tiles stream both operands through `cp.async`
+(rounding inside the 128-row tile's loads was 1.12 to 1.23 times Triton).
+Ids and per-tile maxima are bit-identical to the Triton images on GB10 (K
+1,024 at 1 to 128 rows with 0 to 9 suppressed ids, K 2,560 at one row;
+the entries' PTX equals the qualified image's after label renumbering).
+
+| top-1 rows (K 1,024) | 1 | 16 | 32 | 64 | 65 | 96 | 128 | 128, 8 suppressed | K 2,560, 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ratio to Triton | 0.99 | 0.99 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 0.99 | 0.99 |
+
+(Medians of 15, CUDA events, both images as shipped PTX; this sweep ran in
+a coordinator gate window, so the ratios select the schedule rather than
+time it. A shared-lane run of the final image gave 0.90 to 1.00.)
+
+The vision MLP's GELU and residual projections stay on their Triton
+images; the standalone naming test lists those two producers as legacy.
+`bf16_weight_rows_mma` versions of them (bit-identical outputs, on
+`plan-2106-standalonemove`) are still slower in these bands. Native SASS
+for both arms (CUDA 13.5, `nvcc -cubin -arch=sm_121` for ours and `ptxas
+-arch=sm_121a` for Triton's PTX), quiet GPU, outside gate windows,
+interleaved, median of 15:
+
+| projection | 256 | 576 | 1,000 | 2,048 | 4,096 | 8,192 rows |
+|---|---:|---:|---:|---:|---:|---:|
+| GELU K 768 N 3,072, F32 bias | 1.00 | 1.11 | 1.03 | 1.04 | 1.01 | 1.02 |
+| GELU K 768, BF16 bias | 1.07 | 1.10 | 1.07 | 1.05 | 1.04 | 1.05 |
+| GELU K 1,024 N 4,096, F32 bias | 0.97 | 1.08 | 1.04 | 0.98 | 0.96 | 0.93 |
+| GELU K 1,024, BF16 bias | 1.00 | 1.10 | 1.06 | 1.00 | 0.97 | 0.94 |
+
+| residual | rows | best ratio |
+|---|---|---|
+| BF16 I/O K 4,096 N 1,024 | 256 / 384 / 512 / 768 | 1.16 / 1.07 / 1.08 / 0.91 |
+| F32 I/O K 3,072 N 768 | 4,096 / 8,192 | 0.98 / 1.02 |
+
+Ratios are the best of the candidate tiles per band (128 x 64 two- or
+three-stage, 128 x 128 three-stage, 64 x 64, 64 x 128; a 64-wide K tile
+for the residual). As shipped PTX the bands were the same within a few
+percent, so native compilation is not the gap.
+
+Per-shape analysis. The residual kernel shares the GELU kernel's main loop
+and matches or beats Triton from 768 rows (K 3,072 and 4,096), so the gap
+is not the m16n8k16 loop at long K. With K 768 or 1,024 a block runs only
+24 or 32 K steps, and the GELU epilogue (64 outputs a thread, about 30
+FP32 operations and two MUFU each) is a large share of the block.
+Instruction mixes match Triton's (448 FMUL, 384 FFMA, 256 FADD, 128 MUFU a
+thread for the 128 x 64 tile; 122 against 126 registers). What did not
+help: tile shapes from 64 x 32 to 256 x 128 at 4 and 8 warps, 2 to 6
+stages, a 64-wide K tile, all fragments loaded before the multiplies,
+reorderable `mma` asm, per-fragment bias and bounds with padded staging
+(the kept epilogue, 3 to 5% at 256 rows), packed BF16 staging stores
+(slower), and K and N fixed at compile time per shape (no consistent
+change). The 576-row band is a partial second wave of 128 x 64 blocks
+(216 blocks on 48 SMs at four a SM) in both images; Triton's per-block
+time is shorter there. The small residual grids (256 to 512 rows at N
+1,024) run 32 to 64 blocks, under one per SM; deeper pipelines and
+smaller tiles did not reach Triton's 64-wide-K schedule. Untried: a
+separate per-shape image with Triton's own instruction schedule as the
+target, and split work across K for the small residual grids (it changes
+the accumulation order, so it needs a separate qualification).
 
 What is not done:
 
