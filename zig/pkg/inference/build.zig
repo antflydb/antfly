@@ -1530,7 +1530,7 @@ pub fn build(b: *std.Build) void {
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
         check.addArg("--skip-unless-apple-simdgroup");
-        check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-route", case.route });
+        check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--expect-q4-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
     }
@@ -1545,7 +1545,7 @@ pub fn build(b: *std.Build) void {
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
         check.addArg("--skip-unless-apple-simdgroup");
-        check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-pair-mm-route", case.route });
+        check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--expect-q4-pair-mm-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
     }

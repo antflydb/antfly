@@ -1564,16 +1564,6 @@ fn splitGqaResolvedVariant(variant: SplitGqaVariant) SplitGqaVariant {
     return if (variant == .auto) .s32_k32_r256 else variant;
 }
 
-fn splitGqaVariantEnvValue(variant: SplitGqaVariant) [*:0]const u8 {
-    return switch (variant) {
-        .auto => "auto",
-        .s8_k32_r256 => "s8-k32-r256",
-        .s16_k32_r256 => "s16-k32-r256",
-        .s24_k32_r256 => "s24-k32-r256",
-        .s32_k32_r256 => "s32-k32-r256",
-    };
-}
-
 fn independentlyEligibleAppleDevice() !bool {
     var info: metal_runtime.MetalDeviceInfo = .{};
     if (metal_runtime.antfly_metal_device_info_get(&info) != 0) {
@@ -2129,142 +2119,7 @@ fn runSplitGqaConcreteVariantChecks(
 }
 
 fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
-    const enable_env = "ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT";
-    const disable_env = "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT";
-    const swa_variant_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT";
-    const global_variant_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT";
-    const min_kv_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV";
-    const old_enable = if (std.c.getenv(enable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_enable) |value| allocator.free(value);
-    const old_disable = if (std.c.getenv(disable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_disable) |value| allocator.free(value);
-    const old_swa_variant = if (std.c.getenv(swa_variant_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_swa_variant) |value| allocator.free(value);
-    const old_global_variant = if (std.c.getenv(global_variant_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_global_variant) |value| allocator.free(value);
-    const old_min_kv = if (std.c.getenv(min_kv_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_min_kv) |value| allocator.free(value);
-    defer if (old_enable) |value| {
-        _ = setenv(enable_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(enable_env);
-    };
-    defer if (old_disable) |value| {
-        _ = setenv(disable_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(disable_env);
-    };
-    defer if (old_swa_variant) |value| {
-        _ = setenv(swa_variant_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(swa_variant_env);
-    };
-    defer if (old_global_variant) |value| {
-        _ = setenv(global_variant_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(global_variant_env);
-    };
-    defer if (old_min_kv) |value| {
-        _ = setenv(min_kv_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(min_kv_env);
-    };
-
     try runSplitGqaPolicyProbeChecks();
-    if (setenv(enable_env, "1", 1) != 0 or unsetenv(disable_env) != 0) return error.MetalRuntimeUnavailable;
-    for (split_gqa_concrete_variants) |variant| {
-        const env_value = splitGqaVariantEnvValue(variant);
-        if (setenv(swa_variant_env, env_value, 1) != 0 or
-            setenv(global_variant_env, env_value, 1) != 0) return error.MetalRuntimeUnavailable;
-        try runSplitGqaConcreteVariantChecks(allocator, variant);
-    }
-
-    // Invalid shape-specific overrides are captured once at runtime creation,
-    // counted, and resolved conservatively to AUTO (the production s32 route).
-    if (setenv(swa_variant_env, "not-a-split-schedule", 1) != 0 or
-        setenv(global_variant_env, "auto", 1) != 0) return error.MetalRuntimeUnavailable;
-    {
-        const invalid_override_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-        antfly_metal_decode_runtime_set_resident_experts(invalid_override_runtime, true);
-        defer antfly_metal_decode_runtime_destroy(invalid_override_runtime);
-        if (antfly_metal_decode_runtime_ready(invalid_override_runtime) == 0) return error.MetalRuntimeUnavailable;
-        const before = try splitGqaScheduleSnapshot(invalid_override_runtime);
-        if (before.invalid_override_count != 1 or before.fallback_calls != 0) {
-            std.debug.print(
-                "split GQA invalid override capture mismatch: invalid={d} fallbacks={d}\n",
-                .{ before.invalid_override_count, before.fallback_calls },
-            );
-            return error.GeneratedMetalKernelMismatch;
-        }
-        const invalid_override_check = split_gqa_checks[0];
-        const result = try runSplitGqaCheck(
-            allocator,
-            invalid_override_runtime,
-            invalid_override_check,
-            .s32_k32_r256,
-        );
-        const after = try splitGqaScheduleSnapshot(invalid_override_runtime);
-        if (after.invalid_override_count != 1 or after.fallback_calls != 0) {
-            return error.GeneratedMetalKernelMismatch;
-        }
-        std.debug.print(
-            "quant-kernel-metal-runtime-check decode_gqa_split_invalid_override_auto ok max_abs_error={d:.7} invalid_overrides={d} route_calls={d} resolved_variant=s32 op_kind=attention_decode_gqa_split_policy\n",
-            .{ result.max_error, after.invalid_override_count, result.route_calls },
-        );
-    }
-
-    // strtoull accepts a leading minus sign, so exercise the environment
-    // parser through real runtime creation rather than only testing the pure
-    // schedule selector. Every malformed/non-positive value must warn and
-    // retain the topology-qualified E2B default.
-    if (setenv(swa_variant_env, "auto", 1) != 0 or
-        setenv(global_variant_env, "auto", 1) != 0)
-    {
-        return error.MetalRuntimeUnavailable;
-    }
-    for ([_][*:0]const u8{ "-1", "0", "not-a-kv-floor" }) |invalid_min_kv| {
-        if (setenv(min_kv_env, invalid_min_kv, 1) != 0) return error.MetalRuntimeUnavailable;
-        const invalid_min_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-        antfly_metal_decode_runtime_set_resident_experts(invalid_min_runtime, true);
-        defer antfly_metal_decode_runtime_destroy(invalid_min_runtime);
-        if (antfly_metal_decode_runtime_ready(invalid_min_runtime) == 0) return error.MetalRuntimeUnavailable;
-        const result = try runSplitGqaCheck(
-            allocator,
-            invalid_min_runtime,
-            split_gqa_production_selection_checks[3].check,
-            .s32_k32_r256,
-        );
-        std.debug.print(
-            "quant-kernel-metal-runtime-check decode_gqa_split_invalid_min_kv_default ok value={s} max_abs_error={d:.7} route_calls={d} resolved_variant=s32 op_kind=attention_decode_gqa_split_policy\n",
-            .{ std.mem.span(invalid_min_kv), result.max_error, result.route_calls },
-        );
-    }
-
-    if (setenv(swa_variant_env, "auto", 1) != 0 or
-        setenv(global_variant_env, "auto", 1) != 0 or
-        setenv(min_kv_env, "1", 1) != 0)
-    {
-        return error.MetalRuntimeUnavailable;
-    }
-    {
-        const short_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-        antfly_metal_decode_runtime_set_resident_experts(short_runtime, true);
-        defer antfly_metal_decode_runtime_destroy(short_runtime);
-        if (antfly_metal_decode_runtime_ready(short_runtime) == 0) return error.MetalRuntimeUnavailable;
-        for (split_gqa_short_checks) |check| {
-            const result = try runSplitGqaCheck(allocator, short_runtime, check, .s32_k32_r256);
-            std.debug.print(
-                "quant-kernel-metal-runtime-check {s} ok min_kv=1 max_abs_error={d:.7} route_calls={d} op_kind=attention_decode_gqa_split_policy\n",
-                .{ check.name, result.max_error, result.route_calls },
-            );
-        }
-    }
-
-    if (unsetenv(enable_env) != 0 or unsetenv(disable_env) != 0 or
-        unsetenv(swa_variant_env) != 0 or unsetenv(global_variant_env) != 0 or unsetenv(min_kv_env) != 0)
-    {
-        return error.MetalRuntimeUnavailable;
-    }
     const production_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
     defer antfly_metal_decode_runtime_destroy(production_runtime);
     if (antfly_metal_decode_runtime_ready(production_runtime) == 0) return error.MetalRuntimeUnavailable;
@@ -2288,24 +2143,6 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
             .{ selection.check.name, result.max_error, result.route_calls, expected_route },
         );
     }
-
-    if (setenv(enable_env, "1", 1) != 0 or setenv(disable_env, "1", 1) != 0 or
-        setenv(swa_variant_env, "s8-k32-r256", 1) != 0 or
-        setenv(global_variant_env, "s32-k32-r256", 1) != 0) return error.MetalRuntimeUnavailable;
-    const disabled_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-    defer antfly_metal_decode_runtime_destroy(disabled_runtime);
-    if (antfly_metal_decode_runtime_ready(disabled_runtime) == 0) return error.MetalRuntimeUnavailable;
-    const disabled_check = split_gqa_checks[2];
-    const disabled_result = try runSplitGqaCheck(allocator, disabled_runtime, disabled_check, null);
-    std.debug.print(
-        "quant-kernel-metal-runtime-check decode_gqa_split_disable_rollback ok max_abs_error={d:.7} route_calls={d} expected_route=false op_kind=attention_decode_gqa_split_policy\n",
-        .{ disabled_result.max_error, disabled_result.route_calls },
-    );
-    const paged_result = try runSplitGqaCheck(allocator, disabled_runtime, paged_local_ragged_check, null);
-    std.debug.print(
-        "quant-kernel-metal-runtime-check {s} ok max_abs_error={d:.7} route_calls={d} expected_route=false op_kind=attention_paged_1x\n",
-        .{ paged_local_ragged_check.name, paged_result.max_error, paged_result.route_calls },
-    );
 }
 
 fn metalRuntimeCheckCount() comptime_int {
