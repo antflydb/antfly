@@ -291,6 +291,21 @@ pub const batch_history_retained_enrollment_protocol_version: u16 = 52;
 pub const batch_exact_prepare_protocol_version: u16 = 51;
 /// Version 50 atomically captures and releases bootstrap images in data Raft.
 pub const batch_history_bootstrap_protocol_version: u16 = 50;
+/// The v0.3.x line used barriers 31 through 34 for scalar-window retirement,
+/// OCR recovery, visual descriptions and caption selection. A persisted
+/// barrier from those releases proves no completion or history support.
+pub const released_scalar_window_decoder: u16 = 31;
+pub const released_caption_selection_decoder: u16 = 34;
+
+/// Only these released builds can receive an unlabelled ordinary row.
+/// A missing probe or an intermediate value cannot authorize a downgrade.
+pub fn releasedRowDecoder(version: u16) bool {
+    return switch (version) {
+        released_scalar_window_decoder, released_caption_selection_decoder => true,
+        else => false,
+    };
+}
+
 /// Completion admission, publication, participant recovery and root policy
 /// ship together. Require a fresh all-member barrier before using any of them.
 pub const batch_completion_admission_protocol_version = batch_history_control_protocol_version;

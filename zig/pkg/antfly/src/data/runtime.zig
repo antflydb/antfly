@@ -35518,6 +35518,66 @@ pub const DataServer = struct {
         return dataRaftConfStateFingerprint(current.conf_state) == plan.conf_state_fingerprint;
     }
 
+    // Select the released envelope only at fresh routed ingress, before
+    // preflight or dispatch. A pending or installed statement timeline,
+    // owner grant, transaction or identified retry has its own authority.
+    fn releasedRowCandidate(fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest) bool {
+        if (fence.protocol != antfly.metadata_api.catalog_route_fence_protocol_current or fence.route.execution != .replicated or
+            fence.requires_statement_timeline or fence.statement_timeline != null or fence.native_participant != null or
+            fence.admission_decision != null or fence.admission_delivered_projection or
+            fence.admission_sql_relation_owner != null or fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
+            fence.admission_trigger_minter != null or fence.admission_trigger_grant.len != 0 or
+            fence.admission_body_digest != null or fence.admission_command_digest != null) return false;
+        if (req.source_producer != .ordinary or req.sync_level != .write or req.timestamp_ns != 0 or
+            req.document_version_scheme != .admit_current or req.transforms.len != 0 or !RowDispatch.ordinary(req)) return false;
+        for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
+        return true;
+    }
+
+    fn releasedRowPeers(self: *DataServer, a: std.mem.Allocator, plan: DataRaftProtocolProbePlan, deadline: u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) ?u16 {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (!plan.routes_complete) return null;
+        var released: ?u16 = null;
+        for (plan.peers) |peer| {
+            const version = self.probeDataRaftCapabilities(a, peer.node_id, peer.raft_url, deadline, signal).data_raft_batch_protocol_version;
+            if (protocol.releasedRowDecoder(version)) {
+                released = @min(released orelse version, version);
+            } else if (version < protocol.batch_row_producer_protocol_version) return null;
+        }
+        return released;
+    }
+
+    fn needsReleasedRowWire(self: *DataServer, a: std.mem.Allocator, group: u64, limit: ?u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) !bool {
+        const raft = self.data_raft orelse return false;
+        const active = try self.dataRaftProtocolActivationEntry(group);
+        defer active.release(self.alloc);
+        const newest = @import("../common/data_raft_protocol.zig").released_caption_selection_decoder;
+        if (active.protocol_version.load(.acquire) > newest or active.pending_version.load(.acquire) > newest) return false;
+        const durable = self.durableDataRaftBatchProtocolVersion(group) catch return false;
+        if (durable > newest) return false;
+        const host = raft.host.http_host.host;
+        var term: u64 = undefined;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = host.raftStatus(group) orelse return false;
+            const conf = status.conf_state;
+            if (conf.voters.len < 2 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) return false;
+            if (std.mem.indexOfScalar(u64, conf.voters, host.cfg.local_node_id) == null) return false;
+            term = status.hard.current_term;
+            break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, conf, host.cfg.local_node_id);
+        };
+        defer plan.deinit(a);
+        const deadline = @min(limit orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| std.time.ns_per_s);
+        const ceiling = self.releasedRowPeers(a, plan, deadline, signal) orelse return false;
+        if (durable > ceiling or !self.dataRaftProtocolProbeActive(deadline, signal)) return false;
+        lockAtomic(&self.data_raft_mutex);
+        defer self.data_raft_mutex.unlock();
+        const current = host.raftStatus(group) orelse return false;
+        return current.hard.current_term == term and dataRaftConfStateFingerprint(current.conf_state) == plan.conf_state_fingerprint and
+            active.protocol_version.load(.acquire) <= ceiling and active.pending_version.load(.acquire) <= ceiling;
+    }
+
     fn batchGroupRoutedWithCancellation(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -35571,12 +35631,22 @@ pub const DataServer = struct {
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
         const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
-        // Preserve producer identity through preflight and application. A
-        // decoder unable to apply this command cannot accept a weaker one.
+        const cancel = if (fence.admission_cancellation.ptr != null) &signal else null;
         try cancellation.check();
         var dispatch: RowDispatch = .preparing;
         const fresh_rows = local_work == null and RowDispatch.ordinary(req);
-        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
+        var wire = req;
+        // Released leaders reject the producer envelope before proposal.
+        // Never retry by rewriting a submitted request. The weaker unlabelled
+        // envelope remains subject to the storage producer-closure check.
+        if (fresh_rows and releasedRowCandidate(admitted_fence, req) and
+            try self.needsReleasedRowWire(alloc, fence.route.group_id, deadline, cancel) and
+            !try hasExplicitSeedMembers(alloc, req))
+        {
+            wire.source_producer = .unlabelled;
+        }
+        try cancellation.check();
+        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, wire, .{
             .admission_deadline_ns = deadline,
             .row_dispatch = if (fresh_rows) &dispatch else null,
             .decision_receipt = decision_receipt,
@@ -35584,7 +35654,7 @@ pub const DataServer = struct {
             .discovery = .catalog,
             .required_local_work = local_work,
             .allow_remote_forward = local_work == null,
-            .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
+            .cancellation = cancel,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
         }) catch |err| return if (fresh_rows) dispatch.failure(err) else err;
@@ -84136,6 +84206,43 @@ fn consumerTests() type {
             }
         }
 
+        test "data raft row protocol preflight limits released ingress to unactivated anonymous rows" {
+            const t = std.testing;
+            const a = t.allocator;
+            const incarnation: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = incarnation,
+                .catalog_revision = 2,
+                .table_id = 3,
+                .topology_epoch = 4,
+                .route = .{ .group_id = 5, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 } },
+            };
+            const row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "plain", .value = "{}" }} };
+            try t.expect(DataServer.releasedRowCandidate(fence, row));
+            try t.expect(DataServer.releasedRowCandidate(fence, .{ .source_producer = .ordinary, .deletes = &.{"old"} }));
+            var other = row;
+            other.source_producer = .legacy_cdc;
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.row_policy_principal_proof = "bound";
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.writes = &.{.{ .key = "typed", .value = "{\"j\":null}", .json_null_fields = &.{"j"} }};
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.timestamp_ns = 1;
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.writes = &.{.{ .key = "seed", .value = "{\"_artifacts\":{}}" }};
+            try t.expect(try DataServer.hasExplicitSeedMembers(a, other));
+            fence.requires_statement_timeline = true;
+            try t.expect(!DataServer.releasedRowCandidate(fence, row));
+            fence.requires_statement_timeline = false;
+            fence.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(incarnation, fence.table_id, 7);
+            try t.expect(!DataServer.releasedRowCandidate(fence, row));
+        }
+
         test "data raft row protocol preflight never strips producer identity to satisfy an older decoder" {
             const a = std.testing.allocator;
             const protocol = @import("../common/data_raft_protocol.zig");
@@ -84192,6 +84299,26 @@ fn consumerTests() type {
                 while (entries.next()) |entry| entry.*.checked_at_ns = 0;
                 const result = server.dataRaftBatchProtocolPreflight(a, plan, row_version, server.dataRaftMonotonicNs() + std.time.ns_per_s, null);
                 try std.testing.expectEqual(if (version < row_version) @as(u16, 0) else row_version, result.activatable_version);
+            }
+            // Independently negotiate the released stateless codec. These
+            // same peers cannot authorize the labelled protocol above.
+            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
+            var incomplete = plan;
+            incomplete.routes_complete = false;
+            try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, incomplete, deadline, null));
+            executor.second_version = row_version;
+            for ([_]u16{ 31, 34 }) |version| {
+                executor.third_version = version;
+                try std.testing.expectEqual(@as(?u16, version), server.releasedRowPeers(a, plan, deadline, null));
+            }
+            executor.third_version = row_version;
+            try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, plan, deadline, null));
+            executor.third_version = 34;
+            executor.second_version = 31;
+            try std.testing.expectEqual(@as(?u16, 31), server.releasedRowPeers(a, plan, deadline, null));
+            for ([_]u16{ 32, 33, 0 }) |version| {
+                executor.second_version = version;
+                try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, plan, deadline, null));
             }
             var request: antfly.db.types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }}, .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
             try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
