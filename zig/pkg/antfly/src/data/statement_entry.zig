@@ -518,21 +518,45 @@ pub const Participant = struct {
             // Multiple operations on one document resolve to one intent.
             try keys.put(a, transform.key, {});
         }
-        // This envelope carries optimistic document reads only. SQL INSERT
-        // reservations and row policy proof require their own admitted owner.
-        // Reject malformed votes before consuming a consensus position.
+        // Reservations are only valid on the actual row being inserted.
+        // Bind explicit policy operations to the corresponding intent too.
+        // The storage owner verifies the principal and enforces the policy
+        // under the same transaction that evaluates the predicate.
+        var reservations: std.StringHashMapUnmanaged(bool) = .empty;
+        defer reservations.deinit(a);
         if (prepared.predicates.len > local.storage_transactions.max_read_guards_per_transaction)
             return error.TransactionTooLarge;
         for (prepared.predicates) |predicate| {
-            if (predicate.key.len == 0 or predicate.key[0] == 0 or predicate.row_policy_requirement != .native or
-                predicate.unique_absence or (predicate.expected_version == 0 and predicate.expected_content_digest != null))
+            if (predicate.key.len == 0 or predicate.key[0] == 0 or
+                (predicate.expected_version == 0 and predicate.expected_content_digest != null))
                 return error.InvalidTimelineVote;
+            const requirement = predicate.row_policy_requirement;
+            if (predicate.unique_absence and (predicate.expected_version != 0 or
+                (requirement != .native and !requirement.isInsert()))) return error.InvalidTimelineVote;
+            if (requirement != .native) {
+                const proof = prepared.guarded orelse return error.InvalidTimelineVote;
+                if (proof.row_policy_principal_proof.len == 0) return error.InvalidTimelineVote;
+            }
+            if (predicate.unique_absence or requirement != .native) {
+                const entry = try reservations.getOrPut(a, predicate.key);
+                if (entry.found_existing) return error.InvalidTimelineVote;
+                entry.value_ptr.* = requirement.isDelete();
+            }
             if (predicate.expected_mutation_revision) |revision|
                 if (revision == 0 or predicate.expected_content_digest == null) return error.InvalidTimelineVote;
         }
 
         // hasInput admits packet-free guards only with literal keys.
         // The statement digest already binds their complete predicate set.
+        if (reservations.count() != 0) {
+            for (rows) |row| {
+                if (reservations.fetchRemove(row.key)) |entry| if (entry.value) return error.InvalidTimelineVote;
+            }
+            for (deletes) |key| {
+                if (reservations.fetchRemove(key)) |entry| if (!entry.value) return error.InvalidTimelineVote;
+            }
+            if (reservations.count() != 0) return error.InvalidTimelineVote;
+        }
         if (prepared.guarded) |proof| {
             try proof.validate();
             for (proof.trigger_receipts) |receipt| try receipt.validate(a);
@@ -3218,6 +3242,45 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expectError(error.InvalidSourceAdmission, encodePrepare(a, target, probe, clock, invalid, observed));
         const guarded_standalone = try literalEnvelope(guarded);
         try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&guarded_standalone));
+    }
+    {
+        var insert = req;
+        insert.transforms = &.{};
+        insert.prepared_enrichments_json = null;
+        insert.row_policy_database = "default";
+        insert.row_policy_admitted_at_seconds = 23;
+        insert.row_policy_principal_proof = "policy";
+        insert.writes = &.{.{ .key = "x", .value = "{}" }};
+        for ([_]local.storage_db_types.TransactionVersionPredicate{
+            .{ .key = "x", .expected_version = 0, .unique_absence = true },
+            .{ .key = "x", .expected_version = 0, .unique_absence = true, .row_policy_requirement = .insert_select },
+        }) |reservation| {
+            insert.predicates = &.{reservation};
+            const encoded = try encodePrepare(a, target, probe, clock, insert, observed);
+            defer a.free(encoded.bytes);
+            var decoded = try decode(a, target, encoded.bytes);
+            defer decoded.deinit(a);
+            const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(&decoded.stamp, target.fence)).participant, decoded.participant_body.?);
+            defer parsed.deinit();
+            const operation = parsed.value.operation.prepare;
+            try std.testing.expectEqual(1, operation.writes.len);
+            const row = operation.writes[0];
+            var intent: local.storage_db_types.TransactionIntentRequest = .{
+                .writes = &.{.{ .key = row.key, .value = row.value }},
+            };
+            try operation.prepared_v1.?.restore(&intent);
+            try std.testing.expectEqualDeep(insert.predicates, intent.predicates);
+            try std.testing.expectEqualStrings(insert.row_policy_principal_proof, intent.row_policy_principal_proof);
+        }
+        for ([_]local.storage_db_types.TransactionVersionPredicate{
+            .{ .key = "y", .expected_version = 0, .unique_absence = true },
+            .{ .key = "x", .expected_version = 1, .unique_absence = true },
+            .{ .key = "x", .expected_version = 0, .unique_absence = true, .row_policy_requirement = .update },
+            .{ .key = "x", .expected_version = 1, .row_policy_requirement = .delete },
+        }) |bad| {
+            insert.predicates = &.{bad};
+            try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, insert, observed));
+        }
     }
     {
         var guard = req;

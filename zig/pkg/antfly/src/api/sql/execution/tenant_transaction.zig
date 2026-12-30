@@ -171,7 +171,7 @@ pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter,
         try @import("tenant_replica.zig").admit(part.x, stream, &tx);
         request.* = try docs.prepareParticipant(part.x, cuts, .{ .table = part.name, .op = .transaction }, part.batch, part.guards.items, stream, &.{}, &tx);
     }
-    requests[parts.count()] = .{ .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
+    requests[parts.count()] = .{ .source_producer = .ordinary, .table_name = control, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items };
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         // The participant predicates, receipt key and stream fragment guards

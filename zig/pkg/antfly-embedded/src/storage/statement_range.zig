@@ -297,7 +297,7 @@ pub const PreparedVoteV1 = struct {
         pub fn required(input: types.BatchRequest) bool {
             return input.graph_writes.len != 0 or input.graph_deletes.len != 0 or
                 input.range_guards.len != 0 or input.normalized_graph_rows or input.graph_preparation != null or
-                input.trigger_receipts.len != 0;
+                input.trigger_receipts.len != 0 or input.row_policy_principal_proof.len != 0;
         }
 
         fn take(input: *types.BatchRequest) Guarded {
@@ -352,7 +352,9 @@ pub const PreparedVoteV1 = struct {
         if (vote.guarded) |guarded| {
             const rows = writes != 0 or deletes != 0 or vote.transforms.len != 0;
             const edges = guarded.graph_writes.len != 0 or guarded.graph_deletes.len != 0;
-            if (!edges and guarded.range_guards.len == 0 and !(rows and (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0))) return false;
+            if (!edges and guarded.range_guards.len == 0 and !(rows and
+                (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0 or guarded.row_policy_principal_proof.len != 0)))
+                return false;
             if (vote.document_version_scheme != .revision_v1 and (rows or vote.document_version_scheme != .legacy)) return false;
             if (vote.prepared_enrichments_json) |packet| return packet.len != 0 and rows;
             return vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
