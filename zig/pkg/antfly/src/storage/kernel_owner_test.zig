@@ -4493,6 +4493,7 @@ const ReaderMode = retained_fixture.Mode;
 // both sides of a same-backend replacement. The generation pointer is
 // borrowed from the donor and must never be inspected after owner close.
 const RetainedDonorReads = struct {
+    const initial_pins = 4; // active, revoked, disconnected and expiring
     const t = std.testing;
     const local = @import("antfly_local_sources");
     const native = @import("relational_read_provider.zig");
@@ -4509,6 +4510,7 @@ const RetainedDonorReads = struct {
         token: authority.Token = undefined,
         binding: authority.Scope = undefined,
         mode: ReaderMode = undefined,
+        expires_ns: u64 = 100,
         cancelled: std.atomic.Value(bool) = .init(false),
 
         fn open(self: *Cursor, registry: *authority.Registry, provider: native.Provider, connection: u128, mode: ReaderMode, scope: authority.Scope) !void {
@@ -4521,7 +4523,7 @@ const RetainedDonorReads = struct {
                 .limit = 1,
             });
             errdefer self.view.deinit();
-            self.token = try registry.insert(scope, connection, 1, 100, .{ .ptr = self, .kind = .cursor, .close = close, .cancellation = &self.cancelled });
+            self.token = try registry.insert(scope, connection, 1, self.expires_ns, .{ .ptr = self, .kind = .cursor, .close = close, .cancellation = &self.cancelled });
         }
 
         fn close(raw: *anyopaque) void {
@@ -4554,6 +4556,7 @@ const RetainedDonorReads = struct {
     active: Cursor = .{},
     revoked: Cursor = .{},
     disconnected: Cursor = .{},
+    expiring: Cursor = .{ .expires_ns = retained_fixture.expires_ns },
 
     fn open(self: *RetainedDonorReads, donor: *client.Owner, mode: ReaderMode) !void {
         var write = try applyCommittedOwnerEntry(donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"original-voter-view\"}},\"_timestamp_ns\":\"1233\",\"sync_level\":\"write\"}", 2, 4);
@@ -4561,7 +4564,7 @@ const RetainedDonorReads = struct {
         const provider = try native.acquire(donor.handle);
         const initial = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
         try t.expectEqual(0, initial.retained_snapshots);
-        self.* = .{ .provider = provider, .store_id = initial.store_id, .registry = try authority.Registry.init(t.allocator, t.io, 17, 3, 3, 100) };
+        self.* = .{ .provider = provider, .store_id = initial.store_id, .registry = try authority.Registry.init(t.allocator, t.io, 17, 4, 3, 100) };
         errdefer self.registry.deinit();
         const scope = controlScope(mode);
         try self.grant.init(scope.table_id, scope.group_id, scope.topology_revision, scope.schema_version);
@@ -4569,7 +4572,8 @@ const RetainedDonorReads = struct {
         try self.active.open(&self.registry, provider, 1, mode, scope);
         try self.revoked.open(&self.registry, provider, 2, mode, self.grant.admitted);
         try self.disconnected.open(&self.registry, provider, 3, mode, scope);
-        try self.expectSnapshots(3);
+        try self.expiring.open(&self.registry, provider, 4, mode, scope);
+        try self.expectSnapshots(initial_pins);
     }
 
     fn expectSnapshots(self: *RetainedDonorReads, count: usize) !void {
@@ -4611,6 +4615,9 @@ const RetainedDonorReads = struct {
         try t.expectEqualSlices(u8, &self.store_id, &material.store_id);
 
         const scope = self.active.binding;
+        var expired = try retained_fixture.expireCursor(&self.registry, self.expiring.token, scope, self.expiring.view);
+        defer expired.deinit();
+        try self.expectHeld(path, initial_pins);
         {
             // Revocation between materialization and delivery must fence
             // this page even before the outstanding borrow is released.
@@ -4621,7 +4628,7 @@ const RetainedDonorReads = struct {
             try t.expectEqual(1, page.rows.len);
             try self.grant.revokePending(&self.registry, self.revoked.token, &pending);
             try t.expect(self.revoked.cancelled.load(.acquire));
-            try self.expectHeld(path, 3);
+            try self.expectHeld(path, initial_pins);
         }
         {
             var running = try self.registry.borrow(self.disconnected.token, scope, .cursor, 2);
@@ -4629,12 +4636,16 @@ const RetainedDonorReads = struct {
             self.registry.disconnectScoped(scope, 3);
             try t.expectError(error.Canceled, self.disconnected.view.next(t.allocator, 1));
             try t.expectError(error.RetainedReadExpired, running.validate(3));
-            try self.expectHeld(path, 2);
+            try self.expectHeld(path, 3);
         }
         try self.active.expectBody(&self.registry, "original-voter-view");
+        try self.expectHeld(path, 2);
+        try self.registry.close(self.active.token, scope);
+        try self.registry.close(self.active.token, scope);
+        // The swept cursor is now the sole reader on the donor generation.
         try self.expectHeld(path, 1);
-        try self.registry.close(self.active.token, scope);
-        try self.registry.close(self.active.token, scope);
+        expired.deinit();
+        try t.expectError(error.RetainedReadNotFound, self.registry.borrow(self.expiring.token, scope, .cursor, retained_fixture.expires_ns));
         try self.expectSnapshots(0);
     }
 
@@ -4764,7 +4775,7 @@ fn checkRaftEnrollment(mode: ReaderMode) !void {
     // Keep a recovery copy for the old generation, but make the
     // original provider unavailable throughout verification and install.
     try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
-    try reads.expectHeld(source_path, 3);
+    try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
 
     {
         var target_context: client.Context = .{};
@@ -4832,7 +4843,7 @@ fn checkRaftEnrollment(mode: ReaderMode) !void {
         // private until promotion, so re-preparing the same cut must work.
         try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
-        try reads.expectHeld(source_path, 3);
+        try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
         var snapshot = try client.Snapshot.prepare(request);
         defer snapshot.deinit();
         try snapshot.promote();

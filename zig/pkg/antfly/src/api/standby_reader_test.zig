@@ -207,7 +207,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         const authorized = try cursor(route, &prior);
         var authorized_open = true;
         defer if (authorized_open) authorized.deinit();
-        var registry = try retained.Registry.init(a, io, 1, 1, 1, 100);
+        var registry = try retained.Registry.init(a, io, 1, 2, 2, 100);
         defer registry.deinit();
         var grant: retained_fixture.Grant = undefined;
         try grant.init(identity.table_id, identity.shard_id, 1, 1);
@@ -221,12 +221,21 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         };
         var borrow = try registry.borrow(token, scope, .cursor, 2);
         defer borrow.deinit();
+        var timed_out = std.atomic.Value(bool).init(false);
+        var expiring = try cursor(route, &prior);
+        const short = registry.insert(scope, 10, 1, retained_fixture.expires_ns, .{ .ptr = &expiring, .kind = .cursor, .close = releaseCursor, .cancellation = &timed_out }) catch |err| {
+            expiring.deinit();
+            return err;
+        };
         {
             try writer.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"after\"}" }}, .sync_level = .write });
             try replay(&publisher, &receiver, &prior, 2);
             published.publishStandbyProgress(receiver.currentProgress());
-            try expectKey(&prior, "a", 3);
+            try expectKey(&prior, "a", 4);
         }
+        var expired = try retained_fixture.expireCursor(&registry, short, scope, expiring);
+        defer expired.deinit();
+        try expectKey(&prior, "a", 4);
 
         // Open an independent generation under the replacement key and replay
         // the same log. The older reader still owns its original physical cut.
@@ -255,7 +264,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
                 try t.expect(cancelled.load(.acquire));
             }
             try t.expectError(error.Canceled, revoked.nextControlled(a, 1, &.{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&cancelled) }));
-            try expectKey(&prior, "a", 2);
+            try expectKey(&prior, "a", 3);
             try collect(root, 0);
             var fence = try fencing.Store.open(a, (try path(arena, second, "fence")).ptr, .{
                 .wal_options = .{ .directory_keyring = .{ .keyring_path = next.path, .owner = "fence" } },
@@ -287,11 +296,14 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         try t.expectError(error.HAReadRequiresPrimary, stale.countRows());
         stale.deinit();
         stale_open = false;
-        // Cancellation closes admission immediately. The outstanding page
-        // owns the last generation pin until its owner actually returns.
-        try expectKey(&prior, "a", 1);
+        // The revoked and expired borrows each retain a physical snapshot
+        // across promotion. Account for both before allowing collection.
+        try expectKey(&prior, "a", 2);
         try collect(root, 0);
         borrow.deinit();
+        try expectKey(&prior, "a", 1);
+        expired.deinit();
+        try t.expectError(error.RetainedReadNotFound, registry.borrow(short, scope, .cursor, retained_fixture.expires_ns));
         try expectKey(&prior, "a", 0);
     }
     try collect(root, 1);

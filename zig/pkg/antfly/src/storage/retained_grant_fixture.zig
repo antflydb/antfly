@@ -20,6 +20,33 @@ const t = std.testing;
 const users = @import("antfly_local_sources").usermgr_user_manager;
 const casbin = @import("antfly_casbin");
 const retained = @import("retained_read_registry.zig");
+const View = @import("antfly_local_sources").storage_relational_read_view.View;
+
+pub const expires_ns: u64 = 3;
+
+/// Materialize a page just before expiry. The sweeper must cancel delivery
+/// even if the request sampled its clock before the sweep. Keep the borrow
+/// alive so the owner can check its physical snapshot count on both sides
+/// of the final release.
+pub fn expireCursor(registry: *retained.Registry, token: retained.Token, scope: retained.Scope, view: View) !retained.Registry.Borrow {
+    const before = expires_ns - 1;
+    var pending = try registry.borrow(token, scope, .cursor, before);
+    errdefer pending.deinit();
+    const cancelled = pending.resource.cancellation orelse return error.MissingCursorCancellation;
+    const request: View.RequestContext = .{ .cancellation = @import("antfly_local_sources").api_operation.CancellationToken.fromAtomic(cancelled) };
+    registry.expire(before, registry.slots.len);
+    var page = try view.nextControlled(t.allocator, 1, &request);
+    defer page.deinit();
+    try t.expectEqual(1, page.rows.len);
+    try pending.validate(before);
+    try t.expect(!cancelled.load(.acquire));
+    registry.expire(expires_ns, registry.slots.len);
+    try t.expect(cancelled.load(.acquire));
+    try t.expectError(error.RetainedReadExpired, pending.validate(before));
+    try t.expectError(error.RetainedReadExpired, registry.borrow(token, scope, .cursor, expires_ns));
+    try t.expectError(error.Canceled, view.nextControlled(t.allocator, 1, &request));
+    return pending;
+}
 
 pub const Mode = enum {
     document,
