@@ -52476,6 +52476,15 @@ pub const DB = struct {
                 before.skip_by_hash_count,
             });
         }
+        // The outer drain consumes generated records after the producer
+        // finishes. An inline visibility wait inside the producer would
+        // require dense artifacts that only the next repair phase rebuilds.
+        // Keep the journal intact across cancellation and resume as well.
+        const inline_replay = !self.executor.hasWorkers();
+        if (inline_replay and self.async_context.restore_drain_owns_projection.swap(true, .acq_rel))
+            return error.RestoreRuntimeRepairIncomplete;
+        defer if (inline_replay) self.async_context.restore_drain_owns_projection.store(false, .release);
+
         // Do not truncate the replay journal here: subsequent restore repair
         // phases still use its durable target to prove derived-state coverage.
         try self.drainReplayStagesUntilStableWithOptions(.{
@@ -86659,6 +86668,7 @@ fn projectCommittedPrefix(ctx: *const BatchExecutionContext, sequence: u64, defe
     if (ctx.executor.hasWorkers()) {
         ctx.executor.forceSequence(sequence);
     } else if (!defer_projection) {
+        if (ctx.async_context) |owner| if (owner.restore_drain_owns_projection.load(.acquire)) return;
         try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
     }
 }
@@ -104458,6 +104468,75 @@ test "db portable restore starts replay after imported document generations" {
     }
 }
 
+test "statement repair restore drains generated records before repairing missing dense coverage" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try TestDirectory.init("restore-producer");
+    defer tmp.cleanup();
+    const options: OpenOptions = .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .owner_id = "restore", .enable_without_producers = true },
+    };
+    {
+        var db = try DB.open(a, tmp.path(), options);
+        defer db.close();
+        try db.addIndex(.{
+            .name = "dense_idx",
+            .kind = .dense_vector,
+            .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+        });
+        try db.batch(.{ .writes = &.{
+            .{ .key = "with-url", .value = "{\"url\":\"data:text/plain;base64,YWxwaGE=\",\"_embeddings\":{\"dense_idx\":[1,0]}}" },
+            .{ .key = "without-url", .value = "{\"title\":\"beta\",\"_embeddings\":{\"dense_idx\":[0,1]}}" },
+        }, .sync_level = .full_index });
+        try db.addEnrichment(.{
+            .name = "units",
+            .kind = .asset,
+            .field = "url",
+            .content_type = "application/json",
+            .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+        });
+        // The artifacts and count survive a restore without the native graph.
+        // A manifest write and a retirement both reach the producer callback.
+        try resetDenseIndexForArtifactRebuildForTest(&db, "dense_idx");
+        try std.testing.expectEqual(@as(u64, 0), db.core.index_manager.denseIndex("dense_idx").?.index.stats().active_count);
+        try DB.markRestorePrimaryRestoredForPathWithArtifact(a, tmp.path(), "snapshot", "file:///backup", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "snapshots/test", 7);
+        try db.updateRestoreRuntimeRepairPhaseWithIo(a, io, "replay_enrichments", false);
+        try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
+        const Bound = struct {
+            polls: usize = 0,
+            fn expired(ptr: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.polls += 1;
+                return self.polls > 64;
+            }
+        };
+        var bound = Bound{};
+        try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIoAndRepairOptions(a, io, .{
+            .cancel_check = .{ .ptr = &bound, .is_requested = Bound.expired },
+        }));
+        try std.testing.expect(!db.async_context.restore_drain_owns_projection.load(.acquire));
+        var pending = (try DB.readRestoreStateForPathWithIo(a, io, tmp.path())) orelse return error.TestUnexpectedResult;
+        defer pending.deinit(a);
+        try std.testing.expectEqualStrings("rebuild_replayed_artifacts", pending.phase);
+        try std.testing.expect(!pending.runtime_repair_complete);
+        for (0..32) |_| {
+            if (!try db.restoreRuntimeRepairNeeded()) break;
+            _ = try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io);
+        }
+        try std.testing.expect(!try db.restoreRuntimeRepairNeeded());
+    }
+    var reopened = try DB.open(a, tmp.path(), options);
+    defer reopened.close();
+    try std.testing.expectEqual(@as(u64, 2), reopened.core.index_manager.denseIndex("dense_idx").?.index.stats().active_count);
+    var artifact = (try reopened.getDocumentArtifactManifest(a, "with-url", "units")) orelse return error.TestUnexpectedResult;
+    defer artifact.deinit(a);
+    try std.testing.expect((try reopened.getDocumentArtifactManifest(a, "without-url", "units")) == null);
+}
+
 test "db portable restore cancellation leaves the enrichment drain resumable" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -104504,6 +104583,7 @@ test "db portable restore cancellation leaves the enrichment drain resumable" {
     }
     try std.testing.expect(runtime.stats().applied_sequence < db.core.nextEnrichmentSequence());
     try std.testing.expect(runtime.stats().retrying);
+    try std.testing.expect(!db.async_context.restore_drain_owns_projection.load(.acquire));
     runtime.retrying = false;
     runtime.next_retry_at_ms = 0;
     try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
