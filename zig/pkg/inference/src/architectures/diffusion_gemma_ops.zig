@@ -945,3 +945,72 @@ fn injectMedia(f: *const ComputeBackend, allocator: std.mem.Allocator, embedding
     }
     return f.embeddingLookup(joined, index, rows, width);
 }
+
+/// The soft-signal projection over a wrapped backend inside one plan
+/// forward, freed of its plan handle.
+fn plannedSoftSignal(plan: *plan_mod.PlanCompute, text: *const model.TextModel, scores: CT, rows: usize) !CT {
+    plan.begin(plan_mod.key("diffusiongemma-soft-signal-test", &.{rows}));
+    errdefer plan.abandon();
+    const f = plan.backend();
+    const adopted = try plan.adoptAs(scores, 0x7465_7374);
+    defer f.free(adopted);
+    const value = try projectSoftSignal(&f, text, adopted, rows);
+    const raw = plan.detach(value) catch |err| {
+        f.free(value);
+        return err;
+    };
+    errdefer plan.inner.free(raw);
+    try plan.end();
+    return raw;
+}
+
+fn expectSoftSignalPlanMatchesEager(cb: *const ComputeBackend, source_arithmetic: bool) !void {
+    const allocator = std.testing.allocator;
+    const rows = 4;
+    const vocab = 8192;
+    const width = 64;
+    if (source_arithmetic) try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+    const table = try allocator.alloc(f32, vocab * width);
+    defer allocator.free(table);
+    for (table, 0..) |*v, i| v.* = roundBf16Value(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7919) % 211)) - 105)) / 64);
+    const scores_host = try allocator.alloc(f32, rows * vocab);
+    defer allocator.free(scores_host);
+    for (scores_host, 0..) |*v, i| v.* = roundBf16Value(@as(f32, @floatFromInt(@as(i32, @intCast((i * 104729) % 977)) - 488)) / 37);
+    const embedding = try cb.fromFloat32Shape(table, &.{ vocab, width });
+    defer cb.free(embedding);
+    const scores = try cb.fromFloat32Shape(scores_host, &.{ rows, vocab });
+    defer cb.free(scores);
+    var text: model.TextModel = undefined;
+    text.cfg = .{ .hidden_size = width, .vocab_size = vocab };
+    text.embedding = embedding;
+    const eager = try projectSoftSignal(cb, &text, scores, rows);
+    defer cb.free(eager);
+    const want = try cb.toFloat32(eager, allocator);
+    defer allocator.free(want);
+    // The model's weights enter as foreign tensors, as in `Planned`.
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    options.assume_optional_answers = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, options);
+    defer plan.destroy();
+    // The recording, then a guided replay.
+    for (0..2) |_| {
+        const planned = try plannedSoftSignal(plan, &text, scores, rows);
+        defer cb.free(planned);
+        const got = try cb.toFloat32(planned, allocator);
+        defer allocator.free(got);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+    }
+}
+
+test "DiffusionGemma soft-signal projection records in a CUDA plan and matches its eager call bit for bit" {
+    try @import("built.zig").skipUnless(.diffusion_gemma);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    for ([_]bool{ false, true }) |source_arithmetic| {
+        var compute = cuda.CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+        defer compute.deinit();
+        const cb = compute.computeBackend();
+        try expectSoftSignalPlanMatchesEager(&cb, source_arithmetic);
+    }
+}
