@@ -72997,22 +72997,21 @@ pub const DB = struct {
         return null;
     }
 
-    /// Owned by the statement, including fusion, hydration and authority
-    /// checks. Use a detached bundle when all input lifetimes are proven.
-    /// Other shapes keep native admission and provider retry accounting.
-    // Only point hydration and standalone graph metric snapshots can
-    // execute entirely inside a short local statement capture. Ranked,
-    // historical and multi-input searches require their own pinned plans.
+    // Point hydration, child navigation and published graph metrics have
+    // no ranking input. They can run under a short local statement fence.
+    // Historical and multi-input requests still need their own pinned plans.
     fn directProjection(req: types.SearchRequest) bool {
         if (req.read_mode != null or req.remote_snapshot != null or req.native_query_cut != null or
             req.minimum_revision != null or req.hasDistributedFloor() or req.lake_read != null or
             req.aggregations_json.len != 0 or req.doc_value_aggregations_json.len != 0 or
             req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or req.graph_metric_rerank != null or
-            req.captured_relations.len != 0 or req.hierarchy_children != null or req.count_only or
+            req.captured_relations.len != 0 or req.count_only or
             req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
             req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.doc_filter_bindings.len != 0 or
             req.filter_text != null or req.exclusion_text != null or req.list_filters.len != 0) return false;
-        if (req.graph_metric_queries.len == 0) return isPrimaryLookup(req);
+        if (req.hierarchy_children != null) {
+            if (req.graph_metric_queries.len != 0 or (req.return_mode != .unit and req.return_mode != .member)) return false;
+        } else if (req.graph_metric_queries.len == 0) return isPrimaryLookup(req);
         // A metric-only query has no primary population. Gate on the
         // inputs even when shard fan-out expands the fetch window.
         return req.document_authority_mode == .none and req.offset == 0 and
@@ -73022,6 +73021,9 @@ pub const DB = struct {
             req.exclude_doc_ids.len == 0 and req.filter_prefix.len == 0;
     }
 
+    /// Owned by the statement, including fusion, hydration and authority
+    /// checks. Use a detached bundle when all input lifetimes are proven.
+    /// Other shapes keep native admission and provider retry accounting.
     const SearchReadTransaction = union(enum) {
         pinned: DetachedSearchRead,
         guarded: struct {
@@ -158727,6 +158729,19 @@ test "statement repair local provider pins bounded hydration and metric publicat
     mixed = metric;
     mixed.minimum_revision = 1;
     try std.testing.expect(!DB.directProjection(mixed));
+
+    var children = types.SearchRequest{
+        .hierarchy_children = .{ .parent_id = "one" },
+        .return_mode = .unit,
+        .query = .match_all,
+        .limit = 1,
+    };
+    try std.testing.expect(DB.directProjection(children));
+    children.graph_metric_queries = metric.graph_metric_queries;
+    try std.testing.expect(!DB.directProjection(children));
+    children.graph_metric_queries = &.{};
+    children.full_text = .{ .match_all = {} };
+    try std.testing.expect(!DB.directProjection(children));
 }
 
 test "statement repair hydrates only requested primary IDs from the original fence" {
