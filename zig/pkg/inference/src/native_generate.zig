@@ -8798,7 +8798,6 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     defer _ = arithmetic.setResidentText(previous_resident);
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
     var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
-    if (source_profile != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
     try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
     trace("end", "gguf");
     if (backend == .cuda) {
@@ -8811,53 +8810,50 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var device = try compute.deviceMemoryInfo();
             const unified = (try compute.ctx.driver.defaultDeviceMemory()).unified;
+            // The resident BF16 text weights (compact projections, BF16
+            // source arithmetic, device sampling) on a qualified device; F32
+            // projections elsewhere. The expert banks are on the device
+            // either way.
             if (arithmetic.residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
-                _ = arithmetic.setResidentText(true);
-                var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
-                try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);
-                const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, unified, false) catch |err| switch (err) {
-                    error.MemoryBudgetExceeded => null,
-                    else => return err,
-                };
-                if (resident_budget) |budget| try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, budget.backendTotalBytes(), &device);
-                if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
-                    if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
-                        plan = resident_plan;
-                        compute.pinned_bf16_file_upload = true;
-                        if (media_inputs.projector) |projector| projector.diffusion_source = true;
-                        std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
-                    } else |err| {
-                        std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
-                        _ = arithmetic.setResidentText(false);
-                    }
-                } else {
-                    std.log.info("diffusion CUDA resident BF16 admission declined: plan_admitted={} driver_free_bytes={d}", .{ resident_budget != null, device.free_bytes });
-                    _ = arithmetic.setResidentText(false);
-                }
+                if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
+                    _ = arithmetic.setResidentText(true);
+                    compute.pinned_bf16_file_upload = true;
+                    if (media_inputs.projector) |projector| projector.diffusion_source = true;
+                    std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
+                } else |err| std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
             }
+            const resident_text = arithmetic.cudaEnabled();
+            plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
+            try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, resident_text);
             const decoder = @import("architectures/diffusion_gemma.zig");
-            var admission_plan = plan;
-            const candidate_bytes = if (decoder.cudaMappedBf16ExpertSources() and compute.supportsMappedBf16Banks())
-                try decoder.visitMappedExpertBanks(store, null, &compute)
-            else
-                0;
-            admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
-            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, unified, true);
             defer {
                 compute.prepared_bf16_banks = null;
                 placement.clear(&compute);
                 compute.mapped_bf16_funding = null;
             }
-            if (candidate_bytes != 0) {
+            // Uploaded expert banks first; where admission or the device
+            // cannot hold them, a coherent device reads the file's pages.
+            const uploaded: ?runtime.tier.memory.RunBudget = admitDiffusionText(plan, opts, device.total_bytes, unified, false) catch |err| switch (err) {
+                error.MemoryBudgetExceeded => null,
+                else => return err,
+            };
+            if (uploaded) |admitted| try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, admitted.backendTotalBytes(), &device);
+            var budget: runtime.tier.memory.RunBudget = undefined;
+            if (uploaded != null and uploaded.?.backendTotalBytes() <= device.free_bytes) {
+                budget = uploaded.?;
+            } else {
+                if (!compute.supportsMappedBf16Banks()) {
+                    std.log.err("diffusion CUDA expert banks need {d} bytes on the device (plan total {d}), driver reports {d} free of {d}; this device cannot map them from the file", .{ plan.backend_weights, if (uploaded) |admitted| admitted.backendTotalBytes() else plan.backend_weights, device.free_bytes, device.total_bytes });
+                    _ = try admitDiffusionText(plan, opts, device.total_bytes, unified, true);
+                    return error.MemoryBudgetExceeded;
+                }
+                var admission_plan = plan;
+                const candidate_bytes = try decoder.visitMappedExpertBanks(store, null, &compute);
+                admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
+                budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, unified, true);
                 compute.mapped_bf16_funding = .{ .unplaced = &budget };
                 _ = try decoder.visitMappedExpertBanks(store, &placement, &compute);
-                const upload = try std.math.sub(usize, candidate_bytes, placement.bytes);
-                if (budget.tryReserveWeight(.backend, upload)) |_| {} else |_| {
-                    // Rounded host pages can exhaust a tight combined cap.
-                    // Retry the exact-size ordinary plan before rejecting it.
-                    placement.clear(&compute);
-                    budget = try admitDiffusionText(plan, opts, device.total_bytes, unified, true);
-                }
+                _ = try budget.tryReserveWeight(.backend, try std.math.sub(usize, candidate_bytes, placement.bytes));
                 compute.prepared_bf16_banks = &placement;
                 std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
             }
@@ -8889,7 +8885,7 @@ fn reclaimDiffusionUploadPages(
     device: *@import("ops/cuda/context.zig").DeviceMemoryInfo,
 ) !void {
     if (required > device.free_bytes and @import("builtin").os.tag == .linux and
-        @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
+        store.streamedGgufDescriptor() != null and
         (try compute.ctx.driver.defaultDeviceMemory()).unified)
     {
         // On integrated Linux CUDA devices the driver can report MemFree
@@ -9040,11 +9036,14 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     defer sink.ids.deinit(allocator);
     const loaded_at = platform.time.monotonicNs();
     const planned_forward = @import("architectures/diffusion_gemma_ops.zig");
-    const planned = if (planned_forward.requested() and planned_forward.supported(cb, &weights)) try planned_forward.Planned.create(allocator, cb.*, &weights) else null;
-    defer if (planned) |p| p.destroy();
-    var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
+    if (!planned_forward.supported(cb, &weights)) {
+        std.log.err("DiffusionGemma's planned forward needs BF16 routed expert banks (a BF16 GGUF) and a backend with grouped attention, device routes and routed experts", .{});
+        return error.UnsupportedDiffusionBackend;
+    }
+    const planned = try planned_forward.Planned.create(allocator, cb.*, &weights);
+    defer planned.destroy();
+    var request = try diffusion.TextRequest.init(allocator, cb, planned, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
     defer request.deinit();
-    request.planned = planned;
     if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
     const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;
     if (projected_rows) |rows| {

@@ -205,7 +205,8 @@ pub const CheckpointMemory = struct {
         var mapped_experts: usize = 0;
         var mapped_pages: usize = 0;
         var vocab: usize = 0;
-        const retain_experts = backend == .cuda and model.cudaResidentBf16ExpertSources();
+        // CUDA holds every BF16 expert bank on the device (uploaded or mapped).
+        const retain_experts = backend == .cuda;
         for (file.tensors) |t| {
             var size: usize = @sizeOf(f32);
             for (t.dimensions) |d| size = try std.math.mul(usize, size, std.math.cast(usize, d) orelse return error.InvalidTensorShape);
@@ -290,15 +291,10 @@ fn cudaDeviceSamplingRequested() bool {
     return @import("../architectures/diffusion_gemma_arithmetic.zig").residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING");
 }
 
-fn reuseBlockRotaryTables() bool {
-    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_BLOCK_ROTARY_TABLES");
-}
-
-pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config, media: bool) void {
-    if (reuseBlockRotaryTables()) {
-        // Both attention geometries retain a cosine and sine table while refining the block.
-        estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.maxHeadDim()) *| 4 *| @sizeOf(f32);
-    }
+/// The CUDA scratch the resident BF16 text weights add to a request: device
+/// sampling, the full-canvas conditioning and the output projection's packed
+/// BF16 operands.
+fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
     if (cudaDeviceSamplingRequested()) {
         // Widened BF16 conditioning, row uniforms and three-word sample results.
         estimate.scratch_bytes +|= canvas_length *| (@as(usize, cfg.vocab_size) *| 4 +| 16);
@@ -307,26 +303,6 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         // Full F32 scores and probabilities and the GEMM's packed BF16 input.
         estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.vocab_size) *| 10;
     }
-    if (model.cudaGroupedExpertTransfers()) {
-        const rows = prefillRows(estimate.prompt_tokens, media);
-        const routes = rows *| cfg.num_experts_per_tok;
-        const row_bytes = @as(usize, cfg.hidden_size) *| @sizeOf(f32);
-        estimate.scratch_bytes +|= (routes *| 2 +| rows) *| row_bytes +| routes *| @sizeOf(i64);
-        estimate.host_metadata_bytes +|= routes *| (row_bytes +| @sizeOf(i64));
-        if (model.cudaGroupedExpertActivation()) {
-            estimate.scratch_bytes +|= routes *| cfg.expertIntermediateSize() *| 8 *| @sizeOf(f32);
-            if (model.cudaPackExpertRows()) {
-                // The gate/up projection has the larger packed output. A skewed
-                // router can put an entire canvas into a single weight group.
-                estimate.scratch_bytes +|= routes *| (@as(usize, cfg.hidden_size) +| 2 *| @as(usize, cfg.expertIntermediateSize())) *| @sizeOf(u16);
-            }
-        }
-        if (cfg.num_experts_per_tok == 8 and model.cudaDeviceExpertMix()) {
-            estimate.scratch_bytes +|= rows *| (8 *| row_bytes +| @sizeOf(f32));
-            estimate.host_metadata_bytes +|= routes *| @sizeOf(i64) +| rows *| @sizeOf(f32);
-        }
-    }
-    reserveCudaBf16Attention(estimate, cfg, media);
     if (model.arithmetic.cudaEnabled()) {
         // The output embedding is the largest projection. cuBLAS needs packed
         // BF16 operands, a BF16 result, its vendor workspace and span alignment.
@@ -335,23 +311,6 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         estimate.scratch_bytes +|= 2 *| (width *| vocab +| canvas_length *| width +| canvas_length *| vocab) +|
             @import("../ops/cuda/libraries.zig").MatmulArithmetic.maximum_workspace_bytes +| 1024;
     }
-    if (cfg.num_experts_per_tok == 8 and model.cudaReferenceExpertMixEnabled()) {
-        const rows = prefillRows(estimate.prompt_tokens, media);
-        estimate.host_metadata_bytes +|= rows *| @as(usize, cfg.hidden_size) *| 8 *| @sizeOf(f32);
-    }
-}
-
-pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config, media: bool) void {
-    if (!model.cudaBf16AttentionEnabled()) return;
-    var dim: usize = 0;
-    for (0..cfg.num_hidden_layers) |layer| dim = @max(dim, cfg.effectiveHeadDimForLayer(layer));
-    const heads: usize = cfg.num_attention_heads;
-    const rows = prefillRows(estimate.prompt_tokens, media);
-    const keys = estimate.retained_tokens;
-    const block = model.attentionBlockRows(heads, rows, keys);
-    // Repeat K or V as F32, pack both operands and the result as BF16.
-    // Scores and value mixtures have the same three packed extents.
-    estimate.scratch_bytes +|= heads *| (6 *| keys *| dim +| 2 *| rows *| dim +| 2 *| block *| keys) +| 1024;
 }
 
 /// CLI admission spans upload and generation. A resident session can reserve
@@ -359,7 +318,7 @@ pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig")
 pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize, media: bool) !TextMemoryPlan {
     const checkpoint = try CheckpointMemory.inspect(store, backend);
     var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output, media);
-    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg, media);
+    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg);
     request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
     request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
     return .{ .host_weights = checkpoint.host_weights, .backend_weights = checkpoint.backend_weights, .request = request };
@@ -384,8 +343,9 @@ test "resident diffusion request sizes retain pending KV and omit one-time uploa
     try std.testing.expectError(error.Overflow, checkpoint.requestEstimate(cfg, std.math.maxInt(usize), 256, false));
 }
 
-/// Request-local state for the checkpoint-backed text decoder. The model
-/// and prompt outlive the request. The sink receives finalized IDs.
+/// Request-local state for the planned text forward. The model, the planned
+/// forward and the prompt outlive the request. The sink receives finalized
+/// IDs.
 pub const TextRequest = struct {
     const ops = @import("../ops/ops.zig");
     pub const Sink = struct {
@@ -399,35 +359,30 @@ pub const TextRequest = struct {
     weights: *const model.TextModel,
     prompt: []const i64,
     vision: ?model.VisionPrompt = null,
-    cache: []model.EncoderLayerCache,
     rng: std.Random.DefaultPrng,
     signal: []u16,
     has_signal: bool = false,
     device_sampling: bool = false,
     device_signal: ?ops.CT = null,
-    block_rotary: ?model.RotaryTableCache = null,
-    /// The planned forward (`diffusion_gemma_ops.Planned`) the session serves
-    /// from; null keeps the resident session's forward.
-    planned: ?*planned_forward.Planned = null,
-    planned_cache: ?planned_forward.Cache = null,
+    planned: *planned_forward.Planned,
+    planned_cache: planned_forward.Cache,
     sink: Sink,
 
-    pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *const model.TextModel, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
+    /// `cb` is the request's view of the backend `planned` wraps (with the
+    /// request's execution control).
+    pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, planned: *planned_forward.Planned, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
+        const weights = planned.text;
         if (prompt.len == 0 or weights.cfg.vocab_size == 0) return error.InvalidShape;
-        const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
-        errdefer allocator.free(cache);
-        @memset(cache, .{});
+        var cache = try planned_forward.Cache.init(allocator, weights.layers.len);
+        errdefer cache.deinit(allocator, cb);
         const use_device = @import("build_options").enable_cuda and cudaDeviceSamplingRequested() and
             @import("../ops/cuda/cuda_compute.zig").supportsCategoricalEntropyRows(cb);
         const signal = try allocator.alloc(u16, if (use_device) 0 else try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
-        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .block_rotary = if (cb.kind() == .cuda and reuseBlockRotaryTables()) .{} else null, .sink = sink };
+        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .planned = planned, .planned_cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .sink = sink };
     }
 
     pub fn deinit(self: *TextRequest) void {
-        if (self.planned_cache) |*cache| cache.deinit(self.allocator, self.cb);
-        if (self.block_rotary) |*tables| tables.deinit(self.cb);
-        for (self.cache) |*entry| entry.deinit(self.cb);
-        self.allocator.free(self.cache);
+        self.planned_cache.deinit(self.allocator, self.cb);
         self.allocator.free(self.signal);
         self.clearDeviceSignal();
     }
@@ -439,18 +394,12 @@ pub const TextRequest = struct {
     pub fn encodePrompt(self: *TextRequest) !void {
         model.tracePhase("begin", "prompt_prefill");
         defer model.tracePhase("end", "prompt_prefill");
-        if (self.planned) |planned| {
-            if (self.planned_cache == null) self.planned_cache = try planned_forward.Cache.init(self.allocator, self.weights.layers.len);
-            try self.encodePlannedPrompt(planned);
-            if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
-            return;
-        }
-        try self.weights.encodePrompt(self.cb, self.prompt, self.cache, self.sink.control, self.vision);
+        try self.encodePlannedPrompt(self.planned);
         if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
     }
 
     fn encodePlannedPrompt(self: *TextRequest, planned: *planned_forward.Planned) !void {
-        const vision = self.vision orelse return planned.encode(self.prompt, &self.planned_cache.?, null);
+        const vision = self.vision orelse return planned.encode(self.prompt, &self.planned_cache, null);
         const starts = try vision.offsets(self.allocator, self.prompt);
         defer self.allocator.free(starts);
         const projected = vision.rows;
@@ -461,7 +410,7 @@ pub const TextRequest = struct {
             break :uploaded try self.cb.ensureDeviceResidentOwned(try self.cb.fromFloat32Shape(projected.source.host, &.{ @intCast(total), @intCast(projected.width) }));
         };
         defer if (resident == null) self.cb.free(rows);
-        try planned.encode(self.prompt, &self.planned_cache.?, .{ .rows = rows, .starts = starts, .counts = projected.rows_per_item });
+        try planned.encode(self.prompt, &self.planned_cache, .{ .rows = rows, .starts = starts, .counts = projected.rows_per_item });
     }
 
     fn clearDeviceSignal(self: *TextRequest) void {
@@ -476,11 +425,9 @@ pub const TextRequest = struct {
     }
 
     pub fn encodeBlock(self: *TextRequest, canvas: *const Tokens) !void {
-        if (self.block_rotary) |*tables| tables.deinit(self.cb);
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
-        if (self.planned) |planned| return planned.encode(&ids, &self.planned_cache.?, null);
-        try self.weights.encode(self.cb, &ids, self.cache, self.sink.control);
+        try self.planned.encode(&ids, &self.planned_cache, null);
     }
 
     pub fn emitCommitted(self: *TextRequest, ids: []const u32) !void {
@@ -512,9 +459,7 @@ pub const TextRequest = struct {
             }
             defer if (soft) |value| self.cb.free(value);
             self.clearDeviceSignal();
-            if (self.planned) |planned| break :logits try planned.refine(&ids, &self.planned_cache.?, soft);
-            if (self.block_rotary) |*tables| break :logits try self.weights.refineWithRotaryTables(self.cb, &ids, self.cache, soft, self.sink.control, tables);
-            break :logits try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
+            break :logits try self.planned.refine(&ids, &self.planned_cache, soft);
         };
         var logits_live = true;
         defer if (logits_live) self.cb.free(logits);

@@ -66,17 +66,18 @@ pub const Host = struct {
 /// No numerical submission, environment mutation or budget widening occurs.
 fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntime, limits: runtime.tier.memory.Limits, plan: *load_plan.ModelLoadAdmissionPlan, allow_automatic: *bool, failure: ?*runtime.tier.memory.AdmissionFailure) !Reservation {
     if (plan.bf16_source_bytes != 0) {
-        const mapped = try plan.mappedBf16Plan();
-        // Reserve the complete selected placement atomically before model
-        // construction. A host-cap denial leaves the ordinary GPU plan intact.
-        if (host.reserve_fn(host.context, path, backend, limits, mapped, host.required_residency, null)) |reservation| {
-            plan.* = mapped;
-            allow_automatic.* = false;
+        // Uploaded BF16 banks first. Where admission cannot fund them, the
+        // coherent device reads the same banks from the file's pages: the
+        // mapped placement, reserved atomically before model construction.
+        if (host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, null)) |reservation| {
+            allow_automatic.* = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0 or plan.automatic_cuda_plan_unfunded;
             return reservation;
         } else |err| switch (err) {
             error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {},
             else => return err,
         }
+        plan.* = try plan.mappedBf16Plan();
+        allow_automatic.* = false;
     }
     var capture = runtime.tier.memory.AdmissionFailure.Capture.init(failure);
     const optional = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0;
@@ -1152,7 +1153,7 @@ const TestLoadAdmissionProbe = struct {
     }
 };
 
-test "CUDA read-only BF16 bank managed admission chooses a funded placement before loading" {
+test "CUDA read-only BF16 bank managed admission uploads the banks where funded and maps them otherwise" {
     const plan_base = load_plan.ModelLoadAdmissionPlan{
         .peak = .{ .host_weight_bytes = 10, .backend_weight_bytes = 100 },
         .resident = .{ .host_weight_bytes = 8, .backend_weight_bytes = 90 },
@@ -1170,7 +1171,8 @@ test "CUDA read-only BF16 bank managed admission chooses a funded placement befo
             .{ .host_limit_bytes = 10, .backend_limit_bytes = 100, .combined_limit_bytes = 110 };
         var reserved = try reserveLoadPlan(probe.host(), "unused", .{ .backend = .cuda }, limits, &plan, &automatic, null);
         try std.testing.expectEqual(mapped, plan.bf16_host_funded);
-        try std.testing.expectEqual(@as(usize, if (mapped) 1 else 2), probe.calls);
+        // The uploaded placement is tried first.
+        try std.testing.expectEqual(@as(usize, if (mapped) 2 else 1), probe.calls);
         try reserved.lease.retain(plan.resident);
         try std.testing.expectEqual(@as(usize, if (mapped) 78 else 8), probe.controller.snapshot().host_weight_bytes);
         try std.testing.expectEqual(@as(usize, if (mapped) 26 else 90), probe.controller.snapshot().backend_weight_bytes);
