@@ -6571,8 +6571,9 @@ const QuePaxaWorkHandoff = struct {
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8, drain_only: bool) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
-        // Ordered installation requires a versioned point projection.
-        var catalog_fixture = Catalog{ .revision = if (drain_only) 17 else 0, .snapshot = .{
+        // Both ordered installation and identified public writes require
+        // a versioned point projection, including after a cold reopen.
+        var catalog_fixture = Catalog{ .revision = 17, .snapshot = .{
             .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
             .tables = &tables,
             .ranges = &ranges,

@@ -59,6 +59,32 @@ pub const AddTestsResult = struct {
     run_lib_docid_lifecycle_tests: *std.Build.Step.Run,
 };
 
+fn hostedTestModule(b: *std.Build, options: AddTestsOptions, source: []const u8) *std.Build.Module {
+    const antfly_imports = options.antfly_imports;
+    const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
+    const module = b.createModule(.{
+        .root_source_file = b.path(source),
+        .target = options.antfly_imports.platform_target,
+        .optimize = options.optimize,
+        .strip = options.antfly_test_mod.strip,
+    });
+    test_imports.configureConsumer(b, module);
+    module.addImport("quepaxa", antfly_imports.quepaxa);
+    module.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
+    module.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
+    module.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const storage = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
+        .target = options.antfly_imports.platform_target,
+        .optimize = options.optimize,
+        .strip = options.antfly_test_mod.strip,
+    });
+    storage.addImport("antfly_root", module);
+    storage.addImport("antfly_platform", antfly_imports.platform);
+    module.addImport("usermgr_storage", storage);
+    return module;
+}
+
 pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const target = options.antfly_imports.platform_target;
     const optimize = options.optimize;
@@ -369,9 +395,23 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "public api integration supports hybrid query pruner and reranker",
         "provisioned table write source routes batch writes across ranges",
         "public api integration recreates managed embeddings index after corrupt artifact",
-        "public api split integration uses distributed global text stats for bm25 and significant_terms",
-        "public api multi-node integration routes CRUD from a non-host node",
     };
+    // Unlinked storage roots cannot serve the statement installation RPC.
+    // Exercise distributed requests in the same profile as hosted SQL.
+    const hosted_public_tests = b.addTest(.{
+        .name = "hosted-public-api",
+        .max_rss = @import("runtime_memory.zig").testCompileMaxRss("hosted-public-api", b.graph.host.result, target.result, optimize, 0),
+        .root_module = hostedTestModule(b, options, "pkg/antfly/src/api_hosted_public_test_root.zig"),
+        .filters = &.{
+            "public api split integration uses distributed global text stats for bm25 and significant_terms",
+            "public api multi-node integration routes CRUD from a non-host node",
+            "public api joins share a statement across mounted document tables",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const hosted_public_run = addFilteredTestRunArtifact(b, hosted_public_tests);
+    hosted_public_run.addArg("--require-no-skips");
+    b.step("hosted-public-api-test", "Run public joins, split statistics, and non-host routing against enrolled voters").dependOn(&hosted_public_run.step);
     // An explicit compile filter already selects one small closure. Preserve
     // the legacy single-owner focused path instead of compiling/running it in
     // both shards. Runtime-only filters use the fixed buckets and union audit.
@@ -402,22 +442,23 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const public_api_compile_step = b.step("public-api-parity-compile", "Compile public API contract and integration owners without running fixtures");
     public_api_compile_step.dependOn(&public_api_parity_tests.step);
     public_api_compile_step.dependOn(&public_api_integration.executable.step);
-    const run_public_api_parity_tests = addFilteredTestRunArtifactWithRuntimeFilters(
-        b,
-        public_api_parity_tests,
-        public_api_parity_runtime_filters,
-    );
-    run_public_api_parity_tests.step.dependOn(&openapi_root_check.step);
+    public_api_compile_step.dependOn(&hosted_public_tests.step);
+    const test_support = @import("../../../build_support/antfly/test_support.zig");
+    const direct_public_step = b.step("direct-public-api-test", "Run public operations with direct storage writers");
+    test_support.addOwnerTestRuns(b, direct_public_step, &.{
+        .{ .artifact = public_api_integration.executable, .filters = &public_api_integration_filters },
+    }, &.{});
     const public_api_parity_test_step = b.step("public-api-parity-test", "Run focused stateful public API parity tests");
-    if (focused_public_api_compile) {
-        public_api_parity_test_step.dependOn(&run_public_api_parity_tests.step);
-    } else {
-        @import("../../../build_support/antfly/test_support.zig").addOwnerTestRuns(b, public_api_parity_test_step, &.{
-            .{ .artifact = public_api_parity_tests, .filters = &public_api_parity_default_filters },
-            .{ .artifact = public_api_integration.executable, .filters = &public_api_integration_filters },
-        }, &.{});
-        public_api_parity_test_step.dependOn(&openapi_root_check.step);
-    }
+    // A focused parity compile already includes matching direct integration
+    // tests. The enrolled-voter fixtures always live in a separate root.
+    const owners = [_]test_support.OwnerTests{
+        .{ .artifact = public_api_parity_tests, .filters = public_api_parity_runtime_filters },
+        .{ .artifact = hosted_public_tests, .filters = hosted_public_tests.filters },
+        .{ .artifact = public_api_integration.executable, .filters = &public_api_integration_filters },
+    };
+    const selected_owners: []const test_support.OwnerTests = if (focused_public_api_compile) owners[0..2] else &owners;
+    test_support.addOwnerTestRuns(b, public_api_parity_test_step, selected_owners, &.{});
+    public_api_parity_test_step.dependOn(&openapi_root_check.step);
 
     const lib_api_auth_default_filters = [_][]const u8{
         "durable external destinations",
@@ -2677,6 +2718,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("pkg/antfly/src/api_backup_restore_test_root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.antfly_test_mod.strip,
     });
     test_imports.configure(b, api_backup_restore_test_mod, true);
     api_backup_restore_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3669,26 +3711,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_table_creation_step.dependOn(&sql_publication_progress_run.step);
     b.step("antfly-api-sql-publication-progress-test", "Run bounded catalog publication under unrelated apply churn with strict mutation and namespace fencing")
         .dependOn(&sql_publication_progress_run.step);
-    const hosted_initial_fk_test_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/api_hosted_initial_fk_test_root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = false,
-    });
-    test_imports.configureConsumer(b, hosted_initial_fk_test_mod);
-    hosted_initial_fk_test_mod.addImport("quepaxa", antfly_imports.quepaxa);
-    hosted_initial_fk_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
-    hosted_initial_fk_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
-    hosted_initial_fk_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
-    const hosted_fk_usermgr_storage = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = false,
-    });
-    hosted_fk_usermgr_storage.addImport("antfly_root", hosted_initial_fk_test_mod);
-    hosted_fk_usermgr_storage.addImport("antfly_platform", antfly_imports.platform);
-    hosted_initial_fk_test_mod.addImport("usermgr_storage", hosted_fk_usermgr_storage);
+    const hosted_initial_fk_test_mod = hostedTestModule(b, options, "pkg/antfly/src/api_hosted_initial_fk_test_root.zig");
     const hosted_initial_fk_tests = b.addTest(.{
         .root_module = hosted_initial_fk_test_mod,
         .filters = &.{ "FK plan batches", "FK plan table and range descriptors survive snapshot release", "initial FK plan waits for all external parent schema migrations", "mounted initial MATCH PARTIAL publication enforces constraints across restart", "hosted initial FK real services and facade retain all required capabilities" },
@@ -3990,7 +4013,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .hosted_recovery_tests = hosted_recovery_tests,
         .hosted_recovery_step = hosted_recovery_step,
         // Alias metadata fixtures exercise native WAL calls just like table reads.
-        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ owner_admission.executable, public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
+        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ owner_admission.executable, public_api_parity_tests, public_api_integration.executable, hosted_public_tests, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
         .run_api_public_table_http_docid_tests = run_api_public_table_http_docid_tests,
         .run_raft_transition_runtime_docid_tests = run_raft_transition_runtime_docid_tests,
         .run_api_table_writes_production_regression_unit_tests = run_api_table_writes_production_regression_unit_tests,

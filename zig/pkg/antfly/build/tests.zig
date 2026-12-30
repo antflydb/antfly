@@ -3638,7 +3638,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "api http public sort gate accepts synthetic hierarchy child positions",
         "api http public sort capability gate validates mapped sortable fields",
         "api http public sort capability gate fails closed for uncovered observed dynamic fields",
-        "api http server create table with local writes waits for projected presence without lifecycle",
+        "api http server create table with local writes waits for projected write quorum",
         "api http server rejects oversized table definitions before parsing across public and MCP",
         "api http server reports exhausted table mutation authority consistently",
         "api http server marks every proven table mutation pre-admission failure",

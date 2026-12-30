@@ -35046,7 +35046,7 @@ test "staged table restore worker uses shared dependency complete cohort" {
 
 test "staged restore worker preserves migration mappings and indexes after restart" {
     for ([_]bool{ false, true }) |portable| {
-        try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .portable = portable, .migration = true, .restart_after_commit = true });
+        try @import("restore_worker_fixture.zig").runStandaloneMigration(RestoreWorkerTestDriver, portable);
     }
 }
 
@@ -36288,7 +36288,7 @@ fn boundedRetrySleepNs(
     return sleep_ns;
 }
 
-fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataService) StatusSource {
+fn testMetadataOnlySource(svc: *metadata_service.MetadataService) StatusSource {
     const Tables = table_callbacks.Callbacks(metadata_service.MetadataService, .assist);
     const V = struct {
         fn status(ptr: *anyopaque) anyerror!metadata_api.MetadataStatus {
@@ -36299,6 +36299,21 @@ fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataServ
         fn adminSnapshot(ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot {
             const service: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
             return try service.adminSnapshot();
+        }
+
+        // This fixture has a real catalog and no data owners. No
+        // background round can install a statement baseline. Evaluate
+        // the real predicate once instead of sleeping for its deadline.
+        fn waitCatalog(ptr: *anyopaque, request: CatalogWait) !void {
+            var snapshot = try adminSnapshot(ptr);
+            defer freeAdminSnapshot(ptr, &snapshot);
+            if (request.demand == .lifecycle) {
+                if (!request.demand.lifecycle.matchesProjection(tables_api.findTableByName(&snapshot, request.name)))
+                    return error.TableVisibilityTimeout;
+                return;
+            }
+            if (!try request.demand.matches(std.testing.allocator, &snapshot, request.name, .local))
+                return error.TableVisibilityTimeout;
         }
 
         fn cachedAdminSnapshot(ptr: *anyopaque) anyerror!?metadata_api.AdminSnapshot {
@@ -36315,6 +36330,7 @@ fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataServ
         .ptr = svc,
         .vtable = &.{
             .status = V.status,
+            .wait_catalog = V.waitCatalog,
             .admin_snapshot = V.adminSnapshot,
             .cached_admin_snapshot = V.cachedAdminSnapshot,
             .free_admin_snapshot = V.freeAdminSnapshot,
@@ -36329,6 +36345,17 @@ fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataServ
             .drop_index = Tables.dropIndex,
         },
     };
+}
+
+fn expectPendingStatementCreate(svc: *metadata_service.MetadataService, response: anytype) !void {
+    try std.testing.expectEqual(@as(u16, 202), response.status);
+    try std.testing.expectEqualStrings("1", response.header("Retry-After").?);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_committed_visibility_pending, response.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expect(response.header(http_common.metadata_mutation_not_admitted_header) == null);
+    var snapshot = try svc.adminSnapshot();
+    defer svc.freeAdminSnapshot(&snapshot);
+    const record = tables_api.findTableByName(&snapshot, "docs") orelse return error.TableNotFound;
+    try std.testing.expect(record.awaitingStatementTimeline());
 }
 
 pub fn freeOwnedStrings(alloc: std.mem.Allocator, values: []const []const u8) void {
@@ -61054,12 +61081,15 @@ test "api http server table visibility helper prefers metadata lifecycle wait" {
     try std.testing.expectEqual(@as(u32, 1), source.lifecycle_wait_calls.load(.monotonic));
 }
 
-test "api http server create table with local writes waits for projected presence without lifecycle" {
+test "api http server create table with local writes waits for projected write quorum" {
     const alloc = std.testing.allocator;
 
     const FakeSource = struct {
         created: bool = false,
-        lifecycle_wait_calls: std.atomic.Value(u32) = .init(0),
+        reports: [1]metadata_table_manager.GroupStatusReport = undefined,
+        stores: [1]metadata_table_manager.StoreRecord = undefined,
+        merged: [1]metadata_reconciler.MergedGroupStatus = undefined,
+        quorum_wait_calls: std.atomic.Value(u32) = .init(0),
 
         fn iface(self: *@This()) StatusSource {
             return .{
@@ -61080,6 +61110,10 @@ test "api http server create table with local writes waits for projected presenc
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            const now = platform_time.realtimeNs() / std.time.ns_per_ms;
+            self.reports[0] = .{ .group_id = 10, .local_voter = true, .local_leader = true, .voter_count = 1, .updated_at_millis = now };
+            self.stores[0] = .{ .store_id = 20, .node_id = 30, .role = "data", .live = true, .health_class = "healthy", .group_statuses = &self.reports };
+            self.merged[0] = .{ .group_id = 10, .leader_known = true, .leader_store_id = 20, .updated_at_millis = now };
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
                 .tables = if (self.created)
@@ -61101,17 +61135,7 @@ test "api http server create table with local writes waits for projected presenc
                     }})[0..])
                 else
                     @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]),
-                .stores = if (self.created)
-                    @constCast((&[_]metadata_table_manager.StoreRecord{.{
-                        .store_id = 20,
-                        .node_id = 30,
-                        .group_statuses = @constCast((&[_]metadata_table_manager.GroupStatusReport{.{
-                            .group_id = 10,
-                            .local_voter = true,
-                        }})[0..]),
-                    }})[0..])
-                else
-                    @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
+                .stores = if (self.created) &self.stores else &.{},
                 .placement_intents = if (self.created)
                     @constCast((&[_]raft_reconciler.PlacementIntent{.{
                         .record = .{
@@ -61120,17 +61144,11 @@ test "api http server create table with local writes waits for projected presenc
                             .local_node_id = 30,
                         },
                         .store_id = 20,
+                        .peer_node_ids = &.{30},
                     }})[0..])
                 else
                     @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
-                .merged_group_statuses = if (self.created)
-                    @constCast((&[_]metadata_reconciler.MergedGroupStatus{.{
-                        .group_id = 10,
-                        .leader_known = true,
-                        .leader_store_id = 20,
-                    }})[0..])
-                else
-                    @constCast((&[_]metadata_reconciler.MergedGroupStatus{})[0..]),
+                .merged_group_statuses = if (self.created) &self.merged else &.{},
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                 .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
             };
@@ -61146,11 +61164,13 @@ test "api http server create table with local writes waits for projected presenc
 
         fn waitCatalog(ptr: *anyopaque, input: CatalogWait) !void {
             const table_name = input.name;
-            const expected = input.demand.lifecycle;
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
-            try std.testing.expectEqual(TableVisibility.present, expected);
-            _ = self.lifecycle_wait_calls.fetchAdd(1, .monotonic);
+            try std.testing.expect(input.demand == .write_quorum);
+            var snapshot = try adminSnapshot(ptr);
+            defer freeAdminSnapshot(ptr, &snapshot);
+            try std.testing.expect(try input.demand.matches(std.testing.allocator, &snapshot, table_name, .local));
+            _ = self.quorum_wait_calls.fetchAdd(1, .monotonic);
         }
     };
 
@@ -61206,7 +61226,7 @@ test "api http server create table with local writes waits for projected presenc
     defer invalid_resp.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 400), invalid_resp.status);
     try std.testing.expect(!source.created);
-    try std.testing.expectEqual(@as(u32, 0), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), source.quorum_wait_calls.load(.monotonic));
 
     var invalid_producer_resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
@@ -61220,7 +61240,7 @@ test "api http server create table with local writes waits for projected presenc
     try std.testing.expectEqual(@as(u16, 400), invalid_producer_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, invalid_producer_resp.body, "producer") != null);
     try std.testing.expect(!source.created);
-    try std.testing.expectEqual(@as(u32, 0), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), source.quorum_wait_calls.load(.monotonic));
 
     const create_body = try test_contract_helpers.encodeCreateTableRequest(alloc, "docs table");
     defer alloc.free(create_body);
@@ -61232,7 +61252,7 @@ test "api http server create table with local writes waits for projected presenc
     });
     defer resp.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expectEqual(@as(u32, 0), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), source.quorum_wait_calls.load(.monotonic));
 
     // The metadata definition is already committed when local materialization
     // runs. A local failure must hand off repair and return a non-replayable
@@ -65306,7 +65326,7 @@ test "api http server serves table metadata routes against real metadata service
     var derived_drop = try embedded_source.dropTableExact(std.testing.allocator, "derived_orders");
     derived_drop.deinit(std.testing.allocator);
 
-    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataServiceSourceWithoutLifecycle(&svc), null, null);
+    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataOnlySource(&svc), null, null);
     defer server.deinit();
 
     const create_body = try test_contract_helpers.encodeCreateTableRequest(std.testing.allocator, "docs table");
@@ -65318,9 +65338,13 @@ test "api http server serves table metadata routes against real metadata service
         .body = create_body,
     });
     defer create_resp.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 200), create_resp.status);
-    try std.testing.expectEqualStrings("application/json", create_resp.content_type.?);
-    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, create_resp.body, .{
+    try expectPendingStatementCreate(&svc, &create_resp);
+    // Metadata is inspectable even before the first data owner is ready.
+    var projected = try executeHttpxTestRequest(&server, .{ .method = .GET, .uri = "/tables/docs" });
+    defer projected.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 200), projected.status);
+    try std.testing.expectEqualStrings("application/json", projected.content_type.?);
+    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, projected.body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed_create.deinit();
@@ -65520,7 +65544,7 @@ test "api http server create table with replication sources returns encoded tabl
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
-    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataServiceSourceWithoutLifecycle(&svc), null, null);
+    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataOnlySource(&svc), null, null);
     defer server.deinit();
 
     const create_body =
@@ -65546,9 +65570,13 @@ test "api http server create table with replication sources returns encoded tabl
         .body = create_body,
     });
     defer create_resp.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 200), create_resp.status);
-    try std.testing.expectEqualStrings("application/json", create_resp.content_type.?);
-    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, create_resp.body, .{
+    try expectPendingStatementCreate(&svc, &create_resp);
+    // Metadata is inspectable even before the first data owner is ready.
+    var projected = try executeHttpxTestRequest(&server, .{ .method = .GET, .uri = "/tables/docs" });
+    defer projected.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 200), projected.status);
+    try std.testing.expectEqualStrings("application/json", projected.content_type.?);
+    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, projected.body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed_create.deinit();

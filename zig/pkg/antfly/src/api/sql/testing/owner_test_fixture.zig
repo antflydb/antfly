@@ -320,6 +320,18 @@ pub const Context = struct {
         return peer.create(self.alloc, platform.allocator.processAllocator(self.alloc), self.io, self.root, self.metadata_uri, node, trusted_secret, internal_secret, issuer);
     }
 
+    /// A document voter must publish its own root proof before it can
+    /// serve an activated range. Enrollment uses the same catalog as the
+    /// first owner and never borrows that owner's signing identity.
+    pub fn createEnrolledDataVoter(self: *const Context, node: u64) !*@import("../../hosted_self_fk_integration_test.zig").DataPeer {
+        const peer = try self.createDataVoter(node);
+        errdefer peer.destroy(self.alloc);
+        var member = self.*;
+        member.data = &peer.server;
+        try enrollOwnedTestRoot(&member, peer.replica_root);
+        return peer;
+    }
+
     pub fn checkDrivers(self: *const Context) !void {
         // A slow durable round is a readiness observation, not a failed owner.
         // Let the same owner finish within each request's bounded deadline;
@@ -598,6 +610,11 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         .progress = .{ &meta_raft, &meta_control, &data_raft, &data_control },
     };
     try enrollOwnedTestRoot(&context, data_root);
+    if (comptime @hasDecl(Campaign, "whileMounted")) {
+        try campaign.whileMounted(&context);
+        try context.checkDrivers();
+        return;
+    }
     try campaign.beforeRestart(&context);
     try context.checkDrivers();
     // All borrowers drain before any durable owner closes. Ordinary data
