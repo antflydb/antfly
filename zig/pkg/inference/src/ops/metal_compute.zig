@@ -66749,7 +66749,7 @@ test "metal_compute: Q8_0 projections and Q8_0 routed experts give each row its 
         for (0..max_rows) |r| {
             const row = (try cb.elementView(&.{ .tensor = input, .first = r * k, .rows = 1, .cols = k })).?;
             defer cb.free(row);
-            const out = (try cb.bf16Linear(&.{ .input = row, .weight = weight, .rows = 1, .in_width = k, .out_width = n, .plane_ends = plane_ends, .weight_format = .q8_0 })) orelse return error.TestUnexpectedResult;
+            const out = (try cb.bf16Linear(&.{ .input = row, .weight = weight, .rows = 1, .in_width = k, .out_width = n, .plane_ends = plane_ends, .weight_format = .q8_0, .f32_output = true })) orelse return error.TestUnexpectedResult;
             defer cb.free(out);
             one_rows[r] = try cb.toFloat32(out, a);
         }
@@ -66757,7 +66757,7 @@ test "metal_compute: Q8_0 projections and Q8_0 routed experts give each row its 
         for (2..max_rows + 1) |rows| {
             const view = (try cb.elementView(&.{ .tensor = input, .first = 0, .rows = @intCast(rows), .cols = k })).?;
             defer cb.free(view);
-            const out = (try cb.bf16Linear(&.{ .input = view, .weight = weight, .rows = @intCast(rows), .in_width = k, .out_width = n, .plane_ends = plane_ends, .weight_format = .q8_0 })) orelse return error.TestUnexpectedResult;
+            const out = (try cb.bf16Linear(&.{ .input = view, .weight = weight, .rows = @intCast(rows), .in_width = k, .out_width = n, .plane_ends = plane_ends, .weight_format = .q8_0, .f32_output = true })) orelse return error.TestUnexpectedResult;
             defer cb.free(out);
             const got = try cb.toFloat32(out, a);
             defer a.free(got);
@@ -66836,28 +66836,28 @@ test "metal_compute: Q8_0 projections and Q8_0 routed experts give each row its 
             })) orelse error.TestUnexpectedResult;
         }
     };
-    var single: [max_rows][]f32 = undefined;
+    var single: [max_rows][]u16 = undefined;
     for (0..max_rows) |r| {
         const row = (try cb.elementView(&.{ .tensor = input, .first = r * k, .rows = 1, .cols = k })).?;
         defer cb.free(row);
         const out = try routed.run(cb, row, gate_up, down, ids[r * topk ..][0..topk], route_weights[r * topk ..][0..topk], 1);
         defer cb.free(out);
-        single[r] = try cb.toFloat32(out, a);
+        single[r] = try a.alloc(u16, hidden);
+        try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(single[r]));
     }
     defer for (single) |values| a.free(values);
     var nonzero = false;
-    for (single[0]) |v| nonzero = nonzero or v != 0;
+    for (single[0]) |v| nonzero = nonzero or (v & 0x7fff) != 0;
     try std.testing.expect(nonzero);
     for (2..max_rows + 1) |rows| {
         const view = (try cb.elementView(&.{ .tensor = input, .first = 0, .rows = @intCast(rows), .cols = k })).?;
         defer cb.free(view);
         const out = try routed.run(cb, view, gate_up, down, ids[0 .. rows * topk], route_weights[0 .. rows * topk], rows);
         defer cb.free(out);
-        const got = try cb.toFloat32(out, a);
+        const got = try a.alloc(u16, rows * hidden);
         defer a.free(got);
-        for (0..rows) |r| for (0..hidden) |c| {
-            try std.testing.expectEqual(@as(u32, @bitCast(single[r][c])), @as(u32, @bitCast(got[r * hidden + c])));
-        };
+        try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(got));
+        for (0..rows) |r| try std.testing.expectEqualSlices(u16, single[r], got[r * hidden ..][0..hidden]);
     }
 }
 
