@@ -14831,6 +14831,9 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     const forward = Forward{ .store = store, .weights = &weights, .allocator = allocator, .cfg = cfg, .input = input };
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
+    // The positioned rows and the request's weight handles are new tensors
+    // each request: named by first use, one recording guides them all.
+    options.foreign_by_order = true;
     // Backend rewrites (Metal's norm and residual fusions) bought nothing for
     // the tower and changed its bits: E2B 280 tokens 153.4 ms with and
     // without them on an M4 Max.
