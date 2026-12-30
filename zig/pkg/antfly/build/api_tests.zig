@@ -1609,7 +1609,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "table read distributed sorted merge uses catalog runtime schema and rejects incomplete shard windows",
             "provisioned standby read gate permits stale reads and routes non-stale reads to primary",
             "graph projection routes preserve stale reads",
-            "provisioned routed searches require derived visibility before admission",
+            "provisioned routed searches",
             "provisioned searches and scans never weaken failed read index to stale",
             "provisioned local query reuses resident generation without readonly open",
             "provisioned auxiliary reads publish resident databases outside read admission",
@@ -2167,16 +2167,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{ "raft single-group fast path retains ordinary graph transforms and rejects protected effects", "single group write cancels inside catalog capture" });
     graph_atomic_lane_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
-    // The two roots both import the routing code. Keep its shared cohort
-    // tests with the consumer. Physical-owner, local cohort and recovery
-    // tests still run in the implementation executable.
-    const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPairWithConsumerOwners(b, api_table_reads_linked_tests, write_implementation_tests, &.{
+    const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPairWithConsumerContracts(b, api_table_reads_linked_tests, write_implementation_tests, &.{
+        "^api.table_reads.test.retained read client search cohort",
+        "^api.table_catalog.test.retained read client search cohort",
         "^api.distributed_txn.test.retained read client search cohort",
-        "^api.retained_read_rpc.test.retained read client search cohort",
         "^api.search_cohort.test.retained read client search cohort",
         "^api.statement_fusion.test.retained read client search cohort",
-        "^api.table_catalog.test.retained read client search cohort",
-        "^api.table_reads.test.retained read client search cohort",
+        "^api.retained_read_rpc.test.retained read client search cohort",
     });
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
     const graph_scope_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "distributed reachable", "retained read client admission retries", "retained read owner owns controls" });

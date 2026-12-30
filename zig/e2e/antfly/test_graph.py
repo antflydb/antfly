@@ -1007,8 +1007,15 @@ def test_hosted_cross_shard_dag_survives_authority_loss(
 
 @pytest.mark.slow
 @_replication_backends(data_voters=5)
-@pytest.mark.parametrize("owner_link_fault", ["dag_source_commit_reply"], indirect=True)
-@pytest.mark.parametrize("interruption", ["lost_reply", "blocked_delivery"])
+@pytest.mark.parametrize(
+    ("owner_link_fault", "interruption"),
+    [
+        ("dag_source_commit_reply", "lost_reply"),
+        ("dag_source_commit_reply", "blocked_delivery"),
+        ("dag_source_cleanup_reply", "lost_cleanup"),
+    ],
+    indirect=["owner_link_fault"],
+)
 def test_hosted_dag_transactions_across_replica_sets(
     owner_link_fault, three_by_three_backup_cluster, interruption
 ):
@@ -1078,15 +1085,26 @@ def test_hosted_dag_transactions_across_replica_sets(
             for table in replica_counts
         }
         # Start the ingress after placement so both groups must be routed.
+        versions = {}
         with cluster.additional_data_frontend() as (frontend, log, _):
-            if interruption == "lost_reply":
+            if interruption in ("lost_reply", "lost_cleanup"):
                 fault.heal_with_lost_reply()
                 observed_fault = fault.reply_dropped
             else:
                 with fault.lock:
                     fault.held_dag_group = str(groups[wide])
                 observed_fault = fault.dag_resolution_blocked
-            response = submit(frontend, initial)
+            if interruption == "lost_cleanup":
+                # An anonymous caller cannot safely repeat this request. Once
+                # every barrier is met, losing a cleanup reply must not turn
+                # the terminal result back into unresolved delivery.
+                response = session.post(
+                    f"{frontend}/batch",
+                    json={"tables": initial, "sync_level": "full_index"},
+                    timeout=30,
+                )
+            else:
+                response = submit(frontend, initial)
 
             def diagnostic():
                 return (
@@ -1103,6 +1121,19 @@ def test_hosted_dag_transactions_across_replica_sets(
                 assert result["status"] == "committed_recovery_pending", response.text
             for table in initial:
                 assert result["tables"][table]["inserted"] == 1, response.text
+            if interruption == "lost_cleanup":
+                assert response.status_code == 201, diagnostic()
+                assert result["status"] == "committed", diagnostic()
+                for table in initial:
+                    read = session.get(
+                        f"{base}/tables/{table}/documents/source",
+                        params={"consistency": "read_index"},
+                        timeout=10,
+                    )
+                    assert read.status_code == 200, (read.text, diagnostic())
+                    assert read.json() == {"parents": "target"}, read.text
+                    versions[table] = read.headers["X-Antfly-Version"]
+                    assert versions[table]
 
         # Remove one voter from the narrow group and one exclusive to the
         # wide group. Cold-open the catalog as well, while the delivery fault
@@ -1125,6 +1156,12 @@ def test_hosted_dag_transactions_across_replica_sets(
             if response.status_code in (404, 503):
                 return False
             assert response.status_code == 200, (response.text, cluster.debug_logs())
+            if (
+                key == "source"
+                and expected == {"parents": "target"}
+                and table in versions
+            ):
+                assert response.headers["X-Antfly-Version"] == versions[table]
             return response.json() == expected
 
         for table, voters in members.items():

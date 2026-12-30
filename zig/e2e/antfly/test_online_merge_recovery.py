@@ -894,6 +894,17 @@ class OwnerLinkFault:
                 and txn.get("phase") == "external_prepare_dag_seal_v1"
                 and txn.get("txn_id") is not None
             )
+        if self.window == "dag_source_cleanup_reply":
+            txn = body.get("_transaction", {})
+            # Lose only the externally owned participant cleanup reply.
+            # A generated producer's receipt release is a separate boundary.
+            return (
+                body.get("_fault_path", "").endswith("/batch-routed-v1")
+                and txn.get("phase") == "external_acknowledge_many_v1"
+                and bool(txn.get("txn_id"))
+                and bool(txn.get("external_decision_owner"))
+                and bool(txn.get("participants"))
+            )
         if self.window in ("completion_commit_reply", "dag_source_commit_reply"):
             txn = body.get("_transaction", {})
             phase = (
@@ -1035,6 +1046,7 @@ class OwnerLinkFault:
                 "accept",
                 "completion_commit_reply",
                 "dag_source_commit_reply",
+                "dag_source_cleanup_reply",
                 "dag_source_seal_reply",
             ):
                 self.accepted_request = (index, body.copy())
@@ -1157,6 +1169,36 @@ def test_owner_link_fault_drops_only_one_sealed_vote_observation():
     assert not fault.drop_first_vote_reply(2, sealed, b"vote")
     assert not fault.drop_first_vote_reply(0, sealed, b"again")
     assert fault.dag_vote_replies == [(1, b"vote"), (2, b"vote")]
+
+
+def test_owner_link_fault_targets_only_external_participant_cleanup():
+    fault = OwnerLinkFault("dag_source_cleanup_reply")
+    fault.heal_with_lost_reply()
+    path = "/internal/v1/groups/7/tables/a/batch-routed-v1"
+    ack = dict(
+        phase="external_acknowledge_many_v1",
+        txn_id="a" * 32,
+        external_decision_owner={"operation_id": "a" * 32},
+        participants=["self"],
+    )
+
+    def control(route=path, **overrides):
+        return parse_owner_control(
+            json.dumps({"_transaction": dict(ack, **overrides)}), route
+        )
+
+    for phase in (
+        "acknowledge_many",
+        "external_resolve_dag_v1",
+        "external_release_dag_receipts_v1",
+    ):
+        assert not fault.drop_reply(0, control(phase=phase))
+    for field in ("external_decision_owner", "txn_id", "participants"):
+        assert not fault.drop_reply(0, control(**{field: None}))
+    assert not fault.drop_reply(0, control("/public/batch"))
+    assert fault.drop_reply(0, control())
+    assert fault.accepted_request[1]["_transaction"] == ack
+    assert not fault.drop_reply(0, control())
 
 
 def test_owner_link_fault_targets_committed_dag_source_resolution():
@@ -2774,6 +2816,7 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
                                 not in (
                                     "completion_commit_reply",
                                     "dag_source_commit_reply",
+                                    "dag_source_cleanup_reply",
                                     "dag_source_seal_reply",
                                 )
                                 or (

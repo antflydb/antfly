@@ -114,9 +114,11 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // exact probed progress or ordered command.
 // Version 169 binds local document receipts to the provider commit.
 // Publication uses the pinned replication contract and the storage outbox.
-// Version 172 carries the donor and receiver identities to surviving
+// Version 172 lets a synchronous catalog projection release the caller's
+// admission guard as soon as the storage transaction owns the catalog cut.
+// Version 173 carries the donor and receiver identities to surviving
 // statement producers during ordered merge installation.
-pub const abi_version: u32 = 172;
+pub const abi_version: u32 = 173;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -957,6 +959,10 @@ pub const MetadataProjectionRequest = extern struct {
     /// Borrowed for this synchronous projection call. Deadlines use the
     /// platform monotonic clock after conversion by the importing facade.
     control: ControlledJsonOperationRequest = .{},
+    /// Resolver and identity reads only. Borrowed synchronously, never
+    /// retained by the provider or encoded in the request JSON.
+    captured_ctx: ?*anyopaque = null,
+    captured_fn: ?*const fn (?*anyopaque) callconv(.c) void = null,
 };
 
 pub const MetadataProjectionSignalKind = enum(u32) {

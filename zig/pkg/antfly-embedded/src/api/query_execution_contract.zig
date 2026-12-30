@@ -203,6 +203,26 @@ pub const ParsedTextStatsRequest = union(TextStatsRequestMode) {
     }
 };
 
+pub fn graphRequestBudgeted(input: anytype) !@TypeOf(input) {
+    var req = input;
+    if (distributed_graph.executionDeadlineFromTimeoutMs(input.timeout_ms)) |relative| {
+        req.execution_deadline_ns = @min(relative, input.execution_deadline_ns orelse relative);
+    }
+    try @import("routing_budget.zig").RouteBudget.fromRequest(req).checkpoint();
+    return req;
+}
+
+/// The frontier changes start keys, not the indexes required by this group.
+/// An empty traversal still enters the same visibility and cancellation gate.
+pub fn graphExpandAdmission(alloc: std.mem.Allocator, req: distributed_graph.GraphExpandRequest) !db_mod.types.SearchRequest {
+    if (req.frontier.len == 0) return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+    return distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]);
+}
+
+pub fn graphLookupOptions(req: distributed_graph.GraphEdgesRequest) db_mod.types.LookupOptions {
+    return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+}
+
 pub fn graphHydrateRequestHasResolvedDocFilter(req: distributed_graph.GraphHydrateRequest) bool {
     return req.resolved_doc_filter != null;
 }

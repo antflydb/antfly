@@ -3115,7 +3115,19 @@ pub const GraphQueryDiagnosticSink = struct {
     record_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) void,
 };
 
-pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
+pub const IndexAliasFence = struct {
+    name: []const u8,
+    incarnation: u64,
+    // Aliases bind an incarnation. Plans built against a specific producer
+    // definition also bind its physical configuration.
+    config_hash: ?u64 = null,
+
+    pub fn matches(self: @This(), generation: u64, fingerprint: ?u64) bool {
+        if (self.incarnation != generation) return false;
+        const expected = self.config_hash orelse return true;
+        return expected != 0 and fingerprint == expected;
+    }
+};
 pub const RecordedContextAudience = struct {
     pub const wire_field = "_recorded_context_audience";
 

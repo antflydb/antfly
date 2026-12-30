@@ -174,11 +174,9 @@ pub const VTable = struct {
     verifyColdInitialChildSeed: *const fn (*DB, @import("db/relational/integrity/initial_child_publication.zig").Bootstrap) Outcome(void),
     syncPrimaryStore: *const fn (*DB) Outcome(void),
 
-    queryValidateGraphHydrateResolvedDocFilterForDb: *const fn (req: @import("../api/graph.zig").GraphHydrateRequest, db: *@import("db/mod.zig").DB) Outcome(void),
     queryExecuteStorageKernelGraphExpand: *const fn (alloc: std.mem.Allocator, db: *@import("db/mod.zig").DB, table_name: []const u8, req: @import("../api/graph.zig").GraphExpandRequest) Outcome(@import("../api/graph.zig").GraphExpandResponse),
     queryExecuteStorageKernelGraphHydrate: *const fn (alloc: std.mem.Allocator, db: *@import("db/mod.zig").DB, req: @import("../api/graph.zig").GraphHydrateRequest) Outcome(@import("../api/graph.zig").GraphHydrateResponse),
     queryExecuteStorageKernelGraphEdges: *const fn (alloc: std.mem.Allocator, db: *@import("db/mod.zig").DB, req: @import("../api/graph.zig").GraphEdgesRequest) Outcome(@import("../api/graph.zig").GraphEdgesResponse),
-    queryValidateGraphHydrateIncomingIndexIdentity: *const fn (req: @import("../api/graph.zig").GraphHydrateRequest, db: *@import("db/mod.zig").DB) Outcome(void),
     queryCurrentIdentityReadGenerationForDb: *const fn (requested: ?u64, db: *@import("db/mod.zig").DB) Outcome(u64),
     queryAlgebraicIndexFreshEnoughForName: *const fn (alloc: std.mem.Allocator, index_name_opt: ?[]const u8, db: *@import("db/mod.zig").DB) Outcome(bool),
     queryCollectTextStatsFromDbForRequest: *const fn (alloc: std.mem.Allocator, db: *@import("db/mod.zig").DB, request: @import("../api/query_execution_contract.zig").ParsedTextStatsRequest) Outcome([]const @import("../search/distributed_stats.zig").TextFieldStats),

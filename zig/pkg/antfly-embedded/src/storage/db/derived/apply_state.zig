@@ -491,43 +491,12 @@ pub fn loadAppliedSequence(alloc: Allocator, store: anytype, index_name: []const
     return if (record) |value| value.applied_sequence else 0;
 }
 
-/// WS5 (a): the owner's independent retirement clamp. Scans every
-/// progress-v2 record that currently exists in `store` -- not a cached or
-/// DB-layer-pushed cross-consumer minimum, which can go stale between a
-/// coalesced in-memory advance (WS6: `worker.applied_sequence`, or any
-/// other in-process "this is caught up" signal) and that consumer's own
-/// eventual persisted progress-v2 commit -- and returns the minimum
-/// `applied_sequence` across all of them, read fresh from this same
-/// store's current committed view.
-///
-/// `Store.serviceRetirement`/`DocStore.serviceRetirement` (the only two
-/// physical-delete entry points, see `replay_chunks.clampRetireTarget`'s
-/// doc comment) call this immediately before clamping `requestRetirement`'s
-/// *requested* ceiling: a caller that raises the watermark to its own
-/// just-applied sequence, or to the journal's raw tail, is never required
-/// to prove that is safe for every *other* registered consumer (or even
-/// for its own consumer's durably persisted record) -- this is where that
-/// gets proven, every single time, with no window where a pushed value can
-/// be absent or stale. Self-contained: it needs no DB-layer consumer
-/// registry (WS7's job, not yet built) because every consumer's identity
-/// lives in the key it already writes under this one shared prefix.
-///
-/// Returns an *exclusive* upper bound, in the same unit `requestRetirement`/
-/// `retireReplaySlice`'s `up_to_sequence` already uses (confirmed against
-/// `Store`'s own "WS5 serviceRetirement retires every lane in exactly one
-/// native commit" test: one journal entry at sequence 1, `requestRetirement(2)`,
-/// retires exactly that entry -- i.e. `up_to_sequence` deletes sequences
-/// strictly less than itself). A consumer whose `applied_sequence` is `N`
-/// has durably consumed entries `1..N` inclusive, so the safe exclusive
-/// ceiling this returns is `N + 1`, not `N` itself: returning `N` would
-/// never retire that consumer's own last-applied entry (overly
-/// conservative, not unsafe, but not what "durably applied through N"
-/// means here).
-///
-/// Returns `maxInt(u64)` ("no constraint observed") when no progress-v2
-/// record exists yet at all, matching `known_safe_retirement_watermark`'s
-/// default and preserving unclamped behavior for a store with no managed
-/// consumers.
+/// Return the first replay entry still needed by any durable progress-v2
+/// consumer. Read all committed cursors together at drain time. A foreground
+/// worker can have advanced beyond its last durable checkpoint.
+/// Applied through N means retain N + 1. RetirementQueue combines this
+/// exclusive bound with external consumers before translating it to the
+/// store's physical deletion boundary. No consumers means no bound.
 pub fn minAppliedSequenceAcrossAllConsumers(alloc: Allocator, store: anytype) !u64 {
     var runtime = try initRuntimeStore(alloc, store);
     defer runtime.deinit();
@@ -610,6 +579,33 @@ pub fn saveProjectionCheckpoint(store: anytype, index_name: []const u8, checkpoi
     }}, .replace);
 }
 
+/// The caller verified a policy-only change to the same physical projection.
+/// Never certify an unbound cursor or repair a mismatched configuration here.
+pub fn rebindProjectionConfigTxn(txn: anytype, name: []const u8, prior: u64, next: u64) !?u64 {
+    const record = (loadProgressTxn(txn, name) catch |err| switch (err) {
+        error.InvalidDerivedApplyState => return error.ArtifactRepairRequired,
+        else => return err,
+    });
+    if (record) |old| if (old.config_hash != 0 and old.config_hash != prior)
+        return error.ArtifactRepairRequired;
+    // A partial record belongs to the old configuration even if there is
+    // no durable full-record checkpoint. Restart it under the new policy.
+    try clearPartialReplayCursorTxn(txn, name);
+    if (record == null or record.?.config_hash == 0) {
+        try artifact_projection_epoch.revoke(txn);
+        return null;
+    }
+    const progress = record.?;
+    // Preserve the applied sequence, lifecycle and WAL boundary while
+    // revoking the old identity's count and completion certificate.
+    try applyProgressUpdateTxn(txn, .{
+        .index_name = name,
+        .sequence = progress.applied_sequence,
+        .config_hash = next,
+    }, .advance);
+    return progress.generation;
+}
+
 pub fn clearAppliedSequence(store: anytype, index_name: []const u8) !void {
     var runtime = try initRuntimeStore(std.heap.page_allocator, store);
     defer runtime.deinit();
@@ -680,29 +676,6 @@ fn applyProgressUpdateTxn(txn: anytype, update: AppliedSequenceUpdate, mode: Met
         // still durable -- that is the whole point of `.replace`/`.set`.
         .allow_regression = true,
     });
-}
-
-/// A certified graph-to-DAG policy change preserves the edge projection
-/// and its replay position. Only a checkpoint for the exact previous
-/// configuration can be rebound. Keep any outstanding repair state.
-pub fn promoteGraphPolicyTxn(txn: anytype, name: []const u8, previous_hash: u64, next_hash: u64) !void {
-    const record = try loadProgressTxn(txn, name);
-    if (record) |prior| {
-        if (prior.config_hash != 0 and prior.config_hash != previous_hash) return error.ArtifactRepairRequired;
-        if (prior.config_hash != 0) {
-            _ = try contributeProgressTxn(txn, .{
-                .consumer = name,
-                .sequence = prior.applied_sequence,
-                .status = prior.status,
-                .generation = prior.generation,
-                .config_hash = next_hash,
-                .published_count = prior.published_count,
-                .lsm_wal_checkpointed_through = prior.lsm_wal_checkpointed_through,
-            });
-        }
-    }
-    try clearPartialReplayCursorTxn(txn, name);
-    try artifact_projection_epoch.revoke(txn);
 }
 
 fn mergeSequenceMetadata(
@@ -1267,20 +1240,21 @@ test "db DAG catalog activation rebinds only matching replay progress in the cat
     {
         var txn = try runtime.beginWrite();
         defer txn.abort();
-        try std.testing.expectError(error.ArtifactRepairRequired, promoteGraphPolicyTxn(&txn, "links", 18, 19));
-        try promoteGraphPolicyTxn(&txn, "links", 17, 19);
+        try std.testing.expectError(error.ArtifactRepairRequired, rebindProjectionConfigTxn(&txn, "links", 18, 19));
+        try std.testing.expectEqual(@as(?u64, 5), try rebindProjectionConfigTxn(&txn, "links", 17, 19));
     }
     try std.testing.expectEqual(prior, (try loadProgress(a, runtime, "links")).?);
     try std.testing.expect((try loadPartialReplayCursor(a, runtime, "links")) != null);
     {
         var txn = try runtime.beginWrite();
         errdefer txn.abort();
-        try promoteGraphPolicyTxn(&txn, "links", 17, 19);
-        try promoteGraphPolicyTxn(&txn, "other", 17, 19);
+        try std.testing.expectEqual(@as(?u64, 5), try rebindProjectionConfigTxn(&txn, "links", 17, 19));
+        try std.testing.expectEqual(@as(?u64, null), try rebindProjectionConfigTxn(&txn, "other", 17, 19));
         try txn.commit();
     }
     var expected = prior;
     expected.config_hash = 19;
+    expected.published_count = null;
     try std.testing.expectEqual(expected, (try loadProgress(a, runtime, "links")).?);
     try std.testing.expect((try loadProgress(a, runtime, "other")) == null);
     try std.testing.expect((try loadPartialReplayCursor(a, runtime, "links")) == null);

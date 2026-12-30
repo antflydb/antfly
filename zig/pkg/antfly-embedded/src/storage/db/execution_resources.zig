@@ -224,6 +224,9 @@ pub const AsyncContext = struct {
     // holding apply exclusive; every catalog-sensitive lease revalidates it
     // after admission.
     portable_runtime_activation_pending: std.atomic.Value(bool) = .init(false),
+    /// A restore drain owns projection of producer appends for this root,
+    /// including callbacks that reach it through a detached runtime.
+    restore_drain_owns_projection: std.atomic.Value(bool) = .init(false),
     /// Stable notification shared by TTL callbacks and the resident hot-standby owner.
     primary_replication_outbox_pending: std.atomic.Value(bool) = .init(false),
     primary_replication_append_pending: std.atomic.Value(bool) = .init(false),

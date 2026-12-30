@@ -1539,6 +1539,16 @@ pub const MetadataHttpClient = struct {
     /// Read-only retries are safe. The response proves the metadata identity;
     /// callers need no preceding status/discovery round trip on the happy path.
     pub fn readSystemCatalog(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !CatalogRead {
+        return self.readSystemCatalogObserved(base_uri, input, remaining_ms, cancellation, null);
+    }
+
+    const CatalogTiming = @import("antfly_local_sources").api_operation.CatalogTiming;
+
+    pub fn readSystemCatalogObserved(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation, observation: ?*CatalogTiming) !CatalogRead {
+        const timing = if (input == .resolve_many) observation else null;
+        if (timing) |profile| profile.attempts +|= 1;
+        const span = CatalogTiming.begin(timing, "rpc_ns");
+        defer span.stop();
         switch (input.wire()) {
             .schema_validation, .table_retirement => return error.InvalidGenerationPublication,
             .store_bound => return error.InitialFkRetirementNotActivated,
@@ -1577,8 +1587,9 @@ pub const MetadataHttpClient = struct {
             .{ .name = routes.Routes.raft_mutation_forwards_remaining_header, .value = "0" },
             .{ .name = routes.Routes.raft_mutation_campaign_allowed_header, .value = "false" },
             .{ .name = authority.header_name, .value = grant orelse "" },
+            .{ .name = CatalogTiming.header, .value = "1" },
         };
-        var response = try internal_service_auth.executeRequest(scratch, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, budget_ms), .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service);
+        var response = try internal_service_auth.executeRequest(scratch, self.executor, .{ .method = .POST, .uri = uri, .headers = if (timing == null) headers[0 .. headers.len - 1] else &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, budget_ms), .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service);
         defer response.deinit(scratch);
         if (input.isSchemaValidationCall()) {
             if (response.status != 200) {
@@ -1698,6 +1709,9 @@ pub const MetadataHttpClient = struct {
         if (input == .schema_validation_prepare) {
             const expected = std.fmt.bytesToHex(input.schema_validation_prepare.guard.incarnation, .lower);
             if (!std.mem.eql(u8, &incarnation, &expected)) return error.MetadataIncarnationMismatch;
+        }
+        if (timing) |profile| {
+            if (responseHeader(response, CatalogTiming.header)) |raw| profile.observe(raw);
         }
         return .{
             .metadata_group_id = group_id,
@@ -6177,6 +6191,8 @@ test "system catalog direct read carries identity and deadline without a discove
         calls: usize = 0,
         valid_identity: bool = true,
         unavailable_body: ?[]const u8 = null,
+        observed: bool = false,
+        timing_reply: ?[]const u8 = null,
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -6184,7 +6200,10 @@ test "system catalog direct read carries identity and deadline without a discove
             try std.testing.expectEqual(@as(?u32, 25), request.timeout_ms);
             try std.testing.expectEqualStrings("0", request.header(routes.Routes.raft_mutation_forwards_remaining_header).?);
             try std.testing.expectEqualStrings("false", request.header(routes.Routes.raft_mutation_campaign_allowed_header).?);
-            const headers = try a.alloc(http_common.Header, 2);
+            const field = MetadataHttpClient.CatalogTiming.header;
+            try std.testing.expectEqual(self.observed, request.header(field) != null);
+            const headers = try a.alloc(http_common.Header, if (self.timing_reply != null) 3 else 2);
+            if (self.timing_reply) |reply| headers[2] = .{ .name = try a.dupe(u8, field), .value = try a.dupe(u8, reply) };
             headers[0] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try a.dupe(u8, "9") };
             headers[1] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try a.dupe(u8, if (self.valid_identity) "11111111111111111111111111111111" else "invalid") };
             return .{ .status = if (self.unavailable_body == null) 200 else 503, .headers = headers, .body = try a.dupe(u8, self.unavailable_body orelse "null") };
@@ -6208,6 +6227,25 @@ test "system catalog direct read carries identity and deadline without a discove
     executor.unavailable_body = "NotLeader";
     try std.testing.expectError(error.NotLeader, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
     try std.testing.expectEqual(@as(usize, 4), executor.calls);
+
+    // Require a valid catalog identity, even on a fully timed response.
+    // Missing or unrecognized timing fields never cause another request.
+    executor = .{ .observed = true };
+    var profile: MetadataHttpClient.CatalogTiming = .{};
+    const lookup = @import("../system_catalog/server_call.zig").Call{ .resolve_many = .{ .targets = &.{.{ .table = "docs" }} } };
+    for ([_]?[]const u8{ null, "bad", "10,1,2,4,3,1,1" }) |reply| {
+        executor.timing_reply = reply;
+        const observed = try client.readSystemCatalogObserved("http://metadata.invalid", lookup, 25, null, &profile);
+        defer observed.deinit(alloc);
+        try std.testing.expectEqualStrings("null", observed.body);
+    }
+    executor.valid_identity = false;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, client.readSystemCatalogObserved("http://metadata.invalid", lookup, 25, null, &profile));
+    try std.testing.expectEqual(4, executor.calls);
+    try std.testing.expectEqual(4, profile.attempts);
+    try std.testing.expectEqual(1, profile.observed);
+    try std.testing.expectEqual(3, profile.apply_wait_ns);
+    try std.testing.expectEqual(1, profile.wait_samples);
 }
 
 test "store-root enrollment status is a body-bound admin read and preserves pending and conflicting identities" {

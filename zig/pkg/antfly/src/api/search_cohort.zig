@@ -25,6 +25,7 @@ const max_statement_lag = @import("antfly_local_sources").storage_statement_read
 
 pub const Placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement;
 pub const ProgressWake = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.ProgressWake;
+pub const ProgressTiming = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.ProgressTiming;
 const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
 /// Stable across coordinator replacement. Do not use a process publication
@@ -209,6 +210,10 @@ pub const CaptureQueue = struct {
         // A newer hot reader moves the target on every full attempt.
         alignment_grace_ns: u64 = AlignmentPace.initial_grace,
         alignment_wait_ns: u64 = 0,
+        alignment_requested_ns: u64 = 0,
+        alignment_overrun_ns: u64 = 0,
+        alignment_paced_ns: u64 = 0,
+        alignment_watch: ProgressTiming = .{},
 
         // A new visit starts with no running phase. Select the owner
         // before arming its clock so setup never spills into the prior visit.
@@ -869,15 +874,15 @@ pub const Options = struct {
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
 
-    const WaitKind = enum { capture, alignment };
+    const WaitKind = enum { capture, alignment, paced };
 
-    fn pause(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait) !bool {
+    fn pause(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait, timing: ?*ProgressTiming) !bool {
         const hint = progress orelse {
             try budget.sleepNs(duration);
             return false;
         };
         const start = budget.nowNs();
-        if (try hint.wait(hint.ctx, hint.position, duration)) |wake| {
+        if (try hint.wait(hint.ctx, hint.position, duration, timing)) |wake| {
             // Consume the cursor recorded under the original mount lock.
             // Recapture still verifies the full reader. A non-row apply
             // may wake us without advancing that reader's interval and
@@ -921,17 +926,24 @@ pub const Options = struct {
     }
 
     fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait) !bool {
-        const turn = self.capture_turn orelse return self.pause(budget, duration, kind, progress);
-        if (turn.phase_start == null) return self.pause(budget, duration, kind, progress);
+        const turn = self.capture_turn orelse return self.pause(budget, duration, kind, progress, null);
+        if (turn.phase_start == null) return self.pause(budget, duration, kind, progress, null);
         turn.stopPhase();
         const start = time.monotonicNs();
         defer {
             const end = time.monotonicNs();
-            const counter = if (kind == .capture) &turn.capture_wait_ns else &turn.alignment_wait_ns;
-            counter.* +|= end -| start;
+            const elapsed = end -| start;
+            if (kind == .capture) {
+                turn.capture_wait_ns +|= elapsed;
+            } else {
+                turn.alignment_wait_ns +|= elapsed;
+                turn.alignment_requested_ns +|= duration;
+                turn.alignment_overrun_ns +|= elapsed -| duration;
+                if (kind == .paced) turn.alignment_paced_ns +|= elapsed;
+            }
             turn.phase_start = end;
         }
-        return self.pause(budget, duration, kind, progress);
+        return self.pause(budget, duration, kind, progress, if (kind == .alignment) &turn.alignment_watch else null);
     }
 
     fn checkDomain(self: Options) !void {
@@ -1071,7 +1083,7 @@ const ProgressWait = struct {
     ctx: *anyopaque,
     position_hint: ?*PositionHint,
     position: u64,
-    wait: *const fn (*anyopaque, u64, u64) anyerror!?ProgressWake,
+    wait: *const fn (*anyopaque, u64, u64, ?*ProgressTiming) anyerror!?ProgressWake,
 };
 
 pub fn Participant(comptime Pin: type) type {
@@ -1090,7 +1102,7 @@ pub fn Participant(comptime Pin: type) type {
         // Optional local scheduling hint. Can only defer a redundant
         // capture, never move the interval or attest to a reader.
         position_hint: ?*PositionHint = null,
-        wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?ProgressWake = null,
+        wait_position: ?*const fn (*anyopaque, u64, u64, ?*ProgressTiming) anyerror!?ProgressWake = null,
         // Independent remote publications must pin on the owner. Once
         // selected, this path cannot downgrade to an exported fence.
         pin_published: ?*const fn (*anyopaque) anyerror!Reader(Pin) = null,
@@ -2007,15 +2019,30 @@ const Alignment = struct {
     // A ready primary with a disjoint upper bound cannot join this
     // statement until ordered apply advances. Wait on one limiting owner.
     // All peers still require ordinary recapture and interval validation.
-    fn progressWait(self: Alignment, parts: anytype, readers: anytype, opts: Options) ?ProgressWait {
-        if (self.empty != 0 or self.replay != 0 or self.lag != 0 or self.upper > self.lower or
+    fn progressWait(self: *Alignment, parts: anytype, readers: anytype, opts: Options) ?ProgressWait {
+        if (self.empty != 0 or self.replay != 0 or self.upper > self.lower or
             opts.floor_time != null or opts.minimums.len != 0) return null;
-        const part = parts[self.slot];
-        const wait = part.wait_position orelse return null;
-        const pinned = readers[self.slot].proof.visibility_window.?.applied_position;
-        if (pinned == 0) return null;
-        const position = if (part.position_hint) |hint| hint.watchAt(pinned) else pinned;
-        return .{ .ctx = part.ctx, .position_hint = part.position_hint, .position = position, .wait = wait };
+        // inspect picked the first owner at this minimum. A remote owner
+        // or a lagging index may tie with a primary we can actually watch.
+        // Couple the wake to that slot so only it bypasses a stationary hint.
+        var left = self.limiting;
+        for (self.slot..readers.len) |i| {
+            const proof = readers[i].proof;
+            const window = proof.visibility_window.?;
+            if (std.mem.readInt(u128, &window.upper, .big) != self.upper) continue;
+            const part = parts[i];
+            if (proof.target_revision == proof.read_revision and window.applied_position != 0 and part.wait_position != null) {
+                self.slot = i;
+                self.group = proof.group_id;
+                self.lag = 0;
+                const pinned = window.applied_position;
+                const position = if (part.position_hint) |hint| hint.watchAt(pinned) else pinned;
+                return .{ .ctx = part.ctx, .position_hint = part.position_hint, .position = position, .wait = part.wait_position.? };
+            }
+            left -= 1;
+            if (left == 0) break;
+        }
+        return null;
     }
 
     // Only a tighter bottleneck earns shorter waits. A moving primary
@@ -2097,6 +2124,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
     const budget = opts.replay_budget.?;
     var previous_start = capture_start;
     var pace: AlignmentPace = .{};
+    var unspent_ns: u64 = 0;
     var reported_disjoint = false;
     var local_indexes: [64]usize = undefined;
     const indexes = if (opts.parallel != null and participants.len > local_indexes.len)
@@ -2108,9 +2136,14 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         try opts.check();
         budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
         const floor = opts.floor_time orelse 0;
-        const round = Alignment.inspect(readers, floor);
+        var round = Alignment.inspect(readers, floor);
         // No shard has reached the requested floor. Release all pins.
         if (opts.floor_time != null and round.max_upper <= floor) return error.StatementFloorPending;
+        // A non-row apply can wake the watch without advancing visibility.
+        // Throttle repeated remote probes only until the original cadence
+        // boundary. An early probe must not push the next one further out.
+        const paced = unspent_ns != 0 and !round.improved(pace.best.?);
+        const progress = if (paced) null else round.progressWait(participants, readers, opts);
         if (opts.capture_turn) |turn| {
             // The fault ladder releases delivery only once the original
             // statement observes incompatible windows. No key or request
@@ -2133,15 +2166,23 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         // structural admission too, and retains the original deadline.
         if (pace.yieldCohort(round, opts.capture_turn)) return null;
         const now = budget.nowNs();
-        var wait = retryRemaining(pace.next(round), previous_start, now);
+        // Charge the unused part back once when resuming a stride. Repinning
+        // and validation since the wake count toward the time already spent.
+        const stride = if (paced) unspent_ns else pace.next(round);
+        if (paced) pace.idle_ns += stride;
+        var wait = retryRemaining(stride, previous_start, now);
         if (budget.deadline_ns) |end| wait = @min(wait, end -| now);
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
-        const woke = wait != 0 and try opts.sleep(budget, wait, .alignment, round.progressWait(participants, readers, opts));
+        const woke = wait != 0 and if (paced)
+            try opts.sleep(budget, wait, .paced, null)
+        else
+            try opts.sleep(budget, wait, .alignment, progress);
         try opts.check();
         previous_start = budget.nowNs();
         // next() accounts for the planned cadence. Early notifications
         // must not exhaust the idle grace while this cohort is progressing.
-        if (woke) pace.idle_ns -|= retryRemaining(wait, now, previous_start);
+        unspent_ns = if (woke) retryRemaining(wait, now, previous_start) else 0;
+        pace.idle_ns -|= unspent_ns;
         var remaining: u64 = std.math.maxInt(u64);
         if (budget.deadline_ns) |end| remaining = end -| previous_start;
         if (opts.deadline_ns) |end| remaining = @min(remaining, end -| time.monotonicNs());
@@ -2831,7 +2872,8 @@ test "retained read client search cohort preserves hot ranges across slower idle
 test "retained read client search cohort treats a limiting applied wake as a hint only" {
     const T = visibility_clock.Time;
     const Probe = struct {
-        fn park(raw: *anyopaque, position: u64, duration: u64) !?ProgressWake {
+        fn park(raw: *anyopaque, position: u64, duration: u64, timing: ?*ProgressTiming) !?ProgressWake {
+            if (timing) |t| t.register_ns +|= 1;
             const owner = Fixture.Owner.get(raw);
             try std.testing.expectEqual(4, owner.id);
             try std.testing.expectEqual(41, position);
@@ -2848,7 +2890,7 @@ test "retained read client search cohort treats a limiting applied wake as a hin
             return Fixture.Owner.get(raw).initial;
         }
 
-        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64) !?ProgressWake {
+        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64, _: ?*ProgressTiming) !?ProgressWake {
             const owner = Fixture.Owner.get(raw);
             try std.testing.expectEqual(@as(?u64, 42), owner.initial);
             try std.testing.expectEqual(42, cursor);
@@ -2882,11 +2924,15 @@ test "retained read client search cohort treats a limiting applied wake as a hin
     var opts = Fixture.options;
     var turn: CaptureQueue.Turn = .{};
     opts.capture_turn = &turn;
-    const round = Alignment.inspect(&readers, 0);
+    var round = Alignment.inspect(&readers, 0);
     const hint = round.progressWait(&parts, &readers, opts).?;
+    turn.phase_start = time.monotonicNs();
     for ([_]bool{ false, true, false }) |expected| {
         try std.testing.expectEqual(expected, try opts.sleep(.init(null), 1, .alignment, hint));
     }
+    try std.testing.expectEqual(3, turn.alignment_requested_ns);
+    try std.testing.expectEqual(3, turn.alignment_watch.register_ns);
+    try std.testing.expect(turn.alignment_overrun_ns <= turn.alignment_wait_ns);
     try std.testing.expectEqual(2, turn.alignment_parks);
     try std.testing.expectEqual(1, turn.alignment_wakes);
     try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
@@ -2936,7 +2982,8 @@ test "retained read client search cohort treats a limiting applied wake as a hin
     try std.testing.expect(round.progressWait(&parts, &readers, opts) == null);
     opts.floor_time = null;
     readers[1].proof.target_revision += 1;
-    try std.testing.expect(Alignment.inspect(&readers, 0).progressWait(&parts, &readers, opts) == null);
+    var lagging = Alignment.inspect(&readers, 0);
+    try std.testing.expect(lagging.progressWait(&parts, &readers, opts) == null);
     parts[1].wait_position = null;
     try std.testing.expect(round.progressWait(&parts, &readers, opts) == null);
 }
@@ -3237,6 +3284,118 @@ test "retained read client search cohort isolates installing bounds and rediscov
             try std.testing.expectEqual(@as(usize, @intFromBool(!malformed)), turn.window_retries);
             for (&states) |*state| try std.testing.expectEqual(0, state.held + state.pinned);
         }
+    }
+}
+
+test "retained read client search cohort wakes a watchable owner tied with a remote minimum" {
+    const Clock = struct {
+        observed: *Fixture,
+        repin_ns: u64,
+        requested_ns: ?u64 = null,
+
+        // Apply wakes the reader three quarters through the first 1 ms
+        // period. A stationary interval may defer the next remote probe
+        // until the original boundary, never a fresh doubled interval.
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!self.observed.signal.load(.acquire)) return .{ .nanoseconds = 0 };
+            const repin_elapsed_ns = if (self.observed.total_pins > 1) self.repin_ns else 0;
+            return .{ .nanoseconds = 750_000 + repin_elapsed_ns + (self.requested_ns orelse 0) };
+        }
+        fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (timeout != .duration or self.requested_ns != null) return error.Canceled;
+            self.requested_ns = @intCast(timeout.duration.raw.nanoseconds);
+            if (self.repin_ns == 0) return error.Canceled;
+        }
+        fn wait(raw: *anyopaque, cursor: u64, duration: u64, _: ?*ProgressTiming) !?ProgressWake {
+            const state = Fixture.Owner.get(raw).state;
+            try std.testing.expectEqual(0, state.held);
+            if (state.signal.load(.acquire)) {
+                // Only the remote minimum needed a second retry at the
+                // original boundary. Resume watching the new cursor.
+                try std.testing.expectEqual(2, state.total_pins);
+                try std.testing.expectEqual(7, cursor);
+                try std.testing.expectEqual(2 * std.time.ns_per_ms, duration);
+                return error.Canceled;
+            }
+            try std.testing.expectEqual(1, state.total_pins);
+            try std.testing.expectEqual(6, cursor);
+            state.signal.store(true, .release);
+            return .{ .applied = 7 };
+        }
+        fn prefix(raw: *anyopaque) ?u64 {
+            Fixture.Owner.get(raw).probed += 1;
+            return 7;
+        }
+    };
+    var clock = std.Io.failing.vtable.*;
+    clock.now = Clock.now;
+    clock.sleep = Clock.sleep;
+    const T = visibility_clock.Time;
+    const ids = [_]u64{ 1, 2, 3 };
+    const Case = struct { local: u64, stalled: bool = false, repin_ns: u64 = 0 };
+    for ([_]Case{
+        .{ .local = 3 },
+        .{ .local = 1 },
+        .{ .local = 3, .stalled = true },
+        .{ .local = 3, .stalled = true, .repin_ns = 100_000 },
+        .{ .local = 3, .stalled = true, .repin_ns = 350_000 },
+    }) |case| {
+        const local = case.local;
+        const stalled = case.stalled;
+        var states: [ids.len]Fixture = undefined;
+        var owners: [ids.len]Fixture.Owner = undefined;
+        var parts: [ids.len]Participant(Fixture.Pin) = undefined;
+        for (ids, &states, &owners, &parts) |id, *state, *owner, *part| {
+            const domain: [16]u8 = @splat(@intCast(id));
+            const first = visibility_clock.Window.init(@splat(1), domain, if (id == 2)
+                .{ .since = T.tick(8), .upper = T.tick(10) }
+            else
+                .{ .since = T.tick(3), .upper = T.tick(8) }, 5, 6);
+            state.* = .{
+                .independent = true,
+                .width = 1,
+                .idle_id = id,
+                .windows = .{ first, first },
+                .next_idle = if (stalled) first else visibility_clock.Window.init(@splat(1), domain, .{ .since = T.tick(3), .upper = T.tick(9) }, 7, 7),
+                .alignment = if (stalled) .overtake else .recover,
+            };
+            owner.* = .{ .id = id, .state = state, .lag = 0 };
+            part.* = owner.participant("", null);
+            if (id == local) {
+                owner.hint.load = Clock.prefix;
+                part.position_hint = &owner.hint;
+                part.wait_position = Clock.wait;
+            }
+        }
+        var turn: CaptureQueue.Turn = .{};
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        var timer = Clock{ .observed = &states[local - 1], .repin_ns = case.repin_ns };
+        opts.replay_budget = .initIo(null, .{ .userdata = &timer, .vtable = &clock });
+        opts.capture_turn = &turn;
+        const result = acquireRouted(Fixture.Pin, std.testing.allocator, &parts, &ids, opts);
+        if (stalled) {
+            // Cancel in the remainder or after the watch is armed again.
+            try std.testing.expectError(error.Canceled, result);
+            const expected: ?u64 = if (case.repin_ns >= 250_000) null else 250_000 - case.repin_ns;
+            try std.testing.expectEqual(expected, timer.requested_ns);
+            try std.testing.expectEqual(1, turn.alignment_wakes);
+            const pins: usize = if (case.repin_ns == 0) 2 else 3;
+            try std.testing.expectEqual(pins, turn.alignment_repins);
+            try std.testing.expectEqual(pins, states[0].total_pins);
+            for (&states) |*state| try std.testing.expectEqual(0, state.held + state.pinned);
+            continue;
+        }
+        var cohort = try result;
+        defer cohort.deinit();
+        try std.testing.expect(timer.requested_ns == null);
+        try std.testing.expectEqual(local, turn.waiting_group);
+        try std.testing.expectEqual(1, turn.alignment_wakes);
+        try std.testing.expectEqual(2, turn.alignment_repins);
+        try std.testing.expectEqual(0, owners[local - 1].probed);
+        try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
     }
 }
 
@@ -4349,7 +4508,7 @@ test "retained read client search cohort interrupts only failed published pin co
             if (self.scenario == .no_position or self.owner.state.held != 0) return null;
             return self.position;
         }
-        fn park(raw: *anyopaque, position: u64, duration: u64) !?ProgressWake {
+        fn park(raw: *anyopaque, position: u64, duration: u64, _: ?*ProgressTiming) !?ProgressWake {
             const self = get(raw);
             try std.testing.expectEqual(0, self.owner.state.held + self.owner.state.pinned);
             if (self.scenario == .released) {
