@@ -489,6 +489,19 @@ pub const testing = if (@import("builtin").is_test) struct {
         var auth = prior.authority;
         auth.voters = changed;
         auth.commit_index = commit.published.revision;
+        // A lost collect reply is still recoverable under the original
+        // reporters. Even the unchanged second voter needs a new approval
+        // before it can supply live evidence for the restarted cohort.
+        const survivor: change.Command = .{ .inspect = .{ .ref = prior.ref, .slot = .{ .part = .approval, .index = 2 } } };
+        {
+            const historical = try change.prepare(owner, &revised, group, auth, prior.start, &.{
+                .inspect = .{ .ref = prior.ref, .collected = true },
+            });
+            try t.expectEqual(commit.decision, historical.progress.decision.?);
+            try t.expectEqual(changed[0].reporter, historical.progress.live.?.reporters[0]);
+            try t.expectEqual(0, historical.changes.items.len);
+            try t.expectError(error.CheckpointActivationChanged, change.prepare(owner, &revised, group, auth, prior.start, &survivor));
+        }
         const signer: usize = @intCast(changed[0].node - 1);
         const fresh = try files.testing.install(a, c.successor.scope, commit.decision.cut.cohort, &c.successor.replicas[0], 1, changed[0].reporter, roots[signer], &pq[signer]);
         const update = try change.prepare(owner, &revised, group, auth, prior.start, &.{
@@ -534,6 +547,31 @@ pub const testing = if (@import("builtin").is_test) struct {
             resumed.commit_index = auth.commit_index;
             const retry = try change.prepare(owner, &revised, group, resumed, recovered.start, &vote);
             try t.expectEqual(0, retry.changes.items.len);
+        }
+        {
+            // Pair the survivor's valid new classical vote with its genuine
+            // pre-restart ML-DSA-87 vote. Neither retry nor cold recovery
+            // may accept this as the current proof, even with all rows present.
+            const address: change.Address = .{ .data = data, .part = .approval, .slot = 2 };
+            const row = try address.key(&buf, group);
+            const proof = try activation.Approval.decode(revised.rows.get(row).?);
+            const valid: change.Command = .{ .approve = .{
+                .ref = recovered.ref,
+                .cut = decision.cut,
+                .node = resumed.voters[1].node,
+                .proof = proof,
+            } };
+            var mixed = valid;
+            mixed.approve.proof.pq = commit.approvals[1].pq;
+            try t.expectError(error.SignatureVerificationFailed, change.prepare(owner, &revised, group, resumed, recovered.start, &mixed));
+            try revised.put(row, &mixed.approve.proof.encode());
+            try t.expectError(error.SignatureVerificationFailed, load(a, owner, &revised, bounds, data, null));
+            try t.expectError(error.SignatureVerificationFailed, change.prepare(owner, &revised, group, resumed, recovered.start, &survivor));
+            try t.expectError(error.SignatureVerificationFailed, change.prepare(owner, &revised, group, resumed, recovered.start, &publish));
+            try revised.put(row, &proof.encode());
+            const inspected = try change.prepare(owner, &revised, group, resumed, recovered.start, &survivor);
+            const encoded = try std.json.Stringify.valueAlloc(owner, valid, .{});
+            try t.expectEqual(change.Progress.commandDigest(encoded), inspected.progress.receipt.?.evidence_sha256);
         }
         const ready = try change.prepare(owner, &revised, group, resumed, recovered.start, &publish);
         const publication = ready.publication.?;
