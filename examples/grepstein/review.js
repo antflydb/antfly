@@ -201,7 +201,8 @@ function reviewControls(side, original, page, version, pipeline, expectedGenerat
       }
       if (!receipt || !data.text) throw new Error("Source changed. Search again.");
       const info = document.createElement("p"), text = document.createElement("pre");
-      info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
+      info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " +
+        (receipt.reason === "review_state" ? "Check the earlier review against the current transcript" : receipt.reason) +
         (data.verified ? " · Verified by " + head.reviewer : data.correction_displaced ? " · Previous correction displaced" : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;

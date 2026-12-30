@@ -612,7 +612,8 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				}
 				// A review resolves only the exact disputed evidence the
 				// reviewer saw. Source, stamp and structural checks stay hard.
-				if reason != "" || proof.allowMissing {
+				revisit := len(comparisons) != 0 && comparisons[0].revisitPage == units+1
+				if reason != "" || proof.allowMissing || revisit {
 					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
 					if primaryIssue != "" {
 						blocked = fmt.Errorf("%s: page %d failed v1 comparison (%s)", id, units+1, primaryIssue)
@@ -623,7 +624,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					// A listed terminal failure has already passed the manifest,
 					// v1 failure inventory and literal evidence checks above.
 					retained := proof.allowMissing && p.Status == "failed_ocr"
-					if review == nil || (reason != "" && !nativeReview && !attemptedReview && !retained) {
+					if review == nil || ((reason != "" || revisit) && !nativeReview && !attemptedReview && !retained) {
 						if reportPage(reason) {
 							units++
 							continue

@@ -201,6 +201,7 @@ type comparisonSet struct {
 	availableV1        bool
 	report             *failureReport
 	previewPage        int
+	revisitPage        int
 	primary, secondary *literalBaseline
 }
 

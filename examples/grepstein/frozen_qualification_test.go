@@ -166,7 +166,7 @@ func checkFrozenPreview(t *testing.T, client *http.Client, row int, x frozenWind
 		return
 	}
 	var view reviewComparison
-	b, text, err := inspectTranscript(t.Context(), client, "https://replay.invalid/tables/pdf", x.ID, correctedUnits, doc, issue.Page, reviewEvent{}, &view, true)
+	b, text, err := inspectTranscript(t.Context(), client, "https://replay.invalid/tables/pdf", x.ID, correctedUnits, doc, issue.Page, reviewEvent{}, &view, transcriptInspection{readOnly: true})
 	gen := strconv.FormatUint(issue.Generation, 10)
 	if err != nil {
 		t.Errorf("unavailable review at row %d page %d", row, issue.Page)

@@ -875,7 +875,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
 				for _, readOnly := range []bool{true, false} {
 					var view reviewComparison
-					binding, text, e := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 27, reviewEvent{}, &view, readOnly)
+					binding, text, e := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 27, reviewEvent{}, &view, transcriptInspection{readOnly: readOnly})
 					if binding != nil || text != "" || len(view.InheritedFailures) > 0 {
 						t.Fatalf("issued binding for rejected sibling %+v", view)
 					}
@@ -924,7 +924,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
 				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
 				var view reviewComparison
-				binding, _, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 26, reviewEvent{}, &view, true)
+				binding, _, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 26, reviewEvent{}, &view, transcriptInspection{readOnly: true})
 				if err != nil || binding == nil || view.Repair == nil {
 					t.Fatalf("failed predecessor unavailable for correction: %+v %v", view, err)
 				}
@@ -964,7 +964,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
 				for _, readOnly := range []bool{true, false} {
 					var view reviewComparison
-					binding, literal, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 25+selected, reviewEvent{}, &view, readOnly)
+					binding, literal, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 25+selected, reviewEvent{}, &view, transcriptInspection{readOnly: readOnly})
 					if problem == "inherited" {
 						if err != nil || binding == nil || binding.Change != "both_literal_regression" || literal != "One two" || view.Repair != nil || len(view.InheritedFailures) != 1 || view.InheritedFailures[0] != 26 {
 							t.Fatalf("unavailable verification %+v %+v %v", binding, view, err)
@@ -979,7 +979,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
 				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
 				var view reviewComparison
-				binding, _, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 27, reviewEvent{}, &view, true)
+				binding, _, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 27, reviewEvent{}, &view, transcriptInspection{readOnly: true})
 				if err != nil || binding != nil || view.Repair == nil || view.Repair.Text != "One two" ||
 					len(view.Repair.FailedPages) != 1 || view.Repair.FailedPages[0] != 26 ||
 					view.Primary != "One two three four" || view.Secondary != view.Primary {

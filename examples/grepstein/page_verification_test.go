@@ -436,6 +436,24 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		cmd.Action, cmd.Previous = "revoke", ledger[headKey].Event
 		request(route, &cmd, 200)
 		available("revoked", 0, 0)
+
+		// The next generation is identical and has no machine warning.
+		// Require a fresh binding without making unrelated clean pages editable.
+		current++
+		legacy, allowPreview = text, true
+		defer func() { legacy, allowPreview = "", false }()
+		available("stale", 0, 0)
+		revoked := ledger[headKey]
+		delete(ledger, headKey)
+		request(route, nil, 409)
+		ledger[headKey] = revoked
+		p = request(route, nil, 200)
+		if p.Binding == nil || p.Verified || p.Binding.Reason != "review_state" {
+			t.Fatal("missing generation-bound review of an earlier decision")
+		}
+		cmd = reviewCommand{Action: "verify", Version: version, Row: "42", Previous: revoked.Event, Verification: p.Binding}
+		request(route, &cmd, 200)
+		available("", 0, 1)
 	})
 	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
 		failed = true
