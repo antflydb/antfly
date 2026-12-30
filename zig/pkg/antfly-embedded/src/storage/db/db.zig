@@ -10327,7 +10327,7 @@ pub const DB = struct {
             if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
             defer self.core.unlockApplyShared();
             var early: apply_receipts.visibility.MetadataReceipt = .{};
-            if (try early.prepareAt(self.core.store, identity, .{ .rows = .{ .batch = &request, .clock = clock } }, self.statementBinding()) == null)
+            if (try early.prepareAt(self.core.store, identity, .mutation(&request, clock), self.statementBinding()) == null)
                 return null;
         }
         try self.batchInternal(request, null, opts);

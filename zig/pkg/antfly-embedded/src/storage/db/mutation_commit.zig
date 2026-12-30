@@ -1485,10 +1485,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
-                else if (timeline_merge or timeline_group or timeline_review or timeline_cleanup)
+                else if (timeline_group or timeline_review)
                     .{ .control = opts.timeline_clock.?.lineage }
                 else
-                    .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
+                    .mutation(&incoming_req, opts.timeline_clock);
                 ordered_writes = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, identity, effect, .{
                     .root = S.ownerField(self, "root_incarnation").*,
                     .namespace = S.ownerField(self, "core").*.identity_namespace,

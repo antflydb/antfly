@@ -843,6 +843,16 @@ pub const MetadataReceipt = struct {
         close: struct { owner: Owner, through: Time },
         // Legacy resolutions cannot infer the timestamp of a 2PC decision.
         legacy_resolution,
+
+        // Both the pre-schema replay probe and durable apply must retain the
+        // lineage of a copy or cleanup without assigning it a new row time.
+        pub fn mutation(batch: *const @import("db/types.zig").BatchRequest, clock: ?RowClock) Effect {
+            if (clock) |stamp| {
+                if (batch.merge_replication != null or batch.graph_endpoint_cleanup)
+                    return .{ .control = stamp.lineage };
+            }
+            return .{ .rows = .{ .batch = batch, .clock = clock } };
+        }
     };
 
     pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
