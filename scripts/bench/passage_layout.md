@@ -812,6 +812,13 @@ or changed hit digest fails the trial.
   transiently throughout that synchronous count. Existing hits and pinned
   handles remain valid. The driver requires more bypasses within the
   sweep than either control. An inactive guard is inconclusive.
+* With `--prime`, the `counter` arm sets
+  `ANTFLY_EXPERIMENT_RANGE_PRIMARY_COUNT=1`. It reads the range-local
+  count committed with primary mutations for an unfiltered owned range.
+  Older stores lacking the counter still use the ordinary scan. Invalid
+  encodings return an error. The driver requires a real counter hit and
+  an independent physical row count after both timed passes. Filtered
+  reads, subranges and user-visible eligibility checks are unchanged.
 * The control uses the fixture's 64 MiB LSM cache. The `lsm32`, `lsm16`,
   `lsm8` and `lsm4` arms change only its capacity in MiB. Compare actual
   occupancy and charged memory at idle, after the first pass and after the
@@ -819,6 +826,14 @@ or changed hit digest fails the trial.
 * `resident16` enables a 16 MiB hot posting budget. `selected` reads
   contiguous selected posting ranges. `adaptive` uses selection density
   to limit those reads. `lsm16-adaptive` combines two treatments.
+* `startup` routes small DB requests through a 64 MiB page-backed pool
+  until the first full-index synchronization. Large requests and spills
+  use the ordinary allocator. After synchronization the pool admits no
+  new requests. Empty slabs are returned immediately and surviving
+  allocations remain valid until their owners free them. The receipt
+  reports peak and retained backing bytes at that barrier, plus missed
+  slab allocations. Neither the count sweep nor the search passes use
+  this pool for new allocations.
 * `--hold-mib` keeps touched anonymous pages in the observer during
   measurement. `relief` holds 128 MiB less by default. This simulates
   reclaiming memory before serving. The embedded DB does no extra
@@ -848,6 +863,49 @@ and after each pass. These measurements overlap and sample at slightly
 different times. The last child sample can be null if the process has
 exited. A missing earlier sample invalidates the run.
 
+Add `--trace-open` for diagnostic runs. Each timed process records
+requested bytes and Linux anonymous RSS before opening, after each major
+open step, after synchronization, at idle, after each search pass and
+after teardown. The seed build keeps its normal allocator. Keep traced
+and untraced comparisons separate because allocator instrumentation can
+affect timing and allocation lifetimes.
+
+The `ownership` list records allocations routed through the fixture's DB
+allocator, including calls from workers. Stage names refer to the opening
+thread. Text and dense index markers may be absent with parallel opening.
+The `replayed`, `journals`, `launched` and `optional` markers separate
+the synchronous replay decision, graph cleanup and generated journal
+resume, index worker startup and optional runtime startup. A marker
+records crossing that boundary even if the work was skipped.
+Worker activity may overlap a sample. The three `by_size` buckets cover
+requests up to 32 KiB, above 32 KiB through 1 MiB, and above 1 MiB.
+`sampled` and `idle` cover only a sparse sample of virtual pages seen by
+the allocator. Never extrapolate them to the entire heap. A resident
+page without any tracked request can have another owner.
+
+The final sample must have zero outstanding requests and empty allocation
+buckets. RSS can remain positive after close. Compare repeated controls
+on the same tree before interpreting a change in RSS. Use an ordinary
+untraced run for performance decisions.
+
+The vector and posting inventory stays fixed, but writable opens can
+rotate WALs or change LSM runs. The `files` entry records file count and
+total bytes by suffix before opening, including LSM tables (`.tbl`),
+journals, logs, vector and posting WALs (`.afvw` and `.afpw`), and
+segments (`.seg`).
+Compare matching reopen positions across runs if a spike recurs at a
+particular position. Counts alone cannot establish identical LSM state.
+
+For an isolated comparison add `--clone-storage`. After conditioning, each
+probe gets a fresh directory on the same disposable volume. Hard links
+preserve the immutable vector and posting inodes. Other files are copied
+while the database is closed. The driver verifies a SHA-256 manifest of
+their relative paths and contents before every probe and requires it to
+match across the series. It drops clean file pages before opening and
+checks the immutable inventory again after search. Copying and verification
+are outside the measured process. Use ordinary repeated writable opens
+separately to study accumulated maintenance debt.
+
 The first and last arms must be controls. Both must pass the pressure
 screen above, show device reads and file refaults on the repeat, and
 show sampled posting returns equivalent to at least 10% of the file's
@@ -856,6 +914,10 @@ same page can count more than once. Reject warm starts above 1% of
 posting or vector pages and check that each requested treatment actually ran.
 Inspect `status.json` before comparing results. Preserve rejected
 calibrations separately. Only controls need to remain under pressure.
+An interrupted series has no valid comparison. On failure before the
+status check the driver attempts to save `failure.json` with the stage,
+exception type and available cgroup memory event counters. The counters
+cover the entire container lifetime, including the seed and earlier arms.
 
 A short run screens for large differences. Use more queries, reverse
 treatment order and repeat on independent runs before drawing conclusions.

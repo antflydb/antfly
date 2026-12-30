@@ -4836,6 +4836,7 @@ pub const DB = struct {
             }
             if (opts.initial_owner_range) |initial| try range_state_mod.initializeOwnerRange(alloc, &opened_primary.store, initial);
             profile.primary_store_ns = elapsedSince(open_primary_started_ns);
+            @import("open_memory.zig").mark("primary");
             const core_resources_started_ns = monotonicTimeNs();
             // openCoreResourcesFromPrimaryStore assumes ownership on entry,
             // including all of its error paths.
@@ -4875,6 +4876,7 @@ pub const DB = struct {
                 if (backend_runtime.io()) |borrowed_io| checkpoint.io = borrowed_io;
             }
             profile.core_resources_ns = elapsedSince(core_resources_started_ns);
+            @import("open_memory.zig").mark("core");
             const async_context = try runtime_alloc.create(AsyncContext);
             owned_async_context = async_context;
             const executor = try runtime_alloc.create(derived_executor_mod.Executor);
@@ -5110,6 +5112,7 @@ pub const DB = struct {
             }
             try db.initializeTableStorage(opts.table_storage, stored_settings, admitted_primary_policy, if (opts.open_mode == .writer) opts.primary_open_observer else null);
             profile.table_storage_ns = elapsedSince(table_storage_started_ns);
+            @import("open_memory.zig").mark("source_vectors");
             if (opts.physical_root_mode == .filesystem_managed) {
                 if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
                 // Read-only status needs the same receiver identity as the
@@ -5257,6 +5260,7 @@ pub const DB = struct {
                 if (opts.defer_index_backfill_on_open) try db.core.loadIndexesDeferredBackfill() else try db.core.loadIndexes();
                 profile.load_indexes_ns = elapsedSince(load_indexes_started_ns);
             }
+            @import("open_memory.zig").mark("indexes");
             if (!openModeRequiresReadOnlyBackends(opts.open_mode))
                 db.graph_endpoint_jobs_possible.store(db.core.hasGraphIndexes() or (db.core.store.hasGraphEndpointCleanup() catch true), .release);
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) {
@@ -5364,6 +5368,7 @@ pub const DB = struct {
             }
             const replay_with_workers = opts.background_derived_replay_on_open and db.start_index_workers and
                 effective_executor.backend == .io_threaded;
+            @import("open_memory.zig").mark("before_replay");
             if (opts.open_mode.allowsReplay() and !opts.defer_derived_replay_on_open and !opts.defer_index_backfill_on_open and !replay_with_workers) {
                 const replay_started_ns = monotonicTimeNs();
                 replayPendingDerivedBatches(&db, null, null, .{}) catch |err| switch (err) {
@@ -5377,6 +5382,7 @@ pub const DB = struct {
                 };
                 profile.replay_pending_derived_ns = elapsedSince(replay_started_ns);
             }
+            @import("open_memory.zig").mark("replayed");
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) {
                 // A crash after the primary split commit can leave a durable
                 // source fence active. Finish its replayable prune pages before
@@ -5391,6 +5397,7 @@ pub const DB = struct {
             if (optional_runtime_workers_enabled) {
                 try db.resumeGeneratedReplayFromJournalIfNeeded();
             }
+            @import("open_memory.zig").mark("journals");
             if (db.start_index_workers) {
                 const start_workers_started_ns = monotonicTimeNs();
                 try startAsyncWorkers(&db);
@@ -5399,11 +5406,13 @@ pub const DB = struct {
                 }
                 profile.start_index_workers_ns = elapsedSince(start_workers_started_ns);
             }
+            @import("open_memory.zig").mark("launched");
             if (optional_runtime_workers_enabled) {
                 const start_optional_started_ns = monotonicTimeNs();
                 try db.startOptionalRuntimes();
                 profile.start_optional_runtimes_ns = elapsedSince(start_optional_started_ns);
             }
+            @import("open_memory.zig").mark("optional");
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) {
                 // A durable outbox is a write-ordering obligation, not a read
                 // availability dependency. Stable resident owners schedule
@@ -5430,6 +5439,7 @@ pub const DB = struct {
                 try db.core.store.enableProtectedReplayCredit();
             }
             if (db.core.primary_store_owner.lsmBackend()) |primary| primary.finishOwnerOpen();
+            @import("open_memory.zig").mark("workers");
             profile.total_ns = monotonicTimeNs() - open_started_ns;
             if (openProfileEnabled()) {
                 logOpenProfile(path, opts.open_mode, db.start_index_workers, profile);
@@ -59968,7 +59978,7 @@ pub const DB = struct {
                             identity_stats.live_ordinals
                         else fallback: {
                             if (primary_doc_count_fallback == null) {
-                                primary_doc_count_fallback = self.scanPrimaryDocCount(self.core.byteRange()) catch 0;
+                                primary_doc_count_fallback = self.ownedPrimaryDocCount() catch 0;
                             }
                             break :fallback if (primary_doc_count_fallback.? > 0)
                                 primary_doc_count_fallback.?
@@ -60125,7 +60135,7 @@ pub const DB = struct {
                 indexed_doc_count = @max(indexed_doc_count orelse 0, entry.snapshot().liveDocCount());
             }
         }
-        const visible_doc_count = indexed_doc_count orelse try self.scanPrimaryDocCount(byte_range);
+        const visible_doc_count = indexed_doc_count orelse try self.ownedPrimaryDocCount();
         const async_indexing = self.async_context.stats.snapshot();
         const identity_stats = try self.diagnosticDocIdentityStats(byte_range);
         const repair_summary = try self.artifactRepairSummaryRootSnapshot(alloc);
@@ -60770,6 +60780,47 @@ pub const DB = struct {
         }
     }
 
+    // Only for the entire unfiltered range under shared apply admission.
+    // Partial scans and independent audits always count physical keys.
+    fn ownedPrimaryDocCount(self: *DB) !u64 {
+        if (@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RANGE_PRIMARY_COUNT"))
+            return self.primaryDocCountWithCounter();
+        return self.scanPrimaryDocCount(self.core.byteRange());
+    }
+
+    fn currentRangeCounter(self: *DB) !?u64 {
+        // During a transfer the store can contain staged rows that do not
+        // contribute to live ownership. Leave those audits on the scan path.
+        if (self.core.splitState() != null) return null;
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }) |key| {
+            _ = read.get(key) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => return err,
+            };
+            return null;
+        }
+        const raw = read.get(range_state_mod.range_key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        const pinned = if (raw) |bytes| try range_state_mod.decodeRangeBorrowed(bytes) else types.ByteRange{ .start = "", .end = "" };
+        const owned = self.core.byteRange();
+        if (!std.mem.eql(u8, pinned.start, owned.start) or !std.mem.eql(u8, pinned.end, owned.end)) return null;
+        return range_cardinality.loadFromTxn(&read);
+    }
+
+    fn primaryDocCountWithCounter(self: *DB) !u64 {
+        // A legacy database can lack a counter. Corruption and read errors
+        // must not turn into a successful zero count.
+        if (try self.currentRangeCounter()) |count| {
+            if (comptime @import("builtin").is_test) @import("open_memory.zig").used_counter = true;
+            return count;
+        }
+        return self.scanPrimaryDocCount(self.core.byteRange());
+    }
+
     fn scanPrimaryDocCount(self: *DB, byte_range: types.ByteRange) !u64 {
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
@@ -60979,7 +61030,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("primaryDocCount", .{ self, alloc });
         lockApplyShared(self);
         defer self.core.unlockApplyShared();
-        return try self.scanPrimaryDocCount(self.core.byteRange());
+        return self.ownedPrimaryDocCount();
     }
 
     /// Cheap startup audit for the crash window where generated replay has no
@@ -195867,6 +195918,48 @@ test "db range cardinality rebases local producer receipts without replay on reo
     }
     try std.testing.expect(!try db.generatedCoverageReplayNeeded(a));
     try std.testing.expectEqual(@as(usize, 0), try db.ensureGeneratedCoverageRecoveryIntents(a));
+}
+
+test "lifetime pressure owned count agrees with physical rows through legacy fallback and reopen" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const options = OpenOptions{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } };
+    {
+        var db = try DB.open(a, std.mem.span(path), options);
+        defer db.close();
+        try std.testing.expectEqual(@as(u64, 0), try db.primaryDocCountWithCounter());
+        try db.batch(.{ .writes = &.{
+            .{ .key = "a", .value = "{}" },
+            .{ .key = "b", .value = "{}" },
+        } });
+        try std.testing.expectEqual(@as(u64, 2), try db.primaryDocCountWithCounter());
+        try db.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"n\":2}" }} });
+        try db.batch(.{ .deletes = &.{"a"} });
+        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter());
+        try db.sync(true);
+    }
+    var db = try DB.open(a, std.mem.span(path), options);
+    defer db.close();
+    try std.testing.expectEqual(try db.scanPrimaryDocCount(db.core.byteRange()), try db.primaryDocCountWithCounter());
+    try std.testing.expectEqual(@as(?u64, 1), try db.currentRangeCounter());
+    for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }) |key| {
+        try db.core.store.put(key, "staging");
+        try std.testing.expectEqual(@as(?u64, null), try db.currentRangeCounter());
+        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter());
+        try db.core.store.delete(key);
+    }
+    const other = try range_state_mod.encodeRangeAlloc(a, .{ .start = "c", .end = "" });
+    defer a.free(other);
+    try db.core.store.put(range_state_mod.range_key, other);
+    try std.testing.expectEqual(@as(?u64, null), try db.currentRangeCounter());
+    try db.core.store.delete(range_state_mod.range_key);
+    try db.core.store.put(&internal_keys.range_document_count_key, "bad");
+    try std.testing.expectError(error.InvalidRangeDocumentCount, db.primaryDocCountWithCounter());
+    try db.core.store.delete(&internal_keys.range_document_count_key);
+    try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter());
 }
 
 test "db range cardinality remains exact across mutations and reopen" {

@@ -93,6 +93,10 @@ const Bin = struct {
 pages: Allocator,
 fallback: Allocator,
 construction: ?*ConstructionPool = null,
+// A startup pool admits allocations through the initial synchronization
+// barrier only. Its region outlives every worker that may free a survivor.
+startup: bool = false,
+sealed: std.atomic.Value(bool) = .init(false),
 bins: [class_count]Bin = @splat(.{}),
 // Count page backing only. It overlaps requested bytes in the linked probe.
 committed: std.atomic.Value(usize) = .init(0),
@@ -121,6 +125,21 @@ pub fn useStoragePool(self: *Self, physical: ?*const fn () callconv(.c) u8) !voi
     return self.useScopedPool(ConstructionPool.storage_capacity, physical, true);
 }
 
+/// Configure before publishing the allocator, once per owner. Startup and
+/// construction scopes are mutually exclusive.
+pub fn useStartupPool(self: *Self, bytes: usize) !void {
+    try self.useConstructionPool(bytes, null);
+    self.startup = true;
+}
+
+/// Stop admitting new allocations without changing the allocator seen by
+/// existing objects. A free on another thread still routes by address.
+pub fn finishStartup(self: *Self) void {
+    std.debug.assert(self.startup);
+    self.sealed.store(true, .release);
+    self.drainSpares(true);
+}
+
 fn useScopedPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8, include_storage: bool) !void {
     std.debug.assert(self.construction == null and self.committed.load(.monotonic) == 0);
     const pool = try std.heap.page_allocator.create(ConstructionPool);
@@ -134,12 +153,15 @@ fn useScopedPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c)
 fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
     if (self.construction) |pool| {
-        if (len > max_size or !pool.eligible()) return self.fallback.rawAlloc(len, alignment, ra);
+        if (len > max_size or (if (self.startup) self.sealed.load(.acquire) else !pool.eligible()))
+            return self.fallback.rawAlloc(len, alignment, ra);
     }
     const c = Class.of(len, alignment) orelse return self.fallback.rawAlloc(len, alignment, ra);
     const bin = &self.bins[c.index];
     bin.lock();
     defer bin.mutex.unlock();
+    // Do not refill a class that was drained while this request waited.
+    if (self.startup and self.sealed.load(.acquire)) return self.fallback.rawAlloc(len, alignment, ra);
     const slab = bin.head orelse blk: {
         const s = bin.spare orelse create: {
             const raw = self.pages.rawAlloc(c.bytes(), .fromByteUnits(c.bytes()), ra) orelse {
@@ -205,7 +227,7 @@ fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
     slab.used -= 1;
     if (slab.used == 0) {
         if (!full) bin.unlink(slab);
-        if (bin.spare == null) {
+        if (bin.spare == null and !(self.startup and self.sealed.load(.acquire))) {
             bin.spare = slab;
             bin.mutex.unlock();
         } else {
@@ -227,8 +249,12 @@ fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
 /// Avoid blocking an active size class during an optional pressure pass.
 /// A spare has no owners and cannot reenter a bin once detached.
 pub fn releaseSpares(self: *Self) void {
+    self.drainSpares(false);
+}
+
+fn drainSpares(self: *Self, comptime wait: bool) void {
     for (&self.bins, 0..) |*bin, i| {
-        if (!bin.mutex.tryLock()) continue;
+        if (wait) bin.lock() else if (!bin.mutex.tryLock()) continue;
         const unused = bin.spare;
         bin.spare = null;
         bin.mutex.unlock();
@@ -250,6 +276,31 @@ pub fn deinit(self: *Self) void {
         std.heap.page_allocator.destroy(pool);
     }
     std.debug.assert(self.committed.load(.monotonic) == 0);
+}
+
+test "lifetime scratch startup pool drains spares and preserves live ownership after sealing" {
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    defer owner.deinit();
+    try owner.useStartupPool(128 * 1024);
+    const a = owner.allocator();
+    const pool = owner.construction.?;
+    const held = try a.alloc(u8, 64);
+    held[0] = 81;
+    try std.testing.expect(pool.owns(held.ptr));
+    // A 128 KiB slab cannot fit alongside the live 32 KiB slab.
+    const spill = try a.alloc(u8, max_size);
+    try std.testing.expect(!pool.owns(spill.ptr));
+    a.free(try a.alloc(u8, 128));
+    try std.testing.expectEqual(64 * 1024, owner.committed.load(.acquire));
+    owner.finishStartup();
+    try std.testing.expectEqual(32 * 1024, owner.committed.load(.acquire));
+    const fresh = try a.alloc(u8, 64);
+    defer a.free(fresh);
+    try std.testing.expect(!pool.owns(fresh.ptr));
+    try std.testing.expectEqual(81, held[0]);
+    a.free(spill);
+    a.free(held);
+    try std.testing.expectEqual(0, owner.committed.load(.acquire));
 }
 
 test "lifetime scratch owner slabs respect size, alignment and release" {

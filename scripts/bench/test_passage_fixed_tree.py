@@ -34,7 +34,24 @@ class FixedTree(unittest.TestCase):
             self.lines.append(f"passage_{name} {json.dumps(value)}")
 
         emit("config", **self.seed["config"])
-        emit("prime", enabled=False, initial=40, after=40, elapsed_us=0, bypassed=0)
+        emit(
+            "files",
+            tbl=[2, 40],
+            journal=[1, 8],
+            log=[1, 7],
+            afvw=[0, 0],
+            afpw=[0, 0],
+            seg=[0, 0],
+        )
+        emit(
+            "prime",
+            enabled=False,
+            used_counter=False,
+            initial=40,
+            after=40,
+            elapsed_us=0,
+            bypassed=0,
+        )
         emit("reopen", elapsed_us=4000)
         emit("quiet", elapsed_us=1_000_000)
         samples = [("start", 0, 100, 0)]
@@ -92,6 +109,51 @@ class FixedTree(unittest.TestCase):
         result = fixture.parse(self.lines, self.setup, self.seed)
         result.update(arm="control", flags={})
         return result
+
+    def test_cloned_probe_preserves_inodes_and_isolates_mutable_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "index"
+            root.mkdir()
+            target = root.parent / "copy"
+            for name in ("a.tbl", "b.journal", "c.afps", "d.afvb"):
+                (root / name).write_bytes(b"data")
+            with (
+                mock.patch.object(probe.os, "posix_fadvise", create=True),
+                mock.patch.object(probe.os, "POSIX_FADV_DONTNEED", 4, create=True),
+            ):
+                digest = probe.clone_storage(root, target)
+                self.assertEqual(probe.inventory(target), probe.inventory(root))
+                (target / "a.tbl").write_bytes(b"next")
+                self.assertEqual(probe.mutable_digest(root), digest)
+                self.assertNotEqual(probe.mutable_digest(target), digest)
+                (root / "link").symlink_to(root / "a.tbl")
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    probe.mutable_digest(root)
+
+    def test_missing_or_changed_mutable_clone_fails_closed(self):
+        row = self.row()
+        row["setup"]["clone_storage"] = True
+        with self.assertRaises(ValueError):
+            fixture.check_clone(row, None)
+        row["clone"] = [{"digest": "a" * 64}]
+        self.assertEqual(fixture.check_clone(row, None), "a" * 64)
+        with self.assertRaisesRegex(ValueError, "mutable fixture changed"):
+            fixture.check_clone(row, "b" * 64)
+        row["setup"]["clone_storage"] = False
+        with self.assertRaisesRegex(ValueError, "unexpected fixture clone"):
+            fixture.check_clone(row, None)
+
+    def test_inventory_counts_mutable_files_outside_the_immutable_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("a.tbl", "b.journal", "c.afps", "d.afvb"):
+                (root / name).write_bytes(b"data")
+            frozen = probe.inventory(root)
+            (root / "another.tbl").write_bytes(b"more")
+            self.assertEqual(probe.storage_files(root)["tbl"], [2, 8])
+            self.assertEqual(probe.storage_files(root)["journal"], [1, 4])
+            self.assertEqual(probe.storage_files(root)["afpw"], [0, 0])
+            self.assertEqual(probe.inventory(root), frozen)
 
     def test_pressure_needs_repeat_io_and_posting_churn(self):
         row = self.row()
@@ -212,6 +274,76 @@ class FixedTree(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "transitions"):
             fixture.check_pages(samples, want, "vector")
 
+    def test_counter_needs_independent_audit_and_no_legacy_fallback(self):
+        self.setup["prime"] = True
+        self.seed["config"]["rows"] = 65536
+        for i, line in enumerate(self.lines):
+            if line.startswith("passage_config "):
+                self.lines[i] = "passage_config " + json.dumps(self.seed["config"])
+            if line.startswith("passage_prime "):
+                prime = json.loads(line.split(" ", 1)[1])
+                prime.update(enabled=True, used_counter=True)
+                self.lines[i] = "passage_prime " + json.dumps(prime)
+        with self.assertRaisesRegex(ValueError, "count audit"):
+            self.row()
+        self.lines.append('passage_audit {"physical":65535}')
+        with self.assertRaisesRegex(ValueError, "count audit"):
+            self.row()
+        self.lines[-1] = 'passage_audit {"physical":65536}'
+        row = self.row()
+        self.assertEqual(row["audited_rows"], 65536)
+        self.assertFalse(fixture.exercised(row))
+        row["arm"] = "counter"
+        self.assertTrue(fixture.exercised(row))
+        row["prime"]["used_counter"] = False
+        self.assertFalse(fixture.exercised(row))
+
+    def test_startup_pool_must_be_bounded_and_exercised_only_in_treatment(self):
+        row = self.row()
+        row["arm"] = "startup"
+        self.assertFalse(fixture.exercised(row))
+        pool = {"peak": 65536, "retained": 32768, "misses": 2}
+        self.lines.append("passage_startup " + json.dumps(pool))
+        row = self.row()
+        self.assertFalse(fixture.exercised(row))
+        row["arm"] = "startup"
+        self.assertTrue(fixture.exercised(row))
+        for change in ({"peak": 65 * 1024**2}, {"retained": 65537}):
+            self.lines[-1] = "passage_startup " + json.dumps(pool | change)
+            with self.assertRaisesRegex(ValueError, "invalid startup pool"):
+                self.row()
+
+    def test_open_trace_must_cover_synchronization_and_close(self):
+        self.setup["trace_open"] = True
+        with self.assertRaisesRegex(ValueError, "incomplete DB open"):
+            self.row()
+        names = (
+            "before primary core source_vectors hbc dense text indexes before_replay "
+            "replayed journals launched optional workers synchronized idle indexed repeat closed"
+        )
+        for stage in names.split():
+            live = 0 if stage in ("before", "closed") else 20
+            sample = {
+                "stage": stage,
+                "live": live,
+                "by_size": [live, 0, 0],
+                "anon": 120,
+                "idle": 0,
+                "sampled": 0,
+            }
+            self.lines.append("passage_ownership " + json.dumps(sample))
+        self.assertEqual(19, len(self.row()["ownership"]))
+        self.setup["trace_open"] = False
+        with self.assertRaisesRegex(ValueError, "unexpected DB allocator"):
+            self.row()
+        self.setup["trace_open"] = True
+        self.lines[-1] = "passage_ownership " + json.dumps({**sample, "live": 1})
+        with self.assertRaisesRegex(ValueError, "outstanding DB"):
+            self.row()
+        self.lines.pop()
+        with self.assertRaisesRegex(ValueError, "incomplete DB open"):
+            self.row()
+
     def test_return_requires_three_observations(self):
         changes = list(
             probe.transitions(
@@ -247,6 +379,19 @@ class FixedTree(unittest.TestCase):
             self.assertNotEqual(original, probe.inventory(root))
             self.assertNotEqual(postings, probe.inventory(root, True))
 
+    def test_failed_exec_records_cgroup_counters_without_inferring_oom(self):
+        error = RuntimeError("status 137")
+        events = "high 0\nmax 46\noom 3\noom_kill 1\nfuture 9"
+        with mock.patch.object(fixture, "docker", return_value=events):
+            r = fixture.failure_receipt("owner", "05-control", error)
+            self.assertEqual(r["stage"], "05-control")
+            self.assertEqual(
+                r["memory_events"], {"high": 0, "max": 46, "oom": 3, "oom_kill": 1}
+            )
+        with mock.patch.object(fixture, "docker", side_effect=RuntimeError):
+            r = fixture.failure_receipt("owner", "seed", error)
+            self.assertNotIn("memory_events", r)
+
     def test_reject_invalid_comparisons_before_start(self):
         default = dict(
             prime=False,
@@ -266,6 +411,7 @@ class FixedTree(unittest.TestCase):
                 dict(arms=["control", "control"]),
                 dict(arms=["control", "selected"]),
                 dict(arms=["control", "guard", "control"]),
+                dict(arms=["control", "counter", "control"]),
                 dict(hold_mib=127),
                 dict(hold_mib=1260),
             ):
