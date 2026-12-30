@@ -6907,6 +6907,26 @@ pub const NativeGenerationPipeline = struct {
         return false;
     }
 
+    test "planned media prefill chunks end before a visible span they would split" {
+        const spans = [_][2]u32{ .{ 4, 10 }, .{ 12, 20 } };
+        const rows = PreparedPromptRows{ .embeddings = undefined, .ple_ids = &.{}, .visible_spans = &spans };
+        // A chunk of 8 from 0 would cut [4, 10): it ends at 4.
+        try std.testing.expectEqual(@as(usize, 4), try prefillChunkLimit(rows, 0, 8));
+        try std.testing.expectEqual(@as(usize, 8), try prefillChunkLimit(rows, 4, 8));
+        // From 10, 8 rows would cut [12, 20): it ends at 12.
+        try std.testing.expectEqual(@as(usize, 2), try prefillChunkLimit(rows, 10, 8));
+        try std.testing.expectEqual(@as(usize, 8), try prefillChunkLimit(rows, 12, 8));
+        // A span longer than the chunk cannot be prefilled at that size.
+        try std.testing.expectError(error.UnsupportedPreparedRows, prefillChunkLimit(rows, 4, 4));
+        try std.testing.expectEqual(@as(usize, 3), try prefillChunkLimit(null, 0, 3));
+        try std.testing.expect(splitsVisibleSpan(rows, 0, 6));
+        try std.testing.expect(!splitsVisibleSpan(rows, 0, 4));
+        try std.testing.expect(!splitsVisibleSpan(rows, 10, 12));
+        try std.testing.expectEqualSlices([2]u32, spans[0..1], PreparedPromptRows.chunkSpans(&spans, 0, 10).?);
+        try std.testing.expectEqualSlices([2]u32, spans[1..2], PreparedPromptRows.chunkSpans(&spans, 10, 20).?);
+        try std.testing.expect(PreparedPromptRows.chunkSpans(&spans, 20, 24) == null);
+    }
+
     /// Whether a prepared media prompt takes planned prefill chunks over the
     /// sequence's paged KV (the text route's `plannedPrefillServes`), and
     /// then planned decode steps.
