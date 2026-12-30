@@ -868,6 +868,22 @@ A caller binds a `GroupWriter` to a mounted group and requests a minimum guarant
 
 The shared `RoutedBatchWriter` bounds participant writes by the earlier of the caller’s deadline and the forwarding budget. Local callbacks preserve cancellation and carry that absolute deadline through nested operations, including DAG source fencing. When forwarding over HTTP, the client caps both the forwarding and catalog admission headers at the remaining transport timeout. A zero budget or a catalog route for a different group fails before dispatch. The existing `RoutedRaftBatchWriter` name remains an alias for callers of the same callback interface. [Routed participant writes](../../pkg/antfly/src/api/internal_group_operations.zig)
 
+During public batch preparation, a new table can be visible before the
+catalog publishes its foreign key directory. Both engines can repeat the
+[read](../../pkg/antfly/src/api/status_source.zig) on
+`CatalogOccupancyNotReady` for name resolution, write validation, trigger
+snapshots and graph preparation. The request keeps its original deadline.
+The three possible delays are 10, 25 and 50 ms. The
+[graph vote](../../pkg/antfly/src/api/sql/execution/graph_vote.zig) converts
+the remaining interval to the catalog clock before checking the witness.
+
+The [batch response](../../pkg/antfly/src/api/public_table_http.zig) depends
+on how far the request progressed. If the required integrity read fails
+before dispatch, HTTP 503 with `transaction_precommit_read_unavailable`
+confirms that no mutation was admitted. After possible submission, the
+same catalog error yields HTTP 409 with `write outcome unknown`. Reconcile
+the original command before issuing another write.
+
 For schema changes, extension lifecycle commands, enrichment definitions
 and table restores, the [data gateway](../../pkg/antfly/src/data/runtime.zig)
 uses the same mutation routing rules with both engines. Discovery and direct
@@ -1883,6 +1899,23 @@ an invariant violation. Run `make -C zig tla-check-quepaxa-membership-five`
 from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
+
+### December 30 UTC graph writes and catalog recovery
+
+All seven [Cypher scenarios](../../e2e/antfly/test_cypher_cluster.py) passed
+on both engines, including authenticated mutations, postimage authorization
+and recovering the receipt after owner loss during index publication.
+A separate test reproduced the graph vote timeout with two different clock
+origins. A postimage request once failed with `CatalogOccupancyNotReady`.
+That trace did not identify the exact catalog read.
+
+The same stripped Debug executable passed six other
+[paired scenarios](../../e2e/antfly/replication_matrix.py) that had failed
+on at least one engine in an earlier run. These covered cold agent handoff,
+two restore identity cases, a failed PDF replacement, managed enrollment
+after pgwire disconnect and extension recovery on a cold catalog quorum.
+All 26 executions used server SHA-256
+`121b1a67c95b0279ff49ddb593c8aae08ca0b38ccc097b3d7aa254a6952f1fce`.
 
 ### December 29 UTC checkpoint and backup recovery
 
