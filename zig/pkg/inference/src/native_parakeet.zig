@@ -2680,6 +2680,39 @@ test "parakeet plan encoder matches eager transcription" {
     try std.testing.expect(model.session.active() != null);
 }
 
+/// Encoder rows of `pieces` in one batched forward against each piece's own
+/// forward: the same frames, rows within 1e-3 and the same tokens.
+fn checkBatchedPieces(model: *Model, a: std.mem.Allocator, pieces: []const []const f32, label: []const u8) !void {
+    var alone: [parakeet_arch.max_encoder_batch]Model.Encoded = undefined;
+    var made: usize = 0;
+    defer for (alone[0..made]) |value| a.free(value.hidden);
+    for (pieces) |piece| {
+        alone[made] = try model.encodePcm(a, piece, null);
+        made += 1;
+    }
+    var frames: [parakeet_arch.max_encoder_batch]usize = undefined;
+    const batched = try model.encodePcmBatch(a, pieces, frames[0..pieces.len], null);
+    defer a.free(batched.hidden);
+    const width = model.config.hidden_size;
+    var offset: usize = 0;
+    var max_diff: f32 = 0;
+    const decoder = &model.device_decoder.?;
+    for (alone[0..made], frames[0..pieces.len]) |value, count| {
+        try std.testing.expectEqual(value.frames, count);
+        const rows = batched.hidden[offset * width ..][0 .. count * width];
+        for (value.hidden, rows) |want, got| max_diff = @max(max_diff, @abs(want - got));
+        var timing: parakeet_arch.Timing = .{};
+        const want_tokens = try decoder.decode(a, value.hidden, value.frames, &timing, .{});
+        defer a.free(want_tokens);
+        const got_tokens = try decoder.decode(a, rows, count, &timing, .{});
+        defer a.free(got_tokens);
+        try std.testing.expectEqualSlices(parakeet_arch.Token, want_tokens, got_tokens);
+        offset += count;
+    }
+    std.debug.print("parakeet {s} batched encoder ({s}): max |diff| {e} over {d} pieces\n", .{ @tagName(model.compute.kind()), label, max_diff, pieces.len });
+    try std.testing.expect(max_diff < 1e-3);
+}
+
 test "parakeet batched encoder forward gives each piece of any length its own forward's transcript" {
     try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
@@ -2700,35 +2733,25 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
                 defer a.free(samples);
                 // Three pieces of different lengths.
                 const pieces = [_][]const f32{ samples[0 .. samples.len / 2], samples[samples.len / 3 ..], samples[samples.len / 5 ..][0 .. samples.len / 3 + 777] };
-                var alone: [pieces.len]Model.Encoded = undefined;
-                for (pieces, &alone) |piece, *out| out.* = try model.encodePcm(a, piece, null);
-                defer for (alone) |value| a.free(value.hidden);
-                var frames: [pieces.len]usize = undefined;
-                const batched = try model.encodePcmBatch(a, &pieces, &frames, null);
-                defer a.free(batched.hidden);
-                const width = model.config.hidden_size;
-                var offset: usize = 0;
-                var max_diff: f32 = 0;
-                const decoder = &model.device_decoder.?;
-                for (alone, frames) |value, count| {
-                    try std.testing.expectEqual(value.frames, count);
-                    const rows = batched.hidden[offset * width ..][0 .. count * width];
-                    for (value.hidden, rows) |want, got| max_diff = @max(max_diff, @abs(want - got));
-                    var timing: parakeet_arch.Timing = .{};
-                    const want_tokens = try decoder.decode(a, value.hidden, value.frames, &timing, .{});
-                    defer a.free(want_tokens);
-                    const got_tokens = try decoder.decode(a, rows, count, &timing, .{});
-                    defer a.free(got_tokens);
-                    try std.testing.expectEqualSlices(parakeet_arch.Token, want_tokens, got_tokens);
-                    offset += count;
-                }
-                std.debug.print("parakeet {s} batched encoder: max |diff| {e} over {d} pieces\n", .{ @tagName(backend), max_diff, pieces.len });
-                try std.testing.expect(max_diff < 1e-3);
+                try checkBatchedPieces(&model, a, &pieces, "short");
+                // Pieces longer than the position cache holds (the 60 s
+                // chunks' 52 s windows): the batch projects positions
+                // without it.
+                const rate: usize = model.config.sampling_rate;
+                const long = try a.alloc(f32, 60 * rate);
+                defer a.free(long);
+                for (long, 0..) |*x, i| x.* = samples[i % samples.len];
+                const long_pieces = [_][]const f32{ long[0 .. 52 * rate], long[3 * rate ..][0 .. 45 * rate + 555] };
+                try checkBatchedPieces(&model, a, &long_pieces, "long");
                 // The shared queue: three callers at once get their own rows.
                 var out: [pieces.len]Model.Encoded = undefined;
                 try model.encodeManyGated(a, &pieces, &out, null);
                 defer for (out) |value| a.free(value.hidden);
-                for (out, frames) |value, count| try std.testing.expectEqual(count, value.frames);
+                for (out, pieces) |value, piece| {
+                    const alone = try model.encodePcm(a, piece, null);
+                    defer a.free(alone.hidden);
+                    try std.testing.expectEqual(alone.frames, value.frames);
+                }
                 checked += 1;
             }
         } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
