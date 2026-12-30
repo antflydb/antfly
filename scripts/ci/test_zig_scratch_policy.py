@@ -1577,7 +1577,7 @@ class HybridProofPolicy(unittest.TestCase):
             meta + "http_client.zig": [
                 ("forwardSystemCatalogWithControl", "authority", 6, 1),
                 ("prepareSchemaValidationGrant", "authority", 6, 1),
-                ("readSystemCatalog", "authority", 6, 1),
+                ("readSystemCatalogObserved", "authority", 6, 1),
                 ("submitQueryPopulationJob", "authority", 6, 1),
                 ("submitScopeRetirementWithControl", "authority", 6, 1),
                 ("submitTableRetirementWithControl", "authority", 6, 1),
@@ -9374,13 +9374,40 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("observed.?.table_id!=table.table_id", checked)
         self.assertIn("definition.table_id!=table.table_id", checked)
         store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
-        lookup = function_flow(store, "resolveSystemCatalogIdentitiesWithContext")
-        self.assertLess(
-            lookup.index("!context.row_policy_install_authority"),
-            lookup.index("self.beginQueryCatalogReadTxn("),
-        )
+        entry = function_flow(store, "resolveSystemCatalogIdentitiesWithContext")
         self.assertIn(
-            "self.policyStampStateTxn(alloc,&txn,group_id,table.table_id)", lookup
+            "self.resolveSystemCatalogIdentitiesWithCapture(alloc,group_id,request,context,.{})",
+            entry,
+        )
+        handoff = function_flow(store, "resolveSystemCatalogIdentitiesWithCapture")
+        self.assertLess(
+            handoff.index(
+                "self.captureCatalogIdentities(group_id,request,captured.beforePin(context))"
+            ),
+            handoff.index("returnread.resolve(alloc)"),
+        )
+        capture = function_flow(store, "captureCatalogIdentities")
+        self.assertLess(
+            capture.index(
+                "!context.row_policy_install_authority)returnerror.Forbidden"
+            ),
+            capture.index("self.beginObservedCatalogReadTxn("),
+        )
+        txn = function_flow(store, "beginObservedCatalogReadTxn")
+        self.assertLess(
+            txn.index("self.ensureQueryCatalogIndexesLocked("),
+            txn.index("self.store.beginReadTxn()"),
+        )
+        # Policy stamps and the table identities must come from the same cut,
+        # even after the captured callback has released the durability barrier.
+        bundle = store.split("pub const CatalogIdentities = struct", 1)[1]
+        self.assertIn(
+            "read.store.resolveCatalogIdentitiesTxn(alloc,read.group_id,read.request,read.context,&read.txn)",
+            function_flow(bundle, "resolve"),
+        )
+        lookup = function_flow(store, "resolveCatalogIdentitiesTxn")
+        self.assertIn(
+            "self.policyStampStateTxn(alloc,txn,group_id,table.table_id)", lookup
         )
         self.assertIn("StoragePolicyStatus.observe(table.table_id,stamp)", lookup)
         self.assertIn(".storage_policy_status=statuses", lookup)
@@ -13654,7 +13681,10 @@ class StorageKeyPolicy(unittest.TestCase):
         }
         manager = db / "catalog/index_manager.zig"
         owners = {
-            db / "db.zig": {"*": "self.core.index_manager.generationContext()"},
+            db / "db.zig": {
+                "*": "self.core.index_manager.generationContext()",
+                "testDagFieldActivation": "manager.generationContext()",
+            },
             manager: {
                 "*": "self.generationContext()",
                 "publishRestoredNativePhysicalGeneration": "manager.generationContext()",
@@ -13733,13 +13763,34 @@ class StorageKeyPolicy(unittest.TestCase):
         for operation, callee in (
             ("certifyReadyWithStorage", "validateReadyWithStorage"),
             ("validateReadyWithStorage", "loadReadyWithStorage"),
-            ("loadReadyWithStorage", "loadWithStorage"),
+            ("loadReadyWithStorage", "loadNamedWithStorage"),
+            ("loadNamedWithStorage", "loadWithStorage"),
             ("loadWithStorage", "decodeWithContext"),
         ):
             self.assertRegex(
                 function_flow(manifest, operation),
                 callee + r"\(context,alloc,index_path[,)]",
             )
+        selected = function_flow(manager, "activeIndexSelectionForConfig")
+        self.assertLess(
+            selected.index("index_generation_manifest.loadNamedWithStorage("),
+            selected.index("manifest.identity(pointer.relative)"),
+        )
+        self.assertIn(
+            "if(manifest.config_hash!=types.indexConfigHash(cfg)){"
+            "if(ready==null)returnerror.IndexGenerationManifestMismatch;"
+            "tryself.verifyPromotedGraph(cfg,ready,pointer.relative);",
+            selected,
+        )
+        promotion = function_flow(manager, "verifyPromotedGraph")
+        for check in (
+            "PromotedGraph.read(&txn,cfg.name)",
+            "apply_state.loadProgressTxn(&txn,cfg.name)",
+            "if(progress.config_hash!=types.indexConfigHash(cfg))returnmismatch;",
+            "PromotedGraph.seal(self.artifact_projection_root,cfg,progress.generation,ready.?,relative)",
+            "if(!std.mem.eql(u8,&expected,&value))returnmismatch;",
+        ):
+            self.assertIn(check, promotion)
         decode = function_flow(manifest, "decodeWithContext")
         self.assertIn("varscope=trycontext.derive(index_path);if(scope)|*key|{", decode)
         self.assertLess(

@@ -222752,16 +222752,14 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             const manager = db.core.index_manager;
             const path = try manager.activeIndexPath(cfg.name);
             defer alloc.free(path);
-            const context = manager.generationContext();
-            var physical = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, null, cfg.name, progress.config_hash);
+            var physical = try index_generation_manifest.loadReadyWithStorage(manager.generationContext(), alloc, path, null, cfg.name, progress.config_hash);
             defer physical.deinit(alloc);
-            const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
             // Even a valid replacement with the old definition must match
             // the physical generation opened before promotion.
             const other: u128 = if (physical.generation_id == 1) 2 else 1;
-            try write(context, alloc, path, other, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(manager.generationContext(), alloc, path, other, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
             try std.testing.expectError(error.IndexRootPointerChanged, db.admitManagedIndex(cfg));
-            try write(context, alloc, path, physical.generation_id, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(manager.generationContext(), alloc, path, physical.generation_id, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
         }
 
         // An unrelated checkpoint must roll back both the in-memory change
@@ -222875,10 +222873,9 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             try std.testing.expect(replay.len != 0);
             const path = try manager.activeIndexPath(cfg.name);
             defer alloc.free(path);
-            const context = manager.generationContext();
-            var next = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, id, cfg.name, interrupted.intent.config_hash);
+            var next = try index_generation_manifest.loadReadyWithStorage(manager.generationContext(), alloc, path, id, cfg.name, interrupted.intent.config_hash);
             defer next.deinit(alloc);
-            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(context, alloc, path, if (id == 1) 2 else 1, cfg.name, next.config_hash, next.ready_applied_sequence, next.physical_format);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(manager.generationContext(), alloc, path, if (id == 1) 2 else 1, cfg.name, next.config_hash, next.ready_applied_sequence, next.physical_format);
         }
         db.close();
         open = false;
