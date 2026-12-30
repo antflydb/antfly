@@ -303,6 +303,30 @@ fn execSlots() usize {
     return std.math.clamp(count, 1, max_execs);
 }
 
+/// `ANTFLY_INFERENCE_PLAN_CUDA_RELAUNCH_LIMIT=<n>` relaunches at most `n`
+/// frames, to find the relaunch that changes a result. Diagnostic only.
+fn relaunchLimit() ?u64 {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_RELAUNCH_LIMIT") orelse return null;
+    return std.fmt.parseInt(u64, value, 10) catch null;
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first relaunches: the frame,
+/// its step and what its results are.
+var relaunches_logged: u8 = 0;
+fn noteRelaunch(self: *const CudaCompute, log: *const Log, frame: *const ops.ComputeBackend.PlanSegmentFrame) void {
+    if (relaunches_logged >= 96) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    relaunches_logged += 1;
+    var input_views: usize = 0;
+    var place_views: usize = 0;
+    for (log.outputs) |output| if (output.view) |view| {
+        if (view.input != null) input_views += 1 else place_views += 1;
+    };
+    const length: i64 = if (frame.step) |step| @intCast(step.length) else -1;
+    std.log.info("cuda plan relaunch {d}: frame {x} step {d}, {d} inputs, {d} results ({d} views of inputs, {d} of places), {d} events", .{ self.plan_frame.stats.relaunched, frame.key, length, log.inputs.len, log.outputs.len, input_views, place_views, log.events.items.len });
+}
+
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first instantiations of
 /// cached executables: their node count and how many are cached.
 var instantiations_logged: u8 = 0;
@@ -832,6 +856,7 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     const arena_state = plan_arena.plannerState(self) orelse return false;
     const entry = state.relaunchable.getPtr(relaunchKey(frame.key, arena_state)) orelse return false;
     if (entry.exec == null) return false;
+    if (relaunchLimit()) |limit| if (state.stats.relaunched >= limit) return false;
     const log = &entry.log;
     if (frame.inputs.len != log.inputs.len or outputs.len != log.outputs.len or !std.mem.eql(bool, frame.dying, log.dying)) return false;
     for (frame.inputs, log.inputs) |tensor, address| if (cuda_compute.tensorFromCt(tensor).buffer.ptr != address) return false;
@@ -958,6 +983,7 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     state.clock += 1;
     entry.used = state.clock;
     state.stats.relaunched += 1;
+    noteRelaunch(self, log, frame);
     return true;
 }
 
