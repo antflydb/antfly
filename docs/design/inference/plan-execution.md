@@ -20701,7 +20701,7 @@ The pruned sweep (`check_pruned_builds.sh --jobs 2`) passed 68 of 68.
   dense Gemma checkpoints; its E2B/E4B-only parts can go once nothing else
   reaches them.
 
-## Gemma 4 26B-A4B on Metal: planned prefill and decode are the text default, 2026-12-30
+## Gemma 4 26B-A4B on Metal: planned prefill and decode are the only route, 2026-12-30
 
 A4B text requests on Metal now take the pipeline's planned prefill
 (`gpt.plainKvPrefill`, 896-row chunks) and planned decode steps instead of
@@ -20711,9 +20711,12 @@ pipeline, `generation.plannedStepsRequested` asks for planned steps on Metal,
 and `gpt.plainKvServes` takes the A4B decoder without
 `ANTFLY_GPT_PLAIN_KV_MOE`). The CLI's live route lost its A4B lane: the
 explicit compiled whole-model admission, the grouped long-prefill chunks and
-the prompt-sized KV reservation. Media requests keep the prepared runtime
-(see Not done). A forced assistant draft follows the E2B/E4B rule
-(c25ae79431): planned greedy steps, the assistant not loaded.
+the prompt-sized KV reservation. Media requests take the shared planned
+media prefill (`gpt.PlainKvPrefillInput.embeddings`, visible spans through
+`cacheAppendAttentionSpans`, ab6c7b237acffcc73's entry). With both on plans,
+the non-plan A4B routes are deleted (see Deleted). A forced assistant draft
+follows the E2B/E4B rule (c25ae79431): planned greedy steps, the assistant
+not loaded.
 
 ### What failed, causes, fixes
 
@@ -20721,8 +20724,8 @@ the prompt-sized KV reservation. Media requests keep the prepared runtime
 |---|---|---|
 | Planned A4B at 3,017 tokens: 0.3 tok/s, 40 s prefill, identical ids (dev `gpt generate`, before devgen) | The old dev `gpt generate` never provisioned the backend's device KV write hook, so every attention off the whole-model route gathered host KV rows into `antfly_attention_f32_prefill_tiled` (78% of GPU time). The CLI and the server always provision it; dev-only. | Gone with devgen (dev `gpt generate` runs `antfly inference generate`). `ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS=1` now prints `metal_paged_attention_gather ... reason=` when a framed paged attention gathers its history. |
 | `ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME=0` with planned steps kept a host KV mirror | `generationPoolPlan` dropped `store_cpu_bytes` only for the prepared route | A Metal pool keeps no mirror where `ANTFLY_GPT_PLAIN_KV=1` asks for planned steps (CLI, dev CLI and server pools). |
-| Planned ids left the executor's at token 4 at 32,227 tokens (3,017 identical) | Plan frames turn on parallel row kernels, so 896-row prompt chunks took `rms_norm_rows_simd4_reduce`; the executor keeps the serial sum order A4B's prompts are qualified with (`prefill_rms_ordered`). With parallel rows off in the chunks the 64 ids equal the executor's. | A resident-experts runtime keeps the serial order for rows past the few-row bound inside parallel-row frames (`antfly_metal_parallel_rms_norm_rows`); schedule property `prefill_rms_ordered` turns it off. The staged scalar kernel costs nothing measurable (32k prefill 34,497-34,515 ms against 34,571-34,601 with the SIMD4 reduce). |
-| Planned ids left the executor's at token 124 of 128 on a 31-token prompt | Plan frames take the plan-only simd_sum row GEMV for single-row quantized projections; the executor reduces through threadgroup memory. With `ANTFLY_METAL_DISABLE_QUANT_ROW_GEMV=1` the planned 128 ids equal the executor's at 103.1 tok/s (102-105 with it). | 8907db4fee keeps the executor's kernels on a resident-experts runtime. Under review: one schedule per op means either kernel for every caller, decided by E2B/E4B planned decode with each (queued). |
+| Planned ids left the executor's at token 4 at 32,227 tokens (3,017 identical) | Plan frames turn on parallel row kernels, so 896-row prompt chunks took `rms_norm_rows_simd4_reduce`; the executor keeps the serial sum order A4B's prompts are qualified with (`prefill_rms_ordered`). With parallel rows off in the chunks the 64 ids equal the executor's. | Prompt rows past the few-row bound keep the serial order inside parallel-row frames for every model (`antfly_metal_parallel_rms_norm_rows`, one schedule): A4B's 32k ids equal the executor's; E2B and E4B planned prefill keep their ids and time (3k and 18k: E2B 2,868-2,881 against 2,867-2,874 ms, E4B 9,050-9,068 against 9,041-9,058). |
+| Planned ids left the executor's at token 124 of 128 on a 31-token prompt | Plan frames take the plan-only simd_sum row GEMV for single-row quantized projections; the executor reduces through threadgroup memory. With `ANTFLY_METAL_DISABLE_QUANT_ROW_GEMV=1` the planned 128 ids equal the executor's at 103.1 tok/s (102-105 with it). | Not changed (see References at the divergences): the threadgroup-reduce kernels everywhere are 2% slower on E2B planned decode (138.6 against 141.4 tok/s at 3k, same ids), so simd_sum stays the one row GEMV; llama.cpp picks the planned token at the divergence. |
 | Planned decode after a long prompt lacked `rms_norm_rows_triple` and `parallel_ffn_post_residual` (a 28-token prompt had both) | An optional entry's learned outcome was keyed by its plain operands only. `rmsNormTriple(dim, eps)` declines a 896-row chunk and answers a decode row with the same plain operands, so the chunk's decline kept the plan's decode steps from asking. | Outcomes are kept per row band, one row, 2-32 and more (e175bddc42, written with the planned-prefill and reranker agents as one rule for the plan-local map and `Guides.entry_outcomes`). |
 
 ### Results
@@ -20769,41 +20772,103 @@ memory (KV, plan slots, the device token table) and 241 MB of
 `VM_ALLOCATE` KV/compute buffers. The host heap is the next thing to
 attribute (inferred, not yet traced: the host-side token data).
 
+### Media
+
+The 36 A4B image requests (three 1440 x 432 images, twelve prompts, 48
+greedy tokens; wolfspider, the warm second pass of each process). A4B images
+take at most 280 soft tokens, so no visible span outgrows the 896-row chunk
+and the span widening (f75bdd9811) never runs here.
+
+| A4B, 36 image requests | planned media prefill (plan) | prepared runtime (non-plan, deleted) | llama.cpp |
+|---|---|---|---|
+| same 48 tokens as llama.cpp | 20 | 21 | |
+| common prefix with llama.cpp, characters | 4,339 of 5,838 | 4,473 of 5,838 | |
+| ids equal planned against prepared | 28 of 36 | | |
+| image rows' prefill, median | 393 ms | 390 ms | |
+| decode, 48 tokens, median | 465 ms | 489 ms | 452 ms |
+| vision tower (`multimodal_prepare`), median | 621 ms | same tower | |
+| image + prompt prefill | 621 + 393 ms | | 783 ms (`prompt_ms`) |
+| peak footprint, each image | 2,730 MB | 2,730 MB | 2,373 MB (server, the set) |
+
+Of the 8 requests where the two disagree, planned is nearer llama.cpp's text
+on 3, prepared on 3, and 2 tie. After the deletions the planned outputs are
+the same 36 of 36 (b13 against b12). The image first token is behind
+llama.cpp because of the tower (about 545 ms of it the planned tower itself,
+the rest preprocessing): its projection weights are copied to private
+buffers on every request. The tower agent (ad4c54ee1d77187fc) has that and
+the memory: at the peak the image process holds 1,267 MB of `MALLOC_LARGE`
+host heap against 241 MB on a text request, where llama-server holds 202 MB.
+
+### References at the divergences
+
+`ANTFLY_GEN_TRACE_TOP_LOGITS=1` (221992afbd) prints a planned step's top-20
+logits. llama-server's `/completion` gets our prompt ids plus the planned
+prefix (`n_probs` 20); both sides are renormalized over their top 20. llama.cpp's
+own drift is the same request with `-b 512 -ub 128`.
+
+| prompt | step | planned against llama.cpp (TVD) | llama.cpp's drift (TVD) | top-1: planned / old default / llama.cpp / llama.cpp -ub 128 |
+|---|---|---|---|---|
+| 31 tokens | 0, 116-127 | 0.0000-0.0064 | 0.0000 | the same at every step; at step 123: 528 / 529 / 528 / 528 |
+| 131,130 tokens | 0-7 | 0.0000-0.164 | 0.0000-0.175 | the same except step 3: 1677 / 15517 / 15517 / 1677 |
+
+At 31 tokens llama.cpp takes the planned token where the old default left
+it. At 131k step 3 is a near tie (llama.cpp: 0.42 against 0.28); the planned
+step takes the token llama.cpp itself takes with a smaller ubatch, and its
+TVD is within llama.cpp's own drift. b9's 32k ids equal the old default's.
+
+### 249,810 tokens, repeated
+
+Interleaved X/D/D/X (b8, 32 tokens): old default 956.0 and 965.8 s, planned
+966.2 and 965.3 s, medians 965.7 against 965.75: level. Decode 32.55-32.59
+against 31.8-31.9 tok/s; peak 6,130 against 6,478 MB.
+
+### Deleted
+
+- A4B's live-executor route: `metal_executor.supportsSession` and
+  `servesConfig` decline the qualified A4B decoder; the executor's A4B
+  prefill, visible-span, KV-only, mapped layer-0 prewarm
+  (`ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_*`), deferred-prepare and
+  pipelined-frame flag paths are gone.
+- The prepared media runtime: `decoder_routes.supportsPreparedMediaRuntime`,
+  `prefersPreparedMediaRuntime`, `ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME`
+  and the CLI route select's automatic prepared runtime; `metalDeviceOnlyKv`
+  names the A4B decoder's planned route instead.
+- The prepared A4B decode runtime: `gemma4_runtime.supportsPreparedA4bRuntimeConfig`,
+  the gated runtime's routed-expert layer prepare, `ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE`.
+- The CLI's raw-prompt A4B lane: its `resident_decode_request`,
+  `qualifiesMetalLongPrefill` and their tests.
+
+After the deletions (b13) the 3k text ids and times equal b12's (prefill
+2,513-2,538 against 2,509-2,528 ms; decode 90.5-96.2 against 91.3-92.5).
+
 ### Not done
 
-- **Media** requests on A4B still take the prepared runtime and the live
-  executor's compiled whole-model route (`GenerationRoute.select` with
-  `media`); the prepared A4B Metal runtime cannot be deleted until projected
-  image rows reach the planned prefill chunk. The image tower moves to the
-  shared planned block separately.
-- The CLI's raw-prompt resident decode lane (`a4b_flags.resident_decode_request`,
-  `qualifiesMetalLongPrefill`) and the kernel properties that key on it remain.
+- `resident_decode_request` itself and the Metal kernel choices keyed on it
+  remain for `gemma4_logits` and the kernel checks; the
+  scripts that set `ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE`
+  (`benchmark_metal_gemma4_parity.py`, `profile_metal_gemma4_a4b.py`) now set
+  a switch nothing reads.
 - The executor's fused Q/K/V head norm that writes K/V into the pages
   (`qkv_head_rms_rope_f16_pages`) is not on the plan: a planned step writes
   K/V through `paged_f16_kv_seed` (about 30 small dispatches a step).
-- Short prompts: planned prefill at 31 tokens is about twice llama.cpp's;
-  not attributed.
-- One schedule per op: 1877cb631d (prompt-row norms) and 8907db4fee (single-row
-  GEMV) key a kernel choice on a resident-experts runtime. Each must become
-  one kernel for every caller, decided on E2B/E4B planned prefill and decode
-  (queued: the threadgroup-reduce GEMV everywhere, and serial prompt-row
-  norms everywhere, b10), or be justified by a reference fit for A4B and
-  keyed on a shape property.
-- The 249k prefill gap (974.7 against 965.7 s at n=1) is being repeated at
-  n=2, interleaved.
-- TVD against llama.cpp was not needed for the depth rows (ids equal the
-  executor's); it was not run for the short prompt's late divergence.
+- Short prompts: planned prefill at 31 tokens is about twice llama.cpp's
+  (184-199 against 84-122 ms); 3k prefill and decode are 2-3% behind; not
+  attributed.
+- The image tower's per-request weight copies and host heap (above); the
+  tower agent has them.
 
 ### Tests
 
-Debug, wolfspider, filtered (see the run below): "metal_compute: a
-resident-experts runtime keeps the serial row-norm order for prompt rows
-inside a parallel-row frame" (new: bit-equal to the eager rows, and differs
-without resident experts), "a Metal pool keeps no host KV mirror for a
-request that decodes through planned steps" (new), "the live executor
-leaves Gemma 4 E4B text to the pipeline's planned route and keeps other
-Gemma models" (A4B case added), "qualified A4B Metal target disables
-speculative verification upfront" (planned-steps default added), "an
-explicit compiled whole-model mode keeps a request off the live executor"
-(replaces the prepared-A4B admission test), "plan compute learns an optional
-entry's outcome per row band".
+Debug, wolfspider, `-Dtest-architectures=gpt`, filtered, on the final tree
+(t13): "metal_compute: prompt rows past the few-row bound keep the serial
+row-norm order inside a parallel-row frame" (96 rows equal the eager rows, 8
+take the SIMD4 reduce), "a Metal pool keeps no host KV mirror for a request
+that decodes through planned steps", "26B-A4B's planned route keeps its KV
+on the device only", "the live executor keeps other Gemma models and leaves
+26B-A4B to the pipeline's planned route" (renamed; its E4B expectation had
+failed since E2B and E4B leave through `supportsSession`),
+"qualified A4B Metal target disables speculative verification upfront"
+(planned-steps default), "an explicit compiled whole-model mode keeps a
+request off the live executor", "plan compute learns an optional entry's
+outcome per row band", the planned media prefill chunk tests and the
+metal executor tests: see the result line in the hand-off.
