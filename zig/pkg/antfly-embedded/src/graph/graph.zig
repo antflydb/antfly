@@ -8815,11 +8815,7 @@ pub const GraphIndex = struct {
         defer self.alloc.free(keys);
         var iterator = mutations.keyIterator();
         for (keys) |*key| key.* = iterator.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(keys);
         var present: [256]bool = undefined;
         var offset: usize = 0;
         while (offset < keys.len) {
@@ -10949,11 +10945,7 @@ pub const GraphIndex = struct {
         defer self.alloc.free(ordered);
         var keys = groups.keyIterator();
         for (ordered) |*key| key.* = keys.next().?.*;
-        std.mem.sort([]const u8, ordered, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(ordered);
         for (ordered) |prefix| {
             const target = groups.get(prefix).?;
             var entry = try cursor.seekAtOrAfter(prefix);

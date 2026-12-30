@@ -194,11 +194,7 @@ pub const Source = struct {
             const document = try std.json.Stringify.valueAlloc(a, StorageRow{ .columns = self.columns, .cells = cells }, .{});
             bytes = std.math.add(usize, bytes, document.len) catch return error.RelationPopulationPageTooLarge;
             if (bytes > delivery.max_page_bytes) return error.RelationPopulationPageTooLarge;
-            std.mem.sort([]const u8, nulls.items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.less);
+            @import("../storage/sort_strings.zig").sort(nulls.items);
             if (self.emitted == std.math.maxInt(u64)) return error.SqlProgramLimitExceeded;
             try rows.append(a, .{ .ordinal = self.emitted, .document = document, .json_null_fields = nulls.items });
             self.emitted += 1;

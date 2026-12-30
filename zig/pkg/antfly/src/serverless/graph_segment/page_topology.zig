@@ -64,11 +64,7 @@ pub fn readAlloc(alloc: Allocator, store: tree.Store, root: graph.Root, requeste
     if (requested) |names| {
         const ordered = try alloc.dupe([]const u8, names);
         defer alloc.free(ordered);
-        std.mem.sort([]const u8, ordered, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(ordered);
         for (ordered, 0..) |name, i| {
             if (i != 0 and std.mem.eql(u8, ordered[i - 1], name)) continue;
             try addKind(alloc, store, root, &kinds, name, &edge_count, max_edges);

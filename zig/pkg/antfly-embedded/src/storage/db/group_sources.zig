@@ -131,11 +131,7 @@ fn hashJson(hash: *std.crypto.hash.sha2.Sha256, value: V) void {
             std.debug.assert(object.count() <= 256);
             var sorted: [256][]const u8 = undefined;
             @memcpy(sorted[0..object.count()], object.keys());
-            std.mem.sort([]const u8, sorted[0..object.count()], {}, struct {
-                fn before(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.before);
+            @import("../sort_strings.zig").sort(sorted[0..object.count()]);
             for (sorted[0..object.count()]) |name| {
                 hashBytes(hash, name);
                 hashJson(hash, object.get(name).?);

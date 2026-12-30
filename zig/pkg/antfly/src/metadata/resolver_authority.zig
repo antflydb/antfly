@@ -124,11 +124,7 @@ pub fn schemaFingerprint(a: A, table: metadata.TableRecord) ![32]u8 {
     inline for (.{ marker, owners_key, "_resolver_namespaces", "_curation_proposals" }) |key| _ = root.object.swapRemove(key);
     local.privacy_catalog.removeProgress(&root);
     const keys = try a.dupe([]const u8, root.object.keys());
-    std.mem.sort([]const u8, keys, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(keys);
     var sorted: std.json.ObjectMap = .empty;
     for (keys) |key| try sorted.put(a, key, root.object.get(key).?);
     copy.indexes_json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = sorted }, .{});
@@ -146,11 +142,7 @@ pub fn sourceDefinitionFingerprint(a: A, indexes: []const u8) ![32]u8 {
     inline for (.{ marker, owners_key, "_resolver_namespaces", "_curation_proposals", "_resolver_curation" }) |key| _ = root.object.swapRemove(key);
     local.privacy_catalog.removeProgress(&root);
     const keys = try a.dupe([]const u8, root.object.keys());
-    std.mem.sort([]const u8, keys, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(keys);
     var sorted: std.json.ObjectMap = .empty;
     for (keys) |key| try sorted.put(a, key, root.object.get(key).?);
     var buffer: [1024]u8 = undefined;

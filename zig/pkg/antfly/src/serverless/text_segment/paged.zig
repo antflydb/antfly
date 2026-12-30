@@ -173,11 +173,7 @@ pub fn searchAlloc(a: A, session: *runtime.QuerySession, ref: manifest.ArtifactR
     var tokens = std.mem.tokenizeScalar(u8, normalized, ' ');
     while (tokens.next()) |term| try terms.append(a, term);
     if (terms.items.len == 0) return a.alloc(indexed.ScoredDoc, 0);
-    if (req.operator == .prefix_any_term) std.mem.sort([]const u8, terms.items, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    if (req.operator == .prefix_any_term) @import("../sort_strings.zig").sort(terms.items);
     const Value = struct { score: u32 = 0, matched: usize = 0 };
     var scores = std.StringHashMapUnmanaged(Value).empty;
     defer {

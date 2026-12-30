@@ -3650,7 +3650,7 @@ const Run = struct {
                 }
                 var it = groups.iterator();
                 while (it.next()) |entry| {
-                    std.mem.sort([]const u8, entry.value_ptr.items, {}, stringLess);
+                    @import("../storage/sort_strings.zig").sort(entry.value_ptr.items);
                     try self.identity_members.put(self.a, entry.key_ptr.*, entry.value_ptr.items);
                 }
             } else if (full) {
@@ -3662,7 +3662,7 @@ const Run = struct {
                     try self.identity_full_scopes.put(self.a, alias.key, result);
                     if (!eql(u8, alias.key, target)) try members.append(self.a, alias.key);
                 };
-                std.mem.sort([]const u8, members.items, {}, stringLess);
+                @import("../storage/sort_strings.zig").sort(members.items);
                 try self.identity_members.put(self.a, target, members.items);
                 try self.identity_full_scopes.put(self.a, id, result);
             } else try self.identity_scopes.put(self.a, id, result);
@@ -4184,7 +4184,7 @@ const Run = struct {
             const input = (try self.evidence(source.*)) orelse return error.MemoryForgotten;
             if (audience == .team and input.evidence.visibility == .private) return error.MemoryVisibilityConflict;
         }
-        std.mem.sort([]const u8, ids, {}, stringLess);
+        @import("../storage/sort_strings.zig").sort(ids);
         return ids;
     }
     fn storeJudgment(self: *Run, views: []const t.EntityViewInput, refs: []const t.EvidenceRef, candidate: ?t.Assertion, audience: t.Visibility, reason: []const u8, receipt: t.Operation, output_assertion_id: ?[]const u8) !JudgmentArtifact {
@@ -4358,7 +4358,7 @@ const Run = struct {
         var keys = ids.keyIterator();
         var i: usize = 0;
         while (keys.next()) |id| : (i += 1) result[i] = id.*;
-        std.mem.sort([]const u8, result, {}, stringLess);
+        @import("../storage/sort_strings.zig").sort(result);
         return .{ .ids = result, .complete = page.next == null };
     }
     fn episode(self: *Run, id: []const u8, request: t.EpisodeRequest) !t.Episode {
@@ -4670,7 +4670,7 @@ const Run = struct {
         var iterator = names.keyIterator();
         var i: usize = 0;
         while (iterator.next()) |name| : (i += 1) result[i] = name.*;
-        std.mem.sort([]const u8, result, {}, stringLess);
+        @import("../storage/sort_strings.zig").sort(result);
         return result;
     }
     const CandidateIndex = struct { cursor: ?[]const u8 = null, complete: bool = false };
@@ -4695,7 +4695,7 @@ const Run = struct {
         var iterator = terms.keyIterator();
         var i: usize = 0;
         while (iterator.next()) |term| : (i += 1) result[i] = term.*;
-        std.mem.sort([]const u8, result, {}, stringLess);
+        @import("../storage/sort_strings.zig").sort(result);
         return result;
     }
     fn candidateNameScore(left: []const []const u8, right: []const []const u8) f64 {
@@ -5026,7 +5026,7 @@ const Run = struct {
             ids[i] = resource.*;
             try self.put(try self.semanticChildKey("semantic-resource", resource.*, id), .{ .child = id, .branch = self.service.context.branch });
         }
-        std.mem.sort([]const u8, ids, {}, stringLess);
+        @import("../storage/sort_strings.zig").sort(ids);
         for (prior.assertions) |assertion_id| if (!assertion_inputs.contains(assertion_id)) try self.remove(try self.semanticChildKey("semantic-assertion", assertion_id, id));
         const assertion_ids = try self.a.alloc([]const u8, assertion_inputs.count());
         var assertion_iterator = assertion_inputs.keyIterator();
@@ -5035,7 +5035,7 @@ const Run = struct {
             assertion_ids[i] = assertion_id.*;
             try self.put(try self.semanticChildKey("semantic-assertion", assertion_id.*, id), .{ .child = id, .branch = self.service.context.branch });
         }
-        std.mem.sort([]const u8, assertion_ids, {}, stringLess);
+        @import("../storage/sort_strings.zig").sort(assertion_ids);
         if (ids.len == 0 and projections.len == 0 and assertion_ids.len == 0) try self.remove(path) else try self.put(path, SemanticBinding{ .id = id, .resources = ids, .projections = projections, .assertions = assertion_ids });
     }
     fn retireSemantic(self: *Run, record: t.EntityRecord) !void {
@@ -9329,9 +9329,6 @@ fn encodedSize(value: anytype) !usize {
     return @intCast(size.fullCount());
 }
 
-fn stringLess(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return std.mem.lessThan(u8, lhs, rhs);
-}
 fn isConceptRelation(name: []const u8) bool {
     return eql(u8, name, "is_a") or eql(u8, name, "part_of") or eql(u8, name, "alternative_to");
 }

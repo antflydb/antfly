@@ -392,11 +392,7 @@ pub const Index = struct {
         var items: std.ArrayList([]const u8) = .empty;
         try items.appendSlice(a, node.items);
         try items.appendSlice(a, uris);
-        std.mem.sort([]const u8, items.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        std.mem.sort([]const u8, items.items, {}, bytewiseLess);
         var count: usize = 0;
         for (items.items) |uri| {
             if (count != 0 and std.mem.eql(u8, items.items[count - 1], uri)) continue;
@@ -427,11 +423,7 @@ pub const Index = struct {
         @memcpy(items[0..node.items.len], node.items);
         items[node.items.len] = uri;
         if (items.len <= 8) {
-            std.mem.sort([]const u8, items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.less);
+            std.mem.sort([]const u8, items, {}, bytewiseLess);
             return self.write(.{ .items = items });
         }
         if (depth == 64) return error.LakeRetirementHashCollision;
@@ -943,4 +935,8 @@ test "external lake retirement optional hints preserve required reads near a dea
     try std.testing.expectError(error.LakeRetirementHintBudgetExceeded, reader.saveHints(&.{root}));
     try std.testing.expectEqual(after, memory.operationCount());
     try context.ensureActive();
+}
+
+fn bytewiseLess(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }

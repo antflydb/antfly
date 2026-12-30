@@ -3961,11 +3961,7 @@ pub const StorageKernelTypedLookup = struct {
         if (result.json.len > max_document_bytes) return error.InvalidResponse;
         const fields = try a.dupe([]const u8, result.json_null_fields);
         defer a.free(fields);
-        std.mem.sort([]const u8, fields, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(fields);
         try requireMetadata(result.json, fields);
         const encoded = try std.json.Stringify.valueAlloc(a, Wire{ .kind = .typed_primary_lookup_v1, .json = result.json, .json_null_fields = fields }, .{});
         errdefer a.free(encoded);

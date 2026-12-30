@@ -510,11 +510,7 @@ pub fn protectOverlayAncestry(a: A, root: V, bases: []const []const u8) ![]const
     const result = try a.alloc([]const u8, protected.count());
     var keys = protected.keyIterator();
     for (result) |*id| id.* = (keys.next() orelse unreachable).*;
-    std.mem.sort([]const u8, result, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.lessThan(u8, left, right);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(result);
     return result;
 }
 fn retainedIds(a: A, root: V, extra: []const []const u8, keep_latest: usize, before: i64) !IdSet {

@@ -34772,11 +34772,7 @@ pub const DataServer = struct {
                 if (topology == .string and std.mem.eql(u8, topology.string, "dag")) try types.append(a, edge.object.get("name").?.string);
             }
             if (types.items.len == 0 or types.items.len > 64 or sources.len > 4096 / types.items.len) return error.GraphConstraintCapacity;
-            std.mem.sort([]const u8, types.items, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.lessThan(u8, lhs, rhs);
-                }
-            }.less);
+            @import("../api/sort_strings.zig").sort(types.items);
             // Inspect every source before acquiring any durable cut. The
             // ordered scan repeats this validation under its source fence.
             var source_revisions = std.crypto.hash.sha2.Sha256.init(.{});
@@ -34939,11 +34935,7 @@ pub const DataServer = struct {
                 if (std.mem.eql(u8, domain.roots[0].index_name, target.index_name)) break domain.roots[0].generation;
             } else return error.InvalidDagDomain;
             const types = try a.dupe([]const u8, target.edge_types);
-            std.mem.sort([]const u8, types, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("../api/sort_strings.zig").sort(types);
             var fields: std.ArrayList(DagAuthority.SourceFenceCommand.Field) = .empty;
             for (manifest.domains) |domain| {
                 const root = domain.roots[0];

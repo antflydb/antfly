@@ -3548,11 +3548,7 @@ test "external lake metadata navigation automaton seeks never skip matching byte
             for (alphabet) |z| try terms.append(arena.allocator(), try arena.allocator().dupe(u8, &.{ x, y, z }));
         }
     }
-    std.mem.sort([]const u8, terms.items, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    @import("../storage/sort_strings.zig").sort(terms.items);
     for ([_]SearchQuery{ .{ .regexp = .{ .field = "body", .pattern = "a.*b" } }, .{ .regexp = .{ .field = "body", .pattern = "(ab|bc)" } }, .{ .regexp = .{ .field = "body", .pattern = "[^a]*" } }, .{ .fuzzy = .{ .field = "body", .term = "ab", .max_edits = 1 } } }) |query| {
         const matcher = try TermPattern.create(a, query);
         defer matcher.deinit();

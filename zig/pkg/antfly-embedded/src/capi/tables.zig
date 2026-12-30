@@ -1033,11 +1033,7 @@ pub fn antfly_db_list_tables_json(ptr: ?*anyopaque, out: *h.capi.Buffer) callcon
     names[0] = "default";
     var iterator = handle.embedded_table_records.keyIterator();
     for (names[1..]) |*name| name.* = iterator.next().?.*;
-    std.mem.sort([]const u8, names, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    @import("../storage/sort_strings.zig").sort(names);
     out.* = api.stringifyJson(names) catch |err| return h.capi.mapErrorContext(err, @src().fn_name);
     return .ok;
 }

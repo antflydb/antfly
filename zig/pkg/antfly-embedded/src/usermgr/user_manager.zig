@@ -1723,7 +1723,7 @@ pub const UserManager = struct {
         if (std.sort.isSorted([]const u8, roles, {}, roleLess)) return sortedRoleDigest(roles);
         const sorted = try alloc.dupe([]const u8, roles);
         defer alloc.free(sorted);
-        std.mem.sort([]const u8, sorted, {}, roleLess);
+        @import("../storage/sort_strings.zig").sort(sorted);
         return sortedRoleDigest(sorted);
     }
 
@@ -1980,11 +1980,7 @@ pub const UserManager = struct {
             role_views[role_count] = role;
             role_count += 1;
         }
-        std.mem.sort([]const u8, role_views[0..role_count], {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(role_views[0..role_count]);
         const admitted_roles = role_views[0..role_count];
         if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(admitted_roles))) return error.Forbidden;
         // Compare the complete admission digest above, then narrow the signed
@@ -2618,16 +2614,8 @@ pub const UserManager = struct {
             }
         }
         if (roles.items.len > authority.maximum_roles) return error.RowPolicyAuthenticationRequired;
-        std.mem.sort([]const u8, roles.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
-        std.mem.sort([]const u8, sql_roles.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(roles.items);
+        @import("../storage/sort_strings.zig").sort(sql_roles.items);
         return authority.sign(alloc, secret, issuer, .{ .principal = username, .tenant_id = snapshot.tenant, .roles = roles.items, .sql_roles = sql_roles.items, .auth_revision = snapshot.revision }, scope, now_seconds);
     }
 

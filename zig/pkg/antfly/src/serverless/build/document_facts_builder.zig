@@ -146,11 +146,7 @@ fn mediaFields(a: Allocator, indexes_json: []const u8) ![][]const u8 {
             try fields.append(a, owned);
         }
     }
-    std.mem.sort([]const u8, fields.items, {}, struct {
-        fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-            return std.mem.lessThan(u8, lhs, rhs);
-        }
-    }.less);
+    @import("../sort_strings.zig").sort(fields.items);
     return fields.toOwnedSlice(a);
 }
 fn freeMediaFields(a: Allocator, fields: [][]const u8) void {

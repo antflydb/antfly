@@ -63676,11 +63676,7 @@ pub const ApplyStore = struct {
         const wire = @import("../resolver_catalog_read.zig");
         const target = try self.resolverConsumerPrefixTxn(a, txn, group, result.table.table_id);
         const templates = try NamespaceRoutes.matching(a, txn, try namespaceRouteRoot(a, target), input.key);
-        std.mem.sort([]const u8, templates, {}, struct {
-            fn less(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(templates);
         var index: usize = if (continuation) |value| value.namespace_index else 0;
         if (index > templates.len) return error.InvalidResolverCurationRequest;
         var after: ?[]const u8 = if (continuation) |value| value.after else null;

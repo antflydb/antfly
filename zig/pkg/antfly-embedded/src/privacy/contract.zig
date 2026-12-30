@@ -158,11 +158,7 @@ pub const Policy = struct {
         try self.validate();
         var result = self;
         const fields = try a.dupe([]const u8, self.fields);
-        std.mem.sort([]const u8, fields, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        std.mem.sort([]const u8, fields, {}, bytewiseLess);
         result.fields = fields;
         result.categories = try self.labels(a);
         result.category_groups = &.{};
@@ -186,11 +182,7 @@ pub const Policy = struct {
         defer a.free(resolved);
         const fields = try a.dupe([]const u8, self.fields);
         defer a.free(fields);
-        std.mem.sort([]const u8, fields, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        std.mem.sort([]const u8, fields, {}, bytewiseLess);
         const raw = try std.json.Stringify.valueAlloc(a, .{
             .contract_version = contract_version,
             .mode = self.mode,
@@ -288,11 +280,7 @@ fn canonicalize(a: A, value: *std.json.Value) !void {
         .object => |*object| {
             const names = try a.dupe([]const u8, object.keys());
             defer a.free(names);
-            std.mem.sort([]const u8, names, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.lessThan(u8, l, r);
-                }
-            }.less);
+            std.mem.sort([]const u8, names, {}, bytewiseLess);
             var sorted: std.json.ObjectMap = .empty;
             errdefer sorted.deinit(a);
             for (names) |name| {
@@ -489,4 +477,8 @@ test "privacy rejects literal credentials across nested provider configurations"
         defer parsed.deinit();
         try validateSecrets(parsed.value);
     }
+}
+
+fn bytewiseLess(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }

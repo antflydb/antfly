@@ -199,11 +199,7 @@ test "trigger restore callable leases pin generation namespace and enclosing aut
             var iterator = self.values.keyIterator();
             var i: usize = 0;
             while (iterator.next()) |key| : (i += 1) keys[i] = key.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.order(u8, x, y) == .lt;
-                }
-            }.less);
+            @import("sort_strings.zig").sort(keys);
             return .{ .owner = self, .keys = keys };
         }
     };

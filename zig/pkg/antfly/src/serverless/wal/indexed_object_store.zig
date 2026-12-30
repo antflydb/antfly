@@ -532,11 +532,7 @@ pub const IndexedObjectStore = struct {
         if (index.first_lsn > reads.after_lsn + 1) return error.CommitRequirementUnavailable;
         const storage = try a.dupe([]const u8, reads.documents);
         defer a.free(storage);
-        std.mem.sort([]const u8, storage, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(storage);
         var count: usize = 0;
         for (storage) |key| {
             if (count != 0 and std.mem.eql(u8, storage[count - 1], key)) continue;
@@ -799,11 +795,7 @@ pub const IndexedObjectStore = struct {
         var it = identities.keyIterator();
         var n: usize = 0;
         while (it.next()) |key| : (n += 1) keys[n] = key.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys);
         const entries = try tree.lookupMany(a, pages, index.root, keys);
         var changes = std.ArrayList(tree.Mutation).empty;
         for (keys, entries) |key, entry| if (entry) |value| {
