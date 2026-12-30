@@ -232,9 +232,7 @@ pub const Registry = struct {
     fn read(raw: *anyopaque, a: A, operation: [16]u8) anyerror!?registry.Record {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const cut = try self.snapshot(a, .{ .operation = operation });
-        if (cut.records.len == 0) return null;
-        if (cut.records.len != 1 or !std.mem.eql(u8, &cut.records[0].identity.operation_id, &operation)) return error.InvalidSqlBackendResponse;
-        return cut.records[0];
+        return if (cut.records.len == 0) null else cut.records[0];
     }
 
     fn admit(raw: *anyopaque, a: A, identity: registry.Identity, participants: []const registry.Participant) anyerror!registry.Record {
@@ -248,7 +246,7 @@ pub const Registry = struct {
             break :session try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
         };
         const owner = try identity.owner(a);
-        if (!(try sealed.identity.owner(a)).eql(owner) or !std.mem.eql(u8, &identity.manifest_digest, &try registry.manifestDigest(a, participants, identity.metadata_incarnation))) return error.ExternalTransactionDecisionChanged;
+        if (!try sealed.identity.matchesOwner(a, owner) or !std.mem.eql(u8, &identity.manifest_digest, &try registry.manifestDigest(a, participants, identity.metadata_incarnation))) return error.ExternalTransactionDecisionChanged;
         const cut = if (self.fresh_admission_cut) |fresh| blk: {
             self.fresh_admission_cut = null;
             if (!constraints.mayReuseAdmission(identity) or
@@ -260,7 +258,7 @@ pub const Registry = struct {
         try checkRealm(cut, identity);
         if (cut.records.len != 0) {
             const existing = cut.records[0];
-            if (!(try existing.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
+            if (!try existing.identity.matchesOwner(a, owner)) return error.ExternalTransactionDecisionChanged;
             return existing;
         }
         // Retirement never authorizes recreating a GID under an old plan.
@@ -348,7 +346,7 @@ pub const Registry = struct {
                 // Its phase comes from the accepting owner, never an assumed
                 // local postimage of a background job.
                 const cut = try self.snapshot(a, .{ .operation = record.identity.operation_id });
-                if (cut.records.len != 1 or cut.records[0].revision < record.revision or !(try cut.records[0].identity.owner(a)).eql(owner)) return error.MetadataMutationOutcomeUnknown;
+                if (cut.records.len != 1 or cut.records[0].revision < record.revision or !try cut.records[0].identity.matchesOwner(a, owner)) return error.MetadataMutationOutcomeUnknown;
                 return cut.records[0];
             }
             // Reconstruct the deterministic postimage from the exact command's
@@ -1115,7 +1113,7 @@ fn pendingAbort(a: A, identity: registry.Identity, receipt: registry.Receipt, re
     if (rollback_owner) |requested| {
         if (identity.kind != .session_commit or !requested.eql(owner)) return error.ExternalTransactionDecisionChanged;
     }
-    if (!owner.eql(try record.identity.owner(a)) or !owner.eql(receipt.owner) or
+    if (!try record.identity.matchesOwner(a, owner) or !owner.eql(receipt.owner) or
         receipt.kind != identity.kind or !std.mem.eql(u8, &receipt.txn_id, &identity.txn_id) or
         !std.meta.eql(receipt.session, identity.session orelse return error.InvalidTransactionSessionRecord) or
         !std.meta.eql(receipt.lock_scope, identity.lock_scope) or !std.mem.eql(u8, receipt.gid, identity.gid) or
@@ -1185,6 +1183,10 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
     var supersession_ready = false;
     const cut = try source.snapshotWithScopeCapability(a, .{ .operation = seal.identity.operation_id }, &supersession_ready);
     try Registry.checkRealm(cut, seal.identity);
+    const owner = try seal.identity.owner(a);
+    if ((cut.records.len == 1 and !try cut.records[0].identity.matchesOwner(a, owner)) or
+        (cut.receipts.len == 1 and !cut.receipts[0].owner.eql(owner)))
+        return error.ExternalTransactionDecisionChanged;
     const observed: Registry.ReleaseObservation = .{ .cut = &cut, .supersession_ready = supersession_ready };
     if (cut.receipts.len == 0) {
         if (!prepared and !aborted and !committed) {
@@ -1209,7 +1211,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
             }
             if (try source.cancelUnadmitted(a, seal)) {
                 if (!try source.releaseUnadmittedScope(a, seal)) return error.MetadataMutationOutcomeUnknown;
-                _ = (try server.txn_sessions.recordExternalAdmissionRejection(server.alloc, txn_id, try seal.identity.owner(a))) orelse return error.SqlTransactionNotActive;
+                _ = (try server.txn_sessions.recordExternalAdmissionRejection(server.alloc, txn_id, owner)) orelse return error.SqlTransactionNotActive;
                 return;
             }
             return error.MetadataMutationOutcomeUnknown;
@@ -1270,7 +1272,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
                 const deadline = @min(normalized.deadline_ns orelse pass_deadline, pass_deadline);
                 transport.local_worker.recovery_deadline_ns = deadline;
                 if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
-                _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), seal.identity.operation_id, @import("antfly_platform").time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline }) catch |err| {
+                _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), owner, @import("antfly_platform").time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline }) catch |err| {
                     const classified = sessionPhysicalRecoveryFailure(err);
                     if (classified == error.MetadataMutationOutcomeUnknown) return classified;
                     diagnoseScopedFailure(.session_native_recover, err, @errorReturnTrace());
@@ -1389,7 +1391,7 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
     try transport.init(server);
     transport.local_worker.recovery_deadline_ns = deadline;
     if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
-    _ = try distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), record.identity.operation_id, now_ns, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline });
+    _ = try distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), try record.identity.owner(a), now_ns, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline });
 }
 const sql_session = local.sql_session;
 const ast = local.sql_ast;
@@ -1551,9 +1553,9 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         other.plan_digest = @splat(5);
         for ([_]?anyerror{ error.GraphCycle, null }) |failure| {
             probe.reads = 0;
-            try std.testing.expect((try observeFailure(&source, a, plan, identity, failure)) == .owned);
+            try std.testing.expect((try observeFailure(&source, a, plan, try identity.owner(a), failure)) == .owned);
             probe.reads = 0;
-            try std.testing.expectError(error.CommitDecisionUnknown, observeFailure(&source, a, plan, other, failure));
+            try std.testing.expectError(error.CommitDecisionUnknown, observeFailure(&source, a, plan, try other.owner(a), failure));
         }
         try std.testing.expectEqual(0, probe.mutations);
     }
@@ -1627,16 +1629,16 @@ const RecoveryObservation = union(enum) {
 
 /// A lost reply never proves an abort. Distinguish our sealed operation
 /// from a competing request before asking the plan to resolve its receipt.
-fn observeFailure(source: *Registry, a: A, plan: constraints.Plan, identity: registry.Identity, preparation_error: ?anyerror) !RecoveryObservation {
-    const cut = source.snapshot(a, plan.lookup(identity.operation_id)) catch return error.CommitDecisionUnknown;
-    Registry.checkRealm(cut, identity) catch return error.CommitDecisionUnknown;
+fn observeFailure(source: *Registry, a: A, plan: constraints.Plan, owner: registry.Owner, preparation_error: ?anyerror) !RecoveryObservation {
+    const cut = source.snapshot(a, plan.lookup(owner.operation_id)) catch return error.CommitDecisionUnknown;
+    if (!std.mem.eql(u8, &owner.metadata_incarnation, &std.fmt.bytesToHex(cut.incarnation, .lower))) return error.CommitDecisionUnknown;
     if (cut.records.len > 1) return error.CommitDecisionUnknown;
     if (cut.records.len == 1) {
         const record = cut.records[0];
-        if (identity.sameOwner(a, record.identity) catch return error.CommitDecisionUnknown)
+        if (record.identity.matchesOwner(a, owner) catch return error.CommitDecisionUnknown)
             return .{ .owned = record };
     }
-    if (try plan.reconcile(source, a, cut, preparation_error)) |prior| return .{ .resolved = prior };
+    if (try plan.reconcile(source, a, cut, owner, preparation_error)) |prior| return .{ .resolved = prior };
     if (cut.records.len != 0) return error.CommitDecisionUnknown;
     return .absent;
 }
@@ -1692,11 +1694,12 @@ pub fn commitStateless(
     const authority = source.authority();
     const normalized = try source.context.platformDeadline();
     const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
+    const owner = try identity.owner(scratch);
     const prepared = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
         std.log.debug("Stateless transaction preparation failed err={s}", .{@errorName(err)});
         // Abort only a still-undecided preparation. A lost metadata response
         // may already have made PREPARED irrevocably commit-bound.
-        const pending = switch (try observeFailure(source, scratch, plan, identity, err)) {
+        const pending = switch (try observeFailure(source, scratch, plan, owner, err)) {
             .absent => return error.CommitDecisionUnknown,
             .resolved => |outcome| return outcome,
             .owned => |record| record,
@@ -1708,14 +1711,14 @@ pub fn commitStateless(
         // Release every provisional row intent before replying. A durable
         // abort alone leaves an immediately following reparent blocked until
         // the next recovery sweep. Failed deliveries remain in the registry.
-        _ = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |delivery_err| {
+        _ = distributed.recoverExternalTransaction(scratch, worker, authority, owner, now, options) catch |delivery_err| {
             std.log.warn("Stateless abort delivery deferred err={s}", .{@errorName(delivery_err)});
         };
         return try plan.afterAbort(aborted.decision.?, aborted.participants.len, err);
     };
-    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {
+    const record = distributed.recoverExternalTransaction(scratch, worker, authority, owner, now, options) catch |err| {
         std.log.debug("Stateless transaction delivery failed err={s}", .{@errorName(err)});
-        switch (try observeFailure(source, scratch, plan, prepared.identity, null)) {
+        switch (try observeFailure(source, scratch, plan, owner, null)) {
             .resolved => |prior| return prior,
             .absent => {
                 // Only the committed handoff can remove a prepared auto-commit
@@ -1893,7 +1896,8 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         return err;
     };
     const participant_options = try preparationOptions(server, context);
-    var rejection: SessionAbort = .{ .rollback_owner = if (abort) try identity.owner(a) else null };
+    const recovery_owner = try identity.owner(a);
+    var rejection: SessionAbort = .{ .rollback_owner = if (abort) recovery_owner else null };
     var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard) catch |err| {
         diagnoseScopedFailure(.seal, err, @errorReturnTrace());
         return err;
@@ -1930,7 +1934,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
                 // durable decision, including after a raced or lost reply.
                 if (distributed.rejectedSessionVote(err)) {
                     rejection.reason = distributed.prepareConstraintReason(err);
-                    _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
+                    _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), recovery_owner, now, participant_options) catch break :deliver;
                 }
                 break :deliver;
             };
@@ -1943,7 +1947,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
             _ = recoverEmptyCohort(&source, a, record, now) catch break :deliver;
         } else {
             if (abort) record = Registry.advance(&source, a, record, .{ .abort = distributed.commitVersion(info.begin_timestamp) catch break :deliver }) catch break :deliver;
-            _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
+            _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), recovery_owner, now, participant_options) catch break :deliver;
         }
     }
     // Exact native receipt adoption persists the terminal result before ACK.
@@ -2025,6 +2029,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
         try local.api_operation.requireNativeServiceAccess(record.identity.native_service, root.context.native_service);
         if (!source.native_admin and actor.principal().kind != .bootstrap and !record.identity.principal.eql(actor.principal())) return error.Forbidden;
         if (record.phase == .preparing or record.phase == .locking) return error.SqlPreparedTransactionNotFound;
+        const recovery_owner = try record.identity.owner(scratch);
         const committed = command.action == .commit;
         if (record.phase == .prepared) {
             const version = try distributed.commitVersion(record.identity.begin_timestamp);
@@ -2048,7 +2053,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
                 var pass_region = std.heap.ArenaAllocator.init(server.alloc);
                 defer pass_region.deinit();
                 const temporary = pass_region.allocator();
-                const advanced = distributed.recoverExternalTransaction(temporary, transport.worker(), source.authority(), record.identity.operation_id, time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline }) catch |err| switch (err) {
+                const advanced = distributed.recoverExternalTransaction(temporary, transport.worker(), source.authority(), recovery_owner, time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline }) catch |err| switch (err) {
                     // The recovery driver yields after eight durable quanta. Its
                     // incomplete-decision result is resumable for this exact
                     // admitted operation, including lock-only participants.

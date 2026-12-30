@@ -3252,7 +3252,9 @@ pub const ExternalAuthority = struct {
     generated_source_seal: ?GeneratedDagSourceSeal = null,
     dag_source_resolver: ?DagSourceResolver = null,
     read: *const fn (*anyopaque, std.mem.Allocator, [16]u8) anyerror!?ExternalRecord,
-    admit: *const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
+    /// Recovery of an existing operation has no admission capability. If the
+    /// sealed job disappeared, an old worker must never recreate it.
+    admit: ?*const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
     advance: *const fn (*anyopaque, std.mem.Allocator, ExternalRecord, ExternalAction) anyerror!ExternalRecord,
     next_version: *const fn (*anyopaque, u64) anyerror!u64,
     /// One durable custody or metadata detach quantum under the admitted
@@ -3267,6 +3269,14 @@ pub const ExternalAuthority = struct {
     reserve_capture: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, publication_wire.Capacity.Request) anyerror!publication_wire.Proofs.CapacityReceipt = null,
     observe_capture: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, publication_wire.Capacity.Observation) anyerror!?publication_wire.Proofs.OutboxReceipt = null,
     observe_terminal: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, publication_wire.Capacity.Observation) anyerror!?publication_wire.Proofs.TerminalResult = null,
+
+    /// A lookup key locates the row. Only the caller's sealed owner permits
+    /// a recovery action against it, including a participant-only action.
+    pub fn readOwned(self: *const ExternalAuthority, a: std.mem.Allocator, owner: external_registry.Owner) !?ExternalRecord {
+        const record = (try self.read(self.ptr, a, owner.operation_id)) orelse return null;
+        try record.validateOwned(a, owner);
+        return record;
+    }
 };
 const publication_wire = @import("logical_replication_capture_worker.zig");
 const publication_installation = @import("../system_catalog/replication/installation.zig");
@@ -3638,11 +3648,13 @@ pub const ExternalPreparation = struct {
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
         if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
-        var record = try authority.admit(authority.ptr, a, identity, self.manifest);
-        try record.validate(a);
-        if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
+        var record = if (authority.admit) |admit| admitted: {
+            const initial = try admit(authority.ptr, a, identity, self.manifest);
+            try initial.validateOwned(a, owner);
+            break :admitted initial;
+        } else (try authority.readOwned(a, owner)) orelse return error.ExternalTransactionDecisionChanged;
         if (record.phase == .prepared) return record;
-        if (record.phase == .locking) return recoverExternalTransaction(a, worker, authority, identity.operation_id, 0, options);
+        if (record.phase == .locking) return recoverExternalTransaction(a, worker, authority, owner, 0, options);
         if (record.phase != .preparing) return error.InvalidPreparedTransactionPhase;
         var slots: [external_registry.max_participants]ExternalFanoutTask.Slot = undefined;
         phase = .begin;
@@ -3702,9 +3714,9 @@ pub const ExternalPreparation = struct {
         }
         phase = .prepared;
         record = try sealExternalPreparation(a, worker, authority, record, &slots, options);
-        if (record.phase == .locking) record = try recoverExternalTransaction(a, worker, authority, identity.operation_id, 0, options);
-        try record.validate(a);
-        if (!(try record.identity.owner(a)).eql(owner) or record.phase != .prepared) return error.ExternalTransactionDecisionChanged;
+        if (record.phase == .locking) record = try recoverExternalTransaction(a, worker, authority, owner, 0, options);
+        try record.validateOwned(a, owner);
+        if (record.phase != .prepared) return error.ExternalTransactionDecisionChanged;
         return record;
     }
 };
@@ -4228,11 +4240,11 @@ fn releaseParticipantReceipts(
     try admission.token().check();
 }
 
-pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, operation_id: [16]u8, now_ns: u64, options: ExecuteOptions) !ExternalRecord {
-    var record = (try authority.read(authority.ptr, a, operation_id)) orelse return error.SqlPreparedTransactionNotFound;
-    try record.validate(a);
-    if (!std.mem.eql(u8, &operation_id, &record.identity.operation_id)) return error.ExternalTransactionDecisionChanged;
-    const owner = try record.identity.owner(a);
+/// Bind every recovery pass to the admission selected by the caller. The
+/// lookup key can be reused after retirement. Even the first native cleanup
+/// or expiry decision must belong to that admission.
+pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, owner: external_registry.Owner, now_ns: u64, options: ExecuteOptions) !ExternalRecord {
+    var record = (try authority.readOwned(a, owner)) orelse return error.SqlPreparedTransactionNotFound;
     if (record.phase != .retired) {
         if (authority.retire_native) |retire| record = try retire(authority.ptr, a, record);
     }
@@ -4249,8 +4261,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
         });
     } else if (record.phase == .preparing) return record;
     for (0..8) |_| {
-        try record.validate(a);
-        if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
+        try record.validateOwned(a, owner);
         if (record.pendingCatalogCompletion()) |outcome| {
             if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
             const progressed = try recoverCatalogQuantum(a, authority, record, outcome);
@@ -15472,6 +15483,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         registry_acks: usize = 0,
         reservation_reads: usize = 0,
         reservation_failure: ?anyerror = null,
+        retirement_checks: usize = 0,
 
         fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
             return error.TestUnexpectedStatusProbe;
@@ -15526,6 +15538,14 @@ test "distributed txn external coordinator freezes authority and resumes every l
             return .ok;
         }
 
+        fn missing(_: *anyopaque, _: std.mem.Allocator, _: [16]u8) anyerror!?ExternalRecord {
+            return null;
+        }
+        fn retireNative(raw: *anyopaque, _: std.mem.Allocator, record: ExternalRecord) anyerror!ExternalRecord {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.retirement_checks += 1;
+            return record;
+        }
         fn authority(self: *@This()) ExternalAuthority {
             return .{ .ptr = self, .read = read, .admit = admit, .drive_catalog = driveCatalog, .advance = advance, .next_version = nextVersion };
         }
@@ -15681,6 +15701,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
     var manifest: [2]ExternalParticipant = undefined;
     for (&manifest, 1..) |*p, group| p.* = .{ .table_name = "docs", .route = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .catalog_revision = 2, .table_id = 7, .topology_epoch = 3, .route = .{ .group_id = group, .range_id = group, .identity_namespace = .{ .table_id = 7, .shard_id = group, .range_id = group } } } };
     const identity: ExternalIdentity = .{ .gid = "external", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = 10, .expires_at_unix_ns = 100, .plan_digest = @splat(5), .manifest_digest = try external_registry.manifestDigest(a, &manifest, @splat('1')) };
+    const named_owner = try identity.owner(a);
     var participants = [_]ParticipantTxn{
         .{ .table_name = "docs", .group_id = 1, .topology_epoch = 3, .route_fence = manifest[0].route },
         .{ .table_name = "docs", .group_id = 2, .topology_epoch = 3, .route_fence = manifest[1].route },
@@ -15724,7 +15745,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         var pending: ExternalRecord = .{ .identity = scoped, .participants = &manifest, .phase = .prepared, .was_prepared = true, .votes = 3 };
         pending = try external_registry.advance(a, pending, pending.revision, owner, .{ .commit = .{ .version = 20 } });
         var harness: Harness = .{ .record = pending, .catalog_owner_steps = 2, .catalog_binding = binding };
-        const before = try recoverExternalTransaction(a, harness.worker(), harness.authority(), scoped.operation_id, 1000, .{});
+        const before = try recoverExternalTransaction(a, harness.worker(), harness.authority(), owner, 1000, .{});
         try std.testing.expectEqual(external_registry.Phase.decided, before.phase);
         try std.testing.expectEqual(@as(u64, 3), before.activations);
         try std.testing.expectEqual(@as(usize, 0), harness.catalog_owner_steps);
@@ -15732,10 +15753,10 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(@as(usize, 1), harness.catalog_attempts);
         harness.catalog_proof = true;
         harness.fail_advance = .{ .catalog_complete = .published };
-        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, harness.worker(), harness.authority(), scoped.operation_id, 1000, .{}));
+        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, harness.worker(), harness.authority(), owner, 1000, .{}));
         try std.testing.expectEqual(external_registry.CatalogOutcome.published, harness.record.catalog_outcome);
         try std.testing.expectEqual(@as(usize, 0), harness.row_resolution_calls);
-        const resumed = try recoverExternalTransaction(a, harness.worker(), harness.authority(), scoped.operation_id, 1000, .{});
+        const resumed = try recoverExternalTransaction(a, harness.worker(), harness.authority(), owner, 1000, .{});
         try std.testing.expectEqual(external_registry.Phase.retired, resumed.phase);
         try std.testing.expectEqual(@as(usize, 2), harness.catalog_attempts);
     }
@@ -15755,12 +15776,12 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(@as(usize, 2), harness.begins);
         try std.testing.expectEqual(@as(usize, 2), harness.votes);
         // Expiration is never permission to abort a durable prepared vote.
-        _ = try recoverExternalTransaction(a, harness.worker(), harness.authority(), identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, harness.worker(), harness.authority(), named_owner, 1000, .{});
         try std.testing.expect(harness.record.phase == .prepared);
-        harness.record = try external_registry.advance(a, harness.record, harness.record.revision, try identity.owner(a), .{ .commit = .{ .version = 20, .sync_level = .full_index } });
-        const first = recoverExternalTransaction(a, harness.worker(), harness.authority(), identity.operation_id, 1000, .{});
+        harness.record = try external_registry.advance(a, harness.record, harness.record.revision, named_owner, .{ .commit = .{ .version = 20, .sync_level = .full_index } });
+        const first = recoverExternalTransaction(a, harness.worker(), harness.authority(), named_owner, 1000, .{});
         if (loss != null and loss.? != .prepare) try std.testing.expectError(error.ConnectionResetByPeer, first) else _ = try first;
-        _ = try recoverExternalTransaction(a, harness.worker(), harness.authority(), identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, harness.worker(), harness.authority(), named_owner, 1000, .{});
         try std.testing.expect(harness.record.phase == .retired);
         try std.testing.expect(harness.acknowledgements >= 1);
     }
@@ -15769,6 +15790,44 @@ test "distributed txn external coordinator freezes authority and resumes every l
     session_identity.commit_sync_level = .full_index;
     session_identity.gid = "";
     session_identity.session = .{ .owner_node_id = 9, .connection_id = @splat('2') };
+    const session_owner = try session_identity.owner(a);
+    // A resumed PREPARE is read-only at admission. Disappearance or reuse
+    // must fail before the first participant begins.
+    {
+        var resumed: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest } };
+        var authority = resumed.authority();
+        authority.admit = null;
+        authority.read = Harness.missing;
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, preparation.prepare(a, resumed.worker(), authority, session_identity, .{}));
+        authority.read = Harness.read;
+        resumed.record.identity.plan_digest[0] ^= 1;
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, preparation.prepare(a, resumed.worker(), authority, session_identity, .{}));
+        try std.testing.expectEqual(0, resumed.admissions | resumed.begins | resumed.votes);
+        resumed.record.identity = session_identity;
+        const advanced = try preparation.prepare(a, resumed.worker(), authority, session_identity, .{});
+        try std.testing.expectEqual(.prepared, advanced.phase);
+        try std.testing.expectEqual(0, resumed.admissions);
+    }
+    // A delayed worker saw the original plan before the operation ID was
+    // reused. Neither expiry nor automatic commit may act on its successor.
+    for ([_]bool{ false, true }) |prepared| {
+        var successor: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest } };
+        successor.record.identity.plan_digest[0] ^= 1;
+        if (prepared) {
+            successor.record.phase = .prepared;
+            successor.record.was_prepared = true;
+            successor.record.votes = successor.record.mask();
+        }
+        const before = successor.record;
+        try before.validate(a);
+        var authority = successor.authority();
+        authority.retire_native = Harness.retireNative;
+        const stale = recoverExternalTransaction(a, successor.worker(), authority, session_owner, 100, .{});
+        try std.testing.expectEqual(0, successor.retirement_checks);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, stale);
+        try std.testing.expectEqualDeep(before, successor.record);
+        try std.testing.expectEqual(0, successor.activated | successor.resolved);
+    }
     // Lose the durable metadata vote reply, replace the coordinator (no
     // reader), and redeliver one index barrier at the original maximum.
     {
@@ -15782,14 +15841,15 @@ test "distributed txn external coordinator freezes authority and resumes every l
         ordered.manifest_digest = try external_registry.manifestDigest(a, &marked, ordered.metadata_incarnation);
         var cohort = preparation;
         cohort.manifest = &marked;
+        const ordered_owner = try ordered.owner(a);
         var conflict: Harness = .{ .record = .{ .identity = ordered, .participants = &marked }, .vote_failures = .{ error.VersionConflict, null } };
         try std.testing.expectError(error.VersionConflict, cohort.prepare(a, conflict.worker(), conflict.authority(), ordered, .{}));
         try std.testing.expectEqual(.aborted, conflict.record.decision.?.status);
         var abort_owner = conflict.authority();
         abort_owner.dag_source_resolver = .{ .ptr = &conflict, .resolve = Harness.unexpectedDag, .release_receipts = Harness.releaseReceipts };
-        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, conflict.worker(), abort_owner, ordered.operation_id, 1000, .{}));
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, conflict.worker(), abort_owner, ordered_owner, 1000, .{}));
         try std.testing.expectEqual(conflict.record.mask(), conflict.resolved);
-        _ = try recoverExternalTransaction(a, conflict.worker(), abort_owner, ordered.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, conflict.worker(), abort_owner, ordered_owner, 1000, .{});
         try std.testing.expectEqual(.retired, conflict.record.phase);
         try std.testing.expectEqual(@as(usize, 2), conflict.registry_acks);
         var missing: Harness = .{ .record = .{ .identity = ordered, .participants = &marked } };
@@ -15810,16 +15870,16 @@ test "distributed txn external coordinator freezes authority and resumes every l
         authority.statement_reader = .{ .ptr = &timed, .read = Harness.wrongReader, .external_vote = Harness.reservation, .boundary_dispatch = testOwnerDispatch(StatementParticipantReader) };
         try std.testing.expectError(error.ConnectionResetByPeer, cohort.prepare(a, timed.worker(), authority, ordered, .{}));
         try std.testing.expectEqual(@as([16]u8, @splat(17)), timed.record.statement_time.?);
-        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{}));
+        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered_owner, 1000, .{}));
         timed.visibility_retry = 0;
         // No ownerless fallback when the replacement has no authenticated
         // transport. A lost ACK must replay the exact route and full roster.
-        try std.testing.expectError(error.GraphConstraintNotReady, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{}));
+        try std.testing.expectError(error.GraphConstraintNotReady, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered_owner, 1000, .{}));
         var replacement = timed.authority();
         replacement.dag_source_resolver = .{ .ptr = &timed, .resolve = Harness.unexpectedDag, .release_receipts = Harness.releaseReceipts };
-        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, timed.worker(), replacement, ordered.operation_id, 1000, .{}));
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, timed.worker(), replacement, ordered_owner, 1000, .{}));
         try std.testing.expectEqual(.resolved, timed.record.phase);
-        _ = try recoverExternalTransaction(a, timed.worker(), replacement, ordered.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, timed.worker(), replacement, ordered_owner, 1000, .{});
         try std.testing.expectEqual(.retired, timed.record.phase);
         try std.testing.expectEqual(@as(usize, 2), timed.registry_acks);
         try std.testing.expectEqual(@as(usize, 0), timed.acknowledgements);
@@ -15837,7 +15897,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         uncertain.fail_advance = .{ .abort = 0 };
         try std.testing.expectError(error.ConnectionResetByPeer, preparation.prepare(a, uncertain.worker(), uncertain.authority(), session_identity, .{}));
         try std.testing.expectEqual(.aborted, uncertain.record.decision.?.status);
-        const recovered = try recoverExternalTransaction(a, uncertain.worker(), uncertain.authority(), session_identity.operation_id, 0, .{});
+        const recovered = try recoverExternalTransaction(a, uncertain.worker(), uncertain.authority(), session_owner, 0, .{});
         try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
         try std.testing.expectEqual(.aborted, recovered.decision.?.status);
     }
@@ -15847,7 +15907,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(@as(usize, 1), rejected.votes);
         try std.testing.expect(rejected.record.decision != null);
         try std.testing.expectEqual(.aborted, rejected.record.decision.?.status);
-        const recovered = try recoverExternalTransaction(a, rejected.worker(), rejected.authority(), session_identity.operation_id, 0, .{});
+        const recovered = try recoverExternalTransaction(a, rejected.worker(), rejected.authority(), session_owner, 0, .{});
         try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
         try std.testing.expectEqual(.aborted, recovered.decision.?.status);
         try std.testing.expectEqual(@as(usize, 1), rejected.votes);
@@ -15862,9 +15922,9 @@ test "distributed txn external coordinator freezes authority and resumes every l
         var harness: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .fail_advance = loss };
         const prepared = preparation.prepare(a, harness.worker(), harness.authority(), session_identity, .{});
         if (loss != null and loss.? == .prepare) try std.testing.expectError(error.ConnectionResetByPeer, prepared) else _ = try prepared;
-        const first = recoverExternalTransaction(a, harness.worker(), harness.authority(), session_identity.operation_id, 1000, .{});
+        const first = recoverExternalTransaction(a, harness.worker(), harness.authority(), session_owner, 1000, .{});
         if (loss != null and loss.? != .prepare) try std.testing.expectError(error.ConnectionResetByPeer, first) else _ = try first;
-        _ = try recoverExternalTransaction(a, harness.worker(), harness.authority(), session_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, harness.worker(), harness.authority(), session_owner, 1000, .{});
         try std.testing.expectEqual(.retired, harness.record.phase);
         try std.testing.expectEqual(.committed, harness.record.decision.?.status);
         try std.testing.expectEqual(db_mod.types.SyncLevel.full_index, harness.record.decision.?.sync_level);
@@ -15880,7 +15940,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
     for ([_]bool{ false, true }) |repair| {
         var visibility: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .visibility_retry = 2, .visibility_repair = if (repair) 1 else 0 };
         _ = try preparation.prepare(a, visibility.worker(), visibility.authority(), session_identity, .{});
-        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, visibility.worker(), visibility.authority(), session_identity.operation_id, 1000, .{}));
+        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, visibility.worker(), visibility.authority(), session_owner, 1000, .{}));
         try std.testing.expectEqual(.resolved, visibility.record.phase);
         try std.testing.expectEqual(@as(u64, 3), visibility.record.resolutions);
         try std.testing.expectEqual(@as(u64, 1), visibility.record.visibility);
@@ -15894,51 +15954,51 @@ test "distributed txn external coordinator freezes authority and resumes every l
         // coordinator's physical ACK tail. The original session selector must
         // retain this manifest rather than acknowledging its ready receipt.
         visibility.fail_advance = .{ .visibility = .{ .complete = 3 } };
-        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, visibility.worker(), visibility.authority(), session_identity.operation_id, 1000, .{}));
+        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, visibility.worker(), visibility.authority(), session_owner, 1000, .{}));
         try std.testing.expectEqual(.resolved, visibility.record.phase);
         try std.testing.expectEqual(if (repair) external_registry.CommitProgress.repair_required else .ready, visibility.record.commitProgress());
         try std.testing.expect(@import("../sql/session_completion.zig").sessionRequiresPhysicalRecovery(visibility.record.commitProgress(), visibility.record));
         try std.testing.expectEqual(@as(usize, 0), visibility.acknowledgements);
-        _ = try recoverExternalTransaction(a, visibility.worker(), visibility.authority(), session_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, visibility.worker(), visibility.authority(), session_owner, 1000, .{});
         try std.testing.expectEqual(.retired, visibility.record.phase);
         try std.testing.expect(!@import("../sql/session_completion.zig").sessionRequiresPhysicalRecovery(visibility.record.commitProgress(), visibility.record));
         try std.testing.expectEqual(@as(usize, 1), visibility.visibility_calls - calls);
         try std.testing.expectEqual(if (repair) external_registry.CommitProgress.repair_required else .ready, visibility.record.commitProgress());
     }
     var unvoted: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest } };
-    _ = try recoverExternalTransaction(a, unvoted.worker(), unvoted.authority(), session_identity.operation_id, 1000, .{});
+    _ = try recoverExternalTransaction(a, unvoted.worker(), unvoted.authority(), session_owner, 1000, .{});
     try std.testing.expectEqual(.retired, unvoted.record.phase);
     try std.testing.expectEqual(.aborted, unvoted.record.decision.?.status);
     try std.testing.expectEqual(@as(u64, 0), unvoted.activated);
     try std.testing.expectEqual(@as(usize, 0), unvoted.begins);
     var private_activation_loss: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .fail_activation = true };
     _ = try preparation.prepare(a, private_activation_loss.worker(), private_activation_loss.authority(), session_identity, .{});
-    try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, private_activation_loss.worker(), private_activation_loss.authority(), session_identity.operation_id, 1000, .{}));
+    try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, private_activation_loss.worker(), private_activation_loss.authority(), session_owner, 1000, .{}));
     try std.testing.expectEqual(@as(u64, 1), private_activation_loss.record.activations);
     try std.testing.expectEqual(@as(u64, 0), private_activation_loss.resolved);
-    _ = try recoverExternalTransaction(a, private_activation_loss.worker(), private_activation_loss.authority(), session_identity.operation_id, 1000, .{});
+    _ = try recoverExternalTransaction(a, private_activation_loss.worker(), private_activation_loss.authority(), session_owner, 1000, .{});
     try std.testing.expectEqual(.retired, private_activation_loss.record.phase);
     var partial: Harness = .{ .record = .{ .identity = identity, .participants = &manifest }, .fail_activation = true };
     _ = try preparation.prepare(a, partial.worker(), partial.authority(), identity, .{});
-    partial.record = try external_registry.advance(a, partial.record, partial.record.revision, try identity.owner(a), .{ .commit = .{ .version = 20 } });
-    try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, partial.worker(), partial.authority(), identity.operation_id, 1000, .{}));
+    partial.record = try external_registry.advance(a, partial.record, partial.record.revision, named_owner, .{ .commit = .{ .version = 20 } });
+    try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, partial.worker(), partial.authority(), named_owner, 1000, .{}));
     try std.testing.expectEqual(@as(u64, 1), partial.record.activations);
     try std.testing.expectEqual(@as(u64, 0), partial.resolved);
-    _ = try recoverExternalTransaction(a, partial.worker(), partial.authority(), identity.operation_id, 1000, .{});
+    _ = try recoverExternalTransaction(a, partial.worker(), partial.authority(), named_owner, 1000, .{});
     try std.testing.expect(partial.record.phase == .retired);
     var unfinished: Harness = .{ .record = .{ .identity = identity, .participants = &manifest } };
-    _ = try recoverExternalTransaction(a, unfinished.worker(), unfinished.authority(), identity.operation_id, 99, .{});
+    _ = try recoverExternalTransaction(a, unfinished.worker(), unfinished.authority(), named_owner, 99, .{});
     try std.testing.expect(unfinished.record.phase == .preparing);
-    _ = try recoverExternalTransaction(a, unfinished.worker(), unfinished.authority(), identity.operation_id, 100, .{});
+    _ = try recoverExternalTransaction(a, unfinished.worker(), unfinished.authority(), named_owner, 100, .{});
     try std.testing.expect(unfinished.record.phase == .retired);
     try std.testing.expectEqual(@as(usize, 0), unfinished.begins);
     try std.testing.expectEqual(@as(usize, 0), unfinished.votes);
     try std.testing.expectEqual(@as(u64, 3), unfinished.resolved);
     var unsupported: Harness = .{ .record = .{ .identity = identity, .participants = &manifest }, .unsupported_ack = true };
-    try std.testing.expectError(error.UnsupportedOperation, recoverExternalTransaction(a, unsupported.worker(), unsupported.authority(), identity.operation_id, 100, .{}));
+    try std.testing.expectError(error.UnsupportedOperation, recoverExternalTransaction(a, unsupported.worker(), unsupported.authority(), named_owner, 100, .{}));
     try std.testing.expect(unsupported.record.phase == .resolved);
     unsupported.unsupported_ack = false;
-    _ = try recoverExternalTransaction(a, unsupported.worker(), unsupported.authority(), identity.operation_id, 100, .{});
+    _ = try recoverExternalTransaction(a, unsupported.worker(), unsupported.authority(), named_owner, 100, .{});
     try std.testing.expect(unsupported.record.phase == .retired);
     // A real metadata retirement marker is a different completion lane from
     // a native ACK. The healthy permanent participant still receives COMMIT;
@@ -15955,11 +16015,11 @@ test "distributed txn external coordinator freezes authority and resumes every l
         var lost: Harness = .{ .record = .{ .identity = lost_identity, .participants = &lost_manifest, .phase = .prepared, .was_prepared = true, .votes = 3 }, .unsupported_ack = true };
         const lost_owner = try lost_identity.owner(loss_a);
         lost.record = try external_registry.advance(loss_a, lost.record, lost.record.revision, lost_owner, .{ .native_retired = &.{.{ .member = 0, .digest = @splat(4) }} });
-        _ = try recoverExternalTransaction(loss_a, lost.worker(), lost.authority(), lost_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(loss_a, lost.worker(), lost.authority(), lost_owner, 1000, .{});
         try std.testing.expect(lost.record.phase == .prepared and lost.record.decision == null);
         try std.testing.expectEqual(@as(u64, 0), lost.activated | lost.resolved);
         lost.record = try external_registry.advance(loss_a, lost.record, lost.record.revision, lost_owner, .{ .commit = .{ .version = 20 } });
-        _ = try recoverExternalTransaction(loss_a, lost.worker(), lost.authority(), lost_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(loss_a, lost.worker(), lost.authority(), lost_owner, 1000, .{});
         try std.testing.expectEqual(.retired, lost.record.phase);
         try std.testing.expectEqual(@as(u64, 2), lost.activated);
         try std.testing.expectEqual(@as(u64, 2), lost.resolved);
@@ -15971,10 +16031,10 @@ test "distributed txn external coordinator freezes authority and resumes every l
         var native_only: Harness = .{ .record = .{ .identity = native_only_identity, .participants = native_only_manifest, .phase = .prepared, .was_prepared = true, .votes = 1 }, .unsupported_ack = true };
         const native_only_owner = try native_only_identity.owner(loss_a);
         native_only.record = try external_registry.advance(loss_a, native_only.record, native_only.record.revision, native_only_owner, .{ .native_retired = &.{.{ .member = 0, .digest = @splat(6) }} });
-        _ = try recoverExternalTransaction(loss_a, native_only.worker(), native_only.authority(), native_only_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(loss_a, native_only.worker(), native_only.authority(), native_only_owner, 1000, .{});
         try std.testing.expect(native_only.record.phase == .prepared and native_only.record.decision == null);
         native_only.record = try external_registry.advance(loss_a, native_only.record, native_only.record.revision, native_only_owner, .{ .commit = .{ .version = 20 } });
-        _ = try recoverExternalTransaction(loss_a, native_only.worker(), native_only.authority(), native_only_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(loss_a, native_only.worker(), native_only.authority(), native_only_owner, 1000, .{});
         try std.testing.expectEqual(.retired, native_only.record.phase);
         try std.testing.expectEqual(@as(u64, 0), native_only.activated | native_only.resolved);
         try std.testing.expectEqual(@as(usize, 0), native_only.acknowledgements | native_only.begins | native_only.votes);
@@ -15985,11 +16045,12 @@ test "distributed txn external coordinator freezes authority and resumes every l
         peer_manifest[1].route.native_participant = .{ .table_id = 7, .shard_id = 2, .range_id = 2, .physical_root_incarnation = 9, .data_generation = 2 };
         var peer_identity = identity;
         peer_identity.manifest_digest = try external_registry.manifestDigest(a, &peer_manifest, peer_identity.metadata_incarnation);
+        const peer_owner = try peer_identity.owner(a);
         var peer: Harness = .{ .record = .{ .identity = peer_identity, .participants = &peer_manifest, .phase = .decided, .decision = .{ .status = .aborted, .version = 20 } }, .lose_local_ack = true };
-        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, peer.worker(), peer.authority(), peer_identity.operation_id, 1000, .{}));
+        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, peer.worker(), peer.authority(), peer_owner, 1000, .{}));
         try std.testing.expectEqual(.resolved, peer.record.phase);
         try std.testing.expectEqual(@as(usize, 0), peer.acknowledgements);
-        _ = try recoverExternalTransaction(a, peer.worker(), peer.authority(), peer_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, peer.worker(), peer.authority(), peer_owner, 1000, .{});
         try std.testing.expectEqual(.retired, peer.record.phase);
         try std.testing.expectEqual(@as(usize, 2), peer.local_acknowledgements);
         try std.testing.expectEqual(@as(usize, 1), peer.acknowledgements);
@@ -16002,7 +16063,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
             if (capability == 0 or capability == 4 or capability == 6) callbacks.acknowledge_many_group = null;
             if (capability == 1 or capability == 4 or capability == 5) callbacks.acknowledge_group = null;
             worker.vtable = &callbacks;
-            const result = recoverExternalTransaction(a, worker, offered.authority(), peer_identity.operation_id, 1000, .{});
+            const result = recoverExternalTransaction(a, worker, offered.authority(), peer_owner, 1000, .{});
             // The adapter is selected once. A failed window never
             // downgrades to individual releases, even if both are wired.
             if (capability >= 3) {
@@ -16011,7 +16072,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
                 try std.testing.expectEqual(@as(usize, 0), offered.local_acknowledgements | offered.acknowledgements);
                 if (capability == 3) {
                     offered.unsupported_many_ack = false;
-                    _ = try recoverExternalTransaction(a, worker, offered.authority(), peer_identity.operation_id, 1000, .{});
+                    _ = try recoverExternalTransaction(a, worker, offered.authority(), peer_owner, 1000, .{});
                     try std.testing.expectEqual(.retired, offered.record.phase);
                     try std.testing.expectEqual(@as(usize, 1), offered.local_acknowledgements);
                     try std.testing.expectEqual(@as(usize, 1), offered.acknowledgements);
@@ -16037,24 +16098,24 @@ test "distributed txn external coordinator freezes authority and resumes every l
         private_identity.manifest_digest = try external_registry.manifestDigest(a, &private_manifest, private_identity.metadata_incarnation);
         var private: Harness = .{ .record = .{ .identity = private_identity, .participants = &private_manifest, .phase = .decided, .decision = .{ .status = .aborted, .version = 20 } }, .unsupported_ack = true };
         const immutable_owner = try private_identity.owner(a);
-        try std.testing.expectError(error.UnsupportedOperation, recoverExternalTransaction(a, private.worker(), private.authority(), private_identity.operation_id, 1000, .{}));
+        try std.testing.expectError(error.UnsupportedOperation, recoverExternalTransaction(a, private.worker(), private.authority(), immutable_owner, 1000, .{}));
         try std.testing.expectEqual(.resolved, private.record.phase);
         try std.testing.expectEqual(@as(usize, 2), private.row_resolution_calls);
         try std.testing.expect(@import("../sql/session_completion.zig").sessionRequiresPhysicalRecovery(.ready, private.record));
         private.unsupported_ack = false;
         private.unknown_local_ack = true;
-        const unknown = recoverExternalTransaction(a, private.worker(), private.authority(), private_identity.operation_id, 1000, .{});
+        const unknown = recoverExternalTransaction(a, private.worker(), private.authority(), immutable_owner, 1000, .{});
         try std.testing.expectError(error.CommitDecisionUnknown, unknown);
         try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, @import("../sql/session_completion.zig").sessionPhysicalRecoveryFailure(error.CommitDecisionUnknown));
         try std.testing.expectEqual(error.UnsupportedOperation, @import("../sql/session_completion.zig").sessionPhysicalRecoveryFailure(error.UnsupportedOperation));
         try std.testing.expect(@import("../sql/session_completion.zig").sessionRequiresPhysicalRecovery(.ready, private.record));
         try std.testing.expectEqual(.resolved, private.record.phase);
         private.lose_local_ack = true;
-        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, private.worker(), private.authority(), private_identity.operation_id, 1000, .{}));
+        try std.testing.expectError(error.ConnectionResetByPeer, recoverExternalTransaction(a, private.worker(), private.authority(), immutable_owner, 1000, .{}));
         try std.testing.expectEqual(.resolved, private.record.phase);
         try std.testing.expect(@import("../sql/session_completion.zig").sessionRequiresPhysicalRecovery(.ready, private.record));
         try std.testing.expectEqual(@as(usize, 0), private.acknowledgements);
-        _ = try recoverExternalTransaction(a, private.worker(), private.authority(), private_identity.operation_id, 1000, .{});
+        _ = try recoverExternalTransaction(a, private.worker(), private.authority(), immutable_owner, 1000, .{});
         try std.testing.expectEqual(.retired, private.record.phase);
         try std.testing.expect(!@import("../sql/session_completion.zig").sessionRequiresPhysicalRecovery(.ready, private.record));
         try std.testing.expectEqual(@as(usize, 3), private.local_acknowledgements);
@@ -17041,13 +17102,12 @@ fn exerciseColdPublicationRecovery(capture_member: u16) !void {
         .status_group = undefined,
         .external_vote_group = Recovery.reservation,
     } };
-    const operation = record.identity.operation_id;
-    const partial = try recoverExternalTransaction(a, worker, authority, operation, 20, .{});
+    const partial = try recoverExternalTransaction(a, worker, authority, owner, 20, .{});
     try std.testing.expectEqual(.preparing, partial.phase);
     const capture_bit = @as(u64, 1) << @intCast(capture_member);
     try std.testing.expectEqual(capture_bit, partial.votes);
     recovery.record = try Recovery.advance(&recovery, a, partial, .{ .vote = record.mask() & ~capture_bit });
-    const prepared = try recoverExternalTransaction(a, worker, authority, operation, 1001, .{});
+    const prepared = try recoverExternalTransaction(a, worker, authority, owner, 1001, .{});
     try std.testing.expectEqual(.prepared, prepared.phase);
     try std.testing.expectEqual(@as(usize, 1), recovery.probes);
     if (!installed) return;
@@ -17055,7 +17115,7 @@ fn exerciseColdPublicationRecovery(capture_member: u16) !void {
 
     for ([_]ExternalAction{ .{ .commit = .{ .version = 30 } }, .{ .activate = 3 }, .{ .resolve = 3 } }) |action|
         _ = try Recovery.advance(&recovery, a, recovery.record, action);
-    try std.testing.expectError(error.CatalogPublicationProofPending, recoverExternalTransaction(a, worker, authority, operation, 1002, .{}));
+    try std.testing.expectError(error.CatalogPublicationProofPending, recoverExternalTransaction(a, worker, authority, owner, 1002, .{}));
     try std.testing.expectEqual(0, recovery.peer_acks + recovery.coordinator_acks);
     const terminal = try (publication_wire.Proofs.TerminalReceipt{
         .value = .{ .capture_ref = receipt.reference, .position = .{ .term = 2, .index = 12 }, .status = .committed, .commit_version = 30 },
@@ -17063,13 +17123,13 @@ fn exerciseColdPublicationRecovery(capture_member: u16) !void {
         .proof = .{ .identity = receipt.proof.identity, .reporter_incarnation = 1, .authority = .{ .raft = 4 }, .root_generation = 1, .signature = undefined },
     }).sign(root, a);
     recovery.terminal = .{ .captured = terminal };
-    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, worker, authority, operation, 1003, .{}));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, worker, authority, owner, 1003, .{}));
     try std.testing.expectEqual(.resolved, recovery.record.phase);
     try std.testing.expectEqual(1, recovery.peer_acks);
     try std.testing.expectEqual(0, recovery.coordinator_acks);
     // A replacement can replay from the metadata terminal alone.
     recovery.terminal = null;
-    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, operation, 1004, .{})).phase);
+    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, owner, 1004, .{})).phase);
     try std.testing.expectEqual(2, recovery.peer_acks);
     try std.testing.expectEqual(1, recovery.coordinator_acks);
 
@@ -17081,7 +17141,7 @@ fn exerciseColdPublicationRecovery(capture_member: u16) !void {
     aborted_terminal.value.status = .aborted;
     recovery.record = resolved;
     recovery.terminal = .{ .captured = try aborted_terminal.sign(root, a) };
-    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, operation, 1005, .{})).phase);
+    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, owner, 1005, .{})).phase);
     try std.testing.expectEqual(3, recovery.peer_acks);
     recovery.record = resolved;
     recovery.terminal = .{ .absent = try (publication_wire.Proofs.AbortFenceReceipt{
@@ -17099,7 +17159,7 @@ fn exerciseColdPublicationRecovery(capture_member: u16) !void {
         .completed = terminal.completed,
         .proof = .{ .identity = receipt.proof.identity, .reporter_incarnation = 1, .authority = .{ .raft = 4 }, .root_generation = 1, .signature = undefined },
     }).sign(root, a) };
-    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, operation, 1006, .{})).phase);
+    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, owner, 1006, .{})).phase);
     try std.testing.expectEqual(3, recovery.peer_acks);
     try std.testing.expectEqual(3, recovery.coordinator_acks);
 }

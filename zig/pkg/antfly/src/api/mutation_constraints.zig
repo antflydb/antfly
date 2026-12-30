@@ -34,7 +34,10 @@ fn identifiedGraphOutcome(decision: registry.Decision, participant_count: usize)
     return error.TransactionPrepareAbortedUnavailable;
 }
 
-fn graphReceiptOutcome(source: *const Registry, request: registry.GraphRequest, receipt: registry.GraphReceipt) !distributed.CommitOutcome {
+fn graphReceiptOutcome(source: *const Registry, request: registry.GraphRequest, receipt: registry.GraphReceipt, expected: ?registry.Owner) !distributed.CommitOutcome {
+    // An initial retry can discover a winning admission. Once recovery has
+    // selected a pending job, only its own terminal receipt can finish it.
+    if (expected) |owner| if (!receipt.owner.eql(owner)) return error.CommitDecisionUnknown;
     receipt.requireRequest(request, source.actor.principal(), source.database_id) catch |err| return switch (err) {
         error.ExternalTransactionDecisionChanged => error.RequestConflict,
         else => err,
@@ -44,40 +47,26 @@ fn graphReceiptOutcome(source: *const Registry, request: registry.GraphRequest, 
 }
 
 fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest, cut: registry.Snapshot) !?distributed.CommitOutcome {
-    if (cut.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt);
+    if (cut.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt, null);
     if (cut.records.len == 0) return null;
     if (cut.records.len != 1) return error.InvalidSqlBackendResponse;
     const pending = cut.records[0];
     if (!pending.identity.principal.eql(source.actor.principal()) or pending.identity.database_id != source.database_id) return error.Forbidden;
     if (!std.meta.eql(pending.identity.graph_request orelse return error.InvalidSqlBackendResponse, request)) return error.RequestConflict;
+    const owner = try pending.identity.owner(a);
     var transport: ParticipantTransport = undefined;
     try transport.init(source.server);
     const deadline = try source.context.platformDeadline();
-    const recovered = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), request.operationId(), @import("antfly_platform").time.realtimeNs(), .{
+    const recovered = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), owner, @import("antfly_platform").time.realtimeNs(), .{
         .fanout_io = source.server.sharedApiIo(),
         .external_deadline_ns = deadline.deadline_ns,
     }) catch {
-        const refreshed = source.snapshot(a, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
-        if (refreshed.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt);
+        const refreshed = source.snapshot(a, .{ .graph_request = owner.operation_id }) catch return error.CommitDecisionUnknown;
+        if (refreshed.graph_receipt) |receipt| return try graphReceiptOutcome(source, request, receipt, owner);
         return error.CommitDecisionUnknown;
     };
     if (recovered.phase != .retired or recovered.decision == null) return error.CommitDecisionUnknown;
     return try identifiedGraphOutcome(recovered.decision.?, recovered.participants.len);
-}
-
-fn rejectReservationAt(source: *Registry, a: A, routing: *const @import("table_catalog.zig").AuthoritativeTableRoutingSnapshot, request: registry.GraphRequest) !?distributed.CommitOutcome {
-    if (routing.has_dag) return null;
-    for (routing.ranges) |range| {
-        if (range.group_id == request.shard_group) break;
-    } else return error.TopologyChanged;
-
-    const lookup: registry.Read = .{ .graph_request = request.operationId() };
-    const cut = try source.snapshot(a, lookup);
-    if (cut.graph_receipt != null or cut.records.len != 0) return resumeIdentifiedGraph(source, a, request, cut);
-    if (!std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, std.fmt.bytesToHex(cut.incarnation, .lower)))) return error.CatalogGenerationChanged;
-    var nonce: [16]u8 = undefined;
-    try source.server.embedding_provider_runtime.io.randomSecure(&nonce);
-    return closeReservation(source, a, request, routing.table_id, cut, nonce);
 }
 
 fn closeReservation(source: *Registry, a: A, request: registry.GraphRequest, table: u64, cut: registry.Snapshot, nonce: [16]u8) !?distributed.CommitOutcome {
@@ -143,12 +132,12 @@ pub fn commitPlannedMutation(
         .actor = try @import("sql/recovery/authorization_recovery.zig").actor(server, user),
     } else null;
     const reservation: ?Reservation = if (context.batch_identity) |key| ordered: {
-        const request: ?registry.GraphRequest = if (authority) |*source| lookup: {
+        const observed: ?struct { request: registry.GraphRequest, incarnation: [16]u8 } = if (authority) |*source| lookup: {
             const doc = try local.api_local_table_writes.identifyDocument(scratch, tables, sync, key);
             const identity: registry.GraphRequest = .{ .shard_group = key.group, .request_id = key.id, .fingerprint = doc.receipt.digest };
             const cut = source.snapshot(scratch, .{ .graph_request = identity.operationId() }) catch |err| return if (external) err else error.CommitDecisionUnknown;
             if (try resumeIdentifiedGraph(source, scratch, identity, cut)) |outcome| return outcome;
-            break :lookup identity;
+            break :lookup .{ .request = identity, .incarnation = cut.incarnation };
         } else null;
         const result = writer.orderIdentified(scratch, tables, context, plan.intent()) catch |err| {
             if (external and err == error.RaftBatchWriteOutcomeUnknown) return error.CommitDecisionUnknown;
@@ -156,10 +145,9 @@ pub fn commitPlannedMutation(
         };
         switch (result) {
             .complete => |outcome| return outcome,
-            .reserved => |table_id| break :ordered .{
-                .request = request orelse return error.CommitDecisionUnknown,
-                .table_id = table_id,
-                .name = tables[0].table_name,
+            .reserved => |table_id| {
+                const prior = observed orelse return error.CommitDecisionUnknown;
+                break :ordered .{ .request = prior.request, .incarnation = prior.incarnation, .table_id = table_id, .name = tables[0].table_name };
             },
         }
     } else null;
@@ -194,8 +182,15 @@ pub fn prepareParticipants(server: *http.ApiHttpServer, a: A, tables: []const di
 /// it. A newer routing snapshot by itself is never a terminal outcome.
 const Reservation = struct {
     request: registry.GraphRequest,
+    incarnation: [16]u8,
     table_id: u64,
     name: []const u8,
+
+    // A new catalog can independently reuse both the table and request
+    // IDs. Check the original realm before acting on even a valid winner.
+    fn requireCatalog(self: Reservation, cut: registry.Snapshot) !void {
+        if (!std.meta.eql(self.incarnation, cut.incarnation)) return error.CommitDecisionUnknown;
+    }
 
     /// The catalog compares the exact shard and table under its writer and
     /// arbitrates the rejection against any concurrently admitted coordinator.
@@ -204,8 +199,17 @@ const Reservation = struct {
         const deadline = catalog.deadlineFrom(.{ .deadline_ns = source.context.deadline_ns, .io = source.context.deadline_io });
         var routing = (try @import("table_catalog.zig").authoritativeTableRoutingSnapshot(a, catalog, self.name, deadline)) orelse return null;
         defer routing.deinit(a);
-        if (routing.table_id != self.table_id) return null;
-        return rejectReservationAt(source, a, &routing, self.request);
+        if (!std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, std.fmt.bytesToHex(self.incarnation, .lower)))) return error.CommitDecisionUnknown;
+        if (routing.table_id != self.table_id or routing.has_dag) return null;
+        for (routing.ranges) |range| {
+            if (range.group_id == self.request.shard_group) break;
+        } else return error.TopologyChanged;
+        const cut = try source.snapshot(a, .{ .graph_request = self.request.operationId() });
+        try self.requireCatalog(cut);
+        if (try resumeIdentifiedGraph(source, a, self.request, cut)) |winner| return winner;
+        var nonce: [16]u8 = undefined;
+        try source.server.embedding_provider_runtime.io.randomSecure(&nonce);
+        return closeReservation(source, a, self.request, self.table_id, cut, nonce);
     }
 };
 
@@ -247,7 +251,10 @@ pub const Plan = union(enum) {
     /// Recheck the registry after reservation. A concurrent caller can
     /// finish the request between the first lookup and participant discovery.
     pub fn admit(self: Plan, source: *Registry, a: A, cut: registry.Snapshot, manifest: []const registry.Participant) !?distributed.CommitOutcome {
-        if (self.claim()) |held| if (try resumeIdentifiedGraph(source, a, held.request, cut)) |outcome| return outcome;
+        if (self.claim()) |held| {
+            try held.requireCatalog(cut);
+            if (try resumeIdentifiedGraph(source, a, held.request, cut)) |outcome| return outcome;
+        }
         if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
         switch (self) {
             .activation => {},
@@ -271,9 +278,14 @@ pub const Plan = union(enum) {
 
     /// On reply loss first try the terminal receipt, then resolve a competing
     /// owner. Only the coordinator may abort its own undecided preparation.
-    pub fn reconcile(self: Plan, source: *Registry, a: A, observed: registry.Snapshot, preparation_error: ?anyerror) !?distributed.CommitOutcome {
+    pub fn reconcile(self: Plan, source: *Registry, a: A, observed: registry.Snapshot, owner: registry.Owner, preparation_error: ?anyerror) !?distributed.CommitOutcome {
         const held = self.claim() orelse return null;
-        if (observed.graph_receipt) |receipt| return try graphReceiptOutcome(source, held.request, receipt);
+        try held.requireCatalog(observed);
+        if (observed.graph_receipt) |receipt| {
+            // A competing admission may have won before we prepared. After
+            // successful PREPARE, delivery can only finish our sealed job.
+            return try graphReceiptOutcome(source, held.request, receipt, if (preparation_error == null) owner else null);
+        }
         const err = preparation_error orelse return null;
         if (observed.records.len == 0) {
             if (try held.rejectIfRemoved(source, a)) |outcome| return outcome;
@@ -343,9 +355,9 @@ test "mutation constraint plan replays the sealed receipt before admission and a
     var participants: ParticipantPlan = .{};
     defer participants.deinit(a);
     const request: registry.GraphRequest = .{ .shard_group = 9, .request_id = 45, .fingerprint = @splat(7) };
-    const plan: Plan = .{ .dag = .{ .participants = &participants, .reservation = .{ .request = request, .name = "docs", .table_id = 3 } } };
-    const id = request.operationId();
     const realm: [16]u8 = @splat(4);
+    const plan: Plan = .{ .dag = .{ .participants = &participants, .reservation = .{ .request = request, .incarnation = realm, .name = "docs", .table_id = 3 } } };
+    const id = request.operationId();
     const hex = std.fmt.bytesToHex(realm, .lower);
     const identity = plan.bind(.{
         .gid = "",
@@ -382,17 +394,31 @@ test "mutation constraint plan replays the sealed receipt before admission and a
     // should consult it or execute another mutation once the receipt wins.
     const prior = (try plan.admit(&source, a, cut, &.{})).?;
     try std.testing.expectEqual(3, prior.committed.participant_count);
-    for ([_]?anyerror{ error.MetadataMutationOutcomeUnknown, null }) |cause| {
-        try std.testing.expectEqualDeep(prior, (try plan.reconcile(&source, a, cut, cause)).?);
-    }
+    var new_catalog = cut;
+    new_catalog.incarnation[0] ^= 1;
+    new_catalog.graph_receipt.?.owner.metadata_incarnation = std.fmt.bytesToHex(new_catalog.incarnation, .lower);
+    try new_catalog.validateRequestLookup(plan.lookup(id));
+    try std.testing.expectError(error.CommitDecisionUnknown, plan.admit(&source, a, new_catalog, &.{}));
+    try std.testing.expectError(error.CommitDecisionUnknown, plan.reconcile(&source, a, new_catalog, cut.graph_receipt.?.owner, error.MetadataMutationOutcomeUnknown));
+    new_catalog.graph_receipt = null;
+    try std.testing.expectError(error.CommitDecisionUnknown, plan.admit(&source, a, new_catalog, &.{}));
+    const owner = cut.graph_receipt.?.owner;
+    try std.testing.expectEqualDeep(prior, try graphReceiptOutcome(&source, request, cut.graph_receipt.?, owner));
+    var replaced = owner;
+    replaced.admission_digest[0] ^= 1;
+    try std.testing.expectError(error.CommitDecisionUnknown, graphReceiptOutcome(&source, request, cut.graph_receipt.?, replaced));
+    try std.testing.expectEqualDeep(prior, (try plan.reconcile(&source, a, cut, owner, null)).?);
+    try std.testing.expectError(error.CommitDecisionUnknown, plan.reconcile(&source, a, cut, replaced, null));
+    try std.testing.expectEqualDeep(prior, (try plan.reconcile(&source, a, cut, replaced, error.MetadataMutationOutcomeUnknown)).?);
     source.database_id = 2;
     try std.testing.expectError(error.Forbidden, plan.admit(&source, a, cut, &.{}));
     source.database_id = 1;
     cut.graph_receipt.?.request.fingerprint = @splat(8);
-    try std.testing.expectError(error.RequestConflict, plan.reconcile(&source, a, cut, null));
+    try std.testing.expectError(error.RequestConflict, plan.reconcile(&source, a, cut, owner, null));
     cut.graph_receipt.?.request = request;
     cut.graph_receipt.?.decision = .{ .status = .aborted, .version = 11, .graph_cycle = true };
     try std.testing.expectError(error.GraphCycle, plan.admit(&source, a, cut, &.{}));
+    try std.testing.expectError(error.CommitDecisionUnknown, graphReceiptOutcome(&source, request, cut.graph_receipt.?, replaced));
     cut.graph_receipt.?.decision.graph_cycle = false;
     cut.graph_receipt.?.participant_count = 0;
     try std.testing.expectError(error.IdentifiedGraphIndexRemoved, plan.admit(&source, a, cut, &.{}));
@@ -402,7 +428,7 @@ test "mutation constraint plan only journals cycle rejection for a reserved iden
     var participants: ParticipantPlan = .{};
     defer participants.deinit(std.testing.allocator);
     const pending: Plan = .{ .dag = .{ .participants = &participants, .reservation = null } };
-    const claim: Reservation = .{ .table_id = 2, .name = "docs", .request = .{ .shard_group = 9, .request_id = 45, .fingerprint = @splat(7) } };
+    const claim: Reservation = .{ .incarnation = @splat(4), .table_id = 2, .name = "docs", .request = .{ .shard_group = 9, .request_id = 45, .fingerprint = @splat(7) } };
     const keyed: Plan = .{ .dag = .{ .participants = &participants, .reservation = claim } };
     const activation: Plan = .activation;
     const aborted: registry.Decision = .{ .status = .aborted, .version = 10 };
