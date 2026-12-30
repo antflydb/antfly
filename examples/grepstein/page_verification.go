@@ -208,7 +208,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	if err := validatePDFCoverage(raw, record, true, &failures); err != nil {
 		return nil, "", err
 	}
-	if rejected && !slices.Contains(failures, page-first+1) {
+	if rejected && !readOnly && !slices.Contains(failures, page-first+1) {
 		return nil, "", errors.New("only a failed page can be corrected after a rejected refresh")
 	}
 	m, err := snapshot.inventory()
@@ -218,8 +218,12 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	var refs comparisonSet
 	var report *failureReport
 	if artifact == correctedUnits {
-		if len(failures) != 0 {
-			preview := &repairPreview{Generation: strconv.FormatUint(snapshot.Generation, 10)}
+		if len(failures) != 0 || rejected {
+			preview := &repairPreview{
+				Generation:      strconv.FormatUint(snapshot.Generation, 10),
+				RejectedRefresh: rejected,
+				FailedPages:     make([]int, 0, len(failures)),
+			}
 			for _, n := range failures {
 				preview.FailedPages = append(preview.FailedPages, first+(n-1))
 			}
@@ -228,6 +232,13 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report, false)
 		if err != nil {
 			return nil, "", err
+		}
+		// A rejected refresh leaves its predecessor searchable. Show it
+		// read-only even when the selected page itself succeeded. Never
+		// verify a sibling while this refresh is unresolved, even when
+		// every failure was inherited from the serving generation.
+		if rejected {
+			report.canVerifySibling = false
 		}
 	}
 	if report != nil || readOnly && refs.secondary != nil {
@@ -485,14 +496,15 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 // Only the selected failed page can receive a repair binding. An intact
 // sibling may receive a separate, journal-only verification binding.
 type repairPreview struct {
-	Binding     *pageVerification `json:"binding,omitempty"`
-	SolidPanel  bool              `json:"solid_panel,omitempty"`
-	comparison  string
-	change      string
-	Generation  string            `json:"generation"`
-	FailedPages []int             `json:"failed_pages"`
-	Text        string            `json:"text"`
-	Suggestions *reviewCandidates `json:"review_evidence,omitempty"`
+	RejectedRefresh bool              `json:"rejected_refresh,omitempty"`
+	Binding         *pageVerification `json:"binding,omitempty"`
+	SolidPanel      bool              `json:"solid_panel,omitempty"`
+	comparison      string
+	change          string
+	Generation      string            `json:"generation"`
+	FailedPages     []int             `json:"failed_pages"`
+	Text            string            `json:"text"`
+	Suggestions     *reviewCandidates `json:"review_evidence,omitempty"`
 }
 
 // Keep witnesses out of the public row and of the journal key. The event

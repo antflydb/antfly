@@ -153,6 +153,40 @@ func (x frozenWindow) respond(root *os.Root, r *http.Request) (*http.Response, e
 
 // Compare the entire blocked-page set per window, including expected empty
 // sets. Keep scanning after an unexpected pass, failure or missing fixture.
+// Exercise the authenticated preview's read path against exactly the same
+// publication. Never construct a decision. A retained sibling can be
+// inspectable without being eligible for repair or verification.
+func checkFrozenPreview(t *testing.T, client *http.Client, row int, x frozenWindow, issue literalIssue) {
+	failed := issue.Reason == "failed_ocr"
+	raw, err := json.Marshal(x.Doc)
+	var doc reviewSource
+	if err != nil || json.Unmarshal(raw, &doc) != nil ||
+		issue.reviewPath(correctedUnits, corpusRecord{ID: x.ID, Document: x.Doc}) == "" {
+		t.Errorf("invalid review locator at row %d page %d", row, issue.Page)
+		return
+	}
+	var view reviewComparison
+	b, text, err := inspectTranscript(t.Context(), client, "https://replay.invalid/tables/pdf", x.ID, correctedUnits, doc, issue.Page, reviewEvent{}, &view, true)
+	gen := strconv.FormatUint(issue.Generation, 10)
+	if err != nil {
+		t.Errorf("unavailable review at row %d page %d", row, issue.Page)
+		return
+	}
+	if b == nil {
+		if failed || view.Repair == nil || view.Repair.Binding != nil || view.Repair.Generation != gen || view.Repair.RejectedRefresh != x.Rejected ||
+			(len(view.Repair.FailedPages) == 0 && !x.Rejected) {
+			t.Errorf("invalid read-only preview at row %d page %d", row, issue.Page)
+		}
+		return
+	}
+	if b.Page != issue.Page || b.Generation != gen || b.Text != reviewHash([]byte(text)) ||
+		!reviewDigest.MatchString(b.Comparison) || failed != (b.Reason == "failed_ocr") ||
+		(failed && (view.Repair == nil || view.Repair.Binding != b || view.Repair.RejectedRefresh != x.Rejected)) ||
+		(!failed && (x.Rejected || view.Repair != nil)) {
+		t.Errorf("invalid review binding at row %d page %d", row, issue.Page)
+	}
+}
+
 func TestFrozenPDFQualification(t *testing.T) {
 	file := os.Getenv("GREPSTEIN_FROZEN_PDF")
 	if file == "" {
@@ -226,6 +260,19 @@ func TestFrozenPDFQualification(t *testing.T) {
 		pages = slices.Compact(pages)
 		if rejected != x.Rejected || !slices.Equal(pages, x.Expected) {
 			t.Errorf("row %d blocked pages %v, rejected %t, expected %v, %t", records, pages, rejected, x.Expected, x.Rejected)
+		}
+		// Open each distinct actionable page once, irrespective of how
+		// many reasons it has. Failures require repair before verification.
+		if len(pages) > 0 && !needsRegeneration(issues) {
+			previews := make(map[int]literalIssue, len(pages))
+			for _, issue := range issues {
+				if issue.Page > 0 && previews[issue.Page].Reason != "failed_ocr" {
+					previews[issue.Page] = issue
+				}
+			}
+			for _, page := range pages {
+				checkFrozenPreview(t, client, records, x, previews[page])
+			}
 		}
 		checked += x.Pages
 		held += len(pages)
