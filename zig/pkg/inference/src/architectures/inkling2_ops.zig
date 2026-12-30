@@ -190,6 +190,10 @@ pub const Model = struct {
     embed_host: []align(16) u8,
     embed_norm: CT,
     unembed: CT,
+    /// The backend prepared `unembed` for `greedyHead`: greedy steps then
+    /// stop at the normalized rows (`Head.hidden`) and choose without
+    /// writing the vocabulary's logits.
+    greedy_head: bool = false,
     final_norm: CT,
     output_query: CT,
     /// `[2 * core layers, hidden]` F32 controller queries: attention and
@@ -225,6 +229,7 @@ pub const Model = struct {
         @memcpy(self.embed_host, embed_bytes);
         self.unembed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.unembed.weight"), text.vocab_size, hidden);
         errdefer cb.free(self.unembed);
+        self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
         self.embed_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed_norm.weight"), 1, hidden);
         errdefer cb.free(self.embed_norm);
         self.final_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.norm.weight"), 1, hidden);
@@ -721,6 +726,16 @@ const Step = struct {
 
     fn need(self: *Step, tensor: ?CT) !CT {
         return self.keep(tensor orelse return error.UnsupportedOperation);
+    }
+
+    /// Take a kept tensor back from the step's temporaries: the caller owns
+    /// it from here.
+    fn release(self: *Step, tensor: CT) !CT {
+        for (self.temps.items, 0..) |t, index| if (t == tensor) {
+            _ = self.temps.orderedRemove(index);
+            return tensor;
+        };
+        return error.InvalidInkling2Context;
     }
 
     /// Each token's embedding row with its norm, BF16 `[tokens.len,
@@ -1508,6 +1523,9 @@ pub const Rows = struct {
     /// F32 soft-capped logits `[rows, unpadded_vocab_size]`, owned here
     /// until `takeLogits`.
     logits: ?CT,
+    /// With `Head.hidden`, the normalized BF16 rows `[rows, hidden]` the
+    /// head reads, instead of logits.
+    hidden: ?CT = null,
     next: [visit_count][4]?CT,
     windows: [visit_count][4]?CT,
     /// Channels of each stencil kind: key, value, attention, expert.
@@ -1570,6 +1588,7 @@ pub const Rows = struct {
         // step of more pages than the staging keeps inline allocates.
         self.append.abort();
         if (self.logits) |t| self.cb.free(t);
+        if (self.hidden) |t| self.cb.free(t);
         for (&self.windows) |*kinds| for (kinds) |*view| if (view.*) |t| {
             self.cb.free(t);
             view.* = null;
@@ -1586,7 +1605,15 @@ pub const Rows = struct {
 /// step of that token at that position returns where the backend's
 /// several-row ops compute each row as their one-row form does. Nothing is
 /// committed until `Rows.commit`.
+/// What a step returns: the vocabulary's logits, or the normalized rows for
+/// `greedyRows` (a backend that chooses greedily without writing logits).
+pub const Head = enum { logits, hidden };
+
 pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features) !Rows {
+    return stepRowsHead(cb, allocator, model, seq, tokens, features, .logits);
+}
+
+pub fn stepRowsHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features, head: Head) !Rows {
     const text = model.text;
     if (tokens.len == 0 or tokens.len > seq.max_rows) return error.InvalidInkling2Context;
     for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
@@ -1618,7 +1645,9 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
     if (features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, rows);
-    result.logits = (try cb.bf16Linear(&.{
+    if (head == .hidden) {
+        result.hidden = try state.release(normalized);
+    } else result.logits = (try cb.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
         .rows = rows,
@@ -1741,7 +1770,7 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
 /// has to flush and keep the trace. Kept separate from `stepPlanned` so a
 /// forward that the plan declines (see there) can be discarded and retried
 /// from a clean `Step` without the retry loop duplicating this body.
-fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, tokens: []const u32, detached: *[visit_count][4]?CT) !CT {
+fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, tokens: []const u32, detached: *[visit_count][4]?CT, head: Head) !CT {
     const text = model.text;
     const rows: u32 = @intCast(tokens.len);
     _ = seq;
@@ -1754,7 +1783,7 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
     if (state.features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, rows);
-    const logits = (try forward.bf16Linear(&.{
+    const logits = if (head == .hidden) try state.release(normalized) else (try forward.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
         .rows = rows,
@@ -1824,6 +1853,10 @@ fn embedPlanned(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
 /// append live outside the plan and are idempotent for the same position,
 /// so rerunning the body on the same `append` is safe.
 pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features) !Rows {
+    return stepRowsPlannedHead(cb, plan, allocator, model, seq, tokens, features, .logits);
+}
+
+pub fn stepRowsPlannedHead(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features, head: Head) !Rows {
     const text = model.text;
     if (tokens.len == 0 or tokens.len > seq.max_rows) return error.InvalidInkling2Context;
     for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
@@ -1848,7 +1881,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         // alternate between two places for it: each parity keeps its own
         // recording, as the resident decoder keys its graphs by history
         // side, so a relaunch finds its inputs where the recording had them.
-        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{position & 1}) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null) });
+        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{ position & 1, @backingInt(head) }) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null), @backingInt(head) });
         // The page fields of both groups' ranges move once a page; as step
         // values they keep one recording across pages where the backend
         // plans from the whole page table (`Sequence.page_tables`).
@@ -1859,7 +1892,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features, .page_ids = page_ids };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
-            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, tokens, &detached) catch |err| break :blk err;
+            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, tokens, &detached, head) catch |err| break :blk err;
             plan.end() catch |err| {
                 cb.free(raw_logits);
                 for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
@@ -1868,7 +1901,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
             result.windows = state.windows;
             state.windows = @splat(@splat(null));
             state.deinit();
-            result.logits = raw_logits;
+            if (head == .hidden) result.hidden = raw_logits else result.logits = raw_logits;
             result.next = detached;
             return result;
         };
@@ -2117,6 +2150,24 @@ pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
         if (value > values[best]) best = index;
     }
     return @intCast(best);
+}
+
+/// The greedy token of each of a step's rows: from its normalized rows on
+/// the backend's greedy head (`Head.hidden`), else from its logits.
+pub fn greedyRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, rows: *const Rows) ![]u32 {
+    const text = model.text;
+    if (rows.hidden) |hidden| {
+        if (try cb.greedyHead(&.{ .input = hidden, .weight = model.unembed, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .softcap = text.final_logit_softcapping }, allocator)) |ids| return ids;
+        const logits = (try cb.bf16Linear(&.{ .input = hidden, .weight = model.unembed, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .f32_output = true, .softcap = text.final_logit_softcapping })) orelse return error.UnsupportedOperation;
+        defer cb.free(logits);
+        return (try cb.argmaxRows(logits, 0, rows.rows, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
+    }
+    return (try cb.argmaxRows(rows.logits.?, 0, rows.rows, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
+}
+
+/// The head a greedy step asks for on this model.
+pub fn greedyHeadKind(model: *const Model) Head {
+    return if (model.greedy_head) .hidden else .logits;
 }
 
 test "Inkling ops schedule leaves the stack full" {
