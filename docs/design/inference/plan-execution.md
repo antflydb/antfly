@@ -17574,6 +17574,28 @@ at width 64, token-major at 3,072 rows and head-major at 333). Width 72 gains 11
   419.7-420.6; hd256 8,192 14.74-14.83 to 14.76-14.86; hd512 32,768 causal
   472.9-474.4 to 465.9-466.3; hd512 8,192 30.21-30.29 to 29.64-30.03.
   Output bits are unchanged.
+- **Per-warp key intervals (hd256, ranged).** A CTA of 128 query rows
+  packs several short compact items, so its key union reaches past most
+  of its rows' keys. Each warp now skips the CTA's key tiles outside its own
+  16 rows' interval (`[ranges[first].start, ranges[last].end)`). The skip is
+  warp-uniform and comes after the stage barrier and the fetch, so every
+  warp still reaches the next barrier. Every new expression is behind the
+  compile-time `ranged`, so the other modes are untouched. Output bits are
+  unchanged: EmbeddingGemma 2 row hashes are identical at all 10 cohorts on
+  the GB10. The F64 ranges oracle passes on the regenerated PTX (max
+  |gpu - f64| 9.87e-4 at d256 and 1.52e-3 at d512, the d512 kernel being
+  unchanged). EmbeddingGemma 2 planned forward on the GB10, exclusive lane,
+  medians of passes 2 to 7 over two rounds:
+
+  | cohort | before (ms) | after (ms) |
+  |---|---|---|
+  | 16 x 32 | 7.04 | 6.83 |
+  | 128 x 8 | 12.07 | 12.23 |
+  | 128 x 32 | 58.45 | 58.40 |
+  | 2,048 x 4 | 151.6 | 152.4 |
+
+  The 128 x 32 gap to the resident engine is not attention (see
+  "EmbeddingGemma 2 text on CUDA plans").
 
 ### BF16 rows projection to 24 rows (CUDA)
 
