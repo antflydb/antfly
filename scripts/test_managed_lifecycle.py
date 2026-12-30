@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import sys
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -9086,6 +9087,97 @@ def test_managed_rotation_deadline_restarts_from_durable_intent(
     assert all(
         call.kwargs["after_rows"] == 0 for call in table.rekey_field.call_args_list
     )
+
+
+@pytest.mark.parametrize("expired_read", range(1, 7))
+def test_rewrap_deadline_stops_between_inventory_reads(
+    tmp_path, rewrap_table, lifecycle_clock, expired_read
+):
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "intent"
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+    reads = []
+
+    def observe(name):
+        reads.append(name)
+        if len(reads) == expired_read:
+            lifecycle_clock.return_value = 101.0
+        return getattr(rewrap_table, name).return_value
+
+    for name in ("key_dependencies", "file_inventory", "policy"):
+        getattr(rewrap_table, name).side_effect = lambda name=name, **kw: observe(name)
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        advance(db, plan, checkpoint, operator_secret=secret, deadline=101.0)
+    assert len(reads) == expired_read
+    assert not checkpoint.exists()
+    rewrap_table.rewrap_key.assert_not_called()
+
+
+@pytest.mark.parametrize("stop", ["deadline", "withdrawal"])
+def test_inherited_limit_during_intent_sync_blocks_publication(
+    tmp_path, rewrap_table, lifecycle_clock, monkeypatch, stop
+):
+    from recovery import operation_control
+
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "intent"
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+    sync = os.fsync
+    withdrawn = False
+
+    def interrupted(fd):
+        nonlocal withdrawn
+        sync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            if stop == "withdrawal":
+                withdrawn = True
+            else:
+                lifecycle_clock.return_value = 101.0
+
+    monkeypatch.setattr(os, "fsync", interrupted)
+    error = InterruptedError if stop == "withdrawal" else VerificationError
+    with (
+        pytest.raises(error, match="withdrawn|deadline exceeded"),
+        operation_control.admitted(
+            101.0,
+            dict(max_rows=8, max_bytes=1 << 20, memory_bytes=4 << 20, concurrency=1),
+            cancelled=lambda: withdrawn,
+        ),
+    ):
+        advance(db, plan, checkpoint, operator_secret=secret)
+    assert not checkpoint.exists()
+    assert not list(tmp_path.glob(".lifecycle-*"))
+    rewrap_table.rewrap_key.assert_not_called()
+
+
+def test_retirement_expiry_preserves_verified_cut(tmp_path, lifecycle_clock):
+    plan, path, secret, store, _, receipt = verified_retirement_checkpoint(tmp_path)
+    db = Mock()
+    table = db.protected_table.return_value
+
+    def late(**kwargs):
+        lifecycle_clock.return_value = 101.0
+        return {"file_id": plan["expected_file_id"]}
+
+    table.key_dependencies.side_effect = late
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            store=store,
+            reclaim=True,
+            deadline=101.0,
+        )
+    assert path.read_bytes() == receipt
+    table.file_inventory.assert_not_called()
+    table.verify_retired_file.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()
 
 
 def test_rewrap_deadline_after_publication_settles_without_repeating(

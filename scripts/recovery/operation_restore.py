@@ -252,7 +252,9 @@ def _cold_read(database, operator_path):
     pins = check_directory_access(af, database, mount)
     operation_control.check()
     with af.open(database, mode=af.OpenMode.READONLY, **mount) as db:
+        operation_control.check()
         db.configure_protected_tables(options, signing_secret=operator)
+        operation_control.check()
         _require(
             _catalog_names(db, operator) == set(tables + ordinary),
             "restored table inventory differs",
@@ -261,7 +263,9 @@ def _cold_read(database, operator_path):
             operation_control.check()
             with db.open_table(name):
                 pass
+        operation_control.check()
         report = verify_restored_tables(db, tables, operator, checks["probes"])
+    operation_control.check()
     _require(
         current_generations(pins), "restored directory changed during verification"
     )
@@ -614,7 +618,10 @@ class RestoreAdapter:
 
         def bounded(*args):
             ctx.check()
-            return cli(*args, "--max-expanded-bytes", ctx.max_bytes)
+            with operation_control.offline(
+                ctx, deadline=ctx.deadline, disposable_readers=True
+            ):
+                return cli(*args, "--max-expanded-bytes", ctx.max_bytes)
 
         try:
             header = drills.verify_recovery_archive(
@@ -893,12 +900,14 @@ class RestoreAdapter:
                                 _release_markers(ctx, attempt_fd, data["markers"])
                             with os.scandir(attempt_fd) as children:
                                 if next(children, None) is None:
+                                    ctx.check()
                                     os.rmdir(attempt.name, dir_fd=stage_fd)
                         os.fsync(stage_fd)
                     with os.scandir(stage_fd) as children:
                         if next(children, None) is not None:
                             return True
                 self._stage(ctx, data)
+                ctx.check()
                 os.rmdir(stage.name, dir_fd=parent_fd)
             os.fsync(parent_fd)
         return False

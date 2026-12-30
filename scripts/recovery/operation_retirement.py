@@ -280,8 +280,16 @@ class _Cut:
         return observed
 
     def check(self):
+        # Rechecking the cut can involve a remote stat for every retained
+        # copy. Revalidate admission between batches, just as on the digest pass.
+        rows = self.adapter.limits["max_rows"]
+        for start in range(0, len(self.pins), rows):
+            self.check_budget()
+            require(
+                current_generations(self.pins[start : start + rows]),
+                "retirement evidence changed",
+            )
         self.check_budget()
-        require(current_generations(self.pins), "retirement evidence changed")
         for check in self.publication_checks:
             check()
         self.now()

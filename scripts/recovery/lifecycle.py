@@ -987,20 +987,24 @@ def _bind_active(state, active):
     return dict(state, active_dependencies_sha256=digest)
 
 
-def confirm_inventory(table, secret, active, inventory, policy):
+def confirm_inventory(table, secret, active, inventory, policy, *, deadline=None):
     """Recheck the catalog and physical generation observations as one cut."""
+    check_deadline(deadline)
     confirm_active_dependencies(table, secret, active)
     # A published rewrap can retain a writer fence without a pending
     # generation. The signed cancellation and cutover records also live in
     # the enrollment, independently of the active envelope descriptors.
+    check_deadline(deadline)
     _require(table.policy() == policy, "managed policy changed during verification")
     # A retired or cancelled file can reappear during policy verification,
     # even when both active envelope identities remain unchanged. The SDK
     # returns tracked entries in catalog order and sorts untracked entries.
+    check_deadline(deadline)
     _require(
         table.file_inventory(operator_secret=secret) == inventory,
         "managed generation inventory changed during verification",
     )
+    check_deadline(deadline)
 
 
 def require_finished_rewrap(policy):
@@ -1018,10 +1022,13 @@ def _active_inventory(
     allow_pending=False,
     pin_active=None,
     expected_table_id=None,
+    deadline=None,
 ):
     """Pin operation-specific files before the second blocking SDK inventory."""
+    check_deadline(deadline)
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
+    check_deadline(deadline)
     inventory = table.file_inventory(operator_secret=secret)
     files = inventory["file_generations"]
     active = [item for item in files if item["role"] == "active"]
@@ -1038,7 +1045,9 @@ def _active_inventory(
         ),
         "unresolved generation",
     )
+    check_deadline(deadline)
     policy = table.policy()
+    check_deadline(deadline)
     if not allow_pending:
         require_finished_rewrap(policy)
     if expected_table_id is not None:
@@ -1062,7 +1071,7 @@ def _active_inventory(
     # Hold the retained file (or its absence) across the same checks as the
     # active file. No caller may publish or mutate inside this observation.
     yield keys, files, policy, active[0]
-    confirm_inventory(table, secret, keys, inventory, policy)
+    confirm_inventory(table, secret, keys, inventory, policy, deadline=deadline)
     if pin_active is not None:
         # Offline inventory closes the active writer before authentication.
         # Keep that cut through both reads, publication and database close.
@@ -1134,7 +1143,9 @@ def _verified_stage(db, plan, receipt, secret, pin_stage=None, *, operation_id=N
     )
 
 
-def _published_migration(db, table, plan, state, secret, pin_active=None):
+def _published_migration(
+    db, table, plan, state, secret, pin_active=None, *, deadline=None
+):
     # The table handle may predate publication. Confirm catalog visibility
     # after reading the active generation on initial completion and on retry.
     with _active_inventory(
@@ -1143,6 +1154,7 @@ def _published_migration(db, table, plan, state, secret, pin_active=None):
         secret,
         pin_active=pin_active,
         expected_table_id=state["table_id"],
+        deadline=deadline,
     ) as (active, _, _, _):
         receipt = _bind_active(state, active)
     _require(plan["table"] in db.list_tables(), "migration no longer published")
@@ -1391,7 +1403,9 @@ def _migrate(
     elif before_publish is not None:
         before_publish(True)
     return dict(
-        _published_migration(db, table, plan, state, secret, pin_active),
+        _published_migration(
+            db, table, plan, state, secret, pin_active, deadline=verified_deadline
+        ),
         phase="complete",
     )
 
@@ -1606,6 +1620,7 @@ def _rewrap_observation(
     require_source=True,
     operation_id=None,
     successor=None,
+    deadline=None,
 ):
     """Identify the original pair or the authorized successor, including native fences."""
     with _active_inventory(
@@ -1614,6 +1629,7 @@ def _rewrap_observation(
         secret,
         allow_pending=True,
         pin_active=pin_active,
+        deadline=deadline,
     ) as inventory:
         result = _rewrap_state(
             inventory,
@@ -1754,7 +1770,16 @@ class _FileRewrap:
 
 
 def observe_file_rewrap(
-    table, plan, secret, progress, operation_id, phase, pin=None, *, final=False
+    table,
+    plan,
+    secret,
+    progress,
+    operation_id,
+    phase,
+    pin=None,
+    *,
+    final=False,
+    deadline=None,
 ):
     """Pin both halves of the cutover before the second SDK inventory."""
     publishing = phase in ("publish", "retire")
@@ -1777,6 +1802,7 @@ def observe_file_rewrap(
         secret,
         allow_pending=True,
         pin_active=current if pin is not None else None,
+        deadline=deadline,
     ) as inventory:
         active, published, pending, candidate = _rewrap_state(
             inventory,
@@ -1909,7 +1935,9 @@ def _staged_file_rewrap(
         return maximum - source
 
     if state["phase"] == "planned":
-        source = observe_file_rewrap(table, plan, secret, state, owner, "execute")
+        source = observe_file_rewrap(
+            table, plan, secret, state, owner, "execute", deadline=deadline
+        )
         _require(not source.published, "file rewrap published before verification")
         check()
         dispatch_file_rewrap(
@@ -1932,6 +1960,7 @@ def _staged_file_rewrap(
             owner,
             "publish",
             store_pin,
+            deadline=deadline,
         )
         confirm_file_rewrap(source, before, publishing=False)
         _require(
@@ -1950,6 +1979,7 @@ def _staged_file_rewrap(
             owner,
             "publish",
             store_pin,
+            deadline=deadline,
         )
     if before.pending:
         check()
@@ -1974,6 +2004,7 @@ def _staged_file_rewrap(
         "publish",
         store_pin,
         final=True,
+        deadline=deadline,
     )
     confirm_file_rewrap(before, after, publishing=True)
     if store_pin is None and (pin_active is not None or pin_predecessor is not None):
@@ -1984,6 +2015,7 @@ def _staged_file_rewrap(
             pin_active,
             pin_predecessor,
             operation_id=owner,
+            deadline=deadline,
         )
         _require(
             published and not pending and active == after.active,
@@ -2028,7 +2060,12 @@ def _rewrap(
     )
     cancellation = state if cancel else None
     active, published, pending, _ = _rewrap_observation(
-        table, plan, secret, cancellation=cancellation, operation_id=operation_id
+        table,
+        plan,
+        secret,
+        cancellation=cancellation,
+        operation_id=operation_id,
+        deadline=deadline,
     )
     if cancel:
         _require(not published, "cannot cancel published rewrap")
@@ -2060,6 +2097,7 @@ def _rewrap(
             pin_predecessor,
             cancellation=cancellation,
             operation_id=operation_id,
+            deadline=deadline,
         )
     _require(not pending and published != cancel, "rewrap not confirmed")
     return dict(
@@ -2289,7 +2327,7 @@ def _cancel_rotation(
         "cancelled source changed",
     )
     version, active = _cancelled_generation(
-        table, plan, secret, pin_active, pin_predecessor
+        table, plan, secret, pin_active, pin_predecessor, deadline=deadline
     )
     _require((version is None) == (cleanup is None), "missing cancellation record")
     _require(version == state.get("file_id"), "rotation successor changed")
@@ -2362,11 +2400,21 @@ def _rotate(
         pin_predecessor,
         state["file_id"],
         state["rows"],
+        deadline=deadline,
     )
 
 
 def _complete_rotation(
-    table, plan, state, secret, pin_active, pin_predecessor, file_id, rows
+    table,
+    plan,
+    state,
+    secret,
+    pin_active,
+    pin_predecessor,
+    file_id,
+    rows,
+    *,
+    deadline=None,
 ):
     active = _verify_successor(
         table,
@@ -2377,6 +2425,7 @@ def _complete_rotation(
         pin_active,
         pin_predecessor,
         require_source=True,
+        deadline=deadline,
     )
     return dict(
         _bind_active(state, active), phase="complete", file_id=file_id, rows=rows
@@ -2406,10 +2455,16 @@ def _cancelled_version(policy, plan):
     return found
 
 
-def _cancelled_generation(table, plan, secret, pin_active, pin_predecessor):
+def _cancelled_generation(
+    table, plan, secret, pin_active, pin_predecessor, *, deadline=None
+):
     """Verify the signed cancellation and physical removal without repeating cleanup."""
     with _active_inventory(
-        table, plan["expected_file_id"], secret, pin_active=pin_active
+        table,
+        plan["expected_file_id"],
+        secret,
+        pin_active=pin_active,
+        deadline=deadline,
     ) as (active, files, policy, _):
         version = _cancelled_version(policy, plan)
         if version is not None:
@@ -2459,11 +2514,22 @@ def _rotation_predecessor(policy, files, source_id):
 
 
 def _verify_successor(
-    table, plan, file_id, rows, secret, pin_active, pin_predecessor, *, require_source
+    table,
+    plan,
+    file_id,
+    rows,
+    secret,
+    pin_active,
+    pin_predecessor,
+    *,
+    require_source,
+    deadline=None,
 ):
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
 
-    with _active_inventory(table, file_id, secret, pin_active=pin_active) as (
+    with _active_inventory(
+        table, file_id, secret, pin_active=pin_active, deadline=deadline
+    ) as (
         keys,
         files,
         policy,
@@ -2494,11 +2560,15 @@ def _verify_successor(
 
 
 def _predecessor_observation(
-    table, plan, secret, pin=None, *, removed=False, pin_active=None
+    table, plan, secret, pin=None, *, removed=False, pin_active=None, deadline=None
 ):
     version = plan["version"]
     with _active_inventory(
-        table, plan["expected_file_id"], secret, pin_active=pin_active
+        table,
+        plan["expected_file_id"],
+        secret,
+        pin_active=pin_active,
+        deadline=deadline,
     ) as (active, files, policy, _):
         history = policy.get("retired_generations") or {}
         matches = [item for item in files if item["version"] == version]
@@ -2541,7 +2611,7 @@ def _historical(
     # A fleet may spend minutes opening other stores before the next
     # publication or unlink. Pin the exact generation before authenticating it.
     observation = _predecessor_observation(
-        table, plan, secret, pin_predecessor, pin_active=pin_active
+        table, plan, secret, pin_predecessor, pin_active=pin_active, deadline=deadline
     )
     presence, active = observation
     state = _bind_active(state, active)
@@ -2557,7 +2627,9 @@ def _historical(
         # A large predecessor may take much longer to authenticate than the
         # inventory read. Never certify a different generation on return.
         _require(
-            _predecessor_observation(table, plan, secret, pin_predecessor)
+            _predecessor_observation(
+                table, plan, secret, pin_predecessor, deadline=deadline
+            )
             == observation,
             "predecessor changed during verification",
         )
@@ -2579,7 +2651,12 @@ def _historical(
         check_deadline(deadline)
         _require(
             _predecessor_observation(
-                table, plan, secret, pin_predecessor, removed=removed is True
+                table,
+                plan,
+                secret,
+                pin_predecessor,
+                removed=removed is True,
+                deadline=deadline,
             )
             == ("missing", active),
             "reclaim not confirmed",
@@ -3061,10 +3138,7 @@ def advance(
             check()
             # The private staging file is synced before this callback. A
             # timeout during that sync must not replace the prior receipt.
-            saved = cursor.save(
-                progress,
-                before_publish=check if deadline is not None else check_current,
-            )
+            saved = cursor.save(progress, before_publish=check)
             if checkpoint_pin is not None:
                 # Only the authenticated, locked publisher can move the pin.
                 checkpoint_pin.generation = cursor.generation
@@ -3091,7 +3165,9 @@ def advance(
                 dict(state, phase="reclaiming"), "reclaim intent changed"
             )
             _require(
-                _predecessor_observation(table, plan, operator_secret, pin_predecessor)
+                _predecessor_observation(
+                    table, plan, operator_secret, pin_predecessor, deadline=deadline
+                )
                 == observation,
                 "predecessor changed before reclaim",
             )
@@ -3165,6 +3241,7 @@ def advance(
                     require_source=require_cutover_source,
                     operation_id=owner,
                     successor=state.get("successor"),
+                    deadline=deadline,
                 )
                 _require(
                     not pending and published == (state["phase"] == "complete"),
@@ -3180,6 +3257,7 @@ def advance(
                     plan,
                     operator_secret,
                     operation_id=owner,
+                    deadline=deadline,
                 )
                 _require(
                     not published and (not pending or cursor.generation is not None),
@@ -3244,7 +3322,12 @@ def advance(
             check()
             table = db.protected_table(plan["table"])
             version, active = _cancelled_generation(
-                table, plan, operator_secret, pin_active, pin_predecessor
+                table,
+                plan,
+                operator_secret,
+                pin_active,
+                pin_predecessor,
+                deadline=deadline,
             )
             _require(
                 version == state["cancelled_version"], "cancelled generation changed"
@@ -3260,7 +3343,13 @@ def advance(
             table = db.protected_table(plan["table"])
             if kind == "migrate":
                 _published_migration(
-                    db, table, plan, state, operator_secret, pin_active
+                    db,
+                    table,
+                    plan,
+                    state,
+                    operator_secret,
+                    pin_active,
+                    deadline=deadline,
                 )
             elif kind == "rotate":
                 active = _verify_successor(
@@ -3272,6 +3361,7 @@ def advance(
                     pin_active,
                     pin_predecessor,
                     require_source=require_cutover_source,
+                    deadline=deadline,
                 )
                 _bind_active(state, active)
             else:
@@ -3332,6 +3422,7 @@ def advance(
                 check,
                 pin_active,
                 pin_stage,
+                verified_deadline=deadline,
                 page_budget=budget,
                 resuming=resuming,
                 store_pin=store_pin,
@@ -3379,6 +3470,7 @@ def advance(
                     pin_active,
                     pin_predecessor,
                     *reserved,
+                    deadline=deadline,
                 )
             else:
                 result = _rotate(

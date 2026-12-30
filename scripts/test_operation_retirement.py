@@ -792,6 +792,32 @@ def test_oversized_control_document_rejected_early(voters):
     assert failed.value.report["phase"] == "validate"
 
 
+def test_retirement_pin_recheck_stops_between_batches(voters, monkeypatch):
+    h = voters
+    stopped = False
+    batches = []
+    original = retirement_lifecycle.current_generations
+
+    def observed(pins):
+        nonlocal stopped
+        batches.append(len(pins))
+        stopped = True
+        return original(pins)
+
+    def revoked():
+        if stopped:
+            raise InterruptedError("operation withdrawn")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(retirement_lifecycle, "current_generations", observed)
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn(check_current=revoked)
+    assert failed.value.report["error"] == "interrupted"
+    assert failed.value.report["phase"] == "validate"
+    assert batches == [h.plan["limits"]["max_rows"]]
+    assert h.turn()["phase"] == "prepare"
+
+
 def test_retry_mid_scan_does_not_skip_interrupted_document(voters, monkeypatch):
     h = voters
     advance_to(h.turn, "execute")

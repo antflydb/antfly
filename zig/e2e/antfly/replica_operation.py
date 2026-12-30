@@ -54,8 +54,8 @@ if sys.argv[-2] == "--fixture-restore-dispatch":
     gate = socket.socket(fileno=int(sys.argv.pop()))
     sys.argv.pop()
     cli = ReplicaRestoreAdapter._cli
-    def dispatch(adapter, ctx, *args):
-        if args and args[0] == "restore":
+    def dispatch(adapter, ctx, *args, read_only):
+        if not read_only and args and args[0] == "restore":
             # Production has already observed the live quorum, checked the
             # verified manifest and persisted the idempotent dispatch intent.
             with gate:
@@ -63,7 +63,7 @@ if sys.argv[-2] == "--fixture-restore-dispatch":
                 gate.sendall(b"R")
                 if gate.recv(1) != b"H":
                     raise RuntimeError("restore fixture unavailable")
-        return cli(adapter, ctx, *args)
+        return cli(adapter, ctx, *args, read_only=read_only)
     ReplicaRestoreAdapter._cli = dispatch
 if sys.argv[-1] == "--fixture-lose-stage":
     sys.argv.pop()

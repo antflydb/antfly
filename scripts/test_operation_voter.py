@@ -454,6 +454,47 @@ def test_reconfirm_before_each_write_and_resume_after_lost_reply(operation):
     assert op.run()["progress"]["files"] == 3
 
 
+@pytest.mark.parametrize("writer", [False, True])
+def test_rewrap_withdrawal_only_interrupts_disposable_reports(
+    operation, monkeypatch, writer
+):
+    from recovery import operation_control
+
+    execute_ready(operation)
+    native = subprocess.run
+    stopped = False
+
+    def withdraw(command, **options):
+        nonlocal stopped
+        if (command[2] == "rewrap-directory-primary") == writer:
+            stopped = True
+            if writer:
+                assert "read_check" not in options
+            else:
+                options["read_check"]()
+                pytest.fail("stopped voter verifier ignored cancellation")
+        return native(command, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", withdraw)
+        with (
+            pytest.raises(operations.OperationFailed) as failed,
+            operation_control.admitted(
+                time.monotonic() + 120,
+                operation.plan["limits"],
+                cancelled=lambda: stopped,
+            ),
+        ):
+            operation.run()
+    report = failed.value.report
+    assert report["phase"] == "execute" and report["error"] == "interrupted"
+    assert len(operation.voter.writes) == int(writer)
+    resumed = operation.run(expected=report["checkpoint_sha256"])
+    size = 1 if writer else 2
+    assert resumed["progress"]["files"] == size
+    assert operation.voter.writes == operation.voter.paths[:size]
+
+
 @pytest.mark.parametrize("committed", [False, True])
 def test_expired_writer_reconciles_claimed_batch_before_retry(
     operation, monkeypatch, committed
@@ -588,7 +629,17 @@ def test_cli_bounds_stopped_plan_before_decoding(operation, limit):
     assert not op.voter.writes
 
 
-def test_stopped_voter_reports_inherit_the_turn_budget(operation):
+def test_stopped_voter_reports_inherit_the_turn_budget(operation, monkeypatch):
+    from recovery import native, operation_control
+
+    report = native._bounded_report
+
+    def reader(command, **kwargs):
+        assert kwargs["deadline"] == operation_control.current().deadline
+        kwargs["read_check"]()
+        return report(command, **kwargs)
+
+    monkeypatch.setattr(native, "_bounded_report", reader)
     operation.plan["limits"]["memory_bytes"] = budget = 5 << 20
     # The standalone plan capture also uses a bounded reader.
     assert operation.voter.reports == {

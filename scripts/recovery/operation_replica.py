@@ -686,14 +686,16 @@ class StagedTableRestoreAdapter(ABC):
             if ctx.phase != "publish":
                 self.seen = self._sample(ctx, data)
         self.guard = _Fence(pins)
-        self.guard.check_file = lambda *_: remaining_seconds(ctx.deadline)
+        # Use the admission context here. The guarded context would recurse
+        # into the tree walk while checking its pinned generations.
+        self.guard.check_file = lambda *_: ctx.check()
         try:
             yield self.guard
         finally:
             self.seen = None
             self.guard = None
 
-    def _cli(self, ctx, *args):
+    def _cli(self, ctx, *args, read_only):
         ctx.check()
         try:
             value = native_report(
@@ -707,6 +709,8 @@ class StagedTableRestoreAdapter(ABC):
                 remaining_seconds(ctx.deadline),
                 scratch=self.repository,
                 memory_bytes=ctx.memory_bytes,
+                deadline=ctx.deadline,
+                read_check=ctx.check if read_only else None,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("replica command expired") from None
@@ -734,6 +738,7 @@ class StagedTableRestoreAdapter(ABC):
             spec["archive_size"],
             "--max-expanded-bytes",
             ctx.max_bytes,
+            read_only=True,
         )
         EnvelopeDependency.read(report, "afe", required=True)
         require(
@@ -772,6 +777,7 @@ class StagedTableRestoreAdapter(ABC):
             s["archive_size"],
             "--max-expanded-bytes",
             ctx.max_bytes,
+            read_only=True,
         )
         source = report["source"]
         # Inspection describes the authenticated plaintext payload. Its
@@ -925,6 +931,7 @@ class StagedTableRestoreAdapter(ABC):
             s["connection"],
             "--location",
             self.repository.as_uri(),
+            read_only=False,
         )
         pin = receipt["table_manifest_sha256"]
         require(
@@ -1052,6 +1059,7 @@ class StagedTableRestoreAdapter(ABC):
                 self.key,
                 "--url",
                 self.dest["owners"][owner - 1],
+                read_only=False,
             )
             job = _public_job(reply)
             row["ready"] = None

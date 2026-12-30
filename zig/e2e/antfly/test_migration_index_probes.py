@@ -41,14 +41,15 @@ def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
         """
 from recovery.operations import Cursor, OperationFailed
 from recovery.operation_replica import ReplicaRestoreAdapter
-def record(adapter, ctx, *args):
-    Path("published").touch()
+def record(adapter, ctx, *args, read_only):
+    assert read_only is (args[0] == "verify")
+    Path("observed" if read_only else "published").touch()
     return {}
 ReplicaRestoreAdapter._cli = record
 def observe(args):
-    Path("observed").touch()
+    ReplicaRestoreAdapter._cli(None, None, "verify", read_only=True)
     if args[0] == "submit":
-        return ReplicaRestoreAdapter._cli(None, None, "restore")
+        return ReplicaRestoreAdapter._cli(None, None, "restore", read_only=False)
     return {}
 encryption_operation.run = observe
 """,
@@ -917,11 +918,14 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
     monkeypatch.setattr(standby.replication, "_recover_pending_standby_batch", recover)
     monkeypatch.setattr(standby.ha, "_wait_for_standby_lookup", replicated)
     monkeypatch.setattr(standby.ha, "_primary_lsn", lambda cluster: 5)
-    monkeypatch.setattr(
-        standby.replication,
-        "_restart_promoted_receipt",
-        lambda *a, **kw: stages.append("restart"),
-    )
+    offline = object()
+
+    def restart(*args, volume_offline, **kwargs):
+        assert volume_offline is offline
+        assert stages == ["promotion"]
+        stages.append("restart")
+
+    monkeypatch.setattr(standby.replication, "_restart_promoted_receipt", restart)
     monkeypatch.setattr(migration, "wait_until", lambda check, **_: check())
 
     def post(url, **options):
@@ -964,7 +968,9 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
 
     def run():
         updated, decision = standby._replay(backend, workload, monkeypatch, evidence)
-        standby._promote(backend, updated, decision, None, monkeypatch, evidence)
+        standby._promote(
+            backend, updated, decision, None, monkeypatch, evidence, offline
+        )
 
     if fault:
         with pytest.raises(AssertionError):

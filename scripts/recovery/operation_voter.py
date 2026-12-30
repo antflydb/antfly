@@ -860,36 +860,42 @@ class StoppedPlan:
                 ctx.before_dispatch(rows=allowed)
             return allowed
 
-        result = rewrap_stopped_voter.run(
-            [
-                "--antfly",
-                s["antfly"],
-                "--root",
-                s["root"],
-                "--root-id",
-                self.root_id,
-                "--backend",
-                self.backend,
-                *[item for g in self.groups for item in ("--group", str(g))],
-                "--current",
-                s["current"],
-                "--successor",
-                s["successor"],
-                "--plan",
-                s["plan"],
-                "--expect-plan-sha256",
-                s["plan_sha256"],
-                "--max-envelopes",
-                str(limit),
-                *extra,
-            ],
-            check_current=ctx.check,
-            admit_batch=admit_batch,
-            deadline=ctx.deadline,
-            memory_bytes=ctx.memory_bytes,
-            plan_limit=self.size,
-            locked_root=locked_root,
-        )
+        arguments = [
+            "--antfly",
+            s["antfly"],
+            "--root",
+            s["root"],
+            "--root-id",
+            self.root_id,
+            "--backend",
+            self.backend,
+            *[item for g in self.groups for item in ("--group", str(g))],
+            "--current",
+            s["current"],
+            "--successor",
+            s["successor"],
+            "--plan",
+            s["plan"],
+            "--expect-plan-sha256",
+            s["plan_sha256"],
+            "--max-envelopes",
+            str(limit),
+            *extra,
+        ]
+        # Only the verifiers emit reports. An in-flight envelope writer
+        # discards its output and keeps the lease until exit or deadline.
+        with operation_control.offline(
+            ctx, deadline=ctx.deadline, disposable_readers=True
+        ):
+            result = rewrap_stopped_voter.run(
+                arguments,
+                check_current=ctx.check,
+                admit_batch=admit_batch,
+                deadline=ctx.deadline,
+                memory_bytes=ctx.memory_bytes,
+                plan_limit=self.size,
+                locked_root=locked_root,
+            )
         files, prefix = _prefix(result["stores"], result["pending"], data)
         require(
             result["plan_sha256"] == s["plan_sha256"]
