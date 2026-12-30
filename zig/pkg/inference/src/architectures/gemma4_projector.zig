@@ -5360,7 +5360,13 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
 const AxialRotaryTables = @import("diffusion_gemma_vision.zig").AxialRotaryTables;
 
 fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT, lead: ?*TowerLead) !ResidentImage {
-    if (output == null and sandwichTowerSelected(store, cfg)) return encodeSandwichTower(cb, allocator, store, cfg, positioned, geometry, batch);
+    if (sandwichTowerSelected(store, cfg)) {
+        const projected = try encodeSandwichTower(cb, allocator, store, cfg, positioned, geometry, batch);
+        const target = output orelse return projected;
+        defer cb.free(projected.embeddings);
+        if (!try cb.copyRows2D(allocator, target, 0, projected.embeddings, 0, batch * geometry.tokenCount(), cfg.text_hidden)) return error.UnsupportedBackendOp;
+        return .{ .embeddings = target, .tokens = projected.tokens };
+    }
     var hidden = positioned;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
