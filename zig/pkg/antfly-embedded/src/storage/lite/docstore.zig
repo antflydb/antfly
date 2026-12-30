@@ -7326,8 +7326,9 @@ pub const Store = struct {
         const redo = self.file.redo orelse return;
         if (redo.checkpointing) return;
         const io = self.file.runtime();
-        var overlay_entries: u64 = 0;
-        for (0..3) |root_idx| overlay_entries += redo.shared.count(io, @intCast(root_idx));
+        // A long-lived pin keeps old keys available, but cannot make
+        // them fresh maintenance work or trip the pending entry ceiling.
+        const work = redo.shared.foldWork(io, redo.checkpoint_sequence);
         // Idle (§9: background checkpoints run when idle, or when the log
         // is more than 50% full): this call runs on every one of
         // `rideAlongFlushLoop`'s wakes, not only the full periodic
@@ -7391,9 +7392,8 @@ pub const Store = struct {
         // below) would otherwise hold an ever-growing unfolded overlay
         // indefinitely. See `redo_idle_overlay_entry_ceiling`'s own doc
         // comment; checked independently of idleness, like `threshold_due`.
-        const overlay_entry_ceiling_exceeded = overlay_entries >= self.redo_idle_overlay_entry_ceiling;
-        const has_overlay_work = (idle_long_enough or overlay_entry_ceiling_exceeded) and
-            (overlay_entries != 0 or redo.shared.pagesCount(io) != 0);
+        const overlay_entry_ceiling_exceeded = work.pending_keys >= self.redo_idle_overlay_entry_ceiling;
+        const has_overlay_work = (idle_long_enough or overlay_entry_ceiling_exceeded) and work.pending();
         // Threshold: byte usage past the halfway point, well before the
         // emergency 25%-remaining backpressure (`maybeAutoCheckpointRedoLog`)
         // would ever fire. Checked independently of `has_overlay_work` (and

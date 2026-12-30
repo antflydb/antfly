@@ -10404,17 +10404,10 @@ pub const NativeFile = struct {
         };
         const redo: *RedoCommitState = &self.redo.?;
         const io = self.runtimeIo();
-        const has_logical_work = for (0..3) |root_idx| {
-            if (redo.shared.count(io, @intCast(root_idx)) != 0) break true;
-        } else false;
-        // Page-shaped writes (external value chains) never accumulate
-        // without an accompanying logical mutation that points at them in
-        // the same commit (`appendLogicalMutation`'s own doc comment) --
-        // so `has_logical_work == false` implies there is no pending page
-        // work either. Nothing to fold, but an oversized log reservation
-        // (the storage budget dropped below it) can still be reclaimed:
-        // everything logged is already in the tree.
-        if (!has_logical_work) {
+        // Pins can keep an entire folded keyspace alive. In that case the
+        // real tree already has every logical write. Segment rotation and
+        // reservation shrink still have their own durability requirements.
+        if (!redoOverlayHasUnfoldedWork(redo, io)) {
             if (durable and self.header.segmented_redo and redo.writer.tail != 0) {
                 try self.rotateFoldedRedoSegment();
                 return;
@@ -12288,11 +12281,7 @@ pub const NativeFile = struct {
 
     /// Whether the shared overlay still holds content the tree lacks.
     fn redoOverlayHasUnfoldedWork(redo: *RedoCommitState, io: std.Io) bool {
-        if (!redo.shared.pagesEmpty(io)) return true;
-        for (0..3) |root_idx| {
-            if (redo.shared.count(io, @intCast(root_idx)) != 0) return true;
-        }
-        return false;
+        return redo.shared.foldWork(io, redo.checkpoint_sequence).pending();
     }
 
     /// Whether anything durable has happened since the fold at
@@ -15254,7 +15243,7 @@ pub const NativeFile = struct {
     /// check.
     fn redoCheckpointWouldRetire(self: *NativeFile) bool {
         const redo = self.redo orelse return false;
-        return redo.shared.pendingRetirementVersions(self.runtimeIo()) != 0;
+        return redo.shared.foldWork(self.runtimeIo(), redo.checkpoint_sequence).retirement;
     }
 
     fn advanceAllocatorCheckpoint(self: *NativeFile, pages: *PageAllocator, budget: usize) !void {
@@ -15407,10 +15396,7 @@ pub const NativeFile = struct {
             // `reclaimPagesImpl` pass can independently inflate
             // `commit_sequence` past unfolded content and reproduce this
             // same loss on its own.
-            const has_unfolded_logical_work = for (0..3) |root_idx| {
-                if (redo.shared.count(io, @intCast(root_idx)) != 0) break true;
-            } else false;
-            if (!redo.shared.pagesEmpty(io) or has_unfolded_logical_work) {
+            if (redoOverlayHasUnfoldedWork(redo, io)) {
                 // Folding is worth its own real, physical (and, outside
                 // `no_sync`, syncing) commit only when capacity pressure
                 // is the reason this function is running at all -- the
@@ -15479,10 +15465,7 @@ pub const NativeFile = struct {
                 // still staged and unfolded: this body's own commit
                 // below would otherwise consume a `commit_sequence` past
                 // content the real tree does not have yet.
-                const still_unfolded = !redo.shared.pagesEmpty(io) or for (0..3) |root_idx| {
-                    if (redo.shared.count(io, @intCast(root_idx)) != 0) break true;
-                } else false;
-                if (still_unfolded) return 0;
+                if (redoOverlayHasUnfoldedWork(redo, io)) return 0;
             }
         }
         const previous_cancel = self.allocator_cancel_token;
@@ -24984,9 +24967,7 @@ pub const NativeFile = struct {
                 // extra fold when `logical_pending` was already the only
                 // thing outstanding.
                 const log_full_io = self.runtimeIo();
-                const has_unfolded_logical_work = redo.logical_pending.items.len != 0 or for (0..3) |root_idx| {
-                    if (redo.shared.count(log_full_io, @intCast(root_idx)) != 0) break true;
-                } else false;
+                const has_unfolded_logical_work = redo.logical_pending.items.len != 0 or redoOverlayHasUnfoldedWork(redo, log_full_io);
                 if (has_unfolded_logical_work) {
                     // This commit diverted logical mutations, already
                     // staged in `redo.shared` (the same
@@ -40278,6 +40259,70 @@ test "lite redo log checkpointer resets the log under a same-process reader whos
     }
 }
 
+test "lite reclamation distinguishes pinned redo history from pending writes through handoff" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "pinned-fold.aflite");
+    defer a.free(path);
+
+    {
+        var writer = try NativeFile.createWithRedoLog(a, io, path, .{}, 256 * 1024);
+        defer writer.close();
+        try writer.beginTransaction();
+        try writer.putDocument("doc", "v1");
+        try writer.commitTransaction();
+        const overlay = writer.redo.?.shared;
+        {
+            var first = try ReadView.open(&writer, io);
+            defer first.release(io);
+            for ([_][]const u8{ "v2", "v3" }) |value| {
+                try writer.beginTransaction();
+                try writer.putDocument("doc", value);
+                try writer.commitTransaction();
+            }
+            try std.testing.expect(writer.redoCheckpointWouldRetire());
+            const old_floor = writer.redo.?.checkpoint_sequence;
+            try writer.checkpointRedoLog();
+            const folded = writer.redo.?.checkpoint_sequence;
+            try std.testing.expect(folded > old_floor);
+            try std.testing.expect(overlay.pendingRetirementVersions(io) > 0);
+            try std.testing.expect(!writer.redoCheckpointWouldRetire());
+            try std.testing.expect(!overlay.foldWork(io, folded).pending());
+            // A handle with a stale physical root cannot skip the same work.
+            try std.testing.expect(overlay.foldWork(io, old_floor).pending());
+            for (0..8) |_| {
+                var recent = try ReadView.open(&writer, io);
+                defer recent.release(io);
+                try writer.checkpointRedoLog();
+                try std.testing.expectEqual(folded, writer.redo.?.checkpoint_sequence);
+                const current = (try recent.getDocumentAlloc(a, "doc")).?;
+                defer a.free(current);
+                try std.testing.expectEqualStrings("v3", current);
+            }
+            try writer.beginTransaction();
+            try writer.putDocument("doc", "v4");
+            try writer.commitTransaction();
+            try std.testing.expect(writer.redoCheckpointWouldRetire());
+            try std.testing.expect(overlay.foldWork(io, folded).pending());
+            try writer.checkpointRedoLog();
+            try std.testing.expect(writer.redo.?.checkpoint_sequence > folded);
+            const earlier = (try first.getDocumentAlloc(a, "doc")).?;
+            defer a.free(earlier);
+            try std.testing.expectEqualStrings("v1", earlier);
+        }
+        try std.testing.expectEqual(@as(u64, 0), overlay.pendingRetirementVersions(io));
+        try std.testing.expectEqual(@as(u64, 0), writer.redoOverlayEntryCount());
+    }
+    var reopened = try NativeFile.openWithIo(a, io, path, .{});
+    defer reopened.close();
+    const newest = (try reopened.getDocumentAlloc(a, "doc")).?;
+    defer a.free(newest);
+    try std.testing.expectEqualStrings("v4", newest);
+    try std.testing.expect((try reopened.check()).valid);
+}
+
 test "lite redo log publishRedoLogState never runs when the durable append itself fails -- a torn/failed commit is never visible cross-process" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -42728,13 +42773,14 @@ test "lite redo log checkpoint does not re-fold an already-folded head a pin kee
     // external value chain's own root page to a real document record.
     try file.checkpointRedoLog();
 
-    // Nothing new has been written since fold #1 -- but the pin above
-    // means `reclaim` could not drop "doc"'s now-redundant overlay
-    // entry, so `redo.shared.count()` is still nonzero and this second
-    // fold still runs. Without the `snapshotHeadsAlloc` sequence guard,
-    // it would see the same stale head again and build a second real
-    // record referencing the same chain.
+    // An older pin retains the external value. Neither the physical slot
+    // nor the fold boundary may advance just to service that retention.
+    const folded = file.redo.?.checkpoint_sequence;
+    const published = file.activeCheckpoint().commit_sequence;
+    try std.testing.expect(file.redoOverlayEntryCount() != 0);
     try file.checkpointRedoLog();
+    try std.testing.expectEqual(folded, file.redo.?.checkpoint_sequence);
+    try std.testing.expectEqual(published, file.activeCheckpoint().commit_sequence);
 
     const report = try file.check();
     try std.testing.expect(report.valid);
