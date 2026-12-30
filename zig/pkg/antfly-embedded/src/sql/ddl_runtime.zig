@@ -15,6 +15,8 @@
 
 //! SQL DDL lowers into the existing native catalog/schema authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 
@@ -636,7 +638,7 @@ pub fn createSchemaFromDefinitionsAndSequencesAlloc(alloc: std.mem.Allocator, cr
         if (column.enum_view) |view| if (!(try type_ids.getOrPut(a, view.record.identity.id)).found_existing) try type_records.append(a, view.record);
     }
     if (type_records.items.len != 0) {
-        std.mem.sort(catalog.named_types.Record, type_records.items, {}, struct {
+        stable_sort.sort(catalog.named_types.Record, type_records.items, {}, struct {
             fn less(_: void, lhs: catalog.named_types.Record, rhs: catalog.named_types.Record) bool {
                 return lhs.identity.id < rhs.identity.id;
             }
@@ -1968,7 +1970,7 @@ fn qualifiedForeignKeyCandidates(a: std.mem.Allocator) !void {
         if (case.namespace == null) {
             try std.testing.expectEqualStrings(case.table, parent.string);
         } else {
-            const name = try std.json.parseFromValueLeaky(ast.Name, scratch, parent, .{});
+            const name = try record_reader.parseFromValueLeaky(ast.Name, scratch, parent, .{});
             try std.testing.expectEqualDeep(case.database, name.database);
             try std.testing.expectEqualDeep(case.namespace, name.namespace);
             try std.testing.expectEqualStrings(case.table, name.table);

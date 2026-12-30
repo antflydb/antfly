@@ -15,6 +15,8 @@
 
 const std = @import("std");
 const FixtureDirectory = @import("../fixture_directory.zig");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -214,7 +216,7 @@ pub const FsStore = struct {
         defer self.mutex.unlock();
 
         const records = try self.loadStateAlloc(alloc);
-        std.mem.sort(catalog_types.NamespaceRecord, records, {}, lessNamespaceRecord);
+        stable_sort.sort(catalog_types.NamespaceRecord, records, {}, lessNamespaceRecord);
         return records;
     }
 
@@ -247,7 +249,7 @@ pub const FsStore = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(catalog_types.TableNamespaceRecord, out, {}, lessTableRecord);
+        stable_sort.sort(catalog_types.TableNamespaceRecord, out, {}, lessTableRecord);
         return out;
     }
 
@@ -416,7 +418,7 @@ pub const FsStore = struct {
         defer alloc.free(raw);
         if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) return try alloc.alloc(catalog_types.NamespaceRecord, 0);
 
-        var parsed = try std.json.parseFromSlice([]PersistedNamespace, alloc, raw, .{});
+        var parsed = try record_reader.parseFromSlice([]PersistedNamespace, alloc, raw, .{});
         defer parsed.deinit();
 
         const out = try alloc.alloc(catalog_types.NamespaceRecord, parsed.value.len);
@@ -467,7 +469,7 @@ pub const FsStore = struct {
         defer alloc.free(raw);
         if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) return try alloc.alloc(TableBinding, 0);
 
-        var parsed = try std.json.parseFromSlice([]PersistedTableBinding, alloc, raw, .{});
+        var parsed = try record_reader.parseFromSlice([]PersistedTableBinding, alloc, raw, .{});
         defer parsed.deinit();
 
         const out = try alloc.alloc(TableBinding, parsed.value.len);

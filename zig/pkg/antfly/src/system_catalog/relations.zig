@@ -15,6 +15,7 @@
 
 //! Immutable relation definitions and annotations on the shared native journal.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const calls = @import("server_call.zig");
@@ -192,7 +193,7 @@ pub fn prepare(a: A, store: anytype, group: u64, input: catalog.Preparation) ![]
             if (description.object) |key| {
                 const read: domain.ObjectAnnotationRead = .{ .guard = guard, .key = key };
                 const bytes = try store.getSqlObjectAnnotation(scratch, group, read);
-                const observed = try std.json.parseFromSliceLeaky(domain.object_annotation_store.Snapshot, scratch, bytes, .{});
+                const observed = try record_reader.parseFromSliceLeaky(domain.object_annotation_store.Snapshot, scratch, bytes, .{});
                 break :change .{ .object = .{ .request = read, .expected = .{ .epoch = observed.epoch, .object_id = observed.object.id }, .description = description.description } };
             }
             if (description.column) |name| {

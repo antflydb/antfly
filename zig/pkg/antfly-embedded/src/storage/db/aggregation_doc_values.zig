@@ -32,6 +32,7 @@
 //! hit declines at execution, and the caller loads the stored documents.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const types = @import("types.zig");
 const aggregations = @import("aggregations.zig");
 const schema_mod = @import("../schema.zig");
@@ -190,7 +191,7 @@ pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, p
         const doc = snapshot.resolveDocId(doc_by_ordinal.get(ordinal) orelse return false) orelse return false;
         location.* = .{ .index = i, .segment = doc.seg_idx, .local = doc.local_id };
     }
-    std.mem.sort(Location, locations, {}, Location.less);
+    stable_sort.sort(Location, locations, {}, Location.less);
 
     var per_hit_state = std.heap.ArenaAllocator.init(scratch_allocator);
     defer per_hit_state.deinit();

@@ -16,6 +16,8 @@
 //! Native algebraic definitions bind to SQL column types, paths and NULL
 //! semantics. Unsupported join/time/custom-law recipes never claim SQL reuse.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const recipes = local.sql_aggregate_materialization;
 const operators = local.sql_operators;
@@ -286,7 +288,7 @@ pub fn buildIndexed(a: A, out: A, table: local.common_topology_records.TableReco
                         for (resolved) |leaf| leaves[leaf.index] = leaf;
                         out.free(resolved);
                     }
-                    std.mem.sort(Reduction.Leaf, leaves, {}, struct {
+                    stable_sort.sort(Reduction.Leaf, leaves, {}, struct {
                         fn less(_: void, left: Reduction.Leaf, right: Reduction.Leaf) bool {
                             return std.mem.order(u8, &left.key, &right.key) == .lt;
                         }
@@ -565,7 +567,7 @@ const LeafResolver = struct {
         for (jobs[0..launched], positions[0..launched]) |job, position| if (job.result) |refs| {
             const encoded = try std.json.Stringify.valueAlloc(self.out, refs, .{});
             defer self.out.free(encoded);
-            const retained = try std.json.parseFromSliceLeaky([]local.serverless_manifest_artifact_ref.ArtifactRef, self.out, encoded, .{ .allocate = .alloc_always });
+            const retained = try record_reader.parseFromSliceLeaky([]local.serverless_manifest_artifact_ref.ArtifactRef, self.out, encoded, .{ .allocate = .alloc_always });
             resolved[position] = try self.resolvePrepared(job.leaf, null, retained);
         };
         for (resolved, leaves) |*result, leaf| if (result.refs.len == 0) {
@@ -763,7 +765,7 @@ const Reduction = struct {
                     break;
                 }
                 const bytes = try std.json.Stringify.valueAlloc(scratch.allocator(), value.?.artifact, .{});
-                retained_refs[slot] = try std.json.parseFromSliceLeaky(local.serverless_manifest_artifact_ref.ArtifactRef, self.out, bytes, .{ .allocate = .alloc_always });
+                retained_refs[slot] = try record_reader.parseFromSliceLeaky(local.serverless_manifest_artifact_ref.ArtifactRef, self.out, bytes, .{ .allocate = .alloc_always });
             }
             if (complete_owned) {
                 for (self.names, 0..) |name, slot| {
@@ -959,7 +961,7 @@ const Reduction = struct {
             const incoming = try self.resolver.?.resolve(.{ .key = fileIdentity(provider.source, provider.source.inventory.files[ordinal]), .index = ordinal });
             change.* = .{ .key = incoming.key, .replacement = incoming };
         }
-        std.mem.sort(Mutation, changes, {}, struct {
+        stable_sort.sort(Mutation, changes, {}, struct {
             fn less(_: void, l: Mutation, r: Mutation) bool {
                 return std.mem.lessThan(u8, &l.key, &r.key);
             }
@@ -1023,7 +1025,7 @@ const Reduction = struct {
             const entry = entries.next().?;
             change.* = .{ .key = entry.key_ptr.*, .replacement = entry.value_ptr.* };
         }
-        std.mem.sort(Mutation, batch, {}, struct {
+        stable_sort.sort(Mutation, batch, {}, struct {
             fn less(_: void, l: Mutation, r: Mutation) bool {
                 return std.mem.lessThan(u8, &l.key, &r.key);
             }
@@ -1162,7 +1164,7 @@ const Reduction = struct {
                     const held: ?[]const [32]u8 = if (prior_records[slot]) |record| record.owned else if (child_aliases[slot].items.len != 0) child_aliases[slot].items else null;
                     const bytes = try std.json.Stringify.valueAlloc(self.out, local.metadata_lake_index_catalog.FileContribution{ .file = key, .recipe = one.fingerprint(), .name = name, .artifact = ref, .owned = held }, .{});
                     defer self.out.free(bytes);
-                    try self.contributions.append(self.out, try std.json.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, self.out, bytes, .{ .allocate = .alloc_always }));
+                    try self.contributions.append(self.out, try record_reader.parseFromSliceLeaky(local.metadata_lake_index_catalog.FileContribution, self.out, bytes, .{ .allocate = .alloc_always }));
                 }
             } else {
                 @memcpy(refs, if (left_present) lrefs else rrefs);

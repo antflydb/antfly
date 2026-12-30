@@ -19,6 +19,7 @@
 //! Deterministic replay checks signed ciphertext commitments without KMS I/O.
 //! The data owner authenticates and opens the sealed manifests at recovery.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const signing = local.storage_db_root_signing_identity;
 const secret = local.common_secret_record;
@@ -1474,7 +1475,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         while (it.next()) |key| {
             if (try decodeKey(terminal.metadata_group, key.*) != null) try keys.append(a, key.*);
         }
-        std.mem.sort([]const u8, keys.items, {}, lessKey);
+        stable_sort.sort([]const u8, keys.items, {}, lessKey);
         var sequence: AddressSequence = .{};
         for (keys.items) |key| {
             const address = (try decodeKey(terminal.metadata_group, key)).?;

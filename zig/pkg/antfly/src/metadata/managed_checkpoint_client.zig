@@ -17,6 +17,7 @@
 //! The metadata owner checks live reports and signatures. These checks bind
 //! its authenticated response to one request, including its particular slot.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const Call = @import("../system_catalog/server_call.zig").Call;
@@ -355,7 +356,7 @@ pub fn submitPinned(source: anytype, a: A, context: Context, command: *const Com
     };
     defer a.free(raw);
     if (raw.len == 0 or raw.len > Progress.max_wire_bytes) return error.MetadataMutationOutcomeUnknown;
-    const parsed = std.json.parseFromSlice(Progress, a, raw, .{ .duplicate_field_behavior = .@"error" }) catch
+    const parsed = record_reader.parseFromSlice(Progress, a, raw, .{ .duplicate_field_behavior = .@"error" }) catch
         return error.MetadataMutationOutcomeUnknown;
     defer parsed.deinit();
     requireObserved(parsed.value, ref, command, digest) catch return error.MetadataMutationOutcomeUnknown;

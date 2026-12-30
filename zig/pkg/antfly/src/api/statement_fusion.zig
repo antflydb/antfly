@@ -18,6 +18,7 @@
 //! Primary bodies and highlights travel with those rows. No storage calls
 //! are permitted during coordinator fusion.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const types = local.storage_db_types;
 const graph = local.storage_db_query_graph_exec;
@@ -153,7 +154,7 @@ pub fn mergeCaptured(a: Allocator, req: types.SearchRequest, parts: []const type
     defer selected.deinit(a);
     for (lists, sets, 0..) |list, *set, i| {
         try check(req);
-        std.mem.sort(types.SearchHit, list.rows.items, {}, List.less);
+        stable_sort.sort(types.SearchHit, list.rows.items, {}, List.less);
         if (domain) |rows| {
             const count = if (i < texts) list.rows.items.len else @min(list.rows.items.len, control.composedVectorComponentWindow(req));
             for (list.rows.items[0..count]) |item| {

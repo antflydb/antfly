@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const filter_predicate = @import("query/predicate.zig");
 const Allocator = std.mem.Allocator;
 /// Shared transient/permanent classification and operator hints for
@@ -439,7 +440,7 @@ pub const BatchRequest = struct {
         const Field = std.meta.FieldEnum(BatchRequest);
         var seen: std.EnumSet(Field) = .{};
         while (true) {
-            const token = try source.nextAllocMax(alloc, .alloc_if_needed, options.max_value_len.?);
+            const token = try @import("antfly-json").internal.nextKey(source, alloc, options.max_value_len.?);
             const name = switch (token) {
                 .object_end => return result,
                 inline .string, .allocated_string => |s| s,
@@ -461,7 +462,7 @@ pub const BatchRequest = struct {
     }
 
     noinline fn parseField(comptime name: []const u8, result: *BatchRequest, alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions, keep: bool) !void {
-        const value = try std.json.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
+        const value = try @import("antfly-json").internal.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
         if (keep) @field(result, name) = value;
     }
 
@@ -879,6 +880,8 @@ pub const BatchRequest = struct {
                         try jw.write(item);
                 }
                 try jw.endArray();
+            } else if (@TypeOf(jw) == *std.json.Stringify) {
+                try @import("antfly-json").internal.write(jw, &@field(self, reflected_name));
             } else try jw.write(@field(self, reflected_name));
         }
         try jw.endObject();
@@ -933,7 +936,7 @@ pub fn indexPublicationPolicy(alloc: Allocator, cfg: IndexConfig) !IndexPublicat
     const Parsed = struct {
         publication_policy: ?IndexPublicationPolicy = null,
     };
-    var parsed = try std.json.parseFromSlice(Parsed, alloc, cfg.config_json, .{
+    var parsed = try record_reader.parseFromSlice(Parsed, alloc, cfg.config_json, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -2371,11 +2374,11 @@ pub const DocumentArtifactReprocessShardResume = struct {
     }
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return fromCursor(try std.json.innerParse(DocumentArtifactReprocessShardCursor, alloc, source, options));
+        return fromCursor(try record_reader.innerParse(DocumentArtifactReprocessShardCursor, alloc, source, options));
     }
 
     pub fn jsonParseFromValue(alloc: Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return fromCursor(try std.json.innerParseFromValue(DocumentArtifactReprocessShardCursor, alloc, value, options));
+        return fromCursor(try record_reader.innerParseFromValue(DocumentArtifactReprocessShardCursor, alloc, value, options));
     }
 };
 

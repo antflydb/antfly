@@ -16,6 +16,7 @@
 //! Runtime document-store adapter over native `.aflite` document pages.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const write_stage_profile = @import("../write_stage_profile.zig");
 const antfly_platform = @import("antfly_platform");
 const platform_sync = antfly_platform.sync;
@@ -10070,7 +10071,7 @@ pub const Txn = struct {
         if (after) |raw| if (std.mem.startsWith(u8, key, "\x00\x00__metadata__:resolver_authority:v1:head/")) {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const head = try std.json.parseFromSliceLeaky(struct { key_template: []const u8 }, arena.allocator(), raw, .{ .ignore_unknown_fields = true });
+            const head = try record_reader.parseFromSliceLeaky(struct { key_template: []const u8 }, arena.allocator(), raw, .{ .ignore_unknown_fields = true });
             const destination = self.prefix;
             self.prefix = "";
             defer self.prefix = destination;

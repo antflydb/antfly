@@ -17,6 +17,7 @@
 //! effect. Native control requests may resume; the SQL occurrence is never
 //! replayed. Every step is one observation and at most one bounded mutation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const effects = local.sql_advisory_effects;
 const scalar = local.sql_scalar;
@@ -88,7 +89,7 @@ pub const Frame = struct {
         const bytes = try port.call(port.ptr, a, .{ .sql_lock_read = self.query(effect) });
         defer a.free(bytes);
         if (bytes.len > 32768) return error.InvalidSqlBackendResponse;
-        var owned = try std.json.parseFromSlice(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         const cut = owned.value;
         if (!std.mem.eql(u8, &cut.incarnation, &self.fence.backend.incarnation) or cut.standalone != self.fence.standalone or cut.group != self.fence.group or cut.next_work != null) return error.CatalogGenerationChanged;

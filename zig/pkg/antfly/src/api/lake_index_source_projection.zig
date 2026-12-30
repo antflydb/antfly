@@ -17,6 +17,7 @@
 //! Keep ordinary fields on the shared Parquet path and bind stored values to
 //! both the authenticated field coverage and the query's native row identity.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const A = std.mem.Allocator;
 pub const Plan = struct { parquet: []const []const u8, sidecar: []const []const u8 };
@@ -199,7 +200,7 @@ pub const Hydrator = struct {
         var row = std.heap.ArenaAllocator.init(a);
         defer row.deinit();
         for (permutation, 0..) |*entry, i| entry.* = .{ .doc = input.document(input.ptr, i), .position = i };
-        std.mem.sort(Entry, permutation, {}, struct {
+        stable_sort.sort(Entry, permutation, {}, struct {
             fn less(_: void, l: Entry, r: Entry) bool {
                 return l.doc < r.doc;
             }

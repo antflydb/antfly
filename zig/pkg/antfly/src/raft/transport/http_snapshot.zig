@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const raft_engine = @import("raft_engine");
 const platform_sync = @import("antfly_platform").sync;
@@ -1280,7 +1281,7 @@ pub const HttpSnapshotTransport = struct {
             snapshot_transfer_route_version: u32 = 0,
             snapshot_max_chunk_bytes: usize = snapshot_transfer.min_chunk_bytes,
         };
-        const parsed = std.json.parseFromSlice(Capabilities, self.alloc, resp.body, .{
+        const parsed = record_reader.parseFromSlice(Capabilities, self.alloc, resp.body, .{
             .ignore_unknown_fields = true,
         }) catch return error.SnapshotTransferProtocolUpgradeRequired;
         defer parsed.deinit();

@@ -17,6 +17,7 @@
 //! configuration selects the wrapping authority. Unlike the underlying
 //! directory keys, this scope can be shared by replicas of the same group.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../../storage/snapshot_files.zig");
 const Backend = @import("../../storage/replica_protection.zig").Backend;
 const local = @import("antfly_local_sources");
@@ -599,7 +600,7 @@ pub const Authority = struct {
         var key: [160]u8 = undefined;
         var bytes = try record.open(a, self.provider, try self.cohortManifestIdentity(expected, &key), encrypted);
         defer bytes.deinit(a);
-        const parsed = try std.json.parseFromSlice(CohortManifest, a, bytes.bytes, .{});
+        const parsed = try record_reader.parseFromSlice(CohortManifest, a, bytes.bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         if (!std.meta.eql(expected, parsed.value.cut)) return error.InvalidSnapshot;
@@ -833,7 +834,7 @@ pub const Authority = struct {
                 const binding = try self.witnessIdentity(&buf, group, index, frames.manifest.bytes[0..16].*);
                 var clear = try record.open(a, self.provider, binding, witness);
                 defer clear.deinit(a);
-                const parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
+                const parsed = try record_reader.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
                 defer parsed.deinit();
                 try parsed.value.requireFor(group, index, term, total);
                 if (parsed.value.native_size != size or !std.meta.eql(parsed.value.stream.identity, identity) or
@@ -868,7 +869,7 @@ pub const Authority = struct {
         const expected = try self.witnessIdentity(&identity_buf, group, item.identity.index, frames.manifest.bytes[0..16].*);
         var clear = try record.open(a, self.provider, expected, item.application_manifest);
         defer clear.deinit(a);
-        var parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit, .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit, .allocate = .alloc_always });
         errdefer parsed.deinit();
         const witness = parsed.value;
         const size = std.math.add(u64, witness.native_offset, witness.native_size) catch return error.InvalidSnapshot;
@@ -1054,7 +1055,7 @@ pub const NativeInput = struct {
             };
             var clear = try authority.openWitness(a, group, index, self.opener.manifest.bytes[0..16].*, encoded);
             defer clear.deinit(a);
-            const parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
+            const parsed = try record_reader.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
             defer parsed.deinit();
             const witness = parsed.value;
             switch (admission) {

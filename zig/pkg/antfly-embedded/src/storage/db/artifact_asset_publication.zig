@@ -16,6 +16,7 @@
 //! Asset providers author bytes; the ordered catalog authorizes their exact
 //! output and derives durable projection work. Local skip-state is not proof.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const publication = @import("artifact_publication.zig");
 const inventory = @import("artifact_inventory.zig");
 const context = @import("artifact_producer_context.zig");
@@ -289,12 +290,12 @@ fn requireMediaOutput(alloc: std.mem.Allocator, command: publication.Command, co
     defer consumer.deinit();
     var chunk_config = try @import("../../chunking/types.zig").parseConfigFromSlice(alloc, upstream.chunker_json);
     defer chunk_config.deinit(alloc);
-    const outputs = try std.json.parseFromSliceLeaky(@import("inference_chunker").outputs.Config, alloc, chunk_config.outputs_json, .{});
+    const outputs = try record_reader.parseFromSliceLeaky(@import("inference_chunker").outputs.Config, alloc, chunk_config.outputs_json, .{});
     const target = for (outputs.targets) |value| {
         if (std.mem.eql(u8, value.name, consumer.value.output_name)) break value;
     } else return error.InvalidBatchRequest;
     const Output = struct { object: []const u8, source_artifact_name: []const u8, output_name: []const u8, chunks: []const struct { chunk_id: u32, outputs: []const @import("inference_chunker").outputs.Result } };
-    const result = try std.json.parseFromSliceLeaky(Output, alloc, effect.value orelse return error.InvalidBatchRequest, .{ .ignore_unknown_fields = true });
+    const result = try record_reader.parseFromSliceLeaky(Output, alloc, effect.value orelse return error.InvalidBatchRequest, .{ .ignore_unknown_fields = true });
     if (!std.mem.eql(u8, result.object, "media.output.list") or !std.mem.eql(u8, result.source_artifact_name, upstream.name) or !std.mem.eql(u8, result.output_name, target.name)) return error.InvalidBatchRequest;
     const manifest = try @import("artifact_chunk_manifest.zig").keyAlloc(alloc, source.document_key, upstream.name);
     var guards = try guardedKeys(alloc, command, effect.source_index);
@@ -316,7 +317,7 @@ fn requireMediaOutput(alloc: std.mem.Allocator, command: publication.Command, co
         const member = try keys.chunkArtifactKeyAlloc(alloc, source.document_key, upstream.name, @intCast(ordinal));
         if (selected_head == null and !guards.contains(member)) return error.InvalidBatchRequest;
     }
-    const claimed = try std.json.parseFromSliceLeaky(@import("enrichment/media_output.zig").Projection, alloc, effect.value.?, .{ .ignore_unknown_fields = true });
+    const claimed = try record_reader.parseFromSliceLeaky(@import("enrichment/media_output.zig").Projection, alloc, effect.value.?, .{ .ignore_unknown_fields = true });
     const projection_rows = try alloc.alloc(@import("enrichment/media_output.zig").Row, result.chunks.len);
     for (result.chunks, projection_rows) |row, *dest| dest.* = .{ .chunk_id = row.chunk_id, .outputs = row.outputs };
     const projected = try @import("enrichment/media_output.zig").project(alloc, projection_rows);
@@ -332,7 +333,7 @@ fn requireVectorLabels(alloc: std.mem.Allocator, command: publication.Command, c
         if (entry.kind == .embedding and std.mem.eql(u8, entry.name, config.source_artifact_name)) break entry;
     } else return error.InvalidBatchRequest;
     const Output = struct { object: []const u8, embedding_name: []const u8, parent_count: ?u32 = null, vector_digest: ?[]const u8 = null, chunks: []const struct { chunk_id: u32, sub_index: u32 = 0, labels: []const @import("enrichment/vector_labels.zig").Score } };
-    const result = try std.json.parseFromSliceLeaky(Output, alloc, effect.value orelse return error.InvalidBatchRequest, .{});
+    const result = try record_reader.parseFromSliceLeaky(Output, alloc, effect.value orelse return error.InvalidBatchRequest, .{});
     if (!std.mem.eql(u8, result.object, "vector.labels") or !std.mem.eql(u8, result.embedding_name, upstream.name)) return error.InvalidBatchRequest;
     var producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(alloc, config.producer_json);
     defer producer.deinit(alloc);

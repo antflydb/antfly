@@ -16,6 +16,7 @@
 //! Immutable bounded scalar bytecode. Names, types, literals and operations
 //! determine identity; schema epochs and physical ordinals do not.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const schema = @import("../storage/schema.zig");
 const checks = @import("relational_checks.zig");
 const codec = @import("../storage/db/algebraic/relational_row_codec.zig");
@@ -5895,7 +5896,7 @@ pub fn generatedFingerprint(set: ?*const Set) [32]u8 {
         count += 1;
     };
     const selected = entries_buffer[0..count];
-    std.mem.sort(Entry, selected, {}, struct {
+    stable_sort.sort(Entry, selected, {}, struct {
         fn less(_: void, a: Entry, b: Entry) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }

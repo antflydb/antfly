@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const FixtureDirectory = @import("../fixture_directory.zig");
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -86,11 +87,11 @@ pub const FsProgressStore = struct {
         const path = try headPathAlloc(self.alloc, self.directory.path, namespace);
         defer self.alloc.free(path);
         const raw = readFileAlloc(self.alloc, path) catch |err| switch (err) {
-            error.FileNotFound => return std.json.parseFromSlice(head_coordination.Record, self.alloc, "{}", .{}),
+            error.FileNotFound => return record_reader.parseFromSlice(head_coordination.Record, self.alloc, "{}", .{}),
             else => return err,
         };
         defer self.alloc.free(raw);
-        const parsed = try std.json.parseFromSlice(head_coordination.Record, self.alloc, raw, .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromSlice(head_coordination.Record, self.alloc, raw, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         if (!head_coordination.valid(parsed.value)) return error.InvalidHeadCoordinationRecord;
         return parsed;

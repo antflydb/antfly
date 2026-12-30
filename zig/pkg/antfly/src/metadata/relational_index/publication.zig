@@ -18,6 +18,7 @@
 //! current catalog/name authority, the complete live owner cut, capabilities
 //! and conflicting lifecycle jobs before staging these records in ONE txn.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const records = local.common_topology_records;
 const names = local.system_catalog_relation_names;
@@ -881,7 +882,7 @@ pub const StoredProof = struct {
         };
         if (raw.len <= 8 + receipt_len) return error.InvalidCatalogRecord;
         const signed = try SignedReceipt.decode(raw[8..][0..receipt_len]);
-        var parsed = std.json.parseFromSlice(Witnesses, alloc, raw[8 + receipt_len ..], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Witnesses, alloc, raw[8 + receipt_len ..], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidCatalogRecord,
         };
@@ -1128,7 +1129,7 @@ pub const ClaimRoutes = struct {
         limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), 33);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= local.storage_db_relational_index_owner_job.private_claims.max_claims) return error.LengthMismatch;
-            const target = try std.json.innerParse(TargetRoute, alloc, source, limited);
+            const target = try record_reader.innerParse(TargetRoute, alloc, source, limited);
             if (target.start.len > 33 or target.end.len > 33) return error.LengthMismatch;
             try items.append(alloc, target);
         }
@@ -2713,7 +2714,7 @@ pub const Projection = struct {
 
     pub fn decode(a: Allocator, bytes: []const u8, table_id: u64) !std.json.Parsed(Projection) {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(Projection, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Projection, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         errdefer parsed.deinit();
         const p = parsed.value;
         validatePlanFormat(p.format_version, p.index_command_fence) catch return error.InvalidCatalogRecord;
@@ -2990,7 +2991,7 @@ pub fn readDecisionInputs(a: Allocator, txn: anytype, group: u64, head: progress
     var buf: [160]u8 = undefined;
     const bytes = try txn.get(try inputsKey(&buf, group, head.table_id));
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(DecisionInputs, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(DecisionInputs, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     errdefer parsed.deinit();
     try requireInputsHead(parsed.value, head);
     try parsed.value.table_guard.validate();
@@ -3002,7 +3003,7 @@ pub fn readInputs(a: Allocator, txn: anytype, group: u64, head: progress.Head) !
     var buf: [160]u8 = undefined;
     const bytes = try txn.get(try inputsKey(&buf, group, head.table_id));
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(Inputs, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Inputs, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.requireHead(head);
     try parsed.value.table_guard.validate();
@@ -3014,7 +3015,7 @@ pub fn readDispatch(a: Allocator, txn: anytype, group: u64, expected: progress.O
     var buf: [160]u8 = undefined;
     const bytes = try txn.get(try dispatchKey(&buf, group, expected.namespace.table_id, expected.ordinal));
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(Dispatch, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Dispatch, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.requireOwner(expected);
     return parsed;
@@ -3416,7 +3417,7 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
     const frame = try txn.get(try planKey(&buf, group, table));
     if (frame.len == 0 or frame.len > max_bytes) return error.InvalidCatalogRecord;
     const frame_digest = digest(frame);
-    var parsed = std.json.parseFromSlice(Plan, a, frame, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Plan, a, frame, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCatalogRecord,
     };

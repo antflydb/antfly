@@ -17,6 +17,7 @@
 
 //! Canonical plan identity for a single QuePaxa data-group transition.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const initial = @import("initial_placement.zig");
 const Genesis = initial.Genesis;
@@ -180,7 +181,7 @@ pub const Plan = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Plan) {
         if (bytes.len > max_bytes) return error.InvalidSuccessorPlan;
-        var parsed = try std.json.parseFromSlice(Plan, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Plan, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;
@@ -316,7 +317,7 @@ pub const ReadyCut = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !ReadyCut {
         if (bytes.len > 4096) return error.InvalidSuccessorReadiness;
-        const parsed = try std.json.parseFromSlice(ReadyCut, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(ReadyCut, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -388,7 +389,7 @@ pub const Readiness = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Readiness) {
         if (bytes.len > max_bytes) return error.InvalidSuccessorReadiness;
-        var parsed = try std.json.parseFromSlice(Readiness, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Readiness, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.ready.validate();
         if (parsed.value.receipts.len == 0 or parsed.value.receipts.len > 255) return error.InvalidSuccessorReadiness;

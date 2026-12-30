@@ -16,6 +16,8 @@
 //! Engine adapters for the single native memory policy. Table callbacks route
 //! through existing Raft/transaction ownership; embedded uses the native DB.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const service = @import("service.zig");
 const reads_mod = @import("../api/table_read_source.zig");
 const writes_mod = @import("../api/table_write_source.zig");
@@ -39,7 +41,7 @@ pub fn decodeRow(a: A, json: []const u8) ![]const u8 {
 
 fn encodeChange(a: A, path: []const u8, json: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, path, "assertion-recall/")) {
-        const projection = try std.json.parseFromSliceLeaky(service.types.RecallProjection, a, json, .{});
+        const projection = try record_reader.parseFromSliceLeaky(service.types.RecallProjection, a, json, .{});
         var output: std.Io.Writer.Allocating = .init(a);
         try output.writer.print("{{\"memory_record_version\":1,\"value\":{s}", .{json});
         for (projection.text_indexes) |name| {
@@ -62,7 +64,7 @@ fn encodeChange(a: A, path: []const u8, json: []const u8) ![]const u8 {
         return output.toOwnedSlice();
     }
     if (!std.mem.startsWith(u8, path, "entity-semantic/")) return encodeRow(a, json);
-    const projection = try std.json.parseFromSliceLeaky(service.types.EntityProjection, a, json, .{});
+    const projection = try record_reader.parseFromSliceLeaky(service.types.EntityProjection, a, json, .{});
     const rest = path["entity-semantic/".len..];
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.MemoryCorruptState;
     var embeddings: std.json.ObjectMap = .empty;
@@ -115,7 +117,7 @@ fn laneRequest(input: service.RecallSearchRequest, lane: usize) service.RecallSe
     return result;
 }
 fn searchPage(a: A, input: service.RecallSearchRequest, hits: []service.Neighbor, truncated: bool) !service.RecallSearchPage {
-    std.mem.sort(service.Neighbor, hits, {}, struct {
+    stable_sort.sort(service.Neighbor, hits, {}, struct {
         fn less(_: void, l: service.Neighbor, r: service.Neighbor) bool {
             return if (l.similarity == r.similarity) std.mem.lessThan(u8, l.key, r.key) else l.similarity > r.similarity;
         }
@@ -199,7 +201,7 @@ pub const Routed = struct {
             var response = (try self.reads.query(a, self.table, request, .read_index)) orelse return error.MemorySpaceNotFound;
             defer response.deinit(a);
             const Wire = struct { responses: []const struct { hits: struct { hits: []const struct { _id: []const u8, _score: f64 } } } };
-            const value = try std.json.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
+            const value = try record_reader.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
             if (value.responses.len != 1 or value.responses[0].hits.hits.len > request.limit) return error.MemoryCorruptState;
             const rows = value.responses[0].hits.hits;
             truncated = truncated or rows.len == request.limit;
@@ -224,7 +226,7 @@ pub const Routed = struct {
         var response = (try self.reads.query(a, self.table, request, .read_index)) orelse return error.MemoryCapabilityUnavailable;
         defer response.deinit(a);
         const Wire = struct { responses: []const struct { hits: struct { hits: []const struct { _id: []const u8, _score: f64 } } } };
-        const value = try std.json.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
+        const value = try record_reader.parseFromSliceLeaky(Wire, a, response.json, .{ .ignore_unknown_fields = true });
         if (value.responses.len != 1) return error.MemoryCorruptState;
         const hits = value.responses[0].hits.hits;
         if (hits.len > input.limit) return error.MemoryCorruptState;

@@ -21,6 +21,7 @@
 //! no row-local reference count, name lookup, or JSON parse is needed.
 
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const schema_registry = @import("../../schema_registry.zig");
 const schema = @import("../../../schema.zig");
 const native = @import("../../../relational_index.zig");
@@ -120,7 +121,7 @@ pub const View = struct {
             initialized += 1;
         }
         // Stable slot order is independent of a request/map's iteration order.
-        std.mem.sort(BoundIndex, indexes, {}, struct {
+        stable_sort.sort(BoundIndex, indexes, {}, struct {
             fn less(_: void, a: BoundIndex, b: BoundIndex) bool {
                 return std.mem.lessThan(u8, a.name, b.name);
             }

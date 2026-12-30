@@ -18,6 +18,7 @@
 //! enrolled owner observation. No metadata mutation or physical grant occurs
 //! until the complete draft and pending Resource cut have been validated.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const records = local.system_catalog_logical_replication_catalog;
@@ -102,7 +103,7 @@ pub fn prepare(a: A, view: storage.View, realm: publisher.Realm, request: ddl.Re
     defer a.free(affected);
     var iter = selected.keyIterator();
     for (affected) |*table_id| table_id.* = iter.next().?.*;
-    std.mem.sort(u64, affected, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, affected, {}, std.sort.asc(u64));
     const database = (try view.byId(.database, realm.database_id)) orelse return error.DatabaseNotFound;
     const previous_stamp = if (previous) |value| try value.stamp(a) else null;
     const desired_stamp = if (desired) |value| try value.stamp(a) else null;
@@ -140,7 +141,7 @@ pub fn prepare(a: A, view: storage.View, realm: publisher.Realm, request: ddl.Re
             try members.append(a, .{ .request = target, .roster = roster, .previous = try installation.installed(a, view.txn, view.group_id, target, &installed_cache) });
         }
     }
-    std.mem.sort(installation.DraftMember, members.items, {}, struct {
+    stable_sort.sort(installation.DraftMember, members.items, {}, struct {
         fn less(_: void, x: installation.DraftMember, y: installation.DraftMember) bool {
             return x.request.physical_table_id < y.request.physical_table_id or
                 (x.request.physical_table_id == y.request.physical_table_id and x.request.owner_group_id < y.request.owner_group_id);

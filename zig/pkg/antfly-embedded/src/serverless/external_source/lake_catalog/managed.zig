@@ -16,6 +16,7 @@
 //! An object-store authoritative Iceberg catalog. Immutable metadata and commit
 //! records precede one conditional HEAD replacement. Worker memory is no authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const types = @import("types.zig");
 const metadata = @import("metadata.zig");
@@ -93,7 +94,7 @@ pub const Managed = struct {
         return self.catalogKey(a, name);
     }
     fn record(a: A, bytes: []const u8) !std.json.Parsed(Record) {
-        const result = try std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always });
+        const result = try record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always });
         errdefer result.deinit();
         const r = result.value;
         if ((r.format != 1 and r.format != 2) or (r.format == 1 and r.retirement_root != null) or (r.format == 2 and r.retirement_root == null) or r.commit_id.len == 0 or r.request_hash.len != 64 or r.metadata_hash.len != 64 or r.metadata_key.len == 0 or r.metadata_location.len == 0) return error.InvalidLakeCatalog;

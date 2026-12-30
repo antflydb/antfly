@@ -18,6 +18,7 @@
 //! No new external BatchRequest fields or fallback to an unstamped batch.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
 const Descriptor = @import("../storage/kernel_owner_descriptor.zig").Descriptor;
@@ -332,7 +333,7 @@ const RegistryCommand = struct {
 
     fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !Parsed {
         if (body.len > max_bytes or !std.meta.eql(digest, Participant.digest(body))) return error.InvalidTimelineRecord;
-        const wire = try std.json.parseFromSliceLeaky(RegistryCommand, arena, body, .{ .duplicate_field_behavior = .@"error" });
+        const wire = try record_reader.parseFromSliceLeaky(RegistryCommand, arena, body, .{ .duplicate_field_behavior = .@"error" });
         // The arena owns the batch until dispatch has returned.
         const owned = try batch.parseInternalBatchRequest(arena, wire.batch_json);
         if ((try validate(owned.req, fence)) != (wire.vote != null)) return error.InvalidTimelineVote;
@@ -532,7 +533,7 @@ pub const Participant = struct {
         const bytes = prepared.prepared_enrichments_json orelse return;
         if (bytes.len > max_bytes) return error.InvalidTimelineVote;
         const Packet = local.storage_db_execution_resources.PreparedEnrichments;
-        const parsed = try std.json.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         const packet = parsed.value;
         if (!packet.supportedVersion() or (packet.mode == .direct) != (prepared.commit_requires == .direct_enrichments) or
@@ -588,7 +589,7 @@ pub const Participant = struct {
 
     fn parse(a: std.mem.Allocator, fence: *const Fence, hash: [32]u8, body: []const u8) !std.json.Parsed(Participant) {
         if (body.len > max_bytes or !std.meta.eql(hash, digest(body))) return error.InvalidTimelineRecord;
-        const parsed = try std.json.parseFromSlice(Participant, a, body, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(Participant, a, body, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         errdefer parsed.deinit();
         try parsed.value.validateAt(a, fence);
         const canonical = try parsed.value.encodeBodyAlloc(a);
@@ -986,7 +987,7 @@ pub const SealCommand = struct {
 
     fn parse(a: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !SealCommand {
         if (body.len > 4096 or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
-        const command = try std.json.parseFromSlice(SealCommand, a, body, .{});
+        const command = try record_reader.parseFromSlice(SealCommand, a, body, .{});
         defer command.deinit();
         try command.value.validate(fence.route.group_id);
         return command.value;
@@ -1085,7 +1086,7 @@ const TopologyControl = struct {
 
     fn parse(a: std.mem.Allocator, route: *const Fence, expected: [32]u8, body: []const u8) !Request {
         if (body.len > 4096 or !std.meta.eql(Participant.digest(body), expected)) return error.InvalidTimelineRecord;
-        const control = try std.json.parseFromSlice(@This(), a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        const control = try record_reader.parseFromSlice(@This(), a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
         defer control.deinit();
         return control.value.request(route);
     }
@@ -1372,7 +1373,7 @@ pub const MergeCopy = struct {
 
     fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !struct { prefix: Prefix, request: *const Request } {
         if (body.len == 0 or body.len > max_body or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
-        const cmd = try std.json.parseFromSliceLeaky(MergeCopy, arena, body, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false });
+        const cmd = try record_reader.parseFromSliceLeaky(MergeCopy, arena, body, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false });
         const req = try cmd.request(arena, fence);
         const canonical = try std.json.Stringify.valueAlloc(arena, cmd, .{});
         if (!std.mem.eql(u8, canonical, body)) return error.InvalidTimelineRecord;
@@ -2293,7 +2294,7 @@ const GraphClaim = struct {
         try target.validate();
         // Parse only the native wire. A second identity, work claim, or
         // source wrapper cannot dispatch another command from this field.
-        const parsed = std.json.parseFromSlice(GraphClaim, a, plain, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(GraphClaim, a, plain, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidReplicatedBatch,
         };
@@ -2590,11 +2591,11 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
     const sealed = sealAction(bytes) == .release;
     const step = sourceStep(bytes);
     const envelope = if (step)
-        (try std.json.parseFromSliceLeaky(SourceControl.Forward, arena.allocator(), bytes, .{})).statement_source_step
+        (try record_reader.parseFromSliceLeaky(SourceControl.Forward, arena.allocator(), bytes, .{})).statement_source_step
     else if (sealed)
-        (try std.json.parseFromSliceLeaky(SourceControl.Sealed, arena.allocator(), bytes, .{})).statement_rollback_release
+        (try record_reader.parseFromSliceLeaky(SourceControl.Sealed, arena.allocator(), bytes, .{})).statement_rollback_release
     else
-        (try std.json.parseFromSliceLeaky(SourceControl.Open, arena.allocator(), bytes, .{})).statement_rollback_close;
+        (try record_reader.parseFromSliceLeaky(SourceControl.Open, arena.allocator(), bytes, .{})).statement_rollback_close;
     if (step != (envelope.identity.kind != .rollback)) return error.InvalidTimelineRecord;
     return envelope.identity.unpack(a, target, envelope.command, sealed);
 }
@@ -2608,11 +2609,11 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
     const options = std.json.ParseOptions{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" };
     const merge = isMergeCopy(bytes);
     const wire = if (merge)
-        (try std.json.parseFromSliceLeaky(MergeCopy.Envelope, arena.allocator(), bytes, options)).statement_merge_copy
+        (try record_reader.parseFromSliceLeaky(MergeCopy.Envelope, arena.allocator(), bytes, options)).statement_merge_copy
     else if (action) |kind| switch (kind) {
-        .freeze => (try std.json.parseFromSliceLeaky(FreezeWire, arena.allocator(), bytes, options)).statement_freeze,
-        .release => (try std.json.parseFromSliceLeaky(ReleaseWire, arena.allocator(), bytes, options)).statement_release,
-    } else try std.json.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
+        .freeze => (try record_reader.parseFromSliceLeaky(FreezeWire, arena.allocator(), bytes, options)).statement_freeze,
+        .release => (try record_reader.parseFromSliceLeaky(ReleaseWire, arena.allocator(), bytes, options)).statement_release,
+    } else try record_reader.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
     return decodeWire(a, target, wire, action, if (merge) .merge_copy else .ordinary);
 }
 
@@ -3756,7 +3757,7 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectError(error.InvalidBatchRequest, MergeCopy.encodeDocuments(temp, target, prior, bounds, forged, &documents));
     try std.testing.expectError(error.InvalidBatchRequest, checkOwner(target.fence, forged));
     try std.testing.expectError(error.InvalidBatchRequest, literalEnvelope(forged));
-    const unwrapped = try std.json.parseFromSliceLeaky(MergeCopy.Envelope, temp, page, .{});
+    const unwrapped = try record_reader.parseFromSliceLeaky(MergeCopy.Envelope, temp, page, .{});
     const bare = try std.json.Stringify.valueAlloc(temp, unwrapped.statement_merge_copy, .{ .emit_null_optional_fields = true });
     try std.testing.expectError(error.InvalidTimelineRecord, decode(a, target, bare));
     try std.testing.expectError(error.UnsupportedTimelineEffect, decodeRows(a, .{ .merge_copy = hash }, body));
@@ -3857,7 +3858,7 @@ fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, noncanonical));
 
     // Even a valid tag cannot authorize a document payload or a second claim.
-    const inner = try std.json.parseFromSlice(Wire, a, ordinary, .{});
+    const inner = try record_reader.parseFromSlice(Wire, a, ordinary, .{});
     defer inner.deinit();
     var substituted_claim = GraphClaim{ .statement_graph_reservation = fingerprint, .close = inner.value };
     const rows = try substituted_claim.tagged(a, 55);

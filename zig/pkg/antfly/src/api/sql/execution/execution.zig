@@ -15,6 +15,7 @@
 
 //! SQL adapter to the existing authenticated catalog and relational row APIs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http_server = @import("../../http_server.zig");
 const catalog = @import("antfly_local_sources").sql_catalog;
 const ast = @import("antfly_local_sources").sql_ast;
@@ -704,7 +705,7 @@ pub const Adapter = struct {
                 try internal.ensureActive();
                 const id = entry.key_ptr.*;
                 const bytes = try root.server.source.systemCatalog(self.allocator, internal, .{ .policy_publication_status = id });
-                const stamp = std.json.parseFromSliceLeaky(Stamp, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+                const stamp = record_reader.parseFromSliceLeaky(Stamp, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
                 try stamp.validateShape();
                 if (stamp.table_id != id or stamp.phase != .active) return error.Forbidden;
                 const current = try stamp.servingAuthority() orelse return error.Forbidden;
@@ -1704,7 +1705,7 @@ pub const Adapter = struct {
         context.setting_read_principal = scope.principal;
         const bytes = try self.server.source.systemCatalog(alloc, context, .{ .setting_snapshot = scope });
         defer alloc.free(bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(setting_catalog.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(setting_catalog.RawSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
         if (!snapshot.scope.matchesRequest(scope)) return error.InvalidSettingCatalogSnapshot;
         if (self.expected_setting_epoch) |epoch| if (snapshot.epoch != epoch) return error.SettingCatalogChanged;
         return http_server.authorizeSqlRoleDefaults(self.server, alloc, snapshot);
@@ -1891,7 +1892,7 @@ pub const Adapter = struct {
         if (!std.mem.eql(u8, database, system_catalog.default_database_name) or !std.mem.eql(u8, namespace, system_catalog.default_namespace_name)) return error.CatalogNotFound;
         if (!try http_server.resourcePermissionCurrentlyAllowed(self.identity.*, .graph, definition.name.table, .read)) return error.Forbidden;
         const bytes = try self.server.source.systemCatalog(alloc, self.context, .{ .read = .{ .kind = .graph, .name = definition.name.table } });
-        const state = try std.json.parseFromSliceLeaky(system_catalog.State, alloc, bytes, .{ .allocate = .alloc_always });
+        const state = try record_reader.parseFromSliceLeaky(system_catalog.State, alloc, bytes, .{ .allocate = .alloc_always });
         // Resolve the label tables at the same logical cut as the mapping.
         if (self.revision) |revision| if (revision != state.revision) return error.CatalogGenerationChanged;
         self.revision = state.revision;
@@ -1980,7 +1981,7 @@ pub const Adapter = struct {
         var private = self.context;
         if (sql_principal != null) private.setting_admin = true;
         const bytes = try self.server.source.systemCatalog(alloc, private, .{ .resolve_many = lookup });
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
         try snapshot.validateAuthority(alloc, lookup);
         if (snapshot.sql_authority) |authority| self.sql_authority = authority;
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
@@ -2068,7 +2069,7 @@ pub const Adapter = struct {
                     .expected_revision = self.revision,
                     .include_query_definitions = true,
                 } });
-                const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+                const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
                 if (!snapshot.sql_sources_resolved or snapshot.sql_sources.len != 1) return error.UnsupportedSqlExecution;
                 if (self.revision) |revision| if (revision != snapshot.revision) return error.CatalogGenerationChanged;
                 self.revision = snapshot.revision;
@@ -2129,7 +2130,7 @@ pub const Adapter = struct {
         var private = self.context;
         if (sql_principal != null) private.setting_admin = true;
         const bytes = try self.server.source.systemCatalog(alloc, private, .{ .resolve_many = lookup });
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
         try snapshot.validateAuthority(alloc, lookup);
         if (snapshot.sql_authority) |authority| self.sql_authority = authority;
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
@@ -2145,7 +2146,7 @@ pub const Adapter = struct {
                 const resolved = try @import("view_execution.zig").lookup(self, alloc, target);
                 if (resolved.sql_sources[0]) |source| switch (source.value) {
                     .view => |view| {
-                        const record = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/views.zig").Record, alloc, view.source_json, .{});
+                        const record = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/views.zig").Record, alloc, view.source_json, .{});
                         if (record.materialization != null) return error.MaterializedViewReadOnly;
                         return error.UnsupportedSqlExecution;
                     },
@@ -2178,7 +2179,7 @@ pub const Adapter = struct {
         const lookup: system_catalog.ResolveMany = .{ .relations = &.{qualified}, .include_query_definitions = true, .include_partition_families = true, .include_source_epoch = self.context.bound_catalog_incarnation != null, .expected_revision = revision };
         const bytes = try self.server.source.systemCatalog(a, self.context, .{ .resolve_many = lookup });
         defer a.free(bytes);
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         try snapshot.validateRelations(lookup);
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
         if (snapshot.revision != revision or snapshot.relations.len != 1) return error.PartitionCatalogChanged;
@@ -2235,7 +2236,7 @@ pub const Adapter = struct {
         const bytes = try self.server.source.systemCatalog(alloc, context, .{ .policy_snapshot = .{ .table_id = table.id, .principal = caller, .database = database } });
         defer alloc.free(bytes);
         const policies = @import("antfly_local_sources").system_catalog_policies;
-        var parsed = try std.json.parseFromSlice(policies.Snapshot, alloc, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(policies.Snapshot, alloc, bytes, .{});
         defer parsed.deinit();
         const snapshot = parsed.value;
         if (snapshot.table_id != table.id or snapshot.schema_version != table.schema_version or
@@ -2395,11 +2396,11 @@ pub const Adapter = struct {
             if (!try http_server.resourcePermissionsCurrentlyAllowed(a, self.identity.*, checks.items)) return error.Forbidden;
             if (self.server.source.supports(.graph_authority_probe)) {
                 const bytes = try self.server.source.systemCatalog(a, self.context, .{ .graph_authority = .{ .name = binding.graph.name, .graph_id = binding.graph.incarnation } });
-                const reply = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
+                const reply = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
                 if (!reply.present) return error.CatalogGenerationChanged;
             } else {
                 const bytes = try self.server.source.systemCatalog(a, self.context, .{ .read = .{ .kind = .graph, .name = binding.graph.name } });
-                const state = try std.json.parseFromSliceLeaky(system_catalog.State, a, bytes, .{});
+                const state = try record_reader.parseFromSliceLeaky(system_catalog.State, a, bytes, .{});
                 const record = state.find(.graph, 0, binding.graph.name) orelse return error.CatalogGenerationChanged;
                 if (record.id != binding.graph.incarnation) return error.CatalogGenerationChanged;
             }
@@ -2413,7 +2414,7 @@ pub const Adapter = struct {
                 target.* = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name };
             }
             const bytes = try self.server.source.systemCatalog(a, self.context, .{ .resolve_many = .{ .targets = targets, .expected_revision = revision, .include_source_epoch = self.context.bound_catalog_incarnation != null } });
-            const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
             try self.context.checkCatalogIncarnation(snapshot.source_epoch);
             if (snapshot.revision != revision or snapshot.tables.len != binding.dependencies.len) return error.CatalogGenerationChanged;
             for (snapshot.tables, binding.dependencies) |maybe_current, dependency| {
@@ -2438,7 +2439,7 @@ pub const Adapter = struct {
         }
         if (table.materialized_view_id) |view_id| {
             const bytes = try self.server.source.systemCatalog(temporary, self.context, .{ .resolve_many = .{ .sql_sources = &.{.{ .view_id = view_id }}, .expected_revision = scope.revision } });
-            const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, bytes, .{});
             if (snapshot.revision != scope.revision or snapshot.sql_sources.len != 1) return error.CatalogGenerationChanged;
             const found = snapshot.sql_sources[0] orelse return error.CatalogGenerationChanged;
             if (found.value != .view) return error.CatalogGenerationChanged;
@@ -2448,7 +2449,7 @@ pub const Adapter = struct {
             return;
         }
         const observed_bytes = try self.server.source.systemCatalog(temporary, self.context, .{ .resolve_many = .{ .targets = &.{target}, .include_source_epoch = self.context.bound_catalog_incarnation != null, .expected_revision = scope.revision } });
-        const snapshot = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, observed_bytes, .{});
+        const snapshot = try record_reader.parseFromSliceLeaky(system_catalog.ResolvedMany, temporary, observed_bytes, .{});
         try self.context.checkCatalogIncarnation(snapshot.source_epoch);
         if (snapshot.revision != scope.revision or snapshot.tables.len != 1) return error.CatalogGenerationChanged;
         const current = snapshot.tables[0] orelse return error.CatalogGenerationChanged;
@@ -3335,7 +3336,7 @@ pub const Adapter = struct {
             const coverage = try @import("../../../serverless/lake_ingestion.zig").coverage(scratch, current.table);
             const covered = if (self.lake_visibility == .accepted) (@import("../../../serverless/lake_ingestion.zig").pending(scratch, binding, options, context, coverage) catch |err| return receiptPollingError(normalized, deadline, err)).lsn else coverage;
             context.ensureActive() catch |err| return receiptPollingError(normalized, deadline, err);
-            if (covered >= receipt.wal_lsn) return try std.json.parseFromSliceLeaky(@import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.Table, a, try std.json.Stringify.valueAlloc(scratch, current.table, .{}), .{ .allocate = .alloc_always });
+            if (covered >= receipt.wal_lsn) return try record_reader.parseFromSliceLeaky(@import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.Table, a, try std.json.Stringify.valueAlloc(scratch, current.table, .{}), .{ .allocate = .alloc_always });
             const now = time.monotonicNs();
             if (now >= deadline) return error.ReadRequirementNotReady;
             try context.io.?.sleep(.fromNanoseconds(@intCast(@min(deadline - now, 50 * std.time.ns_per_ms))), .awake);
@@ -3728,7 +3729,7 @@ pub const Adapter = struct {
         const a = self.server.alloc;
         const bytes = try self.server.source.systemCatalog(a, private, .{ .sql_publication_capture_work = .{ .slot = .{ .database = self.database } } });
         defer a.free(bytes);
-        const scope = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/replication/installation.zig").PublisherView, a, bytes, .{});
+        const scope = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/replication/installation.zig").PublisherView, a, bytes, .{});
         const cut = try registry.snapshot_exports.acquire(token, scope.realm);
         defer cut.release();
         try cut.renew((try self.context.platformDeadline()).deadline_ns);
@@ -3757,7 +3758,7 @@ pub const Adapter = struct {
         if (cohort_context.sql_relation_owner != null) cohort_context.setting_admin = true;
         const bytes = try self.server.source.systemCatalog(a, cohort_context, .{ .sql_snapshot_cohort = .{ .database = self.database, .owner = cohort_context.sql_relation_owner } });
         if (bytes.len > @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort.max_encoded_bytes) return error.SqlProgramLimitExceeded;
-        const cohort = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").SqlSnapshotCohort, a, bytes, .{ .allocate = .alloc_always });
+        const cohort = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").SqlSnapshotCohort, a, bytes, .{ .allocate = .alloc_always });
         if (cohort.tables.len > @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort.max_tables) return error.SqlProgramLimitExceeded;
         if (self.revision) |revision| if (revision != cohort.revision) return error.CatalogGenerationChanged;
         self.revision = cohort.revision;
@@ -3859,7 +3860,7 @@ pub const Adapter = struct {
         for (routing.ranges) |range| {
             try context.ensureActive();
             const raw = try self.server.source.systemCatalog(scratch, context, .{ .sql_population_lineage = .{ .table_id = table_id, .owner_group_id = range.group_id } });
-            const lineage = (try std.json.parseFromSliceLeaky(?stages.SqlPopulationLineage, scratch, raw, .{})) orelse return null;
+            const lineage = (try record_reader.parseFromSliceLeaky(?stages.SqlPopulationLineage, scratch, raw, .{})) orelse return null;
             const prior = lineage.predecessor_table_id orelse return null;
             if (lineage.table_id != table_id or (predecessor != null and predecessor.? != prior)) return error.CatalogGenerationChanged;
             if (predecessor == null and !snapshot.containsTable(prior)) return null;
@@ -4167,7 +4168,7 @@ pub const Adapter = struct {
                 duplicate = true;
                 break;
             };
-            if (!duplicate) try records.append(owned, try std.json.parseFromSliceLeaky(system_catalog.Resource, owned, binding.catalog_json, .{ .allocate = .alloc_always }));
+            if (!duplicate) try records.append(owned, try record_reader.parseFromSliceLeaky(system_catalog.Resource, owned, binding.catalog_json, .{ .allocate = .alloc_always }));
         };
         var tables: std.ArrayList(catalog.Table) = .empty;
         for (requests, needed_rows) |request, needed| {
@@ -4335,7 +4336,7 @@ pub const Adapter = struct {
         if (self.range_reads) |observed| {
             const body = try std.json.Stringify.valueAlloc(owned, cypher.rpc.Request{ .operation = .observe_ranges, .graph_incarnation = graph.graph.incarnation, .graph_revision = graph.graph.revision }, .{});
             const bytes = try client.channel.call(client.channel.ptr, owned, body);
-            const observations = try std.json.parseFromSliceLeaky([]const @import("antfly_local_sources").storage_db_cypher_write_observation.Owner, owned, bytes, .{});
+            const observations = try record_reader.parseFromSliceLeaky([]const @import("antfly_local_sources").storage_db_cypher_write_observation.Owner, owned, bytes, .{});
             for (tables.items) |table| {
                 var proofs: std.ArrayList(@import("antfly_local_sources").api_range_read_guards.OwnerRangeProof) = .empty;
                 for (observations) |observation| {
@@ -5185,7 +5186,7 @@ fn mutationTransactionId(body: []const u8) ?[32]u8 {
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     const Receipt = struct { transaction_id: ?[]const u8 = null };
-    var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return null;
+    var parsed = record_reader.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return null;
     defer parsed.deinit();
     return copyTransactionId(parsed.value.transaction_id);
 }
@@ -5207,7 +5208,7 @@ fn committedMutationOutcome(body: []const u8) !catalog.MutationOutcome {
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     const Receipt = struct { status: []const u8, failure: ?struct { code: []const u8 } = null };
-    var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return error.SqlMutationOutcomeUnknown;
+    var parsed = record_reader.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return error.SqlMutationOutcomeUnknown;
     defer parsed.deinit();
     if (std.mem.eql(u8, parsed.value.status, "committed_pending")) return .committed_pending;
     if (std.mem.eql(u8, parsed.value.status, "committed_repair_required")) {
@@ -5232,7 +5233,7 @@ fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
         transaction_id: ?[]const u8 = null,
         retryable: ?bool = null,
     };
-    var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch {
+    var parsed = record_reader.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch {
         // Legacy plain text has only a deliberately small exact whitelist.
         // A malformed/oversized JSON receipt must not lose an unknown-outcome
         // marker and become a definitely-aborted result from its status alone.

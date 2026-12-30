@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const transfer = @import("native_backup_transfer.zig");
 const native = @import("native_backup_repository.zig");
 const replay = @import("native_restore_replay.zig");
@@ -398,7 +399,7 @@ fn openCatalog(a: Allocator, alloc: Allocator, io: std.Io, path: []const u8, key
     }
     const digest = std.fmt.bytesToHex(hashed.hasher.finalResult(), .lower);
     if (!std.mem.eql(u8, &digest, object.content_sha256)) return error.BackupIntegrityFailure;
-    const catalog = try std.json.parseFromSliceLeaky(native.Catalog, a, plaintext[0..used], .{ .allocate = .alloc_always });
+    const catalog = try record_reader.parseFromSliceLeaky(native.Catalog, a, plaintext[0..used], .{ .allocate = .alloc_always });
     try context.ensureActive();
     return .{ .value = catalog, .registration = try (try opener.completedDependency()).register(alloc) };
 }

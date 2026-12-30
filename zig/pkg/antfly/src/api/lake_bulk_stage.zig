@@ -17,6 +17,7 @@
 //! transformed root partition while the identity verifier owns each page.
 //! These private outputs gain recovery authority only after full verification.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const probe = @import("lake_execution_probe_hooks.zig");
 const local = @import("antfly_local_sources");
 const dense = @import("lake_index_native_dense.zig");
@@ -111,7 +112,7 @@ pub const Stage = struct {
         errdefer dir.close(io);
         var plan = try state.Plan.initPaged(a, ca, provider, &.{}, null, false, false);
         errdefer plan.deinit();
-        self.* = .{ .a = a, .arena = arena, .budget = .{ .backing = a, .limit = 256 * 1024 * 1024 }, .path = path, .io = io, .store = store, .context = provider.context, .token = token, .name = try ca.dupe(u8, wanted.name), .column = try ca.dupe(u8, wanted.build_spec.?.vector.vector_column), .config = try std.json.parseFromSliceLeaky(std.json.Value, ca, public, .{ .allocate = .alloc_always }), .binding = try std.json.parseFromSliceLeaky(@TypeOf(wanted.binding), ca, try std.json.Stringify.valueAlloc(ca, wanted.binding, .{}), .{ .allocate = .alloc_always }), .recipe = try state.recipe(ca, table, public, wanted.binding.column_bindings), .algorithm = try ca.dupe(u8, algorithm.string), .dims = dims, .allowance = allowance, .left = allowance, .plan = plan, .tracker = undefined, .candidate = undefined, .vectors = undefined, .fresh = undefined, .index = undefined, .dir = dir, .spool = undefined };
+        self.* = .{ .a = a, .arena = arena, .budget = .{ .backing = a, .limit = 256 * 1024 * 1024 }, .path = path, .io = io, .store = store, .context = provider.context, .token = token, .name = try ca.dupe(u8, wanted.name), .column = try ca.dupe(u8, wanted.build_spec.?.vector.vector_column), .config = try std.json.parseFromSliceLeaky(std.json.Value, ca, public, .{ .allocate = .alloc_always }), .binding = try record_reader.parseFromSliceLeaky(@TypeOf(wanted.binding), ca, try std.json.Stringify.valueAlloc(ca, wanted.binding, .{}), .{ .allocate = .alloc_always }), .recipe = try state.recipe(ca, table, public, wanted.binding.column_bindings), .algorithm = try ca.dupe(u8, algorithm.string), .dims = dims, .allowance = allowance, .left = allowance, .plan = plan, .tracker = undefined, .candidate = undefined, .vectors = undefined, .fresh = undefined, .index = undefined, .dir = dir, .spool = undefined };
         // The source phase uses exactly the serving binding, including its native
         // implementation epoch. No generated vector or expression bypasses it.
         self.binding.index_config_hash = try std.fmt.allocPrint(ca, "native-dense-checkpoint-v2:{s}", .{self.binding.index_config_hash});

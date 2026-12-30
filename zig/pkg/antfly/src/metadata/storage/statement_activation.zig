@@ -17,6 +17,7 @@
 //! or successor. A new coordinator recovers those identities and collects
 //! acknowledgments again. Readers require the published owner proofs.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Timeline = local.common_topology_records.TableRecord.StatementTimeline;
 const Placement = local.storage_read_consistency.ReadSafetyBarrier.Placement;
@@ -2467,7 +2468,7 @@ pub fn decode(a: std.mem.Allocator, comptime T: type, bytes: []const u8) !T {
             else => return error.InvalidTableTransitionFence,
         };
     }
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTableTransitionFence,
     };

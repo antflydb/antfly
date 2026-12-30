@@ -16,6 +16,8 @@
 //! Authenticated, bounded logical-row state and flattened relocation proofs.
 //! The current and index coordinate spaces are explicit and share one resolver.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const logical = local.storage_rowsource_identity.logical;
 const tree = @import("../serverless/graph_segment/page_tree.zig");
@@ -196,7 +198,7 @@ const CompactBindings = struct {
 /// Expand the bounded v2 wire directory once; every binding borrows the same
 /// immutable space/map descriptors.
 pub fn decode(a: A, encoded: []const u8) !Root {
-    var root = std.json.parseFromSliceLeaky(Root, a, encoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var root = record_reader.parseFromSliceLeaky(Root, a, encoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.MissingField => return error.InvalidLogicalRowIdentity,
         else => return err,
     };
@@ -308,7 +310,7 @@ pub const Root = struct {
 pub fn declarationDigest(a: A, declarations: []const local.serverless_segment_sidecar_manifest.DeclaredArtifact) !logical.Digest {
     const sorted = try a.dupe(local.serverless_segment_sidecar_manifest.DeclaredArtifact, declarations);
     defer a.free(sorted);
-    std.mem.sort(local.serverless_segment_sidecar_manifest.DeclaredArtifact, sorted, {}, struct {
+    stable_sort.sort(local.serverless_segment_sidecar_manifest.DeclaredArtifact, sorted, {}, struct {
         fn less(_: void, left: local.serverless_segment_sidecar_manifest.DeclaredArtifact, right: local.serverless_segment_sidecar_manifest.DeclaredArtifact) bool {
             return std.mem.order(u8, left.name, right.name) == .lt;
         }

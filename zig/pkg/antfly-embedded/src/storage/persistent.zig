@@ -37,6 +37,7 @@
 //!   4. WAL.truncate(LSN)
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const platform_sync = @import("antfly_platform").sync;
 const projection_seal = @import("projection_seal.zig");
 const builtin = @import("builtin");
@@ -6789,7 +6790,7 @@ pub fn stageDeadVersionsAlloc(
 ) !void {
     if (versions.len == 0) return;
     const sorted = try a.dupe(u64, versions);
-    std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, sorted, {}, std.sort.asc(u64));
     var i: usize = 0;
     while (i < sorted.len) {
         const high: u32 = @intCast(sorted[i] >> 32);
@@ -10261,7 +10262,7 @@ fn runPersistentReplayFixtures(alloc: Allocator) !void {
         try fixture_names.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
@@ -10292,7 +10293,7 @@ fn runModeledPersistentFixtures(alloc: Allocator) !void {
         try fixture_names.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_names.items, {}, struct {
+    stable_sort.sort([]u8, fixture_names.items, {}, struct {
         fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }

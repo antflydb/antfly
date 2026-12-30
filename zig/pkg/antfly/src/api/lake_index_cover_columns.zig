@@ -16,6 +16,7 @@
 //! Cover directories authenticate independently addressable stripes in one pack.
 //! Fixed-size key witnesses bind identity without retaining full ordered tuples.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -165,7 +166,7 @@ fn publishScratch(a: A, store: stores.ArtifactStore, scope: stores.UploadScope, 
     return put(a, store, scope, try std.json.Stringify.valueAlloc(a, directory, .{}), token, writes);
 }
 fn parse(a: A, ref: Ref, bytes: []const u8) !Directory {
-    const directory = try std.json.parseFromSliceLeaky(Directory, a, bytes, .{ .allocate = .alloc_always });
+    const directory = try record_reader.parseFromSliceLeaky(Directory, a, bytes, .{ .allocate = .alloc_always });
     try directory.validate();
     const parent = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeRowIndex;
     const pack_scope = (try stores.uploadScopeFromArtifactId(directory.pack.artifact_id)) orelse return error.InvalidNativeLakeRowIndex;

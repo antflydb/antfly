@@ -16,6 +16,7 @@
 //! Typed SQL projections over literal JSON object paths. These declarations
 //! do not narrow the document write-validation domain or create relations.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const max_columns = 256;
 pub const Kind = enum { keyword, text, integer, number, boolean, json };
 pub const Column = struct { name: []const u8, path: []const []const u8, type: Kind };
@@ -37,7 +38,7 @@ pub fn parseValue(a: std.mem.Allocator, value: std.json.Value) !std.json.Parsed(
         if (name != .string or name.string.len == 0 or name.string.len > 128) return error.InvalidSchemaUpdateRequest;
         for (path.array.items) |part| if (part != .string or part.string.len == 0 or part.string.len > 128) return error.InvalidSchemaUpdateRequest;
     }
-    var parsed = std.json.parseFromValue([]const Column, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
+    var parsed = record_reader.parseFromValue([]const Column, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
     errdefer parsed.deinit();
     try validate(parsed.value);
     return parsed;

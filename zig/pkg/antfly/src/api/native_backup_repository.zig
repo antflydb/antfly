@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const birth = @import("../metadata/native_primary_birth.zig");
 const transfer = @import("native_backup_transfer.zig");
 const repository = @import("../storage/backup_repository.zig");
@@ -216,7 +218,7 @@ pub const Coordinator = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const original = try self.readPlan(a, table, context);
-        const plan = (try std.json.parseFromSliceLeaky(?birth.BackupPlan, a, original, .{})) orelse return error.TableNotFound;
+        const plan = (try record_reader.parseFromSliceLeaky(?birth.BackupPlan, a, original, .{})) orelse return error.TableNotFound;
         try birth.validateTable(plan.table);
         // Use the ID from the same plan that fences the shard captures.
         if (requiresTenantPolicyBackup(self.tenant_profile, plan.table.table_id)) return error.TenantPolicyBackupConflict;
@@ -274,12 +276,12 @@ pub const Coordinator = struct {
         try streams.add(alloc, catalog.?.registration.value.identity.key);
         objects[0] = catalog.?.object;
         const catalog_sha256 = objects[0].content_sha256;
-        std.mem.sort(repository.Shard, shards, {}, struct {
+        stable_sort.sort(repository.Shard, shards, {}, struct {
             fn lessThan(_: void, lhs: repository.Shard, rhs: repository.Shard) bool {
                 return lhs.group_id < rhs.group_id;
             }
         }.lessThan);
-        std.mem.sort(repository.ObjectRef, objects, {}, struct {
+        stable_sort.sort(repository.ObjectRef, objects, {}, struct {
             fn lessThan(_: void, lhs: repository.ObjectRef, rhs: repository.ObjectRef) bool {
                 return std.mem.lessThan(u8, lhs.logical_path, rhs.logical_path);
             }
@@ -345,7 +347,7 @@ pub const Coordinator = struct {
         const bytes = try self.source.systemCatalog(a, context, .{ .native_primary_backup_route = request });
         defer a.free(bytes);
         if (bytes.len > birth.PointRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(?birth.PointRoute, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(?birth.PointRoute, a, bytes, .{});
         defer parsed.deinit();
         const route = parsed.value orelse return error.CatalogGenerationChanged;
         if (!std.meta.eql(request.expected, route.binding())) return error.CatalogGenerationChanged;
@@ -436,7 +438,7 @@ fn blobInventory(a: Allocator, objects: []const repository.ObjectRef) ![]reposit
         .logical_size_bytes = object.logical_size_bytes,
         .stored_size_bytes = object.logical_size_bytes,
     };
-    std.mem.sort(repository.BlobRef, blobs, {}, struct {
+    stable_sort.sort(repository.BlobRef, blobs, {}, struct {
         fn lessThan(_: void, lhs: repository.BlobRef, rhs: repository.BlobRef) bool {
             return std.mem.lessThan(u8, lhs.content_sha256, rhs.content_sha256);
         }

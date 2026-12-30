@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const platform_sync = @import("antfly_platform").sync;
 const platform_time = @import("antfly_platform").time;
 const Allocator = std.mem.Allocator;
@@ -1756,7 +1757,7 @@ fn ensureCapacityForWrite(
     var evicted_any = false;
     const payload_files = try collectEvictablePayloadFilesAlloc(self.alloc, self.root_dir, cancellation);
     defer freeEvictableFiles(self.alloc, payload_files);
-    std.mem.sort(EvictableFile, payload_files, {}, lessEvictableFile);
+    stable_sort.sort(EvictableFile, payload_files, {}, lessEvictableFile);
 
     for (payload_files) |file| {
         try cancellation.check();
@@ -1773,7 +1774,7 @@ fn ensureCapacityForWrite(
     if (needsEviction(self.cfg, self.usage, incoming_bytes, lane)) {
         const root_files = try collectEvictableRootFilesAlloc(self.alloc, self.root_dir, cancellation);
         defer freeEvictableFiles(self.alloc, root_files);
-        std.mem.sort(EvictableFile, root_files, {}, lessEvictableFile);
+        stable_sort.sort(EvictableFile, root_files, {}, lessEvictableFile);
         for (root_files) |file| {
             try cancellation.check();
             if (!needsEviction(self.cfg, self.usage, incoming_bytes, lane)) break;
@@ -1804,7 +1805,7 @@ fn enforceStartupCapacity(self: *QueryCache) !void {
 fn evictPinnedFilesToBudget(self: *QueryCache) !void {
     const files = try collectEvictablePinnedFilesAlloc(self.alloc, self.root_dir, .none);
     defer freeEvictableFiles(self.alloc, files);
-    std.mem.sort(EvictableFile, files, {}, lessEvictableFile);
+    stable_sort.sort(EvictableFile, files, {}, lessEvictableFile);
     var io_impl = threadedIo();
     defer io_impl.deinit();
     var evicted_any = false;

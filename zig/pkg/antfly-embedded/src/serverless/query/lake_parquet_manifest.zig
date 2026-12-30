@@ -17,6 +17,8 @@
 //! immutable checksummed chunks own file/version membership. A prefix without
 //! this commit protocol continues to require a complete object listing.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const external = @import("../external_source/types.zig");
 const storage = @import("../../storage/object_storage.zig");
 const decoded = @import("lake_decoded_cache.zig");
@@ -47,7 +49,7 @@ pub fn isManifest(uri: []const u8) bool {
 }
 fn parse(a: A, source: []const u8, bytes: []const u8) !std.json.Parsed(Head) {
     if (bytes.len == 0 or bytes.len > 1024 * 1024) return error.ExternalSourceSnapshotTooLarge;
-    var result = std.json.parseFromSlice(Head, a, bytes, .{}) catch |err| switch (err) {
+    var result = record_reader.parseFromSlice(Head, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidExternalSourceSnapshot,
     };
@@ -147,7 +149,7 @@ fn readChunk(a: A, request: Request, chunk: Chunk) !external.Inventory {
     defer a.free(bytes);
     const actual = std.fmt.bytesToHex(checksum(bytes), .lower);
     if (!std.mem.eql(u8, &actual, chunk.sha256)) return error.InvalidExternalSourceSnapshot;
-    var parsed = std.json.parseFromSlice([]const File, a, bytes, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice([]const File, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidExternalSourceSnapshot,
     };
@@ -170,7 +172,7 @@ fn readChunk(a: A, request: Request, chunk: Chunk) !external.Inventory {
         count += 1;
         try out.validate();
     }
-    std.mem.sort(external.FileEntry, files, {}, struct {
+    stable_sort.sort(external.FileEntry, files, {}, struct {
         fn less(_: void, l: external.FileEntry, r: external.FileEntry) bool {
             return std.mem.lessThan(u8, l.file_id, r.file_id);
         }
@@ -291,7 +293,7 @@ pub fn plan(a: A, request: Request, bytes: []const u8) !iceberg.SnapshotWithDele
         files[count] = try cloneFile(a, file);
         count += 1;
     };
-    std.mem.sort(external.FileEntry, files, {}, struct {
+    stable_sort.sort(external.FileEntry, files, {}, struct {
         fn less(_: void, l: external.FileEntry, r: external.FileEntry) bool {
             return std.mem.lessThan(u8, l.file_id, r.file_id);
         }

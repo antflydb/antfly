@@ -17,6 +17,7 @@
 //! primary bytes (including intents and retained effects) are authoritative.
 //! Local sidecar pins and derived projections are deliberately not included.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const core = @import("antfly_local_sources").storage_db_core;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const Cancellation = @import("antfly_local_sources").storage_db_types.CancellationToken;
@@ -236,7 +237,7 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
     const entries = try alloc.alloc(Entry, checkpoint.run_ids.len);
     defer alloc.free(entries);
     for (entries, checkpoint.run_ids, checkpoint.run_paths) |*entry, id, path| entry.* = .{ .id = id, .path = path };
-    std.mem.sort(Entry, entries, {}, struct {
+    stable_sort.sort(Entry, entries, {}, struct {
         fn less(_: void, a: Entry, b: Entry) bool {
             return a.id < b.id;
         }

@@ -17,6 +17,7 @@
 //! registration. A preview is not a reservation. Start must still validate
 //! the encrypted manifest and signed next roster in its own transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const signing = local.storage_db_root_signing_identity;
 const selection = @import("../data/cohort_selection.zig");
@@ -193,7 +194,7 @@ pub fn open(a: A, input: policy.Query, raw: []const u8) !std.json.Parsed(Preview
     try input.ticket.verify(.bootstrap);
     _ = try request(input);
     if (raw.len == 0 or raw.len > max_wire_bytes) return error.InvalidResponse;
-    const parsed = try std.json.parseFromSlice(Wire, a, raw, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(Wire, a, raw, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     const value = &parsed.value;
     try value.requireLayout(input);

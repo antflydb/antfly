@@ -17,6 +17,7 @@
 //! authorize a control: the native source rejoins canonical metadata authority
 //! and the actual native receiver validates its sealed participant record.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
 const Options = local.storage_db_types.LookupOptions;
@@ -41,7 +42,7 @@ pub fn isPrivateControl(a: std.mem.Allocator, key: []const u8, opts: Options, fe
     if (opts.sql_lock_query_json.len == 0 or fence.route.execution != .native_local) return false;
     if (key.len != 0 or opts.sql_lock_query_json.len > 32768) return error.InvalidLockScope;
     try validateOptions(opts);
-    var query = try std.json.parseFromSlice(local.storage_pessimistic_lock_control.Query, a, opts.sql_lock_query_json, .{});
+    var query = try record_reader.parseFromSlice(local.storage_pessimistic_lock_control.Query, a, opts.sql_lock_query_json, .{});
     defer query.deinit();
     try query.value.validate();
     const control = if (query.value.native_control) |value| value.route else if (query.value.retirement_control) |value| value.route else return false;

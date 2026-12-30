@@ -16,6 +16,7 @@
 //! Process-owned, single-flight DNS snapshots. Request cancellation never
 //! waits for libc resolver cleanup or borrows request memory into a lookup.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Context = @import("antfly_local_sources").serverless_query_lake_read_context.Context;
 const A = std.mem.Allocator;
 fn now() u64 {
@@ -162,7 +163,7 @@ pub const Discovery = struct {
             try group.await(io);
             if (self.failure) |err| return err;
             if (self.count == 0) return error.SqlWorkerUnavailable;
-            std.mem.sort(Endpoint, self.endpoints[0..self.count], {}, struct {
+            stable_sort.sort(Endpoint, self.endpoints[0..self.count], {}, struct {
                 fn less(_: void, left: Endpoint, right: Endpoint) bool {
                     return std.mem.lessThan(u8, left.value(), right.value());
                 }

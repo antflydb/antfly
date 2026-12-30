@@ -17,6 +17,8 @@
 //! password retention, or automatic mutation replay. Listener registration is
 //! deliberately separate from this authenticated engine boundary.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const wire = @import("../../../pgwire/backend.zig");
 const wire_values = @import("../../../pgwire/values.zig");
 const storage_schema = @import("antfly_local_sources").storage_schema;
@@ -354,12 +356,12 @@ pub const CatalogReplicationPublication = struct {
                 }
             }
         }
-        std.mem.sort(publication_metadata.Member, members.items, {}, publicationMemberLess);
+        stable_sort.sort(publication_metadata.Member, members.items, {}, publicationMemberLess);
         const targets = try a.alloc(domain.Target, members.items.len);
         for (members.items, targets) |member, *target| target.* = .{ .database = self.database_name, .namespace = member.namespace, .table = member.name };
         const request: domain.ResolveMany = .{ .targets = targets, .publication_database = self.database_name, .include_query_definitions = true };
         const response = try self.server.source.systemCatalog(a, context, .{ .resolve_many = request });
-        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, response, .{ .allocate = .alloc_always });
+        const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, response, .{ .allocate = .alloc_always });
         const cut = try resolved.requirePublicationCut(request);
         if (!std.meta.eql(publicationDatabaseKey(cut), database)) return error.ChangefeedResynchronizationRequired;
         const current = resolvePublicationMembers(self.server, a, identity, context, targets, resolved, cut, members.items) catch |err| switch (err) {
@@ -412,7 +414,7 @@ pub const CatalogReplicationSlots = struct {
         const request: domain.ResolveMany = .{ .publication_database = name, .include_query_definitions = true };
         const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = request });
         defer a.free(bytes);
-        const resolved = try std.json.parseFromSlice(domain.ResolvedMany, a, bytes, .{});
+        const resolved = try record_reader.parseFromSlice(domain.ResolvedMany, a, bytes, .{});
         defer resolved.deinit();
         var cut = try resolved.value.requirePublicationCut(request);
         cut.bindings = &.{};
@@ -2138,7 +2140,7 @@ const LogicalPublisher = struct {
     fn read(self: *LogicalPublisher, a: std.mem.Allocator, context: operation.RequestContext, comptime T: type, query: installation.SlotRead) !T {
         const bytes = try self.adapter.server.source.systemCatalog(a, context, .{ .sql_publication_capture_work = .{ .slot = query } });
         defer a.free(bytes);
-        return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always });
     }
 
     fn issue(self: *LogicalPublisher, a: std.mem.Allocator, context: operation.RequestContext, head: u64, action: publisher.Control, issued: ?*journal.ControlRequest) !journal.ControlResult {
@@ -2151,7 +2153,7 @@ const LogicalPublisher = struct {
             return err;
         };
         defer a.free(bytes);
-        const result = std.json.parseFromSliceLeaky(journal.ControlResult, a, bytes, .{ .allocate = .alloc_always }) catch {
+        const result = record_reader.parseFromSliceLeaky(journal.ControlResult, a, bytes, .{ .allocate = .alloc_always }) catch {
             self.uncertain = true;
             return error.MetadataMutationOutcomeUnknown;
         };
@@ -3017,7 +3019,7 @@ const OwnedRead = struct {
         const lookups = try a.alloc(domain.SqlSourceLookup, self.view_bindings.len);
         for (self.view_bindings, lookups) |binding, *lookup| lookup.* = .{ .view_id = binding.id };
         const bytes = try self.adapter.server.source.systemCatalog(a, context, .{ .resolve_many = .{ .sql_sources = lookups } });
-        const current = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const current = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         if (!current.sql_sources_resolved or current.sql_sources.len != lookups.len) return error.CatalogGenerationChanged;
         for (self.view_bindings, current.sql_sources) |binding, resolved| {
             const found = resolved orelse return error.CatalogGenerationChanged;
@@ -3345,7 +3347,7 @@ const RetainedRead = struct {
     fn bindingBatch(self: *const RetainedRead, a: std.mem.Allocator, context: operation.RequestContext, request: Domain.ResolveMany) !Domain.ResolvedMany {
         const source = self.adapter.server.source;
         if (source.systemCatalog(a, context, .{ .resolve_many = request })) |bytes| {
-            const reply = try std.json.parseFromSliceLeaky(Domain.ResolvedMany, a, bytes, .{ .ignore_unknown_fields = true });
+            const reply = try record_reader.parseFromSliceLeaky(Domain.ResolvedMany, a, bytes, .{ .ignore_unknown_fields = true });
             if (reply.cursor_policies != null) return reply;
         } else |err| switch (err) {
             error.UnknownField, error.UnsupportedOperation => {},
@@ -3365,7 +3367,7 @@ const RetainedRead = struct {
             },
             else => return err,
         };
-        var reply = try std.json.parseFromSliceLeaky(Domain.ResolvedMany, a, bytes, .{ .ignore_unknown_fields = true });
+        var reply = try record_reader.parseFromSliceLeaky(Domain.ResolvedMany, a, bytes, .{ .ignore_unknown_fields = true });
         try context.checkCatalogIncarnation(reply.source_epoch);
         if (reply.tables.len != targets.items.len) return error.InvalidSqlBackendResponse;
         var hash = std.crypto.hash.Blake3.init(.{});
@@ -3379,10 +3381,10 @@ const RetainedRead = struct {
                 if (row.table_id != binding.id or definition.table_id != binding.id or !std.mem.eql(u8, row.name, binding.physical) or
                     try @import("../../tables.zig").schemaVersionAlloc(a, definition.schema_json) != binding.version) return error.CatalogGenerationChanged;
                 const raw = try source.systemCatalog(a, context, .{ .policy_publication_status = binding.id });
-                break :table try std.json.parseFromSliceLeaky(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, a, raw, .{ .ignore_unknown_fields = true });
+                break :table try record_reader.parseFromSliceLeaky(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, a, raw, .{ .ignore_unknown_fields = true });
             } else graph: {
                 const raw = try source.systemCatalog(a, context, .{ .read = .{ .kind = .graph, .name = binding.physical } });
-                const state = try std.json.parseFromSliceLeaky(Domain.State, a, raw, .{ .ignore_unknown_fields = true });
+                const state = try record_reader.parseFromSliceLeaky(Domain.State, a, raw, .{ .ignore_unknown_fields = true });
                 const row = state.find(.graph, 0, binding.physical) orelse return error.CatalogGenerationChanged;
                 if (state.revision != reply.revision or row.id != binding.id or row.graph_revision != binding.version) return error.CatalogGenerationChanged;
                 break :graph null;
@@ -3390,7 +3392,7 @@ const RetainedRead = struct {
             try Domain.CursorPolicies.observe(&hash, &protected, binding, stamp);
         }
         const last = try source.systemCatalog(a, context, .{ .resolve_many = .{ .include_source_epoch = reply.source_epoch != null, .expected_revision = reply.revision } });
-        const end = try std.json.parseFromSliceLeaky(Domain.ResolvedMany, a, last, .{ .ignore_unknown_fields = true });
+        const end = try record_reader.parseFromSliceLeaky(Domain.ResolvedMany, a, last, .{ .ignore_unknown_fields = true });
         if (end.revision != reply.revision or !std.meta.eql(end.source_epoch, reply.source_epoch)) return error.CatalogGenerationChanged;
         reply.cursor_policies = .{ .digest = undefined, .protected = protected };
         hash.final(&reply.cursor_policies.?.digest);
@@ -4024,7 +4026,7 @@ fn executePublication(
     }
     const request: domain.ResolveMany = .{ .targets = targets, .include_query_definitions = true, .publication_database = database };
     const response = try server.source.systemCatalog(a, context, .{ .resolve_many = request });
-    const resolved_catalog = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, response, .{ .allocate = .alloc_always });
+    const resolved_catalog = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, response, .{ .allocate = .alloc_always });
     const cut = try resolved_catalog.requirePublicationCut(request);
     const database_key = publicationDatabaseKey(cut);
     var maintenance = context;
@@ -4117,11 +4119,7 @@ fn resolvePublicationMembers(
             const columns = constraint.columns orelse return error.ChangefeedCapabilityUnsupported;
             const ordered = try a.alloc([]const u8, columns.len);
             for (columns, ordered) |column, *slot| slot.* = try a.dupe(u8, column);
-            std.mem.sort([]const u8, ordered, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(ordered);
             keys = ordered;
             break;
         };
@@ -4136,7 +4134,7 @@ fn resolvePublicationMembers(
             .key_columns = keys,
         };
     }
-    std.mem.sort(publication_metadata.Member, members, {}, publicationMemberLess);
+    stable_sort.sort(publication_metadata.Member, members, {}, publicationMemberLess);
     assignPublicationOids(members, previous);
     try publication_metadata.validateMembers(members);
     return members;
@@ -4243,7 +4241,7 @@ const Job = struct {
             };
         };
         defer self.alloc.free(bytes);
-        var cut = try std.json.parseFromSlice(locks.Snapshot, self.alloc, bytes, .{});
+        var cut = try record_reader.parseFromSlice(locks.Snapshot, self.alloc, bytes, .{});
         defer cut.deinit();
         if (!cut.value.notification_capable) return;
         phase.* = .connection;
@@ -5940,7 +5938,7 @@ const GuardedCatalog = struct {
                 defer page_arena.deinit();
                 const scratch = page_arena.allocator();
                 const bytes = try server.source.systemCatalog(scratch, context, .{ .list_tables = list });
-                const page = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/projection.zig").TableListing, scratch, bytes, .{});
+                const page = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/projection.zig").TableListing, scratch, bytes, .{});
                 if (revision) |expected| if (expected != page.revision) return error.CatalogGenerationChanged;
                 revision = page.revision;
                 list.revision = revision;
@@ -5951,7 +5949,7 @@ const GuardedCatalog = struct {
                     const key = try (domain.Target{ .database = database, .namespace = namespace.name, .table = entry.name }).resourceNameAlloc(scratch);
                     if (!try http.tablePermissionCurrentlyAllowed(identity, key, .read)) continue;
                     const digest = publication_control.hash(.{ .domain = "antfly:pg-class-oid:v1", .table = entry.table.table_id });
-                    const schema = if (entry.table.schema_json.len == 0) null else try std.json.parseFromSliceLeaky(
+                    const schema = if (entry.table.schema_json.len == 0) null else try record_reader.parseFromSliceLeaky(
                         struct { replica_identity: ?enum { default, full } = null },
                         scratch,
                         entry.table.schema_json,
@@ -5987,7 +5985,7 @@ const GuardedCatalog = struct {
             }
             result.shrinkRetainingCapacity(kept);
         }
-        std.mem.sort(system.Class, result.items, {}, struct {
+        stable_sort.sort(system.Class, result.items, {}, struct {
             fn less(_: void, lhs: system.Class, rhs: system.Class) bool {
                 return lhs.oid < rhs.oid;
             }
@@ -6032,7 +6030,7 @@ const GuardedCatalog = struct {
             if (selected.items.len == 0) continue;
             const revision = selected.items[0].logical.?.revision;
             const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .sql_sources = lookups.items, .expected_revision = revision, .include_query_definitions = true } });
-            const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
+            const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
             if (snapshot.revision != revision or !snapshot.sql_sources_resolved or snapshot.sql_sources.len != selected.items.len) return error.CatalogGenerationChanged;
             for (selected.items, snapshot.sql_sources) |class, entry| {
                 try checkpoint(self);
@@ -6087,7 +6085,7 @@ const GuardedCatalog = struct {
             .include_query_definitions = true,
             .expected_revision = revision,
         } });
-        const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
+        const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
         if (snapshot.tables.len != targets.items.len or snapshot.revision != revision.?) return error.CatalogGenerationChanged;
         var index: usize = 0;
         for (classes, definitions) |class, *output| if (class.logical) |logical| {
@@ -6218,7 +6216,7 @@ const GuardedCatalog = struct {
                 defer arena.deinit();
                 const a = arena.allocator();
                 const bytes = try server.source.systemCatalog(a, context, .{ .read = .{ .kind = .named_type, .database = database, .type_page = .{ .namespace = ns.name, .after = after } } });
-                const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+                const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
                 if (revision != null and revision.? != state.revision) return error.CatalogGenerationChanged;
                 revision = state.revision;
                 if (state.resources.len > domain.Read.type_page_size) return error.InvalidSqlBackendResponse;
@@ -6281,7 +6279,7 @@ const GuardedCatalog = struct {
         const domain = @import("antfly_local_sources").system_catalog_domain;
         const database = self.authority.request.database orelse domain.default_database_name;
         const bytes = try server.source.systemCatalog(a, try self.authority.context(), .{ .read = .{ .kind = .namespace, .database = database } });
-        const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+        const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
         const identity = self.authority.identity.* orelse return error.Forbidden;
         for (state.resources) |resource| {
             try checkpoint(self);
@@ -6291,7 +6289,7 @@ const GuardedCatalog = struct {
             const item: system.Namespace = .{ .oid = system.namespaceOid(resource.id), .name = resource.name };
             if (try system.namespaceMatches(item, conditions)) try result.append(a, item);
         }
-        std.mem.sort(system.Namespace, result.items, {}, struct {
+        stable_sort.sort(system.Namespace, result.items, {}, struct {
             fn less(_: void, left: system.Namespace, right: system.Namespace) bool {
                 return left.oid < right.oid;
             }
@@ -6698,7 +6696,7 @@ fn viewBindings(a: std.mem.Allocator, guard: ?[]const u8) !?[]const @import("../
     const bytes = (try splitBinding(guard orelse return null)).targets;
     if (!std.mem.startsWith(u8, bytes, view_binding_magic)) return null;
     if (bytes.len > 256 * 1024) return error.CatalogGenerationChanged;
-    const bindings = std.json.parseFromSliceLeaky([]const @import("../session/prepared.zig").Binding, a, bytes[view_binding_magic.len..], .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const bindings = record_reader.parseFromSliceLeaky([]const @import("../session/prepared.zig").Binding, a, bytes[view_binding_magic.len..], .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };
@@ -6765,7 +6763,7 @@ fn catalogStamp(server: *http.ApiHttpServer, alloc: std.mem.Allocator, credentia
     };
     defer alloc.free(bytes);
     try request.check();
-    var reply = try std.json.parseFromSlice(domain.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
+    var reply = try record_reader.parseFromSlice(domain.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
     defer reply.deinit();
     const epoch = reply.value.source_epoch orelse return null;
     if (epoch.revision == 0 or std.mem.allEqual(u8, &epoch.incarnation, 0)) return null;

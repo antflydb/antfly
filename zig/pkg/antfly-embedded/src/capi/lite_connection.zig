@@ -22,6 +22,7 @@ const h = @import("handles.zig");
 const write_stage_profile = @import("../storage/write_stage_profile.zig");
 const api = @import("db.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const native = h.lite_backend.native;
 const inode_lock = @import("../storage/lite/inode_lock.zig");
 const shared_lock_region = @import("../storage/lite/shared_lock_region.zig");
@@ -3179,7 +3180,7 @@ pub const Owner = struct {
         };
         if (directory_bytes) |bytes| {
             defer alloc.free(bytes);
-            const parsed = std.json.parseFromSlice(directory.Catalog, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(directory.Catalog, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return false,
             };

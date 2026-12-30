@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const state = @import("state.zig");
 const placement = @import("placement_planner.zig");
 const manager = @import("table_manager.zig");
@@ -150,7 +151,7 @@ fn CaptureFor(comptime Store: type) type {
                 try self.hidden.put(self.a, range.group_id, proof);
             }
             for (private.jobs_json) |bytes| {
-                const job = try std.json.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
+                const job = try record_reader.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
                 if (!job.state.allowsInitialRestorePlacement()) continue;
                 for (job.plan.targets) |target| {
                     if (!initial.eligibleRestore(target.table, backend)) continue;

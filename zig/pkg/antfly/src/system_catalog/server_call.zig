@@ -15,6 +15,7 @@
 
 //! Server catalog command envelope and admission policy.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const Read = domain.Read;
 const Request = domain.Request;
@@ -476,7 +477,7 @@ pub const Call = union(enum) {
         };
         var scratch: [4096]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const projected = std.json.parseFromSliceLeaky(Projection, fixed.allocator(), manifest, .{ .ignore_unknown_fields = true }) catch return error.InvalidCatalogMutation;
+        const projected = record_reader.parseFromSliceLeaky(Projection, fixed.allocator(), manifest, .{ .ignore_unknown_fields = true }) catch return error.InvalidCatalogMutation;
         return projected.begin.plan.schema_command_fence;
     }
 
@@ -575,6 +576,10 @@ pub const Call = union(enum) {
         }
         if (self.isMutation()) return error.TableTopologyProtocolUpgradeRequired;
         return result;
+    }
+
+    pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
+        return @import("tagged_request.zig").write(self, writer);
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {

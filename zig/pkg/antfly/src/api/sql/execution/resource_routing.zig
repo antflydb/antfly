@@ -15,6 +15,7 @@
 
 // HTTP SQL handles carry their immutable issuer, independently of transactions.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const transactions = @import("../../transactions.zig");
 const RequestAdmission = @import("antfly_local_sources").common_request_admission.RequestAdmission;
 pub const Kind = enum { prepared, connection };
@@ -107,7 +108,7 @@ fn ownsKey(txn: anytype, alloc: std.mem.Allocator, key: []const u8, id: []const 
     // Read only routing metadata. Authentication, expiry and resource validation
     // remain the responsibility of the normal load on the selected issuer.
     const Ownership = struct { id: [32]u8, owner_node_id: u64 };
-    var parsed = try std.json.parseFromSlice(Ownership, alloc, raw, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Ownership, alloc, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return std.mem.eql(u8, &parsed.value.id, id) and parsed.value.owner_node_id == node;
 }

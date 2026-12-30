@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ascii_compat = @import("../common/ascii_compat.zig");
 const generating_openapi = @import("antfly_generating_openapi");
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -2758,7 +2759,7 @@ fn buildGeneratedSemanticQueryBuilderAttemptFromMessages(
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
-    var parsed = std.json.parseFromSlice(GeneratedSemanticQueryBuilderResponse, alloc, json_text, .{
+    var parsed = record_reader.parseFromSlice(GeneratedSemanticQueryBuilderResponse, alloc, json_text, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryBuilderGeneration;
     defer parsed.deinit();
@@ -2901,7 +2902,7 @@ fn buildGeneratedFullTextQueryBuilderAttemptFromMessages(
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
-    var parsed = std.json.parseFromSlice(GeneratedQueryBuilderResponse, alloc, json_text, .{
+    var parsed = record_reader.parseFromSlice(GeneratedQueryBuilderResponse, alloc, json_text, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryBuilderGeneration;
     defer parsed.deinit();
@@ -3005,7 +3006,7 @@ fn buildGeneratedGraphQueryBuilderAttemptFromMessages(
     defer result.deinit();
 
     const json_text = extractJsonObjectSlice(result.content) orelse return error.InvalidQueryBuilderGeneration;
-    var parsed = std.json.parseFromSlice(GeneratedGraphQueryBuilderResponse, alloc, json_text, .{
+    var parsed = record_reader.parseFromSlice(GeneratedGraphQueryBuilderResponse, alloc, json_text, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryBuilderGeneration;
     defer parsed.deinit();
@@ -3178,7 +3179,7 @@ fn buildToolQueryBuilder(
             try details.map.put(alloc, "arguments", .{ .string = call.arguments });
             try steps.append(alloc, .{ .kind = .tool_call, .name = call.name, .action = "model requested query planning tool", .status = .success, .details = details });
             if (std.mem.eql(u8, call.name, "describe_table")) {
-                _ = std.json.parseFromSlice(struct {}, alloc, call.arguments, .{}) catch {
+                _ = record_reader.parseFromSlice(struct {}, alloc, call.arguments, .{}) catch {
                     steps.items[steps.items.len - 1].action = "describe_table takes no arguments";
                     steps.items[steps.items.len - 1].status = .@"error";
                     try history.append(.tool, "{\"error\":\"describe_table takes no arguments\"}", call.id);
@@ -3194,7 +3195,7 @@ fn buildToolQueryBuilder(
                     .query_syntax = native_query_reference,
                 }, .{}), call.id);
             } else if (std.mem.eql(u8, call.name, "submit_query")) {
-                const submission = std.json.parseFromSlice(struct { query_request: metadata_openapi.QueryRequest }, alloc, call.arguments, .{}) catch {
+                const submission = record_reader.parseFromSlice(struct { query_request: metadata_openapi.QueryRequest }, alloc, call.arguments, .{}) catch {
                     steps.items[steps.items.len - 1].status = .@"error";
                     try history.append(.tool, "{\"error\":\"Expected query_request containing a complete Antfly QueryRequest\"}", call.id);
                     continue;
@@ -4021,7 +4022,7 @@ fn cloneGraphSearchesLeaky(
     graph_queries: std.json.ArrayHashMap(indexes_openapi.GraphQuery),
 ) !std.json.ArrayHashMap(indexes_openapi.GraphQuery) {
     const encoded = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(graph_queries, .{})});
-    return try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
+    return try record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
         .ignore_unknown_fields = true,
     });
 }
@@ -5126,7 +5127,7 @@ fn queryBuilderConstraintGraphSearches(
     if (raw != .object) return null;
 
     const encoded = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(raw, .{})});
-    return std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
+    return record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphQuery), alloc, encoded, .{
         .ignore_unknown_fields = true,
     }) catch null;
 }
@@ -6382,7 +6383,7 @@ fn buildQueryBuilderPlan(
             std.json.fmt(artifact, .{}),
         },
     );
-    return try std.json.parseFromSliceLeaky(JsonObject, alloc, plan_json, .{});
+    return try record_reader.parseFromSliceLeaky(JsonObject, alloc, plan_json, .{});
 }
 
 fn buildQueryBuilderExplanation(
@@ -6493,7 +6494,7 @@ fn buildQueryBuilderStepDetails(
     defer alloc.free(encoded);
     // The temporary encoding is released below, so the parsed object must own
     // every key and string value rather than borrowing slices from `encoded`.
-    return try std.json.parseFromSliceLeaky(JsonObject, alloc, encoded, .{
+    return try record_reader.parseFromSliceLeaky(JsonObject, alloc, encoded, .{
         .allocate = .alloc_always,
     });
 }

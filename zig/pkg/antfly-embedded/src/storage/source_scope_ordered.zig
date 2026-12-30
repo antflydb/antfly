@@ -16,6 +16,7 @@
 //! One bounded ordered scope-control receipt per physical root. Superseded
 //! receipts require a qualified live observation, never blind command replay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const control = @import("source_scope_control.zig");
 const scope = control.scope;
 const A = std.mem.Allocator;
@@ -60,7 +61,7 @@ pub const Recovery = struct {
 pub const max_recovery_bytes = control.max_bytes + 1024;
 pub fn decodeRecovery(a: A, bytes: []const u8) !Recovery {
     if (bytes.len == 0 or bytes.len > max_recovery_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Recovery, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Recovery, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -79,7 +80,7 @@ pub fn encodeOutcome(a: A, command: control.Command, entry: scope.Cut, outcome: 
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, command: control.Command, entry: scope.Cut) !Outcome {
     if (bytes.len == 0 or bytes.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Outcome, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Outcome, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try validateOutcome(command, entry, parsed.value);
     return parsed.value;
@@ -141,7 +142,7 @@ fn validateRecord(record: Record) !void {
 fn load(a: A, txn: anytype) !?Record {
     const bytes = txn.get(receipt_key) catch |err| return if (err == error.NotFound) null else err;
     if (bytes.len == 0 or bytes.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     const record = parsed.value.record;
     if (!std.meta.eql(parsed.value.checksum, try digest(a, "antfly:source-scope-outcome:v1", record))) return error.SourceAdmissionCorrupt;

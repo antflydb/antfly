@@ -20,6 +20,8 @@ const api = @import("db.zig");
 const catalog = @import("tables.zig");
 const protected = @import("protected_tables.zig");
 const std = h.std;
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Slice = h.capi.Slice;
 const Buffer = h.capi.Buffer;
 const Code = h.capi.ErrorCode;
@@ -212,7 +214,7 @@ fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8,
         .erase_on_free = true,
     };
     const a = budget.allocator();
-    var args = std.json.parseFromSlice([]const std.json.Value, a, if (params.len == 0) "[]" else params, .{}) catch |err| {
+    var args = record_reader.parseFromSlice([]const std.json.Value, a, if (params.len == 0) "[]" else params, .{}) catch |err| {
         if (err == error.OutOfMemory and budget.isExhausted()) return error.SqlWorkingMemoryLimitExceeded;
         return err;
     };
@@ -409,7 +411,7 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
         max_file_bytes: ?u64 = null,
         verified_successor: ?struct { version: []const u8, file_envelope_sha256: []const u8 } = null,
     };
-    const parsed = try std.json.parseFromSlice(Request, root.alloc, request, .{});
+    const parsed = try record_reader.parseFromSlice(Request, root.alloc, request, .{});
     defer parsed.deinit();
     const op = parsed.value;
     const authority = root.protected_authority orelse return error.Forbidden;
@@ -479,7 +481,7 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
             .operation_id = if (job.operation_id) |id| try std.fmt.allocPrint(a, "{x}", .{&id}) else null,
         });
     }
-    std.mem.sort(Item, items.items, {}, Item.less);
+    stable_sort.sort(Item, items.items, {}, Item.less);
     out.* = try api.stringifyJson(items.items);
 }
 
@@ -613,7 +615,7 @@ pub fn antfly_db_protected_rekey_field(ptr: ?*anyopaque, name: Slice, operator_s
 fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
     const operation = @import("field_rekey.zig");
     if (request.len > 4096) return error.InvalidArgument;
-    const parsed = try std.json.parseFromSlice(operation.Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(operation.Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     out.* = try api.stringifyJson(try operation.advance(root, name, secret, parsed.value));
 }

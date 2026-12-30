@@ -17,6 +17,7 @@
 //! as writer registration fences new planners. Collection waits for registered
 //! writers to release or expire, including the snapshot-pin clock-skew grace.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const catalog = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog;
 const platform = @import("antfly_platform");
@@ -70,7 +71,7 @@ pub const Store = struct {
         };
     }
     fn parse(a: A, saved: ?storage.GetResult) !State {
-        const state = if (saved) |value| try std.json.parseFromSliceLeaky(State, a, value.body, .{ .allocate = .alloc_always }) else State{};
+        const state = if (saved) |value| try record_reader.parseFromSliceLeaky(State, a, value.body, .{ .allocate = .alloc_always }) else State{};
         if (state.version != 1 or state.leases.len > 64 or (state.collected and !state.closed)) return error.InvalidLakeVacuumPlan;
         return state;
     }

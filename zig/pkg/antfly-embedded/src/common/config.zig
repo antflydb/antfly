@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const common_openapi = @import("antfly_common_openapi");
 const inference_config_openapi = @import("antfly_inference_config_openapi");
@@ -170,7 +171,7 @@ pub const Config = struct {
     fn parseGenerationBatching(alloc: std.mem.Allocator, raw: ?std.json.Value) !platform.inference_settings.GenerationBatching {
         const object = raw orelse return .{};
         const value = object.object.get("generation_batching") orelse return .{};
-        const parsed = try std.json.parseFromValue(platform.inference_settings.GenerationBatching, alloc, value, .{ .ignore_unknown_fields = false });
+        const parsed = try record_reader.parseFromValue(platform.inference_settings.GenerationBatching, alloc, value, .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -178,7 +179,7 @@ pub const Config = struct {
     fn parseCooperativeExecution(alloc: std.mem.Allocator, raw: ?std.json.Value) !platform.inference_settings.CooperativeExecution {
         const object = raw orelse return .{};
         const value = object.object.get("cooperative_execution") orelse return .{};
-        const parsed = try std.json.parseFromValue(platform.inference_settings.CooperativeExecution, alloc, value, .{ .ignore_unknown_fields = false });
+        const parsed = try record_reader.parseFromValue(platform.inference_settings.CooperativeExecution, alloc, value, .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1104,7 +1105,7 @@ pub const Config = struct {
             backup_operation_timeout_ms = timeout_seconds * 1_000;
         }
 
-        var validated = std.json.parseFromValue(common_openapi.Config, alloc, parsed_tree.value, .{
+        var validated = record_reader.parseFromValue(common_openapi.Config, alloc, parsed_tree.value, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -1264,7 +1265,7 @@ pub const Config = struct {
         const auth_enabled = try optionalBoolField(root, "enable_auth") orelse (root.get("tenant_isolation") != null);
         const tenant_profile: ?TenantProfile = if (root.get("tenant_isolation")) |input| blk: {
             if (!auth_enabled) return error.InvalidConfig;
-            var parsed = std.json.parseFromValue(TenantProfile, alloc, input, .{}) catch return error.InvalidConfig;
+            var parsed = record_reader.parseFromValue(TenantProfile, alloc, input, .{}) catch return error.InvalidConfig;
             defer parsed.deinit();
             var profile = parsed.value;
             try profile.validate();
@@ -2291,7 +2292,7 @@ fn remoteContentForConnections(
 }
 
 fn parseRemoteContentConfig(alloc: std.mem.Allocator, value: std.json.Value) !Config.RemoteContentConfig {
-    const parsed = try std.json.parseFromValue(scraping_openapi.RemoteContentConfig, alloc, value, .{
+    const parsed = try record_reader.parseFromValue(scraping_openapi.RemoteContentConfig, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -2474,13 +2475,13 @@ fn remoteContentConfigJsonAlloc(alloc: std.mem.Allocator, config: *const scrapin
 }
 
 fn parseRemoteContentS3Credential(alloc: std.mem.Allocator, value: std.json.Value) !Config.S3CredentialConfig {
-    const scraping_cfg = try std.json.parseFromValue(scraping_openapi.S3CredentialConfig, alloc, value, .{
+    const scraping_cfg = try record_reader.parseFromValue(scraping_openapi.S3CredentialConfig, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
     defer scraping_cfg.deinit();
 
-    const s3_cfg = try std.json.parseFromValue(s3_openapi.Credentials, alloc, value, .{
+    const s3_cfg = try record_reader.parseFromValue(s3_openapi.Credentials, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -2518,7 +2519,7 @@ fn parseRawInferenceS3Credentials(
     if (raw_root.get("inference")) |inference_value| {
         if (inference_value == .object) {
             if (inference_value.object.get("s3_credentials")) |credentials_value| {
-                const parsed = try std.json.parseFromValue(s3_openapi.Credentials, alloc, credentials_value, .{
+                const parsed = try record_reader.parseFromValue(s3_openapi.Credentials, alloc, credentials_value, .{
                     .allocate = .alloc_always,
                     .ignore_unknown_fields = true,
                 });
@@ -2531,7 +2532,7 @@ fn parseRawInferenceS3Credentials(
 }
 
 fn parseRemoteContentHttpCredential(alloc: std.mem.Allocator, value: std.json.Value) !Config.HTTPCredentialConfig {
-    const parsed = try std.json.parseFromValue(scraping_openapi.HTTPCredentialConfig, alloc, value, .{
+    const parsed = try record_reader.parseFromValue(scraping_openapi.HTTPCredentialConfig, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -5176,7 +5177,7 @@ fn parseLakeCacheConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.La
 
 fn parseLakeIndexConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.LakeIndexConfig {
     const input = value orelse return .{};
-    var parsed = std.json.parseFromValue(Config.LakeIndexConfig, a, input, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
+    var parsed = record_reader.parseFromValue(Config.LakeIndexConfig, a, input, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidConfig;
     defer parsed.deinit();
     const text = parsed.value.text_cache;
     if (text.max_seekable_artifact_bytes == 0 or text.max_seekable_artifact_bytes > 1024 * 1024 * 1024 * 1024 or text.max_heap_bytes == 0 or @as(u64, text.max_heap_bytes) > 64 * 1024 * 1024 * 1024) return error.InvalidConfig;

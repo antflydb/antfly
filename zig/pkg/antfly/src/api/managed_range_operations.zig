@@ -15,6 +15,7 @@
 
 //! Authenticated, binary-safe streaming over one protected shard cursor.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const birth = @import("../metadata/managed_table_birth.zig");
 const Binding = local.common_config.primary_key_policy.SnapshotBinding;
@@ -171,7 +172,7 @@ pub const Port = struct {
 
 pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Context, sink: Sink) !void {
     if (body.len == 0 or body.len > max_request_bytes) return error.InvalidCatalogMutation;
-    var parsed = std.json.parseFromSlice(Request, a, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Request, a, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCatalogMutation,
     };

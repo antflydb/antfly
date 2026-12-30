@@ -16,6 +16,7 @@
 //! Lite adapter for the shared native destination-owned resolver authority.
 //! Admission holds the connection owner fence; inference is exclusively replay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const h = @import("handles.zig");
 const tables = @import("tables.zig");
 const native = @import("../storage/db/resolver_authority.zig");
@@ -105,7 +106,7 @@ fn consumersForAdmission(root: *h.Handle, a: A, table: []const u8, key: []const 
         while (row) |entry| {
             if (!std.mem.startsWith(u8, entry.key, target)) break;
             if (@import("builtin").is_test) _ = test_admission_binding_visits.fetchAdd(1, .monotonic);
-            try bindings.append(a, try std.json.parseFromSliceLeaky(directory.Binding, a, entry.value, .{ .allocate = .alloc_always }));
+            try bindings.append(a, try record_reader.parseFromSliceLeaky(directory.Binding, a, entry.value, .{ .allocate = .alloc_always }));
             row = try directory.nextEntry(&cursor);
         }
     }
@@ -541,8 +542,8 @@ pub fn proposals(root: *h.Handle, a: A, operation: Operation, table: []const u8,
     var directory_epoch: ?u64 = null;
     var needs_policy = false;
     if (!reading) {
-        const create = if (operation == .create) try std.json.parseFromSliceLeaky(c.ProposalRequest, a, raw, .{}) else null;
-        const decision = if (operation == .decide) try std.json.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{}) else null;
+        const create = if (operation == .create) try record_reader.parseFromSliceLeaky(c.ProposalRequest, a, raw, .{}) else null;
+        const decision = if (operation == .decide) try record_reader.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{}) else null;
         const pid = if (create) |request| try c.proposalId(a, request) else id;
         var read = try db.core.store.beginReadTxn();
         var probe: Bridge = .{ .txn = &read };
@@ -577,13 +578,13 @@ pub fn proposals(root: *h.Handle, a: A, operation: Operation, table: []const u8,
     }
     if (operation == .list) {
         const Query = struct { state: enum { open, accepted, rejected, superseded, all } = .open, action: ?c.EntityAction = null, cursor: []const u8 = "", limit: u16 = 64 };
-        const query = try std.json.parseFromSliceLeaky(Query, a, if (raw.len == 0) "{}" else raw, .{});
+        const query = try record_reader.parseFromSliceLeaky(Query, a, if (raw.len == 0) "{}" else raw, .{});
         const parsed = try c.proposalQuery(a, try std.fmt.allocPrint(a, "state={s}&cursor={s}&limit={d}{s}", .{ @tagName(query.state), query.cursor, query.limit, if (query.action) |action| try std.fmt.allocPrint(a, "&action={s}", .{@tagName(action)}) else "" }));
         const page = try store.proposalPage(parsed.state, parsed.action, parsed.cursor, parsed.limit);
         try lease.checkAt(@intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
         return json(a, page);
     }
-    const creation = if (operation == .create) try std.json.parseFromSliceLeaky(c.ProposalRequest, a, raw, .{}) else null;
+    const creation = if (operation == .create) try record_reader.parseFromSliceLeaky(c.ProposalRequest, a, raw, .{}) else null;
     const proposal_id = if (creation) |request| try c.proposalId(a, request) else id;
     var existing = try store.proposal(proposal_id);
     if (operation == .get or (operation == .create and existing != null)) {
@@ -593,7 +594,7 @@ pub fn proposals(root: *h.Handle, a: A, operation: Operation, table: []const u8,
     }
     if (operation == .decide) {
         const proposal = existing orelse return error.NotFound;
-        const decision = try std.json.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});
+        const decision = try record_reader.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});
         if (decision.wait) |wait| if (wait.timeout_ms == 0 or wait.timeout_ms > 300000) return error.InvalidResolverCurationRequest;
         const queue_only_receipt = try store.queueOnly(proposal.id) or (proposal.state == .rejected and proposal.action != .merge);
         if (!decision.accept and !decision.pin_distinct and decision.expected_revision == null and (proposal.state == .open or queue_only_receipt)) {
@@ -625,7 +626,7 @@ pub fn proposals(root: *h.Handle, a: A, operation: Operation, table: []const u8,
     };
     if (operation == .decide and existing.?.state != .open) {
         const proposal = existing.?;
-        const decision = try std.json.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});
+        const decision = try record_reader.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});
         if (decision.wait) |wait| if (wait.timeout_ms == 0 or wait.timeout_ms > 300000) return error.InvalidResolverCurationRequest;
         if (!decision.accept and (decision.options != null or (decision.pin_distinct and proposal.action != .merge))) return error.InvalidResolverCurationRequest;
         const wanted: c.ProposalState = if (decision.accept) .accepted else .rejected;
@@ -660,7 +661,7 @@ pub fn proposals(root: *h.Handle, a: A, operation: Operation, table: []const u8,
         return json(a, existing.?);
     }
     const proposal = existing.?;
-    const decision = try std.json.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});
+    const decision = try record_reader.parseFromSliceLeaky(c.ProposalDecision, a, raw, .{});
     if (decision.wait) |wait| if (wait.timeout_ms == 0 or wait.timeout_ms > 300000) return error.InvalidResolverCurationRequest;
     if (!decision.accept and (decision.options != null or (decision.pin_distinct and proposal.action != .merge))) return error.InvalidResolverCurationRequest;
     const wanted: c.ProposalState = if (decision.accept) .accepted else .rejected;
@@ -866,7 +867,7 @@ pub fn pullProjection(root: *h.Handle, database: *h.db_mod.DB, a: A) !bool {
     if (page.rows.len == 0 and after != null) page = try bridge.store(a, "").backend.scan(&bridge, a, jobs.work_prefix, null, 1);
     if (page.rows.len == 0) return false;
     const row = page.rows[0];
-    const work = try std.json.parseFromSliceLeaky(jobs.Work, a, row.value, .{});
+    const work = try record_reader.parseFromSliceLeaky(jobs.Work, a, row.value, .{});
     try jobs.validateWork(a, row.key, work);
     txn.abort();
     live = false;

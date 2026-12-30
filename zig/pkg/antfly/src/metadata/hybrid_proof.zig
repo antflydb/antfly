@@ -17,6 +17,7 @@
 //! The inner format remains the caller's responsibility. Verify its canonical
 //! digest and the enrolled root in the same transaction as the accepting write.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
 const enrollment = @import("store_root_enrollment.zig");
 const Digest = [32]u8;
@@ -61,7 +62,7 @@ pub const Policy = enum {
         const policies = std.meta.tags(Policy);
         var versions: [policies.len]u16 = undefined;
         for (policies, 0..) |policy, i| versions[i] = policy.version();
-        std.mem.sort(u16, &versions, {}, std.sort.desc(u16));
+        stable_sort.sort(u16, &versions, {}, std.sort.desc(u16));
         var count: usize = 0;
         for (versions) |version_number| {
             if (count != 0 and versions[count - 1] == version_number) continue;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
 pub const marker_file_name = "ANTFLY_FORMAT";
@@ -70,7 +71,7 @@ fn validateMarker(alloc: std.mem.Allocator, io: std.Io, marker_path: []const u8)
     };
     defer alloc.free(raw);
 
-    const parsed = std.json.parseFromSlice(FormatMarker, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| {
+    const parsed = record_reader.parseFromSlice(FormatMarker, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| {
         std.debug.print(
             \\invalid Antfly data-dir format marker: {s}
             \\

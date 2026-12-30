@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const strings = @import("simd_string.zig");
 const simd_stage1 = @import("simd_stage1.zig");
 
 const Allocator = std.mem.Allocator;
@@ -244,115 +245,17 @@ const Parser = struct {
 
         const closing_quote = self.quote_offsets[self.quote_cursor + 1];
         const direct_content = self.input[self.pos + 1 .. closing_quote];
-        if (self.canDirectCopyString(direct_content)) {
+        if (strings.canBorrow(self.has_escapes, self.has_string_controls, direct_content)) {
             if (direct_content.len > self.max_value_len) return error.ValueTooLong;
             self.pos = closing_quote + 1;
             self.quote_cursor += 2;
             return try self.allocator.dupe(u8, direct_content);
         }
 
-        var out = std.ArrayListUnmanaged(u8).empty;
-        errdefer out.deinit(self.allocator);
-        try out.ensureTotalCapacityPrecise(self.allocator, direct_content.len);
-
-        var i: usize = 0;
-        while (i < direct_content.len) {
-            const plain_start = i;
-            while (i < direct_content.len and direct_content[i] != '\\' and direct_content[i] > 0x1F) : (i += 1) {}
-            out.appendSliceAssumeCapacity(direct_content[plain_start..i]);
-            if (out.items.len > self.max_value_len) return error.ValueTooLong;
-            if (i == direct_content.len) break;
-
-            if (direct_content[i] <= 0x1F) return error.SyntaxError;
-            i += 1;
-            try self.appendEscapeSequenceFromSlice(&out, direct_content, &i);
-            if (out.items.len > self.max_value_len) return error.ValueTooLong;
-        }
-
+        const decoded = try strings.decodeAlloc(self.allocator, direct_content, self.max_value_len);
         self.pos = closing_quote + 1;
         self.quote_cursor += 2;
-        return try out.toOwnedSlice(self.allocator);
-    }
-
-    fn appendEscapeSequenceFromSlice(
-        self: *Parser,
-        out: *std.ArrayListUnmanaged(u8),
-        content: []const u8,
-        index: *usize,
-    ) json.ParseError(json.Scanner)!void {
-        if (index.* >= content.len) return error.SyntaxError;
-
-        const b = content[index.*];
-        switch (b) {
-            '"', '\\', '/' => {
-                out.appendAssumeCapacity(b);
-                index.* += 1;
-            },
-            'b' => {
-                out.appendAssumeCapacity(0x08);
-                index.* += 1;
-            },
-            'f' => {
-                out.appendAssumeCapacity(0x0C);
-                index.* += 1;
-            },
-            'n' => {
-                out.appendAssumeCapacity('\n');
-                index.* += 1;
-            },
-            'r' => {
-                out.appendAssumeCapacity('\r');
-                index.* += 1;
-            },
-            't' => {
-                out.appendAssumeCapacity('\t');
-                index.* += 1;
-            },
-            'u' => {
-                index.* += 1;
-                const codepoint = try self.decodeUnicodeEscapeFromSlice(content, index);
-                var buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(codepoint, &buf) catch unreachable;
-                out.appendSliceAssumeCapacity(buf[0..len]);
-            },
-            else => return error.SyntaxError,
-        }
-    }
-
-    fn decodeUnicodeEscapeFromSlice(self: *Parser, content: []const u8, index: *usize) json.ParseError(json.Scanner)!u21 {
-        const first = try self.parseHexQuadFromSlice(content, index);
-        if (first >= 0xD800 and first <= 0xDBFF) {
-            if (index.* + 2 > content.len) return error.SyntaxError;
-            if (content[index.*] != '\\' or content[index.* + 1] != 'u') return error.SyntaxError;
-            index.* += 2;
-            const second = try self.parseHexQuadFromSlice(content, index);
-            if (second < 0xDC00 or second > 0xDFFF) return error.SyntaxError;
-
-            const high_ten = @as(u21, first - 0xD800);
-            const low_ten = @as(u21, second - 0xDC00);
-            return 0x10000 + ((high_ten << 10) | low_ten);
-        }
-
-        if (first >= 0xDC00 and first <= 0xDFFF) return error.SyntaxError;
-        return @intCast(first);
-    }
-
-    fn parseHexQuadFromSlice(self: *Parser, content: []const u8, index: *usize) json.ParseError(json.Scanner)!u16 {
-        _ = self;
-        if (index.* + 4 > content.len) return error.SyntaxError;
-
-        var value: u16 = 0;
-        for (content[index.* .. index.* + 4]) |c| {
-            const digit: u16 = switch (c) {
-                '0'...'9' => c - '0',
-                'a'...'f' => c - 'a' + 10,
-                'A'...'F' => c - 'A' + 10,
-                else => return error.SyntaxError,
-            };
-            value = (value << 4) | digit;
-        }
-        index.* += 4;
-        return value;
+        return decoded;
     }
 
     fn parseLiteral(self: *Parser, comptime literal: []const u8, value: json.Value) json.ParseError(json.Scanner)!json.Value {
@@ -422,15 +325,6 @@ const Parser = struct {
 
     fn advanceDigitRun(self: *Parser) void {
         self.pos = std.mem.indexOfNonePos(u8, self.input, self.pos, "0123456789") orelse self.input.len;
-    }
-
-    fn canDirectCopyString(self: *const Parser, content: []const u8) bool {
-        if (!self.has_escapes and !self.has_string_controls) return true;
-        for (content) |b| {
-            if (self.has_escapes and b == '\\') return false;
-            if (b <= 0x1F) return false;
-        }
-        return true;
     }
 
     fn syncQuoteCursor(self: *Parser) void {

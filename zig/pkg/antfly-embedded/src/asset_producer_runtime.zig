@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform = @import("antfly_platform");
 const httpx = @import("httpx");
 const generating_runtime = @import("generating/mod.zig");
@@ -1060,7 +1061,7 @@ pub const Runtime = struct {
         const privacy = @import("privacy/document.zig");
         if (!try privacy.isManaged(a, requests[0].config_json)) return false;
         const config = try std.json.parseFromSliceLeaky(std.json.Value, a, requests[0].config_json, .{});
-        const policy = try std.json.parseFromValueLeaky(privacy.contract.Policy, a, config.object.get(privacy.config_key).?, .{});
+        const policy = try record_reader.parseFromValueLeaky(privacy.contract.Policy, a, config.object.get(privacy.config_key).?, .{});
         for (requests) |request| {
             var document_backing = inference_work.ReclaimingInvocationAllocator.init(alloc);
             var document_arena = std.heap.ArenaAllocator.init(document_backing.allocator());
@@ -1084,7 +1085,7 @@ pub const Runtime = struct {
         const privacy = @import("privacy/document.zig");
         const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, requests[0].config_json, .{});
         if (tree != .object) return error.InvalidPrivacyProducer;
-        const policy = try std.json.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
+        const policy = try record_reader.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
         const resolved_producer = try privacy.resolve(a, policy, false);
         const config = try std.json.Stringify.valueAlloc(a, resolved_producer.config, .{});
         var largest: [8]asset_producer.Request = undefined;
@@ -1237,7 +1238,7 @@ pub const Runtime = struct {
                 break :blk .borrowed_binary;
             },
             .reader => blk: {
-                var parsed = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+                var parsed = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
                     .allocate = .alloc_always,
                     .ignore_unknown_fields = true,
                 });
@@ -1553,7 +1554,7 @@ pub const Runtime = struct {
                     (request.source_parts_json == null and local.generate_text_with_context != null);
             },
             .reader => blk: {
-                var parsed = try std.json.parseFromSlice(readers.Config, alloc, request.config_json, .{
+                var parsed = try record_reader.parseFromSlice(readers.Config, alloc, request.config_json, .{
                     .allocate = .alloc_always,
                     .ignore_unknown_fields = true,
                 });
@@ -1765,7 +1766,7 @@ pub const Runtime = struct {
         if (try privacyRequestsEmpty(alloc, requests)) return null;
         return switch (requests[0].producer_type) {
             .reader => blk: {
-                var cfg = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+                var cfg = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
                     .allocate = .alloc_always,
                     .ignore_unknown_fields = true,
                 });
@@ -1849,7 +1850,7 @@ pub const Runtime = struct {
             const a = arena.allocator();
             const privacy = @import("privacy/document.zig");
             const tree = try std.json.parseFromSlice(std.json.Value, a, request.config_json, .{});
-            const policy = try std.json.parseFromValue(privacy.contract.Policy, a, tree.value.object.get(privacy.config_key).?, .{});
+            const policy = try record_reader.parseFromValue(privacy.contract.Policy, a, tree.value.object.get(privacy.config_key).?, .{});
             const detector = try privacy.resolve(a, policy.value, false);
             const raw = try std.json.Stringify.valueAlloc(a, detector.config, .{});
             const inner = try a.alloc(asset_producer.Request, requests.len);
@@ -1878,7 +1879,7 @@ pub const Runtime = struct {
             },
             .reader => blk: {
                 if (!try self.canReadBatch(alloc, requests)) break :blk .none;
-                var cfg = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+                var cfg = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
                     .allocate = .alloc_always,
                     .ignore_unknown_fields = true,
                 });
@@ -1934,7 +1935,7 @@ pub const Runtime = struct {
             if (request.producer_type != .reader or request.media.len != 0 or
                 !request.inline_media_trusted) return false;
         }
-        var parsed = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+        var parsed = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });
@@ -1965,7 +1966,7 @@ pub const Runtime = struct {
             if (request.inline_media_trusted != requests[0].inline_media_trusted) return false;
             if ((request.media.len > 0) != uses_encoded_media) return false;
         }
-        var cfg = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+        var cfg = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });
@@ -2885,7 +2886,7 @@ pub const Runtime = struct {
             if (!request.inline_media_trusted) return error.UntrustedInlineMedia;
         }
 
-        var cfg_parsed = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+        var cfg_parsed = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });
@@ -3659,7 +3660,7 @@ pub const Runtime = struct {
         }
         if (uses_encoded_media and !requests[0].inline_media_trusted) return error.UntrustedInlineMedia;
 
-        var cfg_parsed = try std.json.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
+        var cfg_parsed = try record_reader.parseFromSlice(readers.Config, alloc, requests[0].config_json, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });
@@ -4145,7 +4146,7 @@ pub const Runtime = struct {
         return a.dupe(u8, final.body());
     }
     fn readDocumentDurably(self: *Runtime, a: Allocator, request: asset_producer.Request) !?[]u8 {
-        var parsed = try std.json.parseFromSlice(readers.Config, a, request.config_json, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(readers.Config, a, request.config_json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.provider != .antfly or request.media.len != 0) return null;
         const qualified = if (parsed.value.model) |model| (try inference_config.InferenceModelReference.parse(model)) != null else false;
@@ -4246,7 +4247,7 @@ pub const Runtime = struct {
 
     pub fn read(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
         if (self.document_checkpoints != null) if (try self.readDocumentDurably(alloc, request)) |output| return output;
-        var cfg_parsed = try std.json.parseFromSlice(readers.Config, alloc, request.config_json, .{
+        var cfg_parsed = try record_reader.parseFromSlice(readers.Config, alloc, request.config_json, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });
@@ -5304,7 +5305,7 @@ pub const Runtime = struct {
         var config = try std.json.parseFromSliceLeaky(std.json.Value, a, request.config_json, .{});
         if (config != .object) return error.InvalidExtractionConfig;
         const value = config.object.get("units") orelse return self.extractSingle(alloc, request);
-        const plan = try std.json.parseFromValueLeaky(units.Plan, a, value, .{});
+        const plan = try record_reader.parseFromValueLeaky(units.Plan, a, value, .{});
         _ = config.object.swapRemove("units");
         try validateDecisionInput(a, request);
         const raw = try std.json.Stringify.valueAlloc(a, config, .{});
@@ -5744,7 +5745,7 @@ fn isLocalTranscriberProvider(provider: transcribing.Provider, url: ?[]const u8)
 
 /// A transcriber's `transcribing.Config` from its stored producer JSON.
 fn parseTranscriberConfigAlloc(alloc: Allocator, config_json: []const u8) !std.json.Parsed(transcribing.Config) {
-    return std.json.parseFromSlice(transcribing.Config, alloc, config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    return record_reader.parseFromSlice(transcribing.Config, alloc, config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 // Local callbacks retain their URL contract. Adapt caller-owned recordings at
@@ -6081,7 +6082,7 @@ fn extractorMediaPromptDigest(alloc: Allocator, request: asset_producer.Request)
         const parts_json = std.mem.trimStart(u8, raw, " \t\r\n");
         if (std.mem.startsWith(u8, parts_json, "[")) {
             const PromptPart = struct { type: ?[]const u8 = null, text: ?[]const u8 = null };
-            const parts = try std.json.parseFromSlice([]const PromptPart, alloc, parts_json, .{ .ignore_unknown_fields = true });
+            const parts = try record_reader.parseFromSlice([]const PromptPart, alloc, parts_json, .{ .ignore_unknown_fields = true });
             defer parts.deinit();
             var has_text = false;
             for (parts.value) |part| {
@@ -6120,7 +6121,7 @@ fn producerDiscoveryShape(alloc: Allocator, requests: []const asset_producer.Req
                     (if (extraction) true else request.source_text.len != 0);
                 continue;
             }
-            var parts = try std.json.parseFromSlice([]const Part, alloc, parts_json, .{ .ignore_unknown_fields = true });
+            var parts = try record_reader.parseFromSlice([]const Part, alloc, parts_json, .{ .ignore_unknown_fields = true });
             defer parts.deinit();
             var has_content = request.media.len != 0;
             for (parts.value) |part| {
@@ -7602,7 +7603,7 @@ fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected
         else => error.InvalidExtractorResponse,
     };
     errdefer raw.deinit();
-    var typed = std.json.parseFromValue(extraction_api.ExtractionResponse, alloc, raw.value, .{
+    var typed = record_reader.parseFromValue(extraction_api.ExtractionResponse, alloc, raw.value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .duplicate_field_behavior = .@"error",

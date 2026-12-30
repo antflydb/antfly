@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Options = @import("../storage/db/types.zig").LookupOptions;
 
 // A private typed entrypoint, not a public lookup option or authorization
@@ -36,7 +37,7 @@ pub fn requireOptions(a: std.mem.Allocator, opts: Options) !void {
     // Only the existing bounded primary-observation command returns row
     // bodies. FK catalog, action, activation and arbitrary jobs stay excluded.
     const Query = struct { kind: []const u8, typed_nulls: bool, keys: []const []const u8, schema_version: u32, generation_set: [32]u8 };
-    var parsed = std.json.parseFromSlice(Query, a, opts.relational_integrity_jobs_json, .{}) catch |err| {
+    var parsed = record_reader.parseFromSlice(Query, a, opts.relational_integrity_jobs_json, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
         return error.InvalidArgument;
     };

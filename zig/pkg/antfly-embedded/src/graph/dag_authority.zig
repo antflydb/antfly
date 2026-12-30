@@ -21,6 +21,8 @@
 //! durable decision before releasing its domain. A new leader or a validation
 //! deadline cannot discard a reservation whose participant may still commit.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const validation_kernel = @import("dag_validation.zig");
 pub const Digest = [32]u8;
 pub const TransactionId = [16]u8;
@@ -252,7 +254,7 @@ pub const ActivationJobUpdate = struct {
             return err;
         };
         if (raw.len > 4096) return error.InvalidDagAuthority;
-        const parsed = std.json.parseFromSlice(JobProgress, alloc, raw, .{}) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(JobProgress, alloc, raw, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidDagAuthority,
         };
@@ -317,7 +319,7 @@ pub const ActivationJobUpdate = struct {
             // Earlier private clients may supply an opaque plan. Native hosted
             // plans carry immutable source selectors for each scanned domain.
             const Shape = struct { domains: []const struct { roots: []const struct { index_name: []const u8, generation: u64 } } = &.{} };
-            if (std.json.parseFromSlice(Shape, alloc, plan, .{ .ignore_unknown_fields = true })) |parsed| {
+            if (record_reader.parseFromSlice(Shape, alloc, plan, .{ .ignore_unknown_fields = true })) |parsed| {
                 defer parsed.deinit();
                 for (parsed.value.domains) |domain_plan| {
                     if (domain_plan.roots.len == 0) return error.InvalidDagMutation;
@@ -2236,7 +2238,7 @@ pub const Contributions = struct {
             }
         }
 
-        std.mem.sort(validation.Change, changes.items, {}, struct {
+        stable_sort.sort(validation.Change, changes.items, {}, struct {
             fn lessThan(_: void, a: validation.Change, b: validation.Change) bool {
                 return Membership.order(a, b) == .lt;
             }

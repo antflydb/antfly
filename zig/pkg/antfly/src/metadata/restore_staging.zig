@@ -17,6 +17,8 @@
 //! table/range namespaces. A fixed-size owner receipt proves completion under
 //! the immutable target plan; publication is one metadata-store transaction.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const records = @import("antfly_local_sources").common_topology_records;
 const tables = @import("table_manager.zig");
 pub const Id = [16]u8;
@@ -81,7 +83,7 @@ pub fn admissionReaderGroups(alloc: std.mem.Allocator, projection: ProvisioningP
     var groups: std.ArrayList(u64) = .empty;
     errdefer groups.deinit(alloc);
     for (projection.jobs_json) |bytes| {
-        const job = try std.json.parseFromSlice(Job, alloc, bytes, .{});
+        const job = try record_reader.parseFromSlice(Job, alloc, bytes, .{});
         defer job.deinit();
         var required = false;
         for (job.value.plan.targets) |target| {
@@ -123,7 +125,7 @@ pub fn scopeProvisioningForNode(alloc: std.mem.Allocator, projection: Provisioni
     }
     if (projection.jobs_json.len > max_active_attempts) return error.InvalidRestoreStaging;
     for (projection.jobs_json) |bytes| {
-        const parsed = try std.json.parseFromSlice(Job, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(Job, a, bytes, .{});
         var owned = false;
         for (parsed.value.plan.targets) |target| {
             for (target.ranges) |range| {
@@ -466,7 +468,7 @@ fn deriveTargetTriggers(a: std.mem.Allocator, target: Target) !@import("antfly_l
     if (original.value.table_id != target.source_table_id or handoff.source_columns.table_id != target.source_table_id) return error.InvalidRestoreStaging;
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(handoff.source_schema_json, &digest, .{});
-    const header = try std.json.parseFromSliceLeaky(struct { version: u32 = 0 }, a, handoff.source_schema_json, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSliceLeaky(struct { version: u32 = 0 }, a, handoff.source_schema_json, .{ .ignore_unknown_fields = true });
     if (header.version != handoff.source_columns.epoch.version or !std.mem.eql(u8, &digest, &handoff.source_columns.epoch.digest)) return error.InvalidRestoreStaging;
     var destination = try @import("column_identity_definition.zig").initial(a, target.table);
     defer destination.deinit();
@@ -607,7 +609,7 @@ pub fn prepareNativeLossGenerationsAlloc(a: std.mem.Allocator, targets: []Target
                 });
             };
         }
-        std.mem.sort(NativeLossGeneration, generations.items, {}, struct {
+        stable_sort.sort(NativeLossGeneration, generations.items, {}, struct {
             fn less(_: void, left: NativeLossGeneration, right: NativeLossGeneration) bool {
                 const order = std.mem.order(u8, left.child_table_name, right.child_table_name);
                 return order == .lt or (order == .eq and std.mem.order(u8, left.constraint_name, right.constraint_name) == .lt);
@@ -688,7 +690,7 @@ pub fn hasTruncateAttachments(a: std.mem.Allocator, schema_json: []const u8) !bo
     if (schema_json.len == 0) return false;
     if (schema_json.len > max_encoded_bytes) return error.InvalidRestoreStaging;
     const Header = struct { sql_triggers: ?std.json.Value = null };
-    var parsed = try std.json.parseFromSlice(Header, a, schema_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Header, a, schema_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const value = parsed.value.sql_triggers orelse return false;
     var state = try @import("antfly_local_sources").schema_mod.table_triggers.parseValue(a, value);
@@ -773,7 +775,7 @@ pub const PlanGuard = struct {
     expected_incarnation: ?[32]u8 = null,
 
     pub fn read(alloc: std.mem.Allocator, bytes: []const u8) !PlanGuard {
-        var header = try std.json.parseFromSlice(PlanGuard, alloc, bytes, .{ .ignore_unknown_fields = true });
+        var header = try record_reader.parseFromSlice(PlanGuard, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         return header.value;
     }
@@ -1015,7 +1017,7 @@ pub const Plan = struct {
             bindings[index] = .{ .source_table = target.source_table_id, .target_table = target.table.table_id };
             index += 1;
         }
-        std.mem.sort(OwnerContract.AudienceBinding, bindings, {}, OwnerContract.AudienceBinding.lessThan);
+        stable_sort.sort(OwnerContract.AudienceBinding, bindings, {}, OwnerContract.AudienceBinding.lessThan);
         try self.validateCohortAudienceBindings(bindings);
         self.audience_bindings = bindings;
     }
@@ -1150,7 +1152,7 @@ pub const Plan = struct {
             std.crypto.hash.Blake3.hash(before.schema_json, &digest_before, .{});
             if (!std.mem.eql(u8, &digest_before, &guard.owner.schema_digest)) return error.InvalidRestoreStaging;
             // Project only the epoch; never build another schema DOM here.
-            var header = try std.json.parseFromSlice(struct { version: u32 = 0 }, alloc, before.schema_json, .{ .ignore_unknown_fields = true });
+            var header = try record_reader.parseFromSlice(struct { version: u32 = 0 }, alloc, before.schema_json, .{ .ignore_unknown_fields = true });
             defer header.deinit();
             if (header.value.version != guard.owner.schema_version) return error.InvalidRestoreStaging;
             guard.constraint_name_admission.?.validateSchema(alloc, target.table.schema_json) catch |err| {
@@ -2267,7 +2269,7 @@ pub const RewriteDonorAuthority = struct {
             cancel_requested: bool = false,
             rewrite_progress: jobs.RewriteProgress = .{},
         };
-        var parsed = try std.json.parseFromSlice(Checkpoint, alloc, bytes, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Checkpoint, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const worker = parsed.value;
         const phase = worker.rewrite_progress.phase;
@@ -2726,7 +2728,7 @@ pub const OwnerReceipt = struct {
     }
     pub fn decodeNative(a: std.mem.Allocator, bytes: []const u8) !@This() {
         if (bytes.len <= 32 or bytes.len > max_native_receipt_bytes) return error.InvalidRestoreStaging;
-        var parsed = try std.json.parseFromSlice(@This(), a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(@This(), a, bytes, .{});
         defer parsed.deinit();
         const value = parsed.value;
         try value.validateNative();
@@ -2864,7 +2866,7 @@ pub const Command = struct {
 };
 
 pub fn isProgressCommand(alloc: std.mem.Allocator, bytes: []const u8) !bool {
-    const envelope = try std.json.parseFromSlice(struct { action: Command.Action }, alloc, bytes, .{ .ignore_unknown_fields = true });
+    const envelope = try record_reader.parseFromSlice(struct { action: Command.Action }, alloc, bytes, .{ .ignore_unknown_fields = true });
     defer envelope.deinit();
     return Command.isProgressOnly(envelope.value.action);
 }
@@ -2908,7 +2910,7 @@ pub fn parseCatalogReservation(alloc: std.mem.Allocator, bytes: []const u8, auth
 /// that will own the reservation. The wire carries only the command.
 pub fn parseCatalogReservationTxn(a: std.mem.Allocator, bytes: []const u8, txn: anytype, group: u64) !Command {
     if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidRestoreStaging;
-    const command = try std.json.parseFromSliceLeaky(Command, a, bytes, .{});
+    const command = try record_reader.parseFromSliceLeaky(Command, a, bytes, .{});
     const plan = command.plan orelse return error.InvalidRestoreStaging;
     const registry = @import("../system_catalog/prepared_transactions.zig");
     const authority = try registry.catalogReservationAuthority(a, txn, group, plan);
@@ -2920,7 +2922,7 @@ pub fn parseCatalogReservationTxn(a: std.mem.Allocator, bytes: []const u8, txn: 
 /// immutable job and advance only its matching phase.
 pub fn parseCatalogProgress(a: std.mem.Allocator, bytes: []const u8) !Command {
     if (bytes.len == 0 or bytes.len > 8192) return error.InvalidRestoreStaging;
-    const command = try std.json.parseFromSliceLeaky(Command, a, bytes, .{});
+    const command = try record_reader.parseFromSliceLeaky(Command, a, bytes, .{});
     if (command.record_receipt_identity != (command.receipt != null)) return error.InvalidRestoreStaging;
     switch (command.action) {
         .imported, .catalog_owner_published => if (command.receipt == null or command.receipt.?.population == null) return error.InvalidRestoreStaging,
@@ -2939,7 +2941,7 @@ pub fn parseCatalogProgress(a: std.mem.Allocator, bytes: []const u8) !Command {
 
 fn parseCommandWithCatalog(alloc: std.mem.Allocator, bytes: []const u8, authority: ?Command.CatalogReservation) !std.json.Parsed(Command) {
     if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidRestoreStaging;
-    var parsed = try std.json.parseFromSlice(Command, alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Command, alloc, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validateWithCatalog(alloc, authority, false);
     return parsed;

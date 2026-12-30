@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 
@@ -100,7 +101,7 @@ pub fn drain(alloc: Allocator, scanned: []const docstore_mod.OwnedKVPair, dispat
     const max_entries = if (limit == 0 or limit > scanned.len) scanned.len else limit;
     for (scanned[0..max_entries]) |entry| {
         result.scanned += 1;
-        var parsed = try std.json.parseFromSlice(DocumentArtifactChildRangeOutboxRecord, alloc, entry.value, .{
+        var parsed = try record_reader.parseFromSlice(DocumentArtifactChildRangeOutboxRecord, alloc, entry.value, .{
             .allocate = .alloc_always,
         });
         defer parsed.deinit();

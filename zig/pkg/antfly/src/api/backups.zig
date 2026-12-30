@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const platform_time = @import("antfly_platform").time;
 const metadata_openapi = @import("antfly_metadata_openapi");
@@ -504,7 +506,7 @@ const PendingRemoteRef = struct {
     const max_bytes = 4096;
 
     fn recover(alloc: std.mem.Allocator, store: *RemoteBackupStore, body: []const u8, now: u64) !void {
-        var parsed = try std.json.parseFromSlice(PendingRemoteRef, alloc, body, .{});
+        var parsed = try record_reader.parseFromSlice(PendingRemoteRef, alloc, body, .{});
         defer parsed.deinit();
         const intent = parsed.value;
         if (intent.version != 1 or !clusterBackupLeaseReclaimable(intent.expires_at_unix_ns, now))
@@ -2554,11 +2556,11 @@ pub fn backupLocationErrorMessage(err: anyerror) ?[]const u8 {
 }
 
 pub fn parseBackupRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(BackupRequest) {
-    return std.json.parseFromSlice(BackupRequest, alloc, body, .{});
+    return ant_json.openApi.parseFromSlice(BackupRequest, alloc, body, .{});
 }
 
 pub fn parseRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(RestoreRequest) {
-    var parsed = try std.json.parseFromSlice(RestoreRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(RestoreRequest, alloc, body, .{});
     errdefer parsed.deinit();
     if (parsed.value.table_manifest_sha256) |pin| {
         if (parsed.value.destination_primary_key_policy_id != null or pin.len != 64 or
@@ -2596,7 +2598,7 @@ test "backup API requests reject unknown operational fields" {
 }
 
 pub fn parseClusterBackupRequest(alloc: std.mem.Allocator, body: []const u8) !ClusterBackupRequest {
-    var parsed = try std.json.parseFromSlice(metadata_openapi.ClusterBackupRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(metadata_openapi.ClusterBackupRequest, alloc, body, .{});
     defer parsed.deinit();
     try validateBackupId(parsed.value.backup_id);
     const format = try parseBackupFormat(parsed.value.format);
@@ -2649,7 +2651,7 @@ test "cluster backup and restore reject duplicate table selectors" {
 }
 
 pub fn parseClusterRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !ClusterRestoreRequest {
-    var parsed = try std.json.parseFromSlice(metadata_openapi.ClusterRestoreRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(metadata_openapi.ClusterRestoreRequest, alloc, body, .{});
     defer parsed.deinit();
     try validateBackupId(parsed.value.backup_id);
     const backup_id = try alloc.dupe(u8, parsed.value.backup_id);
@@ -3072,7 +3074,7 @@ fn readTableBackupAttemptReservationWithCancellation(
     try cancellation.check();
     defer alloc.free(body);
     if (std.mem.eql(u8, body, "reserved\n")) return null;
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         TableBackupAttemptReservation,
         alloc,
         body,
@@ -3215,7 +3217,7 @@ fn deleteTableBackupReservationIfArtifactOwnedAtLocationWithCancellation(
             };
             defer alloc.free(body);
             if (std.mem.eql(u8, body, "reserved\n")) break :blk false;
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 TableBackupAttemptReservation,
                 alloc,
                 body,
@@ -3242,7 +3244,7 @@ fn deleteTableBackupReservationIfArtifactOwnedAtLocationWithCancellation(
                 else => return err,
             };
             defer current.deinit(store.client.allocator);
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 TableBackupAttemptReservation,
                 alloc,
                 current.body,
@@ -4312,7 +4314,7 @@ fn parseClusterAttemptCleanupProgress(
     body: []const u8,
     marker: *const ClusterBackupAttemptMarker,
 ) ClusterAttemptCleanupProgress {
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         ClusterWriterLeaseScanCursor,
         alloc,
         body,
@@ -5527,7 +5529,7 @@ pub fn writeClusterBackupAttemptHeadWithCancellation(
             };
             defer if (previous) |body| alloc.free(body);
             var previous_parsed: ?std.json.Parsed(ClusterBackupAttemptHead) = if (previous) |body|
-                try std.json.parseFromSlice(
+                try record_reader.parseFromSlice(
                     ClusterBackupAttemptHead,
                     alloc,
                     body,
@@ -5582,7 +5584,7 @@ pub fn writeClusterBackupAttemptHeadWithCancellation(
                     if (current) |value| blk: {
                         if (value.body.len > max_backup_attempt_marker_bytes)
                             return error.BackupManifestTooLarge;
-                        break :blk try std.json.parseFromSlice(
+                        break :blk try record_reader.parseFromSlice(
                             ClusterBackupAttemptHead,
                             alloc,
                             value.body,
@@ -5670,7 +5672,7 @@ pub fn readClusterBackupAttemptHeadWithCancellation(
     };
     defer alloc.free(body);
     try cancellation.check();
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         ClusterBackupAttemptHead,
         alloc,
         body,
@@ -5743,7 +5745,7 @@ fn transitionClusterBackupAttemptHeadIfOwnedWithRoot(
                 else => return err,
             };
             defer alloc.free(body);
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 ClusterBackupAttemptHead,
                 alloc,
                 body,
@@ -5796,7 +5798,7 @@ fn transitionClusterBackupAttemptHeadIfOwnedWithRoot(
             defer result.deinit(store.client.allocator);
             if (result.body.len > max_backup_attempt_marker_bytes)
                 return error.BackupManifestTooLarge;
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_reader.parseFromSlice(
                 ClusterBackupAttemptHead,
                 alloc,
                 result.body,
@@ -6201,7 +6203,7 @@ fn readClusterBackupAttemptMarkerWithRoot(
     };
     defer alloc.free(body);
     try cancellation.check();
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         ClusterBackupAttemptMarker,
         alloc,
         body,
@@ -6297,7 +6299,7 @@ fn readCurrentGoClusterBackupAttemptHead(
     };
     defer alloc.free(body);
     try cancellation.check();
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         CurrentGoClusterBackupAttemptHead,
         alloc,
         body,
@@ -6555,7 +6557,7 @@ fn parseCurrentGoClusterBackupAttempt(
     expected_attempt_id: []const u8,
     cancellation: CancellationToken,
 ) !ParsedCurrentGoClusterBackupAttempt {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         CurrentGoClusterBackupAttemptMarker,
         alloc,
         body,
@@ -8882,7 +8884,7 @@ fn clusterBackupAttemptQuarantineMatches(
     marker: *const ClusterBackupAttemptMarker,
     expected_marker_sha256: []const u8,
 ) bool {
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         ClusterBackupAttemptQuarantine,
         alloc,
         body,
@@ -9802,7 +9804,7 @@ fn backupAttemptQuarantineBodiesEquivalent(
     destination_body: []const u8,
     expected_attempt_id: []const u8,
 ) bool {
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         ClusterBackupAttemptQuarantine,
         alloc,
         legacy_body,
@@ -10483,14 +10485,14 @@ fn parseClusterManifestBytesDecoded(
     body: []const u8,
     backup_id: []const u8,
 ) !DecodedClusterManifest {
-    var value = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var value = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer value.deinit();
     const root = switch (value.value) {
         .object => |object| object,
         else => return error.InvalidBackupRequest,
     };
     var decoded: DecodedClusterManifest = if (root.get("format_version") != null) blk: {
-        var parsed = try std.json.parseFromSlice(ClusterBackupManifest, alloc, body, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(ClusterBackupManifest, alloc, body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         if (parsed.value.persisted_sha256 != null) return error.InvalidBackupRequest;
         try validateClusterManifest(alloc, &parsed.value, backup_id);
@@ -10886,7 +10888,7 @@ fn hashLocalNativeArtifactIdentity(
     }
     try cancellation.check();
     if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(
+    stable_sort.sort(
         LocalNativeIdentityFile,
         files.items,
         {},
@@ -11953,7 +11955,7 @@ fn listFilesystemClusterBackups(
         if (!couldRetainSmallestBackupId(&backup_ids, window_size, entry.name)) continue;
         try retainSmallestBackupId(alloc, &backup_ids, window_size, entry.name);
     }
-    std.mem.sort([]u8, backup_ids.items, {}, backupIdLessThan);
+    stable_sort.sort([]u8, backup_ids.items, {}, backupIdLessThan);
     for (backup_ids.items) |manifest_name| {
         const backup_id = backupIdFromClusterMetadataKey(manifest_name);
         var manifest = read_manifest(alloc, backup_root, backup_id) catch |err| {

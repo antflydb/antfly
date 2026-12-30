@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const antfly_client = @import("antfly-client");
 const httpx = antfly_client.httpx;
@@ -31,7 +32,7 @@ fn tableCreateOption(arg: []const u8) ?TableCreateOption {
 }
 
 fn parseInlineSchemaConfig(allocator: std.mem.Allocator, raw: []const u8) !antfly_client.types.TableSchema {
-    return std.json.parseFromSliceLeaky(
+    return record_reader.parseFromSliceLeaky(
         antfly_client.types.TableSchema,
         allocator,
         raw,
@@ -60,7 +61,7 @@ fn parseInlineIndexConfig(allocator: std.mem.Allocator, raw: []const u8) !Inline
     _ = object.swapRemove("name");
     return .{
         .name = name,
-        .request = try std.json.parseFromValueLeaky(
+        .request = try record_reader.parseFromValueLeaky(
             antfly_client.types.CreateIndexRequest,
             allocator,
             value,
@@ -176,7 +177,7 @@ pub fn createTable(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
             cli.fatal("reading config file {s}: {}", .{ path, err });
         };
         defer allocator.free(file_data);
-        var parsed = std.json.parseFromSlice(antfly_client.types.CreateTableRequest, allocator, file_data, .{}) catch |err| {
+        var parsed = record_reader.parseFromSlice(antfly_client.types.CreateTableRequest, allocator, file_data, .{}) catch |err| {
             cli.argumentError("parsing config file {s}: {}", .{ path, err });
         };
         defer parsed.deinit();

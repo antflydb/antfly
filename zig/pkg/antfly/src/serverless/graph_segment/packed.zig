@@ -526,11 +526,7 @@ const Dictionary = struct {
         try self.values.append(alloc, value);
     }
     fn finish(self: *@This()) void {
-        std.mem.sort([]const u8, self.values.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(self.values.items);
         for (self.values.items, 0..) |value, i| self.map.getPtr(value).?.* = @intCast(i);
     }
 };

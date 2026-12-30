@@ -19,6 +19,7 @@
 //! reuse the already captured typed row: no row image is copied into the WAL,
 //! and compatible later updates cannot change the returned snapshot's values.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const participant = @import("participant.zig");
 const scopes = @import("authority.zig");
 const ledger = scopes.ledger;
@@ -106,7 +107,7 @@ pub fn observe(a: A, txn: anytype, receiving: @import("../db/doc_identity_namesp
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(body, &checksum, .{});
     if (!std.mem.eql(u8, &checksum, raw[body.len..])) return error.InvalidLockRecord;
-    const record = try std.json.parseFromSliceLeaky(Record, scratch, body, .{});
+    const record = try record_reader.parseFromSliceLeaky(Record, scratch, body, .{});
     if (!std.mem.eql(u8, &record.request, &try request.digest(scratch))) return error.LockEffectChanged;
     try record.result.receipt.requireFor(request.acquisition.admission.binding.namespace, request.acquisition.effect);
     // Independent deadlock/cancellation cleanup can complete a queued effect.

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const http = @import("../raft/transport/http_common.zig");
@@ -238,7 +239,7 @@ const Receiver = struct {
             if (encoded != null or header.value.len > max_receipt_bytes) return error.BackupIntegrityFailure;
             encoded = header.value;
         }
-        const parsed = try std.json.parseFromSlice(birth.BackupReceipt, a, encoded orelse return error.BackupIntegrityFailure, .{});
+        const parsed = try record_reader.parseFromSlice(birth.BackupReceipt, a, encoded orelse return error.BackupIntegrityFailure, .{});
         defer parsed.deinit();
         try validateReceipt(self.request, parsed.value);
         if (parsed.value.artifact_size_bytes > self.max_bytes) return error.BackupExpansionLimitExceeded;

@@ -16,6 +16,7 @@
 //! Verify the full physical roster only at a transition. Ordinary requests
 //! use the owner fence and never enumerate the cluster.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Span = struct {
@@ -83,7 +84,7 @@ pub fn check(a: A, snapshot: anytype, targets: []const u64, pool: []const u64, c
     for (snapshot.ranges) |range| {
         if (!tables.contains(range.table_id) and groups.contains(range.group_id)) return error.ReadUnavailable;
     }
-    std.mem.sort(Span, spans.items, {}, Span.less);
+    stable_sort.sort(Span, spans.items, {}, Span.less);
     var previous: u64 = 0;
     var covered: usize = 0;
     var cursor: ?S = null;

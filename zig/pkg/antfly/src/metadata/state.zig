@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const RestoreReadiness = @import("restore_readiness.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const metadata_reconciler = @import("reconciler.zig");
@@ -575,7 +576,7 @@ pub fn deriveStoreCandidateInfo(
         candidate.role = role;
         owned += 1;
     }
-    std.mem.sort(CandidatePlacementInfo, out, {}, preferCandidate);
+    stable_sort.sort(CandidatePlacementInfo, out, {}, preferCandidate);
     return out;
 }
 

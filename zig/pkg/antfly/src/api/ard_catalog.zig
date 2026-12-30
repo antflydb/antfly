@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const ard_query = @import("ard/query.zig");
 const extension_domain = @import("../extensions/mod.zig");
 const usermgr = @import("../usermgr/mod.zig");
@@ -420,7 +422,7 @@ pub fn agentsJsonWithExtensionsQueryAlloc(alloc: std.mem.Allocator, options: Cat
 
     try collectAgentOutputs(alloc, &agents, options, extension_context, request.filter);
     if (request.order_by.field != .natural) {
-        std.mem.sort(AgentOutput, agents.items, request.order_by, agentOrderLessThan);
+        stable_sort.sort(AgentOutput, agents.items, request.order_by, agentOrderLessThan);
     }
 
     var writer: std.Io.Writer.Allocating = .init(alloc);
@@ -2899,7 +2901,7 @@ fn jsonStringSliceContains(values: []const []const u8, expected: []const u8) boo
 }
 
 fn parseDefaultSkills(alloc: std.mem.Allocator) !std.json.Parsed([]DefaultSkillManifest) {
-    return try std.json.parseFromSlice([]DefaultSkillManifest, alloc, default_skills_manifest_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    return try record_reader.parseFromSlice([]DefaultSkillManifest, alloc, default_skills_manifest_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 fn defaultSkillEntry(skill: DefaultSkillManifest) !Entry {

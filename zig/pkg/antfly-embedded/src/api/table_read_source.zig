@@ -17,6 +17,7 @@
 //! Implementations stay in table_reads.zig.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const read_gate = @import("../storage/read_consistency.zig");
 const db_types = @import("../storage/db/types.zig");
 const runtime_preflight = @import("../storage/db/runtime_preflight.zig");
@@ -1010,7 +1011,7 @@ pub const TableReadSource = struct {
         cancellation: CancellationToken,
     ) !void {
         if (encoded.len == 0) return;
-        var parsed = std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, encoded, .{ .ignore_unknown_fields = false }) catch
+        var parsed = record_reader.parseFromSlice(metadata_api.CatalogRouteFence, alloc, encoded, .{ .ignore_unknown_fields = false }) catch
             return error.InvalidCatalogRouteFence;
         defer parsed.deinit();
         try parsed.value.validate();
@@ -1416,7 +1417,7 @@ pub const TableReadSource = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
-        const parsed = try std.json.parseFromSliceLeaky(Wire, owned, try owned.dupe(u8, response.json), .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSliceLeaky(Wire, owned, try owned.dupe(u8, response.json), .{ .ignore_unknown_fields = true });
         if (parsed.responses.len != 1) return error.UnexpectedToken;
         if (parsed.responses[0].hits.hits.len > req.filter_doc_ids.len) return error.UnexpectedToken;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -1687,7 +1688,7 @@ pub const TableReadSource = struct {
             if (value.object.get("_native_cut")) |cut| {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, cut, .{});
                 defer alloc.free(bytes);
-                const owned = try std.json.parseFromSlice(@import("../storage/db/native_query_cut_contract.zig").Request, alloc, bytes, .{});
+                const owned = try record_reader.parseFromSlice(@import("../storage/db/native_query_cut_contract.zig").Request, alloc, bytes, .{});
                 defer owned.deinit();
                 request.native_query_cut = owned.value;
                 var summary = (try self.preflightQueryGroupLocal(alloc, group_id, table_name, request, .read_index, 1)) orelse return error.IndexRebuilding;

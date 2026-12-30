@@ -16,6 +16,7 @@
 //! Exact, replicated curator decisions. Validation, the override, its bounded
 //! document-owned outcome receipt, and source replay commit in one owner batch.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const resolver = @import("antfly_resolver");
 const keys = @import("../internal_keys.zig");
 const runtime = @import("resolution_runtime.zig");
@@ -108,7 +109,7 @@ pub fn policyDigest(a: A, store: anytype) ![32]u8 {
 }
 pub fn receipt(a: A, store: anytype, command: Command) !?Receipt {
     const bytes = (try optional(a, store, try command.receiptKey(a))) orelse return null;
-    const value = try std.json.parseFromSliceLeaky(Receipt, a, bytes, .{});
+    const value = try record_reader.parseFromSliceLeaky(Receipt, a, bytes, .{});
     return if (std.mem.eql(u8, &value.digest, &(try command.digest(a)))) value else null;
 }
 /// Runs under the ordinary primary apply lock on every replica. A stale CAS

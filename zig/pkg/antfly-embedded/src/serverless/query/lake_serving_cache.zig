@@ -16,6 +16,7 @@
 //! Server-owned version-keyed range cache. The mutex protects memory only;
 //! provider I/O runs outside it. Bytes never live in a request allocator.
 const std = @import("std");
+const StringPointerMap = @import("../../common/string_pointer_map.zig").StringPointerMap;
 const parquet = @import("lake_parquet_rowgroup.zig");
 const ranges = @import("lake_range_io.zig");
 const Context = @import("lake_read_context.zig").Context;
@@ -40,9 +41,9 @@ pub const Cache = struct {
     /// In-flight physical reads share owned results even when residency is denied.
     physical: @import("lake_decoded_cache.zig").Cache,
     mutex: std.atomic.Mutex = .unlocked,
-    entries: std.StringHashMapUnmanaged(*Entry) = .empty,
-    flights: std.StringHashMapUnmanaged(*Flight) = .empty,
-    mappings: std.StringHashMapUnmanaged(*Mapping) = .empty,
+    entries: StringPointerMap(Entry) = .empty,
+    flights: StringPointerMap(Flight) = .empty,
+    mappings: StringPointerMap(Mapping) = .empty,
     mapped_bytes: usize = 0,
     max_mapped_bytes: usize = 8 * 1024 * 1024,
     max_mappings: usize = 128,
@@ -336,8 +337,8 @@ pub const Cache = struct {
         // Readers are quiescent. Join accepted writes before destroying the
         // mapping table borrowed by the worker's pressure callback.
         if (self.persistent) |*disk| disk.flush();
-        var mappings = self.mappings.valueIterator();
-        while (mappings.next()) |entry| entry.*.destroy();
+        var mappings = self.mappings.iterator();
+        while (mappings.next()) |entry| entry.value.destroy();
         self.mappings.deinit(self.alloc);
         if (self.persistent) |*disk| disk.deinit();
         self.decoded.deinit();
@@ -352,9 +353,9 @@ pub const Cache = struct {
         self.flights.deinit(self.alloc);
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
-            std.debug.assert(entry.value_ptr.*.refs == 0);
-            entry.value_ptr.*.destroy();
+            self.alloc.free(entry.key);
+            std.debug.assert(entry.value.refs == 0);
+            entry.value.destroy();
         }
         self.entries.deinit(self.alloc);
         self.* = undefined;
@@ -580,10 +581,10 @@ pub const Cache = struct {
         const self: *Cache = @ptrCast(@alignCast(raw));
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         var victim: ?*Mapping = null;
-        var entries = self.mappings.valueIterator();
+        var entries = self.mappings.iterator();
         while (entries.next()) |entry| {
-            if (entry.*.refs != 0) continue;
-            if (victim == null or entry.*.touched < victim.?.touched) victim = entry.*;
+            if (entry.value.refs != 0) continue;
+            if (victim == null or entry.value.touched < victim.?.touched) victim = entry.value;
         }
         const retired = victim orelse {
             self.mutex.unlock();
@@ -620,10 +621,10 @@ pub const Cache = struct {
                 // consuming capacity while cleanup runs outside the lock.
                 if (reclaimed >= self.max_mappings) return .{ .mapped = value };
                 var victim: ?*Mapping = null;
-                var entries = self.mappings.valueIterator();
+                var entries = self.mappings.iterator();
                 while (entries.next()) |entry| {
-                    if (entry.*.refs != 0) continue;
-                    if (victim == null or entry.*.touched < victim.?.touched) victim = entry.*;
+                    if (entry.value.refs != 0) continue;
+                    if (victim == null or entry.value.touched < victim.?.touched) victim = entry.value;
                 }
                 const retired = victim orelse return .{ .mapped = value };
                 _ = self.mappings.remove(retired.key);
@@ -773,12 +774,12 @@ pub const Cache = struct {
             for (0..2) |pass| {
                 var iter = self.entries.iterator();
                 while (iter.next()) |entry| {
-                    const candidate = entry.value_ptr.*;
+                    const candidate = entry.value;
                     if (candidate.refs != 0) continue;
                     if (pass == 0 and candidate.protected) continue;
                     if (candidate.protected and !protected and self.stats.protected_stored_bytes <= self.max_bytes / 4) continue;
                     if (oldest == null or candidate.touched < touched) {
-                        oldest = entry.key_ptr.*;
+                        oldest = entry.key;
                         touched = candidate.touched;
                     }
                 }

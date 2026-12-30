@@ -16,6 +16,7 @@
 //! Document executor persistence owned by an enrichment source and producer.
 //! No public jobs, independent leases, or wall-clock retention are introduced.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const readers = @import("antfly_readers");
 const runs = readers.document_runs;
 const rpc = readers.document_rpc;
@@ -102,7 +103,7 @@ pub const Owner = struct {
         }
         fn root(self: *@This(), a: A) !?Root {
             const encoded = (try self.owner.backend.get(self.owner.backend.ptr, a, self.root_key)) orelse return null;
-            return try std.json.parseFromSliceLeaky(Root, a, encoded, .{ .allocate = .alloc_always });
+            return try record_reader.parseFromSliceLeaky(Root, a, encoded, .{ .allocate = .alloc_always });
         }
         fn load(raw: *anyopaque, a: A, id: []const u8, owner: []const u8) !?runs.Record {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -127,7 +128,7 @@ pub const Owner = struct {
             const a = arena.allocator();
             const encoded = try self.owner.backend.get(self.owner.backend.ptr, a, self.root_key);
             if (encoded) |bytes| {
-                const old = try std.json.parseFromSliceLeaky(Root, a, bytes, .{});
+                const old = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{});
                 if (expected == null or old.run.retired or !std.mem.eql(u8, old.run.run_id, self.id) or !std.meta.eql(old.run.version(), expected.?)) return false;
                 if (next.revision != old.run.revision + 1 or next.retention_until_ms != 0 or next.operation != old.run.operation) return error.InvalidDocumentCheckpoint;
                 try runs.validateIdentityTransition(old.run, next);
@@ -154,7 +155,7 @@ pub const Owner = struct {
             defer arena.deinit();
             const scratch = arena.allocator();
             const encoded = (try self.owner.backend.get(self.owner.backend.ptr, scratch, self.root_key)) orelse return error.DocumentRunNotFound;
-            const value = try std.json.parseFromSliceLeaky(Root, scratch, encoded, .{});
+            const value = try record_reader.parseFromSliceLeaky(Root, scratch, encoded, .{});
             if (!std.mem.eql(u8, upload.run_id, self.id) or !std.mem.eql(u8, upload.owner, self.root_key) or !std.mem.eql(u8, value.run.run_id, self.id) or value.run.retired or value.run.state != .running or value.run.attempt != upload.attempt or !std.mem.eql(u8, &value.run.nonce, &upload.nonce)) return error.DocumentRunLeaseLost;
             const digest = hash(bytes);
             const id = try std.fmt.allocPrint(a, "{s}{s}", .{ self.blob_scope, std.fmt.bytesToHex(digest, .lower) });
@@ -201,7 +202,7 @@ pub const Owner = struct {
         const store = call.store();
         const initial: runs.Identity = .{ .request = request_hash, .sources = @splat(0), .definition = @splat(0), .models = @splat(0), .runtime = @splat(0) };
         if (try self.backend.get(self.backend.ptr, scratch, root_key)) |observed| {
-            const prior = try std.json.parseFromSliceLeaky(Root, scratch, observed, .{});
+            const prior = try record_reader.parseFromSliceLeaky(Root, scratch, observed, .{});
             if (!std.mem.eql(u8, prior.run.run_id, run_id) or prior.run.retired) {
                 if (try collect(self.backend, scratch, root_key, observed, blob_scope, 32) != .done) return error.WriterLocked;
             }
@@ -238,7 +239,7 @@ pub const Collection = enum { done, more, changed };
 /// it again. Blob deletion remains conditional on the retirement marker.
 pub fn collect(backend: Backend, a: A, root_key: []const u8, observed: []const u8, blobs: []const u8, limit: usize) !Collection {
     if (limit == 0 or limit > 32) return error.InvalidDocumentCheckpoint;
-    var root = try std.json.parseFromSliceLeaky(Root, a, observed, .{});
+    var root = try record_reader.parseFromSliceLeaky(Root, a, observed, .{});
     root.run.retired = true;
     root.run.revision = try std.math.add(u64, root.run.revision, 1);
     const marker = try std.json.Stringify.valueAlloc(a, root, .{});

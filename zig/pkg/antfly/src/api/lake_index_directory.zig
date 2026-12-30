@@ -15,6 +15,7 @@
 
 //! Bounded metadata references an authenticated, immutable artifact directory.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
 const stores = @import("../serverless/artifacts/store.zig");
@@ -69,7 +70,7 @@ pub fn hydrate(a: A, store: stores.ArtifactStore, publication: *catalog.Publicat
         var read_store = store;
         const directory = publication.directory.?;
         read_store.upload_scope = (try stores.uploadScopeFromArtifactId(directory.artifact_id)) orelse return error.InvalidLakeIndexCatalog;
-        const root = try std.json.parseFromSliceLeaky(@import("../serverless/graph_segment/page_tree.zig").Ref, a, bytes, .{});
+        const root = try record_reader.parseFromSliceLeaky(@import("../serverless/graph_segment/page_tree.zig").Ref, a, bytes, .{});
         var index: @import("lake_index_contributions.zig").Index = undefined;
         try index.init(a, read_store, root, cancellation);
         defer index.deinit();
@@ -77,7 +78,7 @@ pub fn hydrate(a: A, store: stores.ArtifactStore, publication: *catalog.Publicat
         defer cursor.deinit();
         var values: std.ArrayList(catalog.FileContribution) = .empty;
         while (try cursor.next()) |entry| {
-            const value = try std.json.parseFromSliceLeaky(catalog.FileContribution, a, entry.value, .{ .allocate = .alloc_always });
+            const value = try record_reader.parseFromSliceLeaky(catalog.FileContribution, a, entry.value, .{ .allocate = .alloc_always });
             try @import("lake_index_contributions.zig").validate(value);
             if (!std.mem.eql(u8, entry.key, &@import("lake_index_contributions.zig").identity(value))) return error.InvalidLakeIndexCatalog;
             try values.append(a, value);
@@ -109,7 +110,7 @@ pub fn loadDocument(a: A, store: stores.ArtifactStore, ref: local.serverless_man
     if (ref.byte_len > catalog.max_directory_bytes) return error.InvalidLakeIndexCatalog;
     const bytes = try @import("lake_index_aggregate_artifact.zig").readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, cancellation, cached);
     defer a.free(bytes);
-    const document = try std.json.parseFromSliceLeaky(Document, a, bytes, .{ .allocate = .alloc_always });
+    const document = try record_reader.parseFromSliceLeaky(Document, a, bytes, .{ .allocate = .alloc_always });
     if ((!std.mem.eql(u8, document.format, "native-lake-index-directory-v1") and !std.mem.eql(u8, document.format, "native-lake-index-directory-v2") and !std.mem.eql(u8, document.format, "native-lake-index-directory-v3")) or document.contribution_pages.len > (catalog.max_contributions + 255) / 256) return error.InvalidLakeIndexCatalog;
     if (document.contribution_index) |root| {
         try root.validate();
@@ -134,7 +135,7 @@ pub fn loadContributionPage(a: A, store: stores.ArtifactStore, page: local.serve
     if (page.byte_len == 0 or page.byte_len > max_contribution_page_bytes) return error.InvalidLakeIndexCatalog;
     const bytes = try @import("lake_index_aggregate_artifact.zig").readArtifact(a, store, .{ .artifact_id = page.artifact_id, .checksum = page.checksum, .byte_len = page.byte_len }, cancellation, cached);
     defer a.free(bytes);
-    const contributions = try std.json.parseFromSliceLeaky([]const catalog.FileContribution, a, bytes, .{ .allocate = .alloc_always });
+    const contributions = try record_reader.parseFromSliceLeaky([]const catalog.FileContribution, a, bytes, .{ .allocate = .alloc_always });
     if (contributions.len == 0 or contributions.len > 256) return error.InvalidLakeIndexCatalog;
     for (contributions) |contribution| {
         if (contribution.name.len == 0 or contribution.name.len > 128 or std.mem.allEqual(u8, &contribution.file, 0) or std.mem.allEqual(u8, &contribution.recipe, 0) or contribution.artifact.kind != .algebraic_segment) return error.InvalidLakeIndexCatalog;

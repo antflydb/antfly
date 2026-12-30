@@ -21,6 +21,7 @@
 //! target LSN satisfies the configured async/remote-write/remote-apply policy.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const replication_policy = @import("durability_policy.zig");
 const Allocator = std.mem.Allocator;
 const backup_manifest = @import("../../storage/hot_standby/backup_manifest.zig");
@@ -611,7 +612,7 @@ pub const Primary = struct {
         if (entry.record.kind != .backup_start) return error.BackupStartNotFound;
         if (entry.record.payload_codec != .json) return error.BackupStartMismatch;
 
-        var parsed = std.json.parseFromSlice(BackupStartPayload, self.alloc, entry.record.payload, .{}) catch return error.BackupStartMismatch;
+        var parsed = record_reader.parseFromSlice(BackupStartPayload, self.alloc, entry.record.payload, .{}) catch return error.BackupStartMismatch;
         defer parsed.deinit();
 
         const start = parsed.value;
@@ -639,7 +640,7 @@ pub const Primary = struct {
         defer entry.deinit(self.alloc);
         if (entry.record.kind != .backup_start or entry.record.payload_codec != .json) return null;
 
-        var parsed = std.json.parseFromSlice(BackupStartPayload, self.alloc, entry.record.payload, .{}) catch return null;
+        var parsed = record_reader.parseFromSlice(BackupStartPayload, self.alloc, entry.record.payload, .{}) catch return null;
         defer parsed.deinit();
 
         const start = parsed.value;
@@ -715,7 +716,7 @@ pub const Primary = struct {
         defer start_entry.deinit(self.alloc);
         if (start_entry.record.kind != .backup_start or start_entry.record.payload_codec != .json) return error.BackupStartNotFound;
 
-        var parsed = std.json.parseFromSlice(BackupStartPayload, self.alloc, start_entry.record.payload, .{}) catch
+        var parsed = record_reader.parseFromSlice(BackupStartPayload, self.alloc, start_entry.record.payload, .{}) catch
             return error.BackupStartMismatch;
         defer parsed.deinit();
         const start = parsed.value;

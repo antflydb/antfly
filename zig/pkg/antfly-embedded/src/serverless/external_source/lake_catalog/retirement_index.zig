@@ -17,6 +17,8 @@
 //! catalog HEAD fences writers; individual object markers cannot provide that
 //! atomicity. Unpublished nodes are harmless and never authorize deletion.
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const storage = @import("objectstore");
 const types = @import("types.zig");
 const A = std.mem.Allocator;
@@ -118,7 +120,7 @@ pub const Index = struct {
         const path = try std.fmt.allocPrint(a, "{s}/warm-v1.json", .{self.prefix});
         var object = try self.client.getObject(self.bucket, path, .{ .skip_metadata_probe = true, .max_response_bytes = hint_bytes, .cancellation = types.contextCancellation(&context) });
         defer object.deinit(self.client.allocator);
-        const hints = try std.json.parseFromSliceLeaky(Hints, a, try decodeHint(a, object.body), .{ .allocate = .alloc_always });
+        const hints = try record_reader.parseFromSliceLeaky(Hints, a, try decodeHint(a, object.body), .{ .allocate = .alloc_always });
         if (hints.version != 1 or hints.nodes.len > hint_nodes) return error.InvalidLakeRetirementIndex;
         // Validate the entire hint before making any of it available.
         for (hints.nodes) |hint| {
@@ -215,7 +217,7 @@ pub const Index = struct {
         if (!std.mem.eql(u8, &digest(object.body), &hash)) return error.InvalidLakeRetirementIndex;
         const added_bytes = if (self.cache.contains(hash)) 0 else object.body.len;
         if (self.cached_bytes + added_bytes > 32 * 1024 * 1024) return error.LakeRetirementIndexBudgetExceeded;
-        const node = try std.json.parseFromSliceLeaky(Node, a, object.body, .{ .allocate = .alloc_always });
+        const node = try record_reader.parseFromSliceLeaky(Node, a, object.body, .{ .allocate = .alloc_always });
         try validate(node);
         try self.cache.put(a, hash, .{ .node = node, .durable = true });
         self.cached_bytes += added_bytes;
@@ -264,7 +266,7 @@ pub const Index = struct {
         const added_bytes = if (self.cache.contains(hash)) 0 else bytes.len;
         if (self.cached_bytes + added_bytes > 32 * 1024 * 1024) return error.LakeRetirementIndexBudgetExceeded;
         // Nodes written by a caller may borrow a short-lived URI slice.
-        const owned = try std.json.parseFromSliceLeaky(Node, a, bytes, .{ .allocate = .alloc_always });
+        const owned = try record_reader.parseFromSliceLeaky(Node, a, bytes, .{ .allocate = .alloc_always });
         try self.cache.put(a, hash, .{ .node = owned, .durable = durable });
         self.cached_bytes += added_bytes;
     }
@@ -392,11 +394,7 @@ pub const Index = struct {
         var items: std.ArrayList([]const u8) = .empty;
         try items.appendSlice(a, node.items);
         try items.appendSlice(a, uris);
-        std.mem.sort([]const u8, items.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        stable_sort.sort([]const u8, items.items, {}, bytewiseLess);
         var count: usize = 0;
         for (items.items) |uri| {
             if (count != 0 and std.mem.eql(u8, items.items[count - 1], uri)) continue;
@@ -427,11 +425,7 @@ pub const Index = struct {
         @memcpy(items[0..node.items.len], node.items);
         items[node.items.len] = uri;
         if (items.len <= 8) {
-            std.mem.sort([]const u8, items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.less);
+            stable_sort.sort([]const u8, items, {}, bytewiseLess);
             return self.write(.{ .items = items });
         }
         if (depth == 64) return error.LakeRetirementHashCollision;
@@ -943,4 +937,8 @@ test "external lake retirement optional hints preserve required reads near a dea
     try std.testing.expectError(error.LakeRetirementHintBudgetExceeded, reader.saveHints(&.{root}));
     try std.testing.expectEqual(after, memory.operationCount());
     try context.ensureActive();
+}
+
+fn bytewiseLess(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }

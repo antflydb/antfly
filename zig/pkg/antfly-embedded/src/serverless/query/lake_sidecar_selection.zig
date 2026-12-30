@@ -19,6 +19,7 @@
 //! stale artifacts and fall back to scanning.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const base_source = @import("../manifest/base_source.zig");
 const sidecar_manifest = @import("../segment/sidecar_manifest.zig");
@@ -140,7 +141,7 @@ pub fn planAlloc(
         ));
     }
 
-    std.mem.sort(Decision, decisions.items, {}, compareDecision);
+    stable_sort.sort(Decision, decisions.items, {}, compareDecision);
     return .{
         .decisions = try decisions.toOwnedSlice(alloc),
         .selected_count = summary.selected_count,

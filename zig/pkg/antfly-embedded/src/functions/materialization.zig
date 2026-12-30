@@ -15,6 +15,7 @@
 
 //! Versioned, immutable decision specifications stored by asset enrichment.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const d = @import("decisions.zig");
 const embeddings = @import("antfly_embeddings");
 const providers = @import("../common/provider_registry.zig");
@@ -27,7 +28,7 @@ pub const Specification = struct {
     embedders: d.Json = .null,
 };
 pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Specification) {
-    var parsed = try std.json.parseFromSlice(Specification, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Specification, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     _ = try d.text(.{ .string = parsed.value.version });
     try parsed.value.decider.validate();

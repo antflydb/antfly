@@ -21,6 +21,7 @@
 //!   - Pruner: 5 strategies (multi-index, min absolute, min ratio, std-dev, gap detection)
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 /// The key used by fusion weights, _index_scores and per-index profiles.
@@ -269,7 +270,7 @@ fn buildSortedHits(alloc: Allocator, score_map: *std.StringHashMapUnmanaged(Accu
 
     // Descending by score; ties by id, so every node orders them alike
     // (the map's iteration order is not stable across shards or runs).
-    std.mem.sort(FusionHit, hits, {}, struct {
+    stable_sort.sort(FusionHit, hits, {}, struct {
         fn cmp(_: void, a: FusionHit, b: FusionHit) bool {
             if (a.score != b.score) return a.score > b.score;
             return std.mem.lessThan(u8, a.doc_id, b.doc_id);

@@ -17,6 +17,7 @@
 //! worker streams retain their ordinary receipts; this certificate covers only
 //! generated requirements executed against the submitted source postimage.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const publication = @import("artifact_publication.zig");
 const provenance = @import("artifact_producer_provenance.zig");
 const Observation = @import("artifact_stream_observation.zig").Observation;
@@ -317,7 +318,7 @@ pub const Prepared = struct {
                 source_record.* = .{ .document_key = request.doc_key, .content_digest = source_digest, .timestamp = timestamp, .input_position = null };
                 const name = if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requests.requestEmbeddingName(request) else requests.requestArtifactName(request);
                 const mutations = by_scope.get(scopeIdentity(request.doc_key, name)) orelse std.ArrayList(publication.Mutation).empty;
-                std.mem.sort(publication.Mutation, mutations.items, {}, struct {
+                stable_sort.sort(publication.Mutation, mutations.items, {}, struct {
                     fn less(_: void, x: publication.Mutation, y: publication.Mutation) bool {
                         return std.mem.order(u8, x.key, y.key) == .lt;
                     }

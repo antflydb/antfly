@@ -17,6 +17,8 @@
 //! saved jobs never repeat a manifest's complete file list for every ancestor.
 //! Plans live beside the immutable maintenance journal, outside collected data.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const catalog = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog;
 const A = std.mem.Allocator;
@@ -153,7 +155,7 @@ pub const Store = struct {
         var actual: Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(result.body, &actual, .{});
         if (!std.mem.eql(u8, &actual, &hash)) return error.ArtifactIntegrityMismatch;
-        const page = try std.json.parseFromSliceLeaky(FrontierPage, self.a, result.body, .{ .allocate = .alloc_always });
+        const page = try record_reader.parseFromSliceLeaky(FrontierPage, self.a, result.body, .{ .allocate = .alloc_always });
         if (page.version != 1 or page.frames.len == 0 or page.frames.len > frontier_frames) return error.InvalidLakeVacuumPlan;
         if (page.parent) |parent| try validateFrontierRef(parent);
         for (page.frames) |frame| if (frame.hash.len != 64) return error.InvalidLakeVacuumPlan;
@@ -252,7 +254,7 @@ pub const Store = struct {
             if (reachable) |set| if (!set.contains(entry.key_ptr.*)) continue;
             try ranked.append(self.a, .{ .entry = .{ .hash = entry.key_ptr.*, .node = entry.value_ptr.node, .durable = entry.value_ptr.durable }, .cost = entry.value_ptr.bytes + 128 });
         }
-        std.mem.sort(Ranked, ranked.items, {}, struct {
+        stable_sort.sort(Ranked, ranked.items, {}, struct {
             fn less(_: void, left: Ranked, right: Ranked) bool {
                 if (left.cost != right.cost) return left.cost < right.cost;
                 return std.mem.lessThan(u8, left.entry.hash, right.entry.hash);
@@ -303,7 +305,7 @@ pub const Store = struct {
         if (result.body.len > self.budget) return error.LakeVacuumBudgetExceeded;
         self.budget -= result.body.len;
         if (!std.mem.eql(u8, &catalog.types.digestHex(result.body), hash)) return error.ArtifactIntegrityMismatch;
-        const node = try std.json.parseFromSliceLeaky(Node, self.a, result.body, .{ .allocate = .alloc_always });
+        const node = try record_reader.parseFromSliceLeaky(Node, self.a, result.body, .{ .allocate = .alloc_always });
         if (node.children.len > fanout) return error.InvalidLakeVacuumPlan;
         try self.nodes.put(self.a, try self.a.dupe(u8, hash), .{ .node = node, .bytes = result.body.len, .durable = true });
         return node;

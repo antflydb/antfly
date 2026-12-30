@@ -17,6 +17,7 @@
 //! The caller obtains the expected binding/root scope independently from the
 //! metadata owner; metadata rechecks that authority when accepting evidence.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const job = local.storage_db_relational_schema_owner_contract;
 const roots = @import("../store_root_attestation.zig");
@@ -570,7 +571,7 @@ fn expectHybridReceipt(original: anytype) !void {
     const wire = try std.json.Stringify.valueAlloc(a, hybrid, .{});
     try std.testing.expect(std.mem.indexOf(u8, wire, "\"schema_validation_mldsa87\":\"") != null);
     if (@hasDecl(Receipt, "max_wire_bytes")) try std.testing.expect(wire.len <= Receipt.max_wire_bytes);
-    const decoded = try std.json.parseFromSliceLeaky(Receipt, a, wire, .{});
+    const decoded = try record_reader.parseFromSliceLeaky(Receipt, a, wire, .{});
     try decoded.verifyCountersignature(a, &public);
     var stripped = decoded;
     stripped.schema_validation_mldsa87 = null;

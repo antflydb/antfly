@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const Allocator = std.mem.Allocator;
 const indexes_openapi = @import("antfly_indexes_openapi");
@@ -1388,7 +1390,7 @@ pub const HttpHandler = struct {
     /// at a time: `{"from": key, "limit": n}` (both optional).
     fn handleTableEnrichmentCounts(self: *HttpHandler, table_name: []const u8, body: []const u8) !HttpResponse {
         const Request = struct { from: []const u8 = "", limit: usize = 1000 };
-        var parsed = std.json.parseFromSlice(Request, self.alloc, if (std.mem.trim(u8, body, " \t\r\n").len == 0) "{}" else body, .{}) catch return try textResponse(self.alloc, 400, "invalid counts request");
+        var parsed = record_reader.parseFromSlice(Request, self.alloc, if (std.mem.trim(u8, body, " \t\r\n").len == 0) "{}" else body, .{}) catch return try textResponse(self.alloc, 400, "invalid counts request");
         defer parsed.deinit();
         if (parsed.value.limit == 0 or parsed.value.limit > 100_000) return try textResponse(self.alloc, 400, "limit must be between 1 and 100000");
         var table = (try self.catalog.getTableAlloc(self.alloc, table_name)) orelse return try textResponse(self.alloc, 404, "not found");
@@ -1803,7 +1805,7 @@ pub const HttpHandler = struct {
         cancellation: CancellationToken,
     ) anyerror![]u8 {
         try cancellation.check();
-        var contract_request = std.json.parseFromSlice(metadata_openapi.QueryRequest, self.alloc, body, .{
+        var contract_request = record_reader.parseFromSlice(metadata_openapi.QueryRequest, self.alloc, body, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         }) catch return error.InvalidQueryRequest;
@@ -1815,7 +1817,7 @@ pub const HttpHandler = struct {
         const primary_body = rewrite.body;
         defer self.alloc.free(primary_body);
 
-        var primary_request = std.json.parseFromSlice(metadata_openapi.QueryRequest, self.alloc, primary_body, .{
+        var primary_request = record_reader.parseFromSlice(metadata_openapi.QueryRequest, self.alloc, primary_body, .{
             .allocate = .alloc_always,
         }) catch return error.InvalidQueryRequest;
         defer primary_request.deinit();
@@ -2133,7 +2135,7 @@ pub const HttpHandler = struct {
     }
 
     fn parsePublicAggregationsJsonAlloc(alloc: Allocator, body: []const u8) !?[]u8 {
-        var public_request = std.json.parseFromSlice(metadata_openapi.QueryRequest, alloc, body, .{
+        var public_request = record_reader.parseFromSlice(metadata_openapi.QueryRequest, alloc, body, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         }) catch return error.InvalidQueryRequest;
@@ -2261,7 +2263,7 @@ pub const HttpHandler = struct {
             }.cancelled else null,
         });
         defer response.deinit();
-        const results = std.json.parseFromSliceLeaky(
+        const results = record_reader.parseFromSliceLeaky(
             []db_mod.aggregations.SearchAggregationResult,
             alloc,
             response.bytes(),
@@ -2752,7 +2754,7 @@ pub const HttpHandler = struct {
         diagnostics: ?*api_operation.RequestDiagnostics,
     ) anyerror![]u8 {
         try cancellation.check();
-        var contract_request = std.json.parseFromSlice(metadata_openapi.QueryRequest, self.alloc, body, .{
+        var contract_request = record_reader.parseFromSlice(metadata_openapi.QueryRequest, self.alloc, body, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         }) catch return error.InvalidQueryRequest;
@@ -7358,7 +7360,7 @@ const PublicGraphRequestCache = struct {
             }
         }
         std.debug.assert(locator_count == pending_count);
-        std.mem.sort(PublicDocumentBodyPrefetch, locators[0..locator_count], {}, PublicDocumentBodyPrefetch.lessThan);
+        stable_sort.sort(PublicDocumentBodyPrefetch, locators[0..locator_count], {}, PublicDocumentBodyPrefetch.lessThan);
         locator_count = deduplicateSortedDocumentPrefetches(locators[0..locator_count]).len;
 
         var cursor: usize = 0;
@@ -7559,7 +7561,7 @@ const PublicGraphRequestCache = struct {
             slot.body = .moved;
             out_idx += 1;
         }
-        std.mem.sort(PublicDocumentRef, out, {}, lessPublicDocumentRef);
+        stable_sort.sort(PublicDocumentRef, out, {}, lessPublicDocumentRef);
         try self.retained_lease.resize(self.retained_lease.bytes - base_retained_bytes);
         base_retained_bytes = 0;
         return out;
@@ -9428,7 +9430,7 @@ fn cloneMaterializedDocumentsAlloc(alloc: Allocator, docs: []const query_materia
 }
 
 fn parseHeadPublishRequest(alloc: Allocator, body: []const u8) !api_types.HeadPublishRequest {
-    var parsed = try std.json.parseFromSlice(api_types.HeadPublishRequest, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(api_types.HeadPublishRequest, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -9444,7 +9446,7 @@ fn parseIngestBatchRequest(alloc: Allocator, namespace: []const u8, body: []cons
         mutations: []ParsedMutation,
     };
 
-    var parsed = try std.json.parseFromSlice(ParsedRequest, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(ParsedRequest, alloc, body, .{});
     defer parsed.deinit();
 
     const mutations = try alloc.alloc(api_types.DocumentMutation, parsed.value.mutations.len);
@@ -9588,7 +9590,7 @@ test "serverless public table mutation admission lowers embedded object document
 
 fn parseEnsureNamespaceRequest(alloc: Allocator, body: []const u8) !api_types.EnsureNamespaceRequest {
     if (std.mem.trim(u8, body, &std.ascii.whitespace).len == 0) return .{};
-    var parsed = try std.json.parseFromSlice(api_types.EnsureNamespaceRequest, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(api_types.EnsureNamespaceRequest, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -9625,7 +9627,7 @@ fn parseEnsureTableRequest(alloc: Allocator, body: []const u8) !api_types.Ensure
 
     if (std.mem.trim(u8, body, &std.ascii.whitespace).len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(EnsureTableRequestInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(EnsureTableRequestInput, alloc, body, .{});
     defer parsed.deinit();
     // The serialized spelling has precedence. It must not mask a managed
     // directive supplied alongside it through the structured spelling.
@@ -9764,7 +9766,7 @@ fn encodeServerlessIndexListWithGraphMetricsAlloc(
 ) ![]u8 {
     const config_map_json = try indexes_api.encodeIndexConfigMap(alloc, indexes_json);
     defer alloc.free(config_map_json);
-    var parsed = try std.json.parseFromSlice(JsonValueMap, alloc, config_map_json, .{});
+    var parsed = try record_reader.parseFromSlice(JsonValueMap, alloc, config_map_json, .{});
     defer parsed.deinit();
 
     var out = std.ArrayListUnmanaged(u8).empty;
@@ -10267,7 +10269,7 @@ fn validateServerlessIndexCatalog(alloc: Allocator, indexes_json: []const u8) !v
         else => return error.InvalidTableIndexMetadata,
     };
     defer build_mod.graph_metric_config.freeIndexSpecs(alloc, graph_metric_specs);
-    var parsed = try std.json.parseFromSlice(JsonValueMap, alloc, indexes_json, .{});
+    var parsed = try record_reader.parseFromSlice(JsonValueMap, alloc, indexes_json, .{});
     defer parsed.deinit();
 
     // Named enrichments (#1791) are validated as a whole.
@@ -10352,7 +10354,7 @@ fn serverlessIndexUsesArtifactSources(kind: []const u8, config: std.json.Value) 
 
 fn validateServerlessAlgebraicIndexConfig(alloc: Allocator, value: std.json.Value) !void {
     if (value != .object) return error.InvalidTableIndexMetadata;
-    var parsed = std.json.parseFromValue(db_mod.algebraic.index.Config, alloc, value, .{
+    var parsed = record_reader.parseFromValue(db_mod.algebraic.index.Config, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch return error.InvalidTableIndexMetadata;
@@ -10362,7 +10364,7 @@ fn validateServerlessAlgebraicIndexConfig(alloc: Allocator, value: std.json.Valu
 }
 
 fn parseNamespacePolicyRequest(alloc: Allocator, body: []const u8) !api_types.NamespacePolicyRequest {
-    var parsed = try std.json.parseFromSlice(api_types.NamespacePolicyRequest, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(api_types.NamespacePolicyRequest, alloc, body, .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -10797,7 +10799,7 @@ fn jsonSliceResponse(alloc: Allocator, status: u16, body: []const u8) !HttpRespo
 }
 
 fn parseJsonResponseBody(comptime T: type, alloc: Allocator, body: []const u8) !T {
-    var parsed = try std.json.parseFromSlice(T, alloc, body, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(T, alloc, body, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     return parsed.value;
 }
@@ -10888,7 +10890,7 @@ const OwnedJsonValueSlice = struct {
 };
 
 fn parseTestQueryHitsAlloc(alloc: Allocator, body: []const u8) !OwnedJsonValueSlice {
-    var parsed = try std.json.parseFromSlice([]const TestQueryHitInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice([]const TestQueryHitInput, alloc, body, .{});
     defer parsed.deinit();
 
     const hits = try alloc.alloc(std.json.Value, parsed.value.len);
@@ -10986,7 +10988,7 @@ fn parseServerlessIndexStatusTestResponse(
         parsed_name.object.get("config").?.object.get("name").?.string,
     );
 
-    const parsed = try std.json.parseFromSlice(ServerlessIndexStatusTestResponse, alloc, body, .{
+    const parsed = try record_reader.parseFromSlice(ServerlessIndexStatusTestResponse, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     try std.testing.expectEqualStrings(expected_name, parsed.value.config.name);

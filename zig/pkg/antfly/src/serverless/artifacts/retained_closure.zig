@@ -19,6 +19,7 @@
 //! Payload hashes remain verified by normal reads. This is never a proof for
 //! a mutable backend or a substitute for a publication/reader lease.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const api = @import("store.zig");
 const Fs = @import("fs_store.zig").FsStore;
 const Token = @import("antfly_cancellation").CancellationToken;
@@ -196,7 +197,7 @@ fn load(fs: *Fs, a: A, id: []const u8, token: Token) !Certificate {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes[41..], &digest, .{});
     if (!std.mem.eql(u8, &digest, bytes[9..41])) return error.InvalidRetentionCertificate;
-    const cert = try std.json.parseFromSliceLeaky(Certificate, a, bytes[41..], .{});
+    const cert = try record_reader.parseFromSliceLeaky(Certificate, a, bytes[41..], .{});
     if (cert.version != 1 or !std.mem.eql(u8, cert.root, id) or cert.witnesses.len == 0 or cert.witnesses.len > 4096) return error.InvalidRetentionCertificate;
     const root_scope = (try api.uploadScopeFromArtifactId(id)) orelse return error.InvalidRetentionCertificate;
     var includes_root = false;

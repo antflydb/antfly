@@ -18,6 +18,7 @@
 //! without linking storage internals.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const resolution = @import("enrichment/context_resolution.zig");
 const sources = @import("enrichment/context_sources.zig");
@@ -244,7 +245,7 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
         mode: ?[]const u8 = null,
         context: ?struct { op: ?[]const u8 = null } = null,
     };
-    var header = std.json.parseFromSlice(Header, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var header = record_reader.parseFromSlice(Header, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -301,7 +302,7 @@ pub fn checkStatementBinding(a: Allocator, source_id: u64, request: []const u8, 
         (kind == .sql and audience.graph != null) or (kind == .cypher and audience.sql_table_id != null)) return error.InvalidDependencyState;
     if (audience.graph) |graph| {
         const Spec = struct { cypher: struct { graph: []const u8 } };
-        var requested = try std.json.parseFromSlice(Spec, a, request, .{ .ignore_unknown_fields = true });
+        var requested = try record_reader.parseFromSlice(Spec, a, request, .{ .ignore_unknown_fields = true });
         defer requested.deinit();
         if (!std.mem.eql(u8, graph.name, requested.value.cypher.graph)) return error.InvalidDependencyState;
     }

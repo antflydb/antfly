@@ -19,6 +19,7 @@
 //! claims without pretending that a single-table transfer owns its parents.
 const h = @import("handles.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const tables = @import("tables.zig");
 const portable = @import("../storage/portable_backup.zig");
 const store_mod = @import("../storage/docstore.zig");
@@ -841,7 +842,7 @@ fn stageManaged(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, p
         const bytes = try alloc.alloc(u8, len);
         defer alloc.free(bytes);
         try archive.readAll(bytes, true);
-        slot.* = try std.json.parseFromSliceLeaky(catalog_mod.Record, owned, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        slot.* = try record_reader.parseFromSliceLeaky(catalog_mod.Record, owned, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         const desc = slot.protection orelse return error.InvalidBackupRequest;
         try desc.requireStable();
         if (desc.retired_generations != null) return error.InvalidBackupRequest;
@@ -936,7 +937,7 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
 /// Only context declarations outlive decoding a single catalog.
 fn appendDeclarations(a: std.mem.Allocator, scratch: std.mem.Allocator, declared: *std.ArrayListUnmanaged(ctx.DeclaredEnrichment), id: ?u64, raw: []const u8) !void {
     const Entry = struct { name: []const u8, context_sources_json: []const u8 = "" };
-    const parsed = std.json.parseFromSlice([]const Entry, scratch, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice([]const Entry, scratch, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidBackupRequest,
     };

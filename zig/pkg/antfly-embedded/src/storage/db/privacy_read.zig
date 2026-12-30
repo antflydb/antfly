@@ -17,6 +17,7 @@
 //! exact primary source, admitted catalog and published output independently.
 //! Callers must additionally fence their index generation before ranking.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const document = @import("../../privacy/document.zig");
 const contract = @import("../../privacy/contract.zig");
 const serving = @import("../../privacy/serving.zig");
@@ -63,7 +64,7 @@ pub fn captureWithBudget(db: anytype, a: A, budget: ?*@import("artifact_scan_bud
     const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     const config = parsed.value.object.get("config") orelse return error.InvalidPrivacyProducer;
     const value = config.object.get(document.config_key) orelse return null;
-    const policy = try std.json.parseFromValue(contract.Policy, a, value, .{});
+    const policy = try record_reader.parseFromValue(contract.Policy, a, value, .{});
     const prepared = try contract.PreparedPolicy.init(a, policy.value);
     return .{ .producer_json = raw, .artifact_name = if (guard != null) (if (policy.value.mode == .redact_for_search_and_ai) try document.protectedArtifactName(a, prepared.version) else document.artifact_name) else artifact_name, .prepared = prepared, .native = !try db.maintenanceRequiresOrderedApply() };
 }
@@ -155,7 +156,7 @@ fn failureObservation(a: A, snapshot: PolicySnapshot, key: []const u8, source: [
     const value = read.get(state_key.items) catch |err| if (err == error.NotFound) return .{} else return err;
     if (value.len == 0 or value[0] != '{') return .{};
     const Marker = struct { privacy_failure: struct { sequence: u64 = 0, policy_version: []const u8, source_fingerprint: []const u8, error_code: []const u8 } };
-    var marker = std.json.parseFromSlice(Marker, a, value, .{}) catch return .{};
+    var marker = record_reader.parseFromSlice(Marker, a, value, .{}) catch return .{};
     defer marker.deinit();
     var original = try std.json.parseFromSlice(std.json.Value, a, source, .{ .parse_numbers = false });
     defer original.deinit();

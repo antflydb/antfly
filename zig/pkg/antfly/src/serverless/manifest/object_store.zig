@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 fn transportCancellationRequested(raw: *const anyopaque) bool {
@@ -214,7 +215,7 @@ pub const ObjectStore = struct {
             next_token = null;
             if (continuation_token == null) break;
         }
-        std.mem.sort(u64, versions.items, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, versions.items, {}, std.sort.asc(u64));
         return try versions.toOwnedSlice(alloc);
     }
 

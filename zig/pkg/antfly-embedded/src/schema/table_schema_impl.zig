@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const schema_regex = @import("antfly_regex");
 const geo_mod = @import("../search/geo.zig");
 const storage_schema = @import("../storage/schema.zig");
@@ -907,7 +909,7 @@ pub fn namedTypeReferencesAlloc(alloc: std.mem.Allocator, value: std.json.Value)
             try ids.append(alloc, id);
         };
     }
-    std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, ids.items, {}, std.sort.asc(u64));
     var count: usize = 0;
     for (ids.items) |id| {
         if (count == 0 or ids.items[count - 1] != id) {
@@ -3193,7 +3195,7 @@ fn parseTableSchemaValueMode(alloc: std.mem.Allocator, value: std.json.Value, un
         if (indexes != .array or indexes.array.items.len > 4096) return error.InvalidSchemaUpdateRequest;
         const index_json = try std.json.Stringify.valueAlloc(alloc, indexes, .{});
         defer alloc.free(index_json);
-        parsed.relational_indexes = std.json.parseFromSlice([]const relational_wire.RelationalIndexDefinition, alloc, index_json, .{
+        parsed.relational_indexes = record_reader.parseFromSlice([]const relational_wire.RelationalIndexDefinition, alloc, index_json, .{
             .allocate = .alloc_always,
             .parse_numbers = false,
         }) catch |err| switch (err) {
@@ -3231,7 +3233,7 @@ fn parseTableSchemaValueMode(alloc: std.mem.Allocator, value: std.json.Value, un
         // an owned token stream so strings/blobs outlive the request DOM.
         const checks_json = try std.json.Stringify.valueAlloc(alloc, checks, .{});
         defer alloc.free(checks_json);
-        parsed.checks = std.json.parseFromSlice([]const relational_wire.RelationalCheckConstraint, alloc, checks_json, .{
+        parsed.checks = record_reader.parseFromSlice([]const relational_wire.RelationalCheckConstraint, alloc, checks_json, .{
             .allocate = .alloc_always,
             .parse_numbers = false,
         }) catch |err| switch (err) {
@@ -3286,7 +3288,7 @@ fn parseRelationalDeclarations(comptime T: type, alloc: std.mem.Allocator, value
     // after the request DOM retires, just as index and CHECK declarations do.
     const bytes = try std.json.Stringify.valueAlloc(alloc, value, .{});
     defer alloc.free(bytes);
-    var parsed = std.json.parseFromSlice([]const T, alloc, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice([]const T, alloc, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSchemaUpdateRequest,
     };

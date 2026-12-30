@@ -17,6 +17,7 @@
 //! bounded binary endpoints. Authenticate and bind authority before calling
 //! the owner. Once the call can submit, keep the outcome conservative.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
 const httpx = @import("httpx");
 const metadata_authority = @import("authority.zig");
@@ -48,12 +49,12 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     defer if (population) |*value| value.deinit();
     const input: Call = if (raw_population) blk: {
         if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("population admission requires raw transport");
-        population = std.json.parseFromSlice(@import("query_population_job.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid population job control");
+        population = record_reader.parseFromSlice(@import("query_population_job.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid population job control");
         if (!population.?.value.isMutation()) return ctx.status(415).text("population observations require catalog read transport");
         break :blk .{ .query_population_job = population.?.value };
     } else if (raw_scope) blk: {
         if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("lifecycle submission requires raw transport");
-        scope = std.json.parseFromSlice(@import("retirement/scope/wire.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid scope retirement");
+        scope = record_reader.parseFromSlice(@import("retirement/scope/wire.zig").Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid scope retirement");
         break :blk .{ .scope_retirement_submit = scope.?.value };
     } else if (raw_retirement) blk: {
         if (!std.mem.eql(u8, ctx.header("content-type") orelse "", "application/octet-stream")) return ctx.status(415).text("lifecycle submission requires raw transport");
@@ -63,7 +64,7 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
             return ctx.status(415).text("schema validation requires binary transport");
         break :blk .{ .schema_validation_submit = body };
     } else blk: {
-        parsed = std.json.parseFromSlice(Call, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid catalog request");
+        parsed = record_reader.parseFromSlice(Call, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid catalog request");
         switch (parsed.?.value.wire()) {
             .catalog, .store_bound => {},
             else => return ctx.status(415).text("catalog operation requires its dedicated transport"),

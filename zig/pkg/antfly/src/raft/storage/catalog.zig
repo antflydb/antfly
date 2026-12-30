@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const snapshot_files = @import("../../storage/snapshot_files.zig");
@@ -1256,7 +1258,7 @@ pub const FileReplicaCatalog = struct {
             if (record_count >= max_replica_catalog_records)
                 return error.ReplicaCatalogTooLarge;
             updateCatalogDigest(&hasher, line);
-            var parsed = std.json.parseFromSlice(ReplicaRecord, self.alloc, line, .{
+            var parsed = record_reader.parseFromSlice(ReplicaRecord, self.alloc, line, .{
                 .allocate = .alloc_always,
             }) catch return error.InvalidReplicaCatalog;
             defer parsed.deinit();
@@ -1322,7 +1324,7 @@ pub const FileReplicaCatalog = struct {
         var count: usize = 0;
         while (values.next()) |record| : (count += 1) records[count] = record;
         std.debug.assert(count == records.len);
-        std.mem.sort(*const ReplicaRecord, records, {}, struct {
+        stable_sort.sort(*const ReplicaRecord, records, {}, struct {
             fn lessThan(_: void, lhs: *const ReplicaRecord, rhs: *const ReplicaRecord) bool {
                 return lhs.group_id < rhs.group_id;
             }

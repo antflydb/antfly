@@ -17,6 +17,8 @@
 //! writer revalidates the table cut and every signed owner; preparing a plan
 //! never reserves a table, installs a fence, or authorizes root replacement.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const admission = @import("../../metadata/schema_validation/admission.zig");
 const plans = @import("../../metadata/schema_validation/plan.zig");
@@ -56,7 +58,7 @@ pub fn prepare(source: anytype, owners: anytype, alloc: std.mem.Allocator, io: s
     const bytes = try source.systemCatalog(alloc, context, .{ .schema_validation_prepare = request });
     defer alloc.free(bytes);
     if (bytes.len == 0 or bytes.len > admission.max_wire_bytes) return error.InvalidCatalogRecord;
-    var cut = try std.json.parseFromSlice(admission.Cut, alloc, bytes, .{ .allocate = .alloc_always });
+    var cut = try record_reader.parseFromSlice(admission.Cut, alloc, bytes, .{ .allocate = .alloc_always });
     defer cut.deinit();
     return build(owners, alloc, io, context, cut.value, request);
 }
@@ -99,7 +101,7 @@ pub fn build(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context: ope
                 // The returned plan owns all configuration strings after the
                 // transient route/catalog capture has been released.
                 const bytes = try std.json.Stringify.valueAlloc(a, captured.value, .{});
-                const value = try std.json.parseFromSliceLeaky(contract.ForeignKeySource, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+                const value = try record_reader.parseFromSliceLeaky(contract.ForeignKeySource, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
                 break :block .{ .foreign_keys = value };
             } else return error.ForeignKeyValidationRequired;
         },
@@ -184,7 +186,7 @@ pub fn buildType(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context:
     const previous_bytes = try previous.encode(a);
     const before_type = (try types.records.Record.decode(a, previous_bytes)).value;
     const request_bytes = try std.json.Stringify.valueAlloc(a, request, .{});
-    const intent_request = try std.json.parseFromSliceLeaky(types.Mutation, a, request_bytes, .{ .allocate = .alloc_always });
+    const intent_request = try record_reader.parseFromSliceLeaky(types.Mutation, a, request_bytes, .{ .allocate = .alloc_always });
     var after_type = before_type;
     after_type.identity.generation = std.math.add(u32, before_type.identity.generation, 1) catch return error.CatalogRevisionExhausted;
     switch (request.operation) {
@@ -307,7 +309,7 @@ pub fn buildSequenceRetirement(owners: anytype, alloc: std.mem.Allocator, io: st
     errdefer arena.deinit();
     const a = arena.allocator();
     const request_bytes = try std.json.Stringify.valueAlloc(a, request, .{});
-    const owned_request = try std.json.parseFromSliceLeaky(sequences.Mutation, a, request_bytes, .{ .allocate = .alloc_always });
+    const owned_request = try record_reader.parseFromSliceLeaky(sequences.Mutation, a, request_bytes, .{ .allocate = .alloc_always });
     const change: plans.SequenceChange = .{ .request = owned_request, .before = previous, .database_id = retirement.database_id, .references = retirement.references };
     const selection: contract.InputSelection = .{ .sequence_default_removal = change.selector() };
     var id: [16]u8 = undefined;
@@ -352,7 +354,7 @@ pub fn buildTableRetirement(owners: anytype, alloc: std.mem.Allocator, io: std.I
     // Own the selection's variable strings independently of the caller's
     // manifest arena, which can be released after this function returns.
     const selector_json = try std.json.Stringify.valueAlloc(a, manifest.selection, .{});
-    const selector = try std.json.parseFromSliceLeaky(local.system_catalog_dependency_retirement.Selection, a, selector_json, .{ .allocate = .alloc_always });
+    const selector = try record_reader.parseFromSliceLeaky(local.system_catalog_dependency_retirement.Selection, a, selector_json, .{ .allocate = .alloc_always });
     const selection: contract.InputSelection = .{ .dependent_object_retirement = selector };
     const pairs = try a.alloc(plans.TablePair, manifest.survivors.len);
     for (manifest.survivors, pairs) |pair, *owned| owned.* = .{ .before = try manager.cloneTable(a, pair.before), .after = try manager.cloneTable(a, pair.after) };
@@ -363,7 +365,7 @@ pub fn buildTableRetirement(owners: anytype, alloc: std.mem.Allocator, io: std.I
         if (std.mem.readInt(u64, id[0..8], .little) != 0 and std.mem.readInt(u64, id[8..16], .little) != 0 and !std.mem.eql(u8, &id, &head.lookup.id)) break;
     }
     const ranges = try a.dupe(local.common_topology_records.RangeRecord, manifest.survivor_ranges);
-    std.mem.sort(local.common_topology_records.RangeRecord, ranges, {}, struct {
+    stable_sort.sort(local.common_topology_records.RangeRecord, ranges, {}, struct {
         fn less(_: void, left: local.common_topology_records.RangeRecord, right: local.common_topology_records.RangeRecord) bool {
             if (left.table_id != right.table_id) return left.table_id < right.table_id;
             return std.mem.order(u8, left.start_key, right.start_key) == .lt;
@@ -386,7 +388,7 @@ pub fn buildPartition(owners: anytype, alloc: std.mem.Allocator, io: std.Io, con
     errdefer arena.deinit();
     const a = arena.allocator();
     const change_json = try std.json.Stringify.valueAlloc(a, .{ .transition = input_selection, .guards = input_guards }, .{});
-    const change = try std.json.parseFromSliceLeaky(struct { transition: local.schema_table_partitions.Transition, guards: plans.PartitionGuards }, a, change_json, .{ .allocate = .alloc_always });
+    const change = try record_reader.parseFromSliceLeaky(struct { transition: local.schema_table_partitions.Transition, guards: plans.PartitionGuards }, a, change_json, .{ .allocate = .alloc_always });
     const selection: contract.InputSelection = .{ .partition_membership = change.transition };
     const pairs = try a.alloc(plans.TablePair, 2);
     for (before, pairs) |table, *pair| {
@@ -425,7 +427,7 @@ pub fn buildInitialPartition(owners: anytype, alloc: std.mem.Allocator, io: std.
     errdefer arena.deinit();
     const a = arena.allocator();
     const encoded_birth = try std.json.Stringify.valueAlloc(a, birth, .{});
-    const owned = try std.json.parseFromSliceLeaky(@import("../../metadata/initial_partition.zig").Intent, a, encoded_birth, .{ .allocate = .alloc_always });
+    const owned = try record_reader.parseFromSliceLeaky(@import("../../metadata/initial_partition.zig").Intent, a, encoded_birth, .{ .allocate = .alloc_always });
     const selection: contract.InputSelection = .{ .partition_membership = owned.transition };
     const pairs = [_]plans.TablePair{.{ .before = owned.parent_before, .after = owned.parent_after }};
     var id: [16]u8 = undefined;

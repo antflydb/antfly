@@ -18,6 +18,7 @@
 //! Eight in-flight owners bound response memory and avoid serial network RTTs
 //! across a table. Publication still checks the final topology after joining.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const native = @import("antfly_local_sources");
 const catalog = @import("../api/table_catalog.zig");
 const resources = native.storage_resource_manager;
@@ -59,7 +60,7 @@ pub fn collect(job: anytype, a: A, definition: work.Definition, partition: nativ
                 const request = try std.json.Stringify.valueAlloc(owned, query, .{});
                 const response = try lookup(self.job, owned, fence, "", request, .read_index);
                 defer owned.free(response);
-                const page = try std.json.parseFromSliceLeaky(reads.SourcePage, owned, response, .{ .allocate = .alloc_always });
+                const page = try record_reader.parseFromSliceLeaky(reads.SourcePage, owned, response, .{ .allocate = .alloc_always });
                 var namespace: [24]u8 = undefined;
                 std.mem.writeInt(u64, namespace[0..8], route.identity_namespace.table_id, .big);
                 std.mem.writeInt(u64, namespace[8..16], route.identity_namespace.shard_id, .big);

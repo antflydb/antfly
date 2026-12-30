@@ -16,6 +16,7 @@
 //! RowSource batch assembly for the first supported Parquet scan path.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cacheAllocator = @import("antfly_platform").allocator.concurrentFallback;
 const Allocator = std.mem.Allocator;
 const external_binding = @import("../external_source/catalog_binding.zig");
@@ -903,7 +904,7 @@ const PersistentObjectRangeCacheState = struct {
             std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
             if (!std.mem.eql(u8, &digest, bytes[45..77])) return false;
         }
-        const parsed = std.json.parseFromSlice([]const InventoryRecord, self.alloc, payload, .{}) catch return false;
+        const parsed = record_reader.parseFromSlice([]const InventoryRecord, self.alloc, payload, .{}) catch return false;
         defer parsed.deinit();
         if (parsed.value.len > self.policy.max_entries or parsed.value.len > 65_536) return false;
         var total: u64 = 0;

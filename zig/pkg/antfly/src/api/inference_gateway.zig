@@ -15,6 +15,7 @@
 
 //! HTTP adaptation only. Named execution lives in the shared task layer.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const sources = @import("antfly_local_sources");
 const registry = sources.common_provider_registry;
@@ -971,7 +972,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                 }
             }
             if (cfg.rate_limit != null) return error.UnsupportedLocalRateLimit;
-            _ = std.json.parseFromValue(@import("inference_api").GenerateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
+            _ = record_reader.parseFromValue(@import("inference_api").GenerateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
             try named.capabilities(target).require(try tasks.chatRequirements(request));
             const body = try tasks.chatBody(a, try tasks.withGenerationOptions(cfg, try generationOptions(a, request)), request);
             if (cfg.url.len != 0) return forwardEndpoint(server, ctx, cfg.url, cfg.api_key, execution_options.operation orelse "generate", body, fallback, observation, execution_options);
@@ -1140,7 +1141,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
             } else &.{};
             var result = try executor.read(a, try target.idAlloc(a), .{
                 .audio = audio,
-                .audio_options = if (request.object.get("audio_options")) |value| (if (value == .null) null else std.json.parseFromValueLeaky(@import("inference_api").AudioReadOptions, a, value, .{}) catch return error.InvalidInferenceRequest) else null,
+                .audio_options = if (request.object.get("audio_options")) |value| (if (value == .null) null else record_reader.parseFromValueLeaky(@import("inference_api").AudioReadOptions, a, value, .{}) catch return error.InvalidInferenceRequest) else null,
                 .images = urls,
                 .prompt = if (request.object.get("prompt")) |v| try string(v) else null,
                 .max_tokens = if (request.object.get("max_tokens")) |v| try integer(v) else null,
@@ -1223,7 +1224,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
         },
         .transcribe => {
             const Api = @import("inference_api");
-            const body = std.json.parseFromValue(Api.DictateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
+            const body = record_reader.parseFromValue(Api.DictateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
             const value = body.value;
             const cleanup = generating.dictation;
             const options = cleanup.Options{
@@ -1352,7 +1353,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
         .synthesize => {
             var adapted = request;
             _ = adapted.object.swapRemove("model");
-            const parsed = std.json.parseFromValue(@import("antfly_synthesizing").Request, a, adapted, .{}) catch |err| return payloads.requestParseError(err);
+            const parsed = record_reader.parseFromValue(@import("antfly_synthesizing").Request, a, adapted, .{}) catch |err| return payloads.requestParseError(err);
             var result = try executor.synthesize(a, name, parsed.value);
             defer @import("antfly_synthesizing").deinitResult(a, &result);
             if (result.audio) |audio| {
@@ -1868,7 +1869,7 @@ fn generationOptions(a: std.mem.Allocator, request: Json) !tasks.GenerationOptio
 
 fn prepareGeneration(a: std.mem.Allocator, cfg: generating.GeneratorConfig, request: Json, operation: []const u8) !PreparedGeneration {
     if (cfg.provider == .antfly and std.mem.eql(u8, operation, "generate")) {
-        _ = std.json.parseFromValue(@import("inference_api").GenerateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
+        _ = record_reader.parseFromValue(@import("inference_api").GenerateRequest, a, request, .{}) catch |err| return payloads.requestParseError(err);
     } else try only(request, &.{ "model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature", "tools", "tool_choice", "response_format", "top_p", "frequency_penalty", "presence_penalty", "stream_options", "seed", "stop" });
     var requirements = try tasks.chatRequirements(request);
     if (cfg.tools_json != null) requirements.tools = true;
@@ -2157,7 +2158,7 @@ fn parseBatchItemResponse(a: std.mem.Allocator, body: ?[]const u8) !Json {
     if (parsed != .object) return error.InvalidInferenceResponse;
     // Validate the shared generation contract, then return the original tree:
     // provider extensions (including refusal and usage details) must survive.
-    const response = std.json.parseFromValue(@import("inference_api").GenerateResponse, a, parsed, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const response = record_reader.parseFromValue(@import("inference_api").GenerateResponse, a, parsed, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidInferenceResponse,
     };
@@ -2218,7 +2219,7 @@ fn predictorCatalog(a: std.mem.Allocator, server: anytype, control: @import("ant
         const items = parsed.object.get("predictors") orelse continue;
         if (items != .object) continue;
         for (items.object.keys(), items.object.values()) |name, info| {
-            const typed = std.json.parseFromValue(@import("inference_api").PredictorInfo, a, info, .{ .ignore_unknown_fields = true }) catch continue;
+            const typed = record_reader.parseFromValue(@import("inference_api").PredictorInfo, a, info, .{ .ignore_unknown_fields = true }) catch continue;
             if (typed.value.num_features <= 0 or typed.value.num_outputs <= 0) continue;
             if (typed.value.feature_names) |names| if (names.len != @as(u64, @intCast(typed.value.num_features))) continue;
             try items_by_name.object.put(a, name, info);

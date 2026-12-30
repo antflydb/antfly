@@ -16,6 +16,7 @@
 //! Durable, bounded source materialization. Only manifest-declared primary and
 //! catalog files are needed to decode rows; fresh targets rebuild projections.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const backups = @import("backups.zig");
 const local = @import("antfly_local_sources");
 const native = local.storage_db_native_backup;
@@ -460,7 +461,7 @@ fn applyDownloadRange(alloc: std.mem.Allocator, io: std.Io, root: []const u8, st
 }
 
 fn parseTransferCheckpoint(alloc: std.mem.Allocator, bytes: []const u8) !Checkpoint {
-    var parsed = std.json.parseFromSlice(Checkpoint, alloc, bytes, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Checkpoint, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidRestoreSourceCheckpoint,
     };

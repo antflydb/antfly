@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const antfly_json = @import("antfly-json");
 const storage_engine = @import("../engine_selection.zig");
 const Allocator = std.mem.Allocator;
@@ -360,7 +361,7 @@ pub fn completeDateHistogram(alloc: Allocator, request: SearchAggregationRequest
     var present = try alloc.alloc(i128, result.buckets.len);
     defer alloc.free(present);
     for (result.buckets, 0..) |bucket, i| present[i] = dt.parseRfc3339ToSignedNs(std.mem.trim(u8, bucket.key_json, "\"")) orelse return error.InvalidAggregation;
-    std.mem.sort(i128, present, {}, std.sort.asc(i128));
+    stable_sort.sort(i128, present, {}, std.sort.asc(i128));
     const keys = try dateHistogramExtentKeysAlloc(alloc, request, present, ctx);
     defer alloc.free(keys);
     var buckets: std.ArrayList(SearchAggregationBucket) = .empty;
@@ -402,7 +403,7 @@ pub fn completeDateHistogram(alloc: Allocator, request: SearchAggregationRequest
         bucket.* = .{ .key_json = "", .count = 0 };
     };
     if (buckets.items.len > 10000) return error.QueryCandidateBudgetExceeded;
-    std.mem.sort(SearchAggregationBucket, buckets.items, {}, struct {
+    stable_sort.sort(SearchAggregationBucket, buckets.items, {}, struct {
         fn lessThan(_: void, left: SearchAggregationBucket, right: SearchAggregationBucket) bool {
             const left_ns = @import("../../datetime.zig").parseRfc3339ToSignedNs(std.mem.trim(u8, left.key_json, "\"")).?;
             const right_ns = @import("../../datetime.zig").parseRfc3339ToSignedNs(std.mem.trim(u8, right.key_json, "\"")).?;
@@ -3013,7 +3014,7 @@ fn computeDerivedJoinTermsCardinalityChildrenAggregation(
         candidates[kept_idx] = bucket;
         kept_idx += 1;
     }
-    std.mem.sort(TermsCardinalityBucketAccum, candidates, {}, struct {
+    stable_sort.sort(TermsCardinalityBucketAccum, candidates, {}, struct {
         fn lessThan(_: void, lhs: TermsCardinalityBucketAccum, rhs: TermsCardinalityBucketAccum) bool {
             if (lhs.count == rhs.count) return std.mem.order(u8, lhs.key, rhs.key) == .lt;
             return lhs.count > rhs.count;
@@ -8903,7 +8904,7 @@ fn buildPercentilesBucketValueJson(alloc: Allocator, values: []const f64) ![]u8 
     const percentiles = [_]f64{ 1, 5, 25, 50, 75, 95, 99 };
     const sorted = try alloc.dupe(f64, values);
     defer alloc.free(sorted);
-    std.mem.sort(f64, sorted, {}, struct {
+    stable_sort.sort(f64, sorted, {}, struct {
         fn lessThan(_: void, lhs: f64, rhs: f64) bool {
             return lhs < rhs;
         }
@@ -17484,7 +17485,7 @@ fn foldTemporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, pl
         kept_groups += 1;
     };
     if (shape.groupCount() > 0 and exceedsAlgebraicResultBucketLimit(index, kept_groups)) return error.AlgebraicResultBucketLimit;
-    std.mem.sort(TemporalGroup, groups.items, {}, struct {
+    stable_sort.sort(TemporalGroup, groups.items, {}, struct {
         fn less(_: void, left: TemporalGroup, right: TemporalGroup) bool {
             if (left.count != right.count) return left.count > right.count;
             return std.mem.order(u8, left.sort_key, right.sort_key) == .lt;
@@ -17501,7 +17502,7 @@ fn foldTemporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, pl
     if (controlled.histogram_output_budget == null) controlled.histogram_output_budget = &budget;
     for (groups.items[0..limit]) |*group| {
         if (group.count < shape.request.min_doc_count) continue;
-        std.mem.sort(DateBucketAccum, group.points.items, {}, struct {
+        stable_sort.sort(DateBucketAccum, group.points.items, {}, struct {
             fn less(_: void, left: DateBucketAccum, right: DateBucketAccum) bool {
                 return (@import("../../datetime.zig").parseRfc3339ToSignedNs(left.bucket_start).?) < (@import("../../datetime.zig").parseRfc3339ToSignedNs(right.bucket_start).?);
             }

@@ -14,6 +14,8 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const stable_sort = @import("../common/stable_sort.zig");
 pub const index_metadata = @import("index_metadata.zig");
 pub const db_mod = @import("../storage/db/selected_root.zig").db;
 pub const managed_embedder = @import("../inference/managed_embedder.zig");
@@ -35,7 +37,7 @@ pub fn contextFilterLowering() context_sources.FilterLowering {
 /// External dependencies are left to catalog validation or the installed DB.
 pub fn sortArtifactEnrichmentsByDependency(alloc: std.mem.Allocator, configs: []db_mod.types.EnrichmentConfig) !void {
     if (configs.len < 2) return;
-    std.mem.sort(db_mod.types.EnrichmentConfig, configs, {}, artifactEnrichmentLessThan);
+    stable_sort.sort(db_mod.types.EnrichmentConfig, configs, {}, artifactEnrichmentLessThan);
     var names: std.StringHashMapUnmanaged(usize) = .empty;
     defer names.deinit(alloc);
     for (configs, 0..) |cfg, i| {
@@ -115,7 +117,7 @@ pub fn parseArtifactEnrichment(alloc: std.mem.Allocator, item: std.json.Value, e
 
 pub fn parseArtifactEnrichmentWithResolver(alloc: std.mem.Allocator, item: std.json.Value, embedding_producer_json: ?[]const u8, resolver: ?context_sources.TableResolver) !db_mod.types.EnrichmentConfig {
     if (item != .object) return error.InvalidEnrichmentConfig;
-    const parsed = std.json.parseFromValue(db_mod.types.EnrichmentConfig, alloc, item, .{
+    const parsed = record_reader.parseFromValue(db_mod.types.EnrichmentConfig, alloc, item, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {

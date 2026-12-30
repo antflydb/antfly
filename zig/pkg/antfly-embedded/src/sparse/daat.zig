@@ -18,6 +18,7 @@
 //! include absence (zero) and both signed endpoints, and are added in the same
 //! f32 order as contributions. Ordinal-aware pruning preserves score ties.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const A = std.mem.Allocator;
 pub const Entry = struct {
     doc_num: u32,
@@ -241,7 +242,7 @@ pub const Routing = struct {
             if (first > end or end > span) return error.InvalidChunk;
             node.* = .{ .index = @intCast(index), .first = first, .end = end, .max_end = end };
         }
-        std.mem.sort(Node, nodes, {}, struct {
+        stable_sort.sort(Node, nodes, {}, struct {
             fn less(_: void, left: Node, right: Node) bool {
                 return left.first < right.first or (left.first == right.first and left.index < right.index);
             }
@@ -273,7 +274,7 @@ pub const Routing = struct {
         out.clearRetainingCapacity();
         var visited: usize = 0;
         try visit(self.nodes, a, range, out, &visited);
-        std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, out.items, {}, std.sort.asc(u32));
         return visited;
     }
 };
@@ -293,7 +294,7 @@ pub fn planRanges(a: A, streams: []const Stream, span: u64, include: ?*const @im
         if (bounds.first > bounds.last or bounds.last >= span) return error.InvalidChunk;
         try intervals.append(a, .{ .first = bounds.first, .end = @as(u64, bounds.last) + 1 });
     }
-    std.mem.sort(Range, intervals.items, {}, struct {
+    stable_sort.sort(Range, intervals.items, {}, struct {
         fn less(_: void, left: Range, right: Range) bool {
             return left.first < right.first;
         }
@@ -471,7 +472,7 @@ pub fn collectRange(a: A, streams: []Stream, k: usize, context: anytype, stats: 
     }
     if (comptime @hasDecl(@typeInfo(@TypeOf(context)).pointer.child, "publishCompetitiveCutoff")) if (winners.items.len == k) context.publishCompetitiveCutoff(winners.peek().?);
     const result = try a.dupe(Entry, winners.items);
-    std.mem.sort(Entry, result, {}, Entry.better);
+    stable_sort.sort(Entry, result, {}, Entry.better);
     return result;
 }
 

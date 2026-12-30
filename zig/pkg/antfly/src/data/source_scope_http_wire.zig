@@ -17,6 +17,7 @@
 //! carries an exact prior command and receipt. Unknown results never permit a
 //! transport retry or inference of a row transaction's outcome.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const ordered = @import("antfly_local_sources").storage_source_scope_ordered;
 pub const control = ordered.control;
 pub const max_request_bytes = 16 * 1024;
@@ -95,7 +96,7 @@ pub fn encodeRequest(a: A, request: Request) ![]u8 {
 }
 pub fn decodeRequest(a: A, bytes: []const u8) !Request {
     if (bytes.len == 0 or bytes.len > max_request_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Request, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -110,7 +111,7 @@ pub fn encodeReply(a: A, request: Request, reply: Reply) ![]u8 {
 pub fn decodeReply(a: A, request: Request, bytes: []const u8) !Reply {
     try request.validate();
     if (bytes.len == 0 or bytes.len > max_reply_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(request, try request.digest(a));
     return parsed.value;

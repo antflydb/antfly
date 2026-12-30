@@ -18,6 +18,7 @@
 //! source key once and releases every matching consumer against that pinned run.
 //! Divergent/resumed plans may make additional passes, without an archive spool.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const Replay = @import("lake_index_build_replay.zig").Replay;
 const Binding = local.serverless_segment_source_binding.Binding;
@@ -480,7 +481,7 @@ fn nextFile(self: *Self, a: A, current: usize) !?usize {
                 value.* = iterator.next() orelse return error.InvalidNativeLakeFileState;
                 self.candidate_visits += 1;
             }
-            std.mem.sort(usize, values, self, struct {
+            stable_sort.sort(usize, values, self, struct {
                 fn less(owner: *Self, l: usize, r: usize) bool {
                     return owner.before(l, r);
                 }

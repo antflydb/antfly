@@ -19,6 +19,7 @@
 //! Drivers supply the clock, cancellation and a catalog session. The plan,
 //! progression, retry and cancellation rules live here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_time = @import("antfly_platform").time;
 const api_operation = @import("antfly_local_sources").api_operation;
 const Context = api_operation.RequestContext;
@@ -199,7 +200,7 @@ pub const CanceledNativeRestoreCleanup = struct {
         const bytes = try @import("catalog_provisioning.zig").advanceNativeCanceledRestoreRange(svc, svc.alloc, context, work.data_group);
         defer svc.alloc.free(bytes);
         const Status = struct { pending_store_ids: []const u64 };
-        const result = try std.json.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true });
+        const result = try record_reader.parseFromSlice(?Status, svc.alloc, bytes, .{ .ignore_unknown_fields = true });
         defer result.deinit();
         if (result.value) |state| {
             self.continue_scan = state.pending_store_ids.len == 0;

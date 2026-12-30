@@ -19,6 +19,7 @@
 //! Pending writes are sorted once; memoized skips keep a long deleted chain
 //! from becoming quadratic when a batch replaces many neighboring intervals.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const contract = @import("relational/integrity/contract.zig");
 const temporal = @import("temporal_integrity_contract.zig");
 const ranges = @import("../../sql/range/value.zig");
@@ -166,7 +167,7 @@ pub fn validateEffects(a: A, txn: anytype, operations: []const Operation, positi
         if (guard.kind != .delete or guard.expected_value != null or guard.value != null) return error.IntegrityClaimGuardRequired;
         if (op.kind == .put) try puts.append(scratch, index);
     }
-    std.mem.sort(usize, puts.items, operations, struct {
+    stable_sort.sort(usize, puts.items, operations, struct {
         fn less(ops: []const Operation, left: usize, right: usize) bool {
             return std.mem.order(u8, ops[left].key, ops[right].key) == .lt;
         }

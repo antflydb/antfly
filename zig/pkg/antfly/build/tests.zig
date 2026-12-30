@@ -2430,7 +2430,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     };
     const provider_default_filters = &.{ "audio runtime", "bearer auth header cache provider defaults" };
     const common_secrets_filters = &.{ "common.secrets.test.", "file secret store", "bearer auth header cache", "remote content runtime", "secret contract", "secret record" };
-    const lib_common_default_filters = [_][]const u8{ "provider registry", "std http listener", "std http executor", "threaded connector", "health server", "runtime lifecycle" };
+    const lib_common_default_filters = [_][]const u8{ "provider registry", "std http listener", "std http executor", "threaded connector", "health server", "runtime lifecycle", "common.string_pointer_map.", "common.stable_sort." };
     const lib_common_runtime_filters = selectTestFilters(b, &lib_common_default_filters);
     const lib_common_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -2844,6 +2844,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_client_pkg_mod,
         .filters = &.{
             "antfly client pkg compiles",
+            "empty success statuses",
             "artifact model client",
             "backup and restore client",
             "personal connections",
@@ -11089,6 +11090,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.logical_replication_prepare_frame.",
             "storage.db.logical_replication_request.",
             "storage.db.logical_replication_terminal_frame.",
+            "storage.db.flight.",
+            "storage.db.mutation_admission.",
             "storage.db.mutation_coalescing.",
             "storage.db.mutation_materialization.",
             "storage.db.native_empty_generation.",
@@ -11099,6 +11102,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.replication_source_apply_store.",
             "storage.db.replication_source_commit_participant.",
             "storage.db.row_policy_schema_pair_test.",
+            "storage.db.operation_metrics.",
+            "storage.db.operation_trace.",
+            "storage.db.temporal_delta.",
+            "storage.db.timeline_vector_proof.",
             "storage.db.temporal_integrity_contract.",
             "storage.db.text_analysis_config.",
             "storage.db.snapshot_admission.",
@@ -11233,6 +11240,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.hierarchy_navigation.",
             "storage.index_manager_vopr.",
             "storage.internal_keys.",
+            "storage.sort_strings.",
             "storage.kernel_owner_client.",
             "storage.kernel_wal_wire.",
             "storage.write.",

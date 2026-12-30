@@ -39,6 +39,7 @@
 //! The section-based layout was originally inspired by Bleve's zapx.
 
 const std = @import("std");
+const stable_sort = @import("common/stable_sort.zig");
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
 const byte_copy = @import("common/byte_copy.zig");
@@ -278,7 +279,7 @@ const NumericRangeDirectory = struct {
         if (!qualified_exact) for (records.items) |*witness| {
             if (witness.coverage == .populated) witness.coverage = .projected;
         };
-        std.mem.sort(NumericRangeWitness, records.items, {}, sortNumericRangeWitness);
+        stable_sort.sort(NumericRangeWitness, records.items, {}, sortNumericRangeWitness);
         for (records.items, 0..) |record, i| {
             if (i != 0 and std.mem.eql(u8, records.items[i - 1].field, record.field)) return error.InvalidSegment;
         }
@@ -580,7 +581,7 @@ pub const SegmentWriter = struct {
         const pairs = try self.alloc.alloc(u64, ordinals.len);
         defer self.alloc.free(pairs);
         for (ordinals, 0..) |ordinal, doc| pairs[doc] = (@as(u64, ordinal) << 32) | doc;
-        std.mem.sort(u64, pairs, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
         const bytes = try self.alloc.alloc(u8, inverse_header_size + pairs.len * inverse_pair_size);
         errdefer self.alloc.free(bytes);
         encodeInverseHeader(bytes[0..inverse_header_size], @intCast(pairs.len));
@@ -597,7 +598,7 @@ pub const SegmentWriter = struct {
             for (field.sections.items) |section| if (section.section_type == .inverted_text or section.section_type == .synonym or section.section_type == projected_range_coverage_section) return;
             break @intCast(i);
         } else try self.addField(numeric_range_coverage_field);
-        std.mem.sort(NumericRangeWitness, witnesses, {}, sortNumericRangeWitness);
+        stable_sort.sort(NumericRangeWitness, witnesses, {}, sortNumericRangeWitness);
         for (numeric_witness_sections) |format| {
             const bytes = try encodeNumericRangeWitnesses(self.alloc, witnesses, format.header, format.projected);
             if (bytes.len == 0) continue;
@@ -953,7 +954,7 @@ pub const PostingsLoader = inverted.PostingsLoader;
 // Sort owned admission metadata once: wide documents must not cause quadratic
 // duplicate validation or repeated linear scans during text compaction.
 fn sortSegmentFields(comptime Field: type, fields: []Field) !void {
-    std.mem.sort(Field, fields, {}, struct {
+    stable_sort.sort(Field, fields, {}, struct {
         fn lessThan(_: void, lhs: Field, rhs: Field) bool {
             return std.mem.order(u8, lhs.name, rhs.name) == .lt;
         }
@@ -1207,7 +1208,7 @@ pub const SegmentReader = struct {
             out.* = .{ .name = name, .stats = try self.invertedFieldStats(field.name), .sections = sections };
             initialized += 1;
         }
-        std.mem.sort(Admission.Field, fields, {}, struct {
+        stable_sort.sort(Admission.Field, fields, {}, struct {
             fn lessThan(_: void, left: Admission.Field, right: Admission.Field) bool {
                 return std.mem.order(u8, left.name, right.name) == .lt;
             }
@@ -4638,7 +4639,7 @@ fn appendStoredIdentityBatch(sink: *SegmentSink, inputs: []const MergeInput, rec
     };
     const comparison_rows: []const StoredIdentityRow = selected;
     if (!std.sort.isSorted(usize, order[0..native_count], comparison_rows, ByDocument.less))
-        std.mem.sort(usize, order[0..native_count], comparison_rows, ByDocument.less);
+        stable_sort.sort(usize, order[0..native_count], comparison_rows, ByDocument.less);
     var entries: [stored_identity_batch_docs * stored_fields_v4_doc_entry_size]u8 = undefined;
     var cursor: usize = 0;
     while (cursor < native_count) {
@@ -4718,7 +4719,7 @@ fn appendStoredIdentityWindow(sink: *SegmentSink, inputs: []const MergeInput, se
         }
     };
     if (!std.sort.isSorted(usize, order[0..native_count], comparison_rows, ByOffset.less))
-        std.mem.sort(usize, order[0..native_count], comparison_rows, ByOffset.less);
+        stable_sort.sort(usize, order[0..native_count], comparison_rows, ByOffset.less);
     const Span = struct { input: usize, offset: u64, length: usize, buffer: usize };
     var spans: [stored_identity_batch_docs]Span = undefined;
     var span_count: usize = 0;
@@ -6171,7 +6172,7 @@ fn appendMergedNumericRangeWitnesses(
     witnesses: []NumericRangeWitness,
 ) !void {
     if (witnesses.len == 0) return;
-    std.mem.sort(NumericRangeWitness, witnesses, {}, sortNumericRangeWitness);
+    stable_sort.sort(NumericRangeWitness, witnesses, {}, sortNumericRangeWitness);
     var pending = BuiltField{ .name = numeric_range_coverage_field };
     errdefer pending.deinit(alloc);
     const field = for (fields.items) |*existing| {
@@ -6427,7 +6428,7 @@ fn writeMergeTypedDocValuesSectionsInOrder(
             @memset(&values, null);
             var order: [64]usize = undefined;
             for (order[0..batch.len], 0..) |*slot, i| slot.* = i;
-            std.mem.sort(usize, order[0..batch.len], batch, struct {
+            stable_sort.sort(usize, order[0..batch.len], batch, struct {
                 fn less(rows: []const SortedMergeDoc, left: usize, right: usize) bool {
                     const l = rows[left].ref;
                     const r = rows[right].ref;
@@ -6754,7 +6755,7 @@ fn gatherOrdinals(readers: []const OrdinalReader, refs: []const SortedMergeDoc, 
         }
     };
     if (!std.sort.isSorted(usize, order[0..refs.len], refs, Less.less))
-        std.mem.sort(usize, order[0..refs.len], refs, Less.less);
+        stable_sort.sort(usize, order[0..refs.len], refs, Less.less);
     @memset(values, 0);
     var bytes: [128 * 4]u8 = undefined;
     var cursor: usize = 0;
@@ -6935,7 +6936,7 @@ fn appendMergedDocVersions(alloc: Allocator, sink: *SegmentSink, built_fields: *
 
 fn appendMergedInverseOrdinals(alloc: Allocator, sink: *SegmentSink, field: *BuiltField, pairs: []u64) !void {
     for (pairs) |pair| if (pair >> 32 == 0) return;
-    std.mem.sort(u64, pairs, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
     const start = sink.len();
     sink.beginSection();
     var header: [inverse_header_size]u8 = undefined;

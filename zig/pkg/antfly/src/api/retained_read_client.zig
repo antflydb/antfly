@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const rpc = @import("retained_read_rpc.zig");
 const registry = @import("../storage/retained_read_registry.zig");
 const reads = @import("antfly_local_sources").api_table_read_source;
@@ -166,7 +167,7 @@ pub const Client = struct {
             .row_policy_database = opts.row_policy_database,
         }, opts.cancellation);
         defer response.deinit(alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
+        var parsed = try record_reader.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         self.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
         try self.checkDelivery(self.deadline_ns, opts.cancellation);
@@ -242,7 +243,7 @@ pub const Client = struct {
             const ttl = @min(rpc.max_lease_ms, @max(1, (client.deadline_ns -| time.monotonicNs()) / std.time.ns_per_ms));
             var response = try value.invokeWithDispatch(a, .{ .operation = .ranked_prepare, .ranked_v1 = mode, .schema_version = schema, .connection = client.connection, .lease_ms = @intCast(ttl), .ranked_body = body }, &dispatched);
             defer response.deinit(a);
-            var parsed = try std.json.parseFromSlice(rpc.Response, a, response.body, .{});
+            var parsed = try record_reader.parseFromSlice(rpc.Response, a, response.body, .{});
             defer parsed.deinit();
             try value.checkReply(&parsed.value, .prepare);
             client.token = parsed.value.token.?;
@@ -278,7 +279,7 @@ pub const Client = struct {
             errdefer c.poisoned.store(true, .release);
             var response = try self.invoke(c.alloc, request);
             defer response.deinit(c.alloc);
-            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            var parsed = try record_reader.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
             try self.checkReply(&parsed.value, .pin);
             const revision = parsed.value.ranked_revision.?;
@@ -304,7 +305,7 @@ pub const Client = struct {
             const c = self.client;
             var response = try self.invoke(c.alloc, .{ .operation = .ranked_align, .schema_version = c.schema_version, .token = c.token });
             defer response.deinit(c.alloc);
-            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            var parsed = try record_reader.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
             const aligned = parsed.value.ranked_revision orelse return false;
             if (aligned.read_revision != self.proof.target_revision or aligned.target_revision != self.proof.target_revision or
@@ -340,7 +341,7 @@ pub const Client = struct {
             reader.client = &probe;
             var response = try reader.invoke(c.alloc, .{ .operation = .ranked_placement, .schema_version = c.schema_version, .token = c.token });
             defer response.deinit(c.alloc);
-            var parsed = try std.json.parseFromSlice(?sc.Placement, c.alloc, response.body, .{});
+            var parsed = try record_reader.parseFromSlice(?sc.Placement, c.alloc, response.body, .{});
             defer parsed.deinit();
             return parsed.value;
         }
@@ -350,7 +351,7 @@ pub const Client = struct {
             const c = self.client;
             var response = try self.invoke(c.alloc, .{ .operation = .ranked_validate, .schema_version = c.schema_version, .token = c.token });
             defer response.deinit(c.alloc);
-            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            var parsed = try record_reader.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
             if (parsed.value.busy or parsed.value.token != null) return error.InvalidRetainedReadResponse;
         }
@@ -365,7 +366,7 @@ pub const Client = struct {
             defer response.deinit(a);
             // Bound parsing independently of the large ranked page allowance.
             if (response.body.len > 4096) return error.InvalidRetainedReadResponse;
-            var parsed = std.json.parseFromSlice(rpc.GraphDecisions, a, response.body, .{}) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(rpc.GraphDecisions, a, response.body, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidRetainedReadResponse,
             };
@@ -392,7 +393,7 @@ pub const Client = struct {
                 },
             });
             defer response.deinit(c.alloc);
-            var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
+            var parsed = try record_reader.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
             try self.checkReply(&parsed.value, .bind);
             self.scope_pending = false;
@@ -403,7 +404,7 @@ pub const Client = struct {
             const c = self.client;
             var response = try self.invoke(a, .{ .operation = .ranked_stats, .schema_version = c.schema_version, .token = c.token, .ranked_component = i });
             defer response.deinit(a);
-            return std.json.parseFromSlice(Component, a, response.body, .{ .allocate = .alloc_always });
+            return record_reader.parseFromSlice(Component, a, response.body, .{ .allocate = .alloc_always });
         }
 
         pub fn temporalReduce(self: *@This(), a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
@@ -432,7 +433,7 @@ pub const Client = struct {
             var response = try self.invoke(a, .{ .operation = .ranked_search, .schema_version = c.schema_version, .token = c.token, .connection = c.connection, .ranked_lists = lists, .ranked_units = batch });
             defer response.deinit(a);
             var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = a, .limit = rpc.max_response_bytes };
-            const parsed = std.json.parseFromSlice(Owner.UnitReply, budget.allocator(), response.body, .{}) catch |err| {
+            const parsed = record_reader.parseFromSlice(Owner.UnitReply, budget.allocator(), response.body, .{}) catch |err| {
                 if (budget.exhausted) return error.RetainedReadPageTooLarge;
                 if (err == error.OutOfMemory) return err;
                 return error.InvalidRetainedReadResponse;
@@ -563,7 +564,7 @@ pub const Client = struct {
         const request: rpc.Request = .{ .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection };
         var response = try self.callInPhase(self.alloc, request, self.fence_cancellation, self.rpcDeadline(request), &dispatched, phase);
         defer response.deinit(alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
+        var parsed = try record_reader.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         if (parsed.value.sequence != 0 or parsed.value.ranked_v1 != null) return error.InvalidRetainedReadResponse;
         try self.checkDelivery(self.deadline_ns, self.fence_cancellation);
@@ -867,7 +868,7 @@ pub const Client = struct {
         } else if (dispatched) self.cancelConnection(request.connection);
         var response = try self.callUntil(self.alloc, request, cancellation, deadline, &dispatched);
         defer response.deinit(self.alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
+        var parsed = try record_reader.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         const token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
         // The same owner registry issues a new sequence for every insert.
@@ -1065,7 +1066,7 @@ pub const Client = struct {
             .limits = request.limits,
         } }, request.cancellation, deadline, null);
         defer response.deinit(self.alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
+        var parsed = try record_reader.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         var page = try (parsed.value.graph_page orelse return error.InvalidRetainedReadResponse).clone(alloc);
         errdefer page.deinit(alloc);
@@ -1084,7 +1085,7 @@ pub const Client = struct {
         var parsed_query: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed_query) |*parsed| parsed.deinit();
         const query = opts.relational_query orelse blk: {
-            parsed_query = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .parse_numbers = false });
+            parsed_query = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .parse_numbers = false });
             break :blk parsed_query.?.value;
         };
         // A fork borrows the statement's budget only for this RPC. Heartbeats
@@ -1135,7 +1136,7 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ptr));
         var response = try self.call(.{ .operation = .range_proofs, .schema_version = self.schema_version, .token = self.token });
         defer response.deinit(self.alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, self.alloc, response.body, .{});
+        var parsed = try record_reader.parseFromSlice(rpc.Response, self.alloc, response.body, .{});
         defer parsed.deinit();
         const proofs = parsed.value.range_proofs;
         if (proofs.len == 0 or proofs.len > @import("antfly_local_sources").api_range_read_guards.max_proofs) return error.InvalidRetainedReadResponse;
@@ -1152,7 +1153,7 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ptr));
         var response = try self.call(.{ .operation = .normalize, .schema_version = self.schema_version, .token = self.token, .writes = writes });
         defer response.deinit(self.alloc);
-        var parsed = try std.json.parseFromSlice(rpc.Response, self.alloc, response.body, .{});
+        var parsed = try record_reader.parseFromSlice(rpc.Response, self.alloc, response.body, .{});
         defer parsed.deinit();
         if (parsed.value.writes.len != writes.len) return error.InvalidRetainedReadResponse;
         const result = try alloc.alloc(types.BatchWrite, writes.len);

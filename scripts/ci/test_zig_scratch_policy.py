@@ -7751,9 +7751,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "live.checkAgent()",
             builder[
-                builder.index("Stringify.valueAlloc(") : builder.index(
-                    "returncontextual_operations.json("
-                )
+                builder.index(
+                    "record_json.valueAlloc(self.alloc,response,"
+                ) : builder.index("returncontextual_operations.json(")
             ],
         )
         runtime = (ROOT / "antfly-embedded/src/generating/mod.zig").read_text()
@@ -8838,7 +8838,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         summary = report.index("remainingRepairFailures(")
         check = report.index("requireCatalogJobOwner(", summary)
         self.assertIn("state.owner_table_id=null", report)
-        self.assertLess(check, report.index("Stringify.valueAlloc("))
+        self.assertLess(check, report.index("record_json.valueAlloc(alloc,state,"))
 
     def test_job_dispatch_carries_the_running_owners_table_id(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -9547,8 +9547,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         issue = checks.index(
             "tryevidence.approved(tryprojection.projectValues(a,values))", audience
         )
-        self.assertIn("Stringify.valueAlloc(a,sidecar,", checks[issue:])
-        self.assertNotIn("Stringify.valueAlloc(a,evidence,", checks)
+        self.assertIn("record_json.valueAlloc(a,sidecar,", checks[issue:])
+        self.assertNotIn("valueAlloc(a,evidence,", checks)
 
     def test_clustered_statements_route_only_to_the_bound_issuer(self):
         api = ROOT / "antfly/src/api"

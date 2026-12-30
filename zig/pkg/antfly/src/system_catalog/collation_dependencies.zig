@@ -16,6 +16,7 @@
 //! Durable collation/table dependency edges, committed with table metadata.
 //! Membership changes avoid rewriting unchanged edges under schema churn.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 const max_types = 4096;
 
@@ -258,7 +259,7 @@ pub fn dependentsAlloc(a: A, txn: anytype, group: u64, id: u64, limit: usize) ![
             try result.append(a, table);
         }
     }
-    std.mem.sort(u64, result.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, result.items, {}, std.sort.asc(u64));
     return result.toOwnedSlice(a);
 }
 

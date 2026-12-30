@@ -912,7 +912,7 @@ pub const Reader = struct {
             const Entry = struct { key: []const u8, ordinal: usize };
             var entries: [64]Entry = undefined;
             for (documents[0..requested], 0..) |document, i| entries[i] = .{ .key = try internal.relationalRowKeyAlloc(a, document), .ordinal = i };
-            std.mem.sort(Entry, entries[0..requested], {}, struct {
+            Source.stable_sort.sort(Entry, entries[0..requested], {}, struct {
                 fn less(_: void, left: Entry, right: Entry) bool {
                     return std.mem.order(u8, left.key, right.key) == .lt;
                 }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const users_namespace = "usermgr_users";
 pub const casbin_namespace = "usermgr_casbin";
@@ -188,7 +189,7 @@ pub const Identities = struct {
             defer metadata.deinit();
             if (metadata.value != .object) return error.InvalidPortableAuthSeed;
         } else if (std.mem.startsWith(u8, key, "apikey:")) {
-            const parsed = std.json.parseFromSlice(PersistedApiKey, self.alloc, value, .{}) catch return error.InvalidPortableAuthSeed;
+            const parsed = record_reader.parseFromSlice(PersistedApiKey, self.alloc, value, .{}) catch return error.InvalidPortableAuthSeed;
             defer parsed.deinit();
             const binding = parsed.value;
             binding.validate(self.alloc, key["apikey:".len..]) catch return error.InvalidPortableAuthSeed;
@@ -265,7 +266,7 @@ pub fn validateStream(alloc: std.mem.Allocator, generation: []const u8, input: *
     while (try reader.peekNextTokenType() != .object_end) {
         const field = try std.json.innerParse([]const u8, header.allocator(), &reader, options);
         if (std.mem.eql(u8, field, "format_version") and !version_seen) {
-            if (try std.json.innerParse(u16, header.allocator(), &reader, options) != format_version) return error.InvalidPortableAuthSeed;
+            if (try record_reader.innerParse(u16, header.allocator(), &reader, options) != format_version) return error.InvalidPortableAuthSeed;
             version_seen = true;
         } else if (std.mem.eql(u8, field, "generation") and !generation_seen) {
             const actual = try std.json.innerParse([]const u8, header.allocator(), &reader, options);
@@ -284,7 +285,7 @@ pub fn validateStream(alloc: std.mem.Allocator, generation: []const u8, input: *
             defer row.deinit();
             while (try reader.peekNextTokenType() != .array_end) {
                 defer _ = row.reset(.retain_capacity);
-                const entry = try std.json.innerParse(PortableAuthSeedEntry, row.allocator(), &reader, options);
+                const entry = try record_reader.innerParse(PortableAuthSeedEntry, row.allocator(), &reader, options);
                 defer std.crypto.secureZero(u8, @constCast(entry.value_base64));
                 defer std.crypto.secureZero(u8, @constCast(entry.key_base64));
                 try validateEntry(&identities, previous_namespace, previous_key.items, entry);
@@ -372,7 +373,7 @@ pub const Validated = struct {
 };
 
 pub fn parse(alloc: std.mem.Allocator, generation: []const u8, body: []const u8) !Validated {
-    const parsed = std.json.parseFromSlice(PortableAuthSeed, alloc, body, .{
+    const parsed = record_reader.parseFromSlice(PortableAuthSeed, alloc, body, .{
         .allocate = .alloc_if_needed,
         .ignore_unknown_fields = false,
     }) catch return error.InvalidPortableAuthSeed;

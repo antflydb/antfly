@@ -17,6 +17,7 @@
 //! The receiving owner fetches its own immutable manifest and reserved head;
 //! callers supply neither a physical root nor arbitrary lookup options.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ledger = @import("../metadata/retirement/table/ledger.zig");
 const manifests = @import("../metadata/retirement/table/manifest.zig");
@@ -114,7 +115,7 @@ pub const Response = struct {
         var json_buffer: [16384]u8 = undefined;
         var json_allocator = std.heap.FixedBufferAllocator.init(&json_buffer);
         const Envelope = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
-        const envelope = std.json.parseFromSliceLeaky(Envelope, json_allocator.allocator(), self.catalog_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return error.InvalidCatalogRecord;
+        const envelope = record_reader.parseFromSliceLeaky(Envelope, json_allocator.allocator(), self.catalog_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch return error.InvalidCatalogRecord;
         if ((std.fmt.parseInt(u64, envelope.table_id, 10) catch return error.InvalidCatalogRecord) != self.request.table_id) return error.InvalidCatalogRecord;
         const size = std.base64.standard.Decoder.calcSizeForSlice(envelope.catalog) catch return error.InvalidCatalogRecord;
         if (size == 0 or size > local.storage_db_relational_integrity_catalog.max_catalog_bytes) return error.InvalidCatalogRecord;

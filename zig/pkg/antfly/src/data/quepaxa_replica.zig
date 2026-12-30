@@ -16,6 +16,7 @@
 //! Local lifecycle of a table voter. The data server owns the listener,
 //! placement authority, and the shared application and storage owners.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
@@ -1994,7 +1995,7 @@ pub fn Replica(comptime voters: usize) type {
                 .shard_id = target.shard_id,
                 .range_id = target.range_id,
             })) return error.WrongReplicaPlacement;
-            const bootstrap = try std.json.parseFromSlice(staging.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
+            const bootstrap = try record_reader.parseFromSlice(staging.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
             defer bootstrap.deinit();
             try bootstrap.value.validate();
             if (!std.mem.eql(u8, bootstrap.value.table_name, admitted.table_name) or

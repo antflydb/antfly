@@ -17,6 +17,8 @@
 //! observations grant no mutation authority. The caller authorizes the entire
 //! selected cohort before building and atomically persists plan plus job.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const records = @import("antfly_local_sources").common_topology_records;
 const DeploymentMode = @import("antfly_local_sources").common_config.DeploymentMode;
 const tables_api = @import("tables.zig");
@@ -138,7 +140,7 @@ pub fn selectMany(alloc: std.mem.Allocator, tables: []const records.TableRecord,
         if (result.items.len == 128) return error.TransactionTooLarge;
         try result.append(alloc, table);
     };
-    std.mem.sort(records.TableRecord, result.items, {}, struct {
+    stable_sort.sort(records.TableRecord, result.items, {}, struct {
         fn less(_: void, a: records.TableRecord, b: records.TableRecord) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -240,7 +242,7 @@ pub const SourceObserver = struct {
         const raw = try self.server.executeRewriteSource(a, table, request, self.context);
         defer a.free(raw);
         std.debug.assert(self.facts == null);
-        var parsed = try std.json.parseFromSlice(wire.AdmissionFacts, a, raw, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(wire.AdmissionFacts, a, raw, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         const facts = parsed.value;
         const limits = @import("antfly_local_sources").storage_db_relational_rewrite_contract;
@@ -604,7 +606,7 @@ pub fn bindSequenceHandoffs(server: *@import("http_server.zig").ApiHttpServer, a
     var sequence_context = context;
     sequence_context.setting_admin = true;
     const sequence_bytes = try server.source.systemCatalog(alloc, sequence_context, .{ .sql_column_sequence_handoffs = .{ .targets = plan.targets, .restart = false } });
-    const targets = try std.json.parseFromSliceLeaky([]@import("../metadata/restore_staging.zig").Target, alloc, sequence_bytes, .{});
+    const targets = try record_reader.parseFromSliceLeaky([]@import("../metadata/restore_staging.zig").Target, alloc, sequence_bytes, .{});
     for (targets) |*target| {
         if (target.rewrite == null) {
             if (target.sequence_handoffs.len != 0) return error.InvalidRestoreStaging;

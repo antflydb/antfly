@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const document_segment_mod = @import("../document_segment/mod.zig");
 const segment_mod = @import("../segment/mod.zig");
@@ -505,7 +506,7 @@ fn searchTextSegmentSpecAlloc(
     }
 
     try cancellation.check();
-    std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
     try cancellation.check();
     return try clipScoredDocsAlloc(alloc, scored.items, offset, limit, min_score);
 }
@@ -732,7 +733,7 @@ fn searchSparseSegmentSpecAlloc(
         );
     }
     try cancellation.check();
-    std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
     try cancellation.check();
     return try clipScoredDocsAlloc(alloc, scored.items, offset, limit, min_score);
 }
@@ -822,7 +823,7 @@ fn searchSparseArtifactAlloc(
             null,
         );
     }
-    std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
     return try clipScoredDocsAlloc(alloc, scored.items, req.offset, req.limit, req.min_score);
 }
 
@@ -857,7 +858,7 @@ fn searchVectorSegmentAlloc(
         };
     }
     try cancellation.check();
-    std.mem.sort(ScoredCluster, clusters, {}, lessScoredCluster);
+    stable_sort.sort(ScoredCluster, clusters, {}, lessScoredCluster);
     try cancellation.check();
     const probes = effectiveProbeCount(req, vector_segment.base_probe_count, clusters);
     stats.actual_probe_count = probes;
@@ -901,7 +902,7 @@ fn searchVectorSegmentAlloc(
                 });
             }
             try cancellation.check();
-            std.mem.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
+            stable_sort.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
             try cancellation.check();
             const local_cap = if (normalizedSearchEffort(req.search_effort) == 1) local_candidates.items.len else clusterCandidateCap(local_candidates.items, cluster, needed, probes, probe_rank);
             stats.quantized_candidate_count += local_candidates.items.len;
@@ -927,7 +928,7 @@ fn searchVectorSegmentAlloc(
     if (candidates.items.len == 0) return try alloc.alloc(ScoredDoc, 0);
 
     try cancellation.check();
-    std.mem.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
+    stable_sort.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
     try cancellation.check();
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, vector_segment.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
@@ -972,7 +973,7 @@ fn searchVectorSegmentAlloc(
             @intFromFloat(similarity * 1000.0),
             distance,
         );
-        std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
         trimScoredDocsToNeeded(alloc, &scored, needed);
     }
     return try clipScoredDocsAlloc(alloc, scored.items, req.offset, req.limit, req.min_score);
@@ -1071,7 +1072,7 @@ fn searchVectorArtifactAlloc(
             .score = routingScoreForQuery(effective_query, query_measure, cluster.centroid, header.metric),
         };
     }
-    std.mem.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
+    stable_sort.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
     const probes = effectiveProbeCount(req, header.base_probe_count, ranked_clusters);
     stats.actual_probe_count = probes;
 
@@ -1118,7 +1119,7 @@ fn searchVectorArtifactAlloc(
                     .error_bound = error_bound,
                 });
             }
-            std.mem.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
+            stable_sort.sort(ApproxCandidate, local_candidates.items, {}, lessApproxCandidate);
             const local_cap = if (normalizedSearchEffort(req.search_effort) == 1) local_candidates.items.len else clusterCandidateCap(local_candidates.items, cluster, needed, probes, probe_rank);
             stats.quantized_candidate_count += local_candidates.items.len;
             if (local_cap < local_candidates.items.len) stats.cluster_prune_count += 1;
@@ -1160,7 +1161,7 @@ fn searchVectorArtifactAlloc(
 
     if (candidates.items.len == 0) return try alloc.alloc(ScoredDoc, 0);
 
-    std.mem.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
+    stable_sort.sort(ApproxCandidate, candidates.items, {}, lessApproxCandidate);
     const shortlist_count = if (normalizedSearchEffort(req.search_effort) == 1) candidates.items.len else vectorShortlistCount(candidates.items.len, probes, req.limit, req.offset, header.shortlist_multiplier);
     stats.actual_shortlist_count = shortlist_count;
 
@@ -1210,7 +1211,7 @@ fn searchVectorArtifactAlloc(
             @intFromFloat(similarity * 1000.0),
             distance,
         );
-        std.mem.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
+        stable_sort.sort(ScoredDoc, scored.items, {}, lessScoredDoc);
         trimScoredDocsToNeeded(alloc, &scored, needed);
     }
     var merged = std.StringArrayHashMapUnmanaged(ScoredDocValue).empty;
@@ -1272,7 +1273,7 @@ fn warmVectorArtifact(
             .score = routingScoreForQuery(effective_query, query_measure, cluster.centroid, header.metric),
         };
     }
-    std.mem.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
+    stable_sort.sort(ScoredCluster, ranked_clusters, {}, lessScoredCluster);
     const probes = effectiveProbeCount(req, header.base_probe_count, ranked_clusters);
 
     for (ranked_clusters[0..probes]) |cluster_hit| {
@@ -1660,7 +1661,7 @@ fn ownedScoredDocsFromFloatMap(
         };
         initialized += 1;
     }
-    std.mem.sort(ScoredDoc, scored, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
     const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
     alloc.free(scored);
     return out;
@@ -1686,7 +1687,7 @@ fn ownedScoredDocsFromValueMap(
         };
         initialized += 1;
     }
-    std.mem.sort(ScoredDoc, scored, {}, lessScoredDoc);
+    stable_sort.sort(ScoredDoc, scored, {}, lessScoredDoc);
     const out = try clipScoredDocsAlloc(alloc, scored, offset, limit, 0);
     alloc.free(scored);
     return out;

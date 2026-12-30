@@ -14,6 +14,8 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const fs_paths = @import("antfly_runtime_fs").fs_paths;
 pub const group_ids = @import("../common/group_ids.zig");
 pub const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
@@ -2428,7 +2430,7 @@ pub fn readManifestFromLocationWithDigestAndCancellation(
 
 pub fn parsePortableCompanion(allocator: std.mem.Allocator, bytes: []const u8) !TableBackupManifest {
     const Header = struct { backup_id: []const u8 };
-    const header = try std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     var manifest = try parseTableBackupManifest(allocator, bytes, header.value.backup_id);
     errdefer manifest.deinit(allocator);
@@ -2469,7 +2471,7 @@ pub fn parseTableBackupManifestWithArtifactBackupId(
         else => return error.InvalidBackupRequest,
     };
     if (root.get("format_version") != null) {
-        var parsed = try std.json.parseFromSlice(TableBackupManifest, alloc, body, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(TableBackupManifest, alloc, body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         try validatePublishedTableManifest(alloc, &parsed.value, backup_id);
         var source_manifest = try cloneTableBackupManifest(alloc, parsed.value);
@@ -2491,7 +2493,7 @@ pub fn validateTableManifest(
     if (manifest.sql_column_identities_json.len != 0) {
         var identities = try @import("../system_catalog/column_identities.zig").State.decode(alloc, manifest.sql_column_identities_json);
         defer identities.deinit();
-        const header = try std.json.parseFromSlice(struct { version: u32 = 0 }, alloc, manifest.schema_json, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSlice(struct { version: u32 = 0 }, alloc, manifest.schema_json, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(manifest.schema_json, &digest, .{});
@@ -2779,7 +2781,7 @@ pub fn parseGoPortableTableManifest(
         });
     }
     if (artifacts.count() != 0) return error.InvalidBackupRequest;
-    std.mem.sort(PortableShard, shards_list.items, {}, portableShardLessThan);
+    stable_sort.sort(PortableShard, shards_list.items, {}, portableShardLessThan);
 
     const shards = try alloc.alloc(ShardSnapshot, shards_list.items.len);
     var initialized: usize = 0;
@@ -3547,7 +3549,7 @@ fn directoryArtifactIntegrityCapturing(
     }
     try cancellation.check();
     if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
+    stable_sort.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
 
     var total_size: u64 = 0;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -4036,7 +4038,7 @@ pub fn copyNativeDirectoryWithIntegrityUsingIo(
         }
     }
     if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
+    stable_sort.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
 
     var total_size: u64 = 0;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -4153,7 +4155,7 @@ pub fn copyDirectoryRecursiveWithIo(
 
 fn syncBackupDirectories(io: std.Io, directories: [][]u8, dest_path: []const u8, cancellation: CancellationToken) !void {
     try cancellation.check();
-    std.mem.sort([]u8, directories, {}, struct {
+    stable_sort.sort([]u8, directories, {}, struct {
         pub fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             if (lhs.len != rhs.len) return lhs.len > rhs.len;
             return std.mem.order(u8, lhs, rhs) == .gt;

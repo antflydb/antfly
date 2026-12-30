@@ -17,6 +17,7 @@
 //! not source authentication; callers establish original-owner and ReadIndex
 //! authority before exposing a native observation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const completion = @import("transaction_completion.zig");
 const A = std.mem.Allocator;
 pub const CompletionPublicationPosition = struct { term: u64, index: u64 };
@@ -97,14 +98,14 @@ pub const CompletionPublicationObservation = struct {
 pub const publication_read_max_bytes: usize = 4096;
 pub fn decodeCompletionPublicationQuery(a: A, raw: []const u8) !CompletionPublicationQuery {
     if (raw.len == 0 or raw.len > publication_read_max_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(CompletionPublicationQuery, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(CompletionPublicationQuery, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
 }
 pub fn decodeCompletionPublicationObservation(a: A, raw: []const u8, query: CompletionPublicationQuery) !CompletionPublicationObservation {
     if (raw.len == 0 or raw.len > publication_read_max_bytes) return error.HistoryCorrupt;
-    var parsed = std.json.parseFromSlice(CompletionPublicationObservation, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
+    var parsed = record_reader.parseFromSlice(CompletionPublicationObservation, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(query);
     return parsed.value;

@@ -15,6 +15,8 @@
 
 const server_test_adapter = if (builtin.is_test) @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter else struct {};
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const extraction_completion = @import("document_extraction_completion.zig");
 const antfly_image = @import("antfly_image");
 const builtin = @import("builtin");
@@ -2429,7 +2431,7 @@ const ReembedChunkSourceCache = struct {
         sources: ChunkEmbeddingSourceSet,
         by_key: std.StringHashMapUnmanaged(usize) = .empty,
     };
-    entries: std.StringHashMapUnmanaged(*Entry) = .empty,
+    entries: @import("../../../common/string_pointer_map.zig").StringPointerMap(Entry) = .empty,
     bytes: usize = 0,
     builds: usize = 0,
     pressure_reclaims: usize = 0,
@@ -2485,11 +2487,11 @@ const ReembedChunkSourceCache = struct {
     fn deinit(self: *ReembedChunkSourceCache, alloc: Allocator) void {
         var it = self.entries.iterator();
         while (it.next()) |item| {
-            const entry = item.value_ptr.*;
+            const entry = item.value;
             entry.by_key.deinit(alloc);
             entry.sources.deinit(alloc);
             alloc.destroy(entry);
-            alloc.free(item.key_ptr.*);
+            alloc.free(item.key);
         }
         self.entries.deinit(alloc);
         self.entries = .empty;
@@ -8548,7 +8550,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
             try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest, .render_receipt = receipt });
             return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = upstream_digest, .upstream_proof = upstream_proof, .render_receipt = receipt };
         }
-        var asset = try std.json.parseFromSlice(struct { text: []const u8 }, alloc, bytes, .{ .ignore_unknown_fields = true });
+        var asset = try record_reader.parseFromSlice(struct { text: []const u8 }, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer asset.deinit();
         const chunks = if (request.chunker_json.len > 0)
             try chunkTextWithProviderForEnrichment(runtime, alloc, asset.value.text, request.chunker_json, provider)
@@ -8737,7 +8739,7 @@ fn compactMediaPassScope(runtime: *EnrichmentRuntime, prefix: []const u8, expect
     defer a.free(raw);
     var cursor_arena = std.heap.ArenaAllocator.init(a);
     defer cursor_arena.deinit();
-    var cursor = try std.json.parseFromSliceLeaky(media_pass.Cursor, cursor_arena.allocator(), try media_pass.payload(raw), .{ .allocate = .alloc_always });
+    var cursor = try record_reader.parseFromSliceLeaky(media_pass.Cursor, cursor_arena.allocator(), try media_pass.payload(raw), .{ .allocate = .alloc_always });
     if (!cursor.complete or cursor.retiring or cursor.settled or !std.mem.eql(u8, &cursor.input_digest, &expected_digest)) return;
     for (0..cursor.page_count) |index| {
         const page_key = try media_pass.key(a, prefix, @intCast(index));
@@ -8795,7 +8797,7 @@ const MediaPassHydration = struct {
             const key = try internal_keys.artifactNamedPrefixAlloc(a, request.doc_key, "asset", candidate.name);
             defer a.free(key);
             const payload = read.get(key) catch |err| if (err == error.NotFound) continue else return err;
-            const asset = try std.json.parseFromSliceLeaky(struct { plan_id: ?[]const u8 = null, source_fingerprint: ?[]const u8 = null, source_version: ?[]const u8 = null, chunks: []const outputs.Row }, output_alloc, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            const asset = try record_reader.parseFromSliceLeaky(struct { plan_id: ?[]const u8 = null, source_fingerprint: ?[]const u8 = null, source_version: ?[]const u8 = null, chunks: []const outputs.Row }, output_alloc, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             try assets.append(output_alloc, .{ .name = try output_alloc.dupe(u8, consumer.value.output_name), .plan_id = asset.plan_id, .source_fingerprint = asset.source_fingerprint, .source_version = asset.source_version, .chunks = asset.chunks });
         }
         return .{ .arena = arena, .assets = assets.items };
@@ -8849,7 +8851,7 @@ fn hydrateMediaPassPageWithAssets(runtime: *EnrichmentRuntime, request: enrichme
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const receipts = try std.json.parseFromSliceLeaky([]outputs.Result, scratch, encoded, .{ .allocate = .alloc_always });
+        const receipts = try record_reader.parseFromSliceLeaky([]outputs.Result, scratch, encoded, .{ .allocate = .alloc_always });
         for (receipts) |*receipt| {
             if (receipt.status != .complete or receipt.embedding != null or receipt.spans != null or receipt.labels != null) continue;
             var found = false;
@@ -8886,7 +8888,7 @@ fn clearMediaPassScope(runtime: *EnrichmentRuntime, prefix: []const u8, expected
     defer a.free(cursor_key);
     const raw = try storeGetOptionalAllocWithRetry(runtime, cursor_key) orelse return;
     defer a.free(raw);
-    var parsed = try std.json.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(raw), .{});
+    var parsed = try record_reader.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(raw), .{});
     defer parsed.deinit();
     if (expected_digest) |expected| if (!std.mem.eql(u8, &expected, &parsed.value.input_digest)) return;
     var retired = parsed.value;
@@ -9011,7 +9013,7 @@ fn settleAcceptedMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_ty
 }
 
 fn mediaOutputRequiredFailure(a: Allocator, raw: []const u8) !bool {
-    var status = try std.json.parseFromSlice(struct { status: []const u8 }, a, raw, .{ .ignore_unknown_fields = true });
+    var status = try record_reader.parseFromSlice(struct { status: []const u8 }, a, raw, .{ .ignore_unknown_fields = true });
     defer status.deinit();
     return std.mem.eql(u8, status.value.status, "failed");
 }
@@ -9042,7 +9044,7 @@ fn mediaPassConsumerIdentity(runtime: *EnrichmentRuntime, a: Allocator, chunk_na
         const upstream = runtime.index_manager.getEnrichment(.chunk, chunk_name) orelse return error.InvalidEnrichmentConfig;
         var config = try chunking_types_mod.parseConfigFromSlice(a, upstream.chunker_json);
         defer config.deinit(a);
-        var outputs = try std.json.parseFromSlice(@import("inference_chunker").outputs.Config, a, config.outputs_json, .{});
+        var outputs = try record_reader.parseFromSlice(@import("inference_chunker").outputs.Config, a, config.outputs_json, .{});
         defer outputs.deinit();
         for (outputs.value.targets) |target| if (std.mem.eql(u8, target.name, consumer.value.output_name)) {
             const encoded = try std.json.Stringify.valueAlloc(a, target, .{ .emit_null_optional_fields = false });
@@ -9083,7 +9085,7 @@ fn mediaEmbeddingAcknowledgement(runtime: *EnrichmentRuntime, request: enrichmen
             var terminal = false;
             var required = false;
             if (provider) |selected_provider| if (metadata.outputs_json) |encoded| {
-                var receipts = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, a, encoded, .{});
+                var receipts = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, a, encoded, .{});
                 defer receipts.deinit();
                 for (receipts.value) |receipt| {
                     if (!isModelChunkEmbeddingFailure(receipt)) continue;
@@ -9161,7 +9163,7 @@ fn acknowledgeMediaPassConsumer(runtime: *EnrichmentRuntime, request: enrichment
     defer a.free(cursor_key);
     const raw = try storeGetOptionalAllocWithRetry(runtime, cursor_key) orelse return;
     defer a.free(raw);
-    var parsed = try std.json.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(raw), .{});
+    var parsed = try record_reader.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(raw), .{});
     defer parsed.deinit();
     if (!parsed.value.complete or parsed.value.retiring or parsed.value.source_sequence != request.sequence) return;
     if (mode == .pending_repair) {
@@ -9212,7 +9214,7 @@ fn acknowledgeMediaPassConsumer(runtime: *EnrichmentRuntime, request: enrichment
     } else false;
 
     const embedding = if (pending_index) |index| blk: {
-        var saved = try std.json.parseFromSlice(media_output_counts.Values, a, pendingMediaEmbeddingRepair(acknowledgements.items[index], consumer).?, .{});
+        var saved = try record_reader.parseFromSlice(media_output_counts.Values, a, pendingMediaEmbeddingRepair(acknowledgements.items[index], consumer).?, .{});
         defer saved.deinit();
         break :blk MediaEmbeddingAcknowledgement{ .counts = saved.value, .required_failure = true };
     } else if (kind == .embedding and !repair_done)
@@ -9267,7 +9269,7 @@ fn acknowledgeMediaPassConsumer(runtime: *EnrichmentRuntime, request: enrichment
             const upstream = runtime.index_manager.getEnrichment(.chunk, chunk_name) orelse return error.InvalidEnrichmentConfig;
             var config = try chunking_types_mod.parseConfigFromSlice(a, upstream.chunker_json);
             defer config.deinit(a);
-            var outputs = try std.json.parseFromSlice(@import("inference_chunker").outputs.Config, a, config.outputs_json, .{});
+            var outputs = try record_reader.parseFromSlice(@import("inference_chunker").outputs.Config, a, config.outputs_json, .{});
             defer outputs.deinit();
             const target = for (outputs.value.targets) |value| {
                 if (std.mem.eql(u8, value.name, selected.value.output_name)) break value;
@@ -9276,7 +9278,7 @@ fn acknowledgeMediaPassConsumer(runtime: *EnrichmentRuntime, request: enrichment
             defer a.free(artifact_key);
             if (try storeGetOptionalAllocWithRetry(runtime, artifact_key)) |bytes| {
                 defer a.free(bytes);
-                var status = try std.json.parseFromSlice(struct { complete_chunks: u64, failed_chunks: u64, terminal_chunks: u64, status: []const u8 }, a, bytes, .{ .ignore_unknown_fields = true });
+                var status = try record_reader.parseFromSlice(struct { complete_chunks: u64, failed_chunks: u64, terminal_chunks: u64, status: []const u8 }, a, bytes, .{ .ignore_unknown_fields = true });
                 defer status.deinit();
                 const values = media_output_counts.Values{ .complete = status.value.complete_chunks, .failed = status.value.failed_chunks, .terminal = status.value.terminal_chunks, .degraded = @intFromBool(std.mem.eql(u8, status.value.status, "degraded")) };
                 switch (target.kind) {
@@ -9344,7 +9346,7 @@ fn stagedModelChunkVector(runtime: *EnrichmentRuntime, a: Allocator, request: en
     return stagedModelChunkVectorCached(runtime, a, request, payload, expected, null);
 }
 fn stagedModelChunkVectorCached(runtime: *EnrichmentRuntime, a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, payload: []const u8, expected: *const @import("inference_chunker").types.ModelMetadata, cache: ?*MediaPassVectorCache) !?[]f32 {
-    var parsed_payload = try std.json.parseFromSlice(struct { _artifact_name: ?[]const u8 = null, _source_field: ?[]const u8 = null }, a, payload, .{ .ignore_unknown_fields = true });
+    var parsed_payload = try record_reader.parseFromSlice(struct { _artifact_name: ?[]const u8 = null, _source_field: ?[]const u8 = null }, a, payload, .{ .ignore_unknown_fields = true });
     defer parsed_payload.deinit();
     const prefix = try media_pass.scope(a, request.doc_key, parsed_payload.value._artifact_name orelse return null, parsed_payload.value._source_field orelse return null);
     defer a.free(prefix);
@@ -9352,7 +9354,7 @@ fn stagedModelChunkVectorCached(runtime: *EnrichmentRuntime, a: Allocator, reque
     defer a.free(cursor_key);
     const encoded = try storeGetOptionalAllocWithRetry(runtime, cursor_key) orelse return null;
     defer runtime.alloc.free(encoded);
-    var parsed = try std.json.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(encoded), .{});
+    var parsed = try record_reader.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(encoded), .{});
     defer parsed.deinit();
     if (parsed.value.retiring) return null;
     // A forced pass may reuse only preparation created for that same request
@@ -9406,7 +9408,7 @@ fn mediaPassInputDigest(runtime: *EnrichmentRuntime, request: enrichment_types.G
     const a = arena.allocator();
     var boundary: @import("inference_chunker").outputs.Target = undefined;
     if (config.outputs_json.len != 0) {
-        var outputs = try std.json.parseFromSliceLeaky(@import("inference_chunker").outputs.Config, a, config.outputs_json, .{});
+        var outputs = try record_reader.parseFromSliceLeaky(@import("inference_chunker").outputs.Config, a, config.outputs_json, .{});
         if (config.embedding) |legacy| outputs = try outputs.includingEmbedding(a, .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
         boundary = try outputs.boundary();
     } else {
@@ -9520,7 +9522,7 @@ fn settleInitialIndexReceipts(a: Allocator, page: *@import("inference_chunker").
     for (page.chunks) |chunk| {
         const metadata = chunk.metadata orelse return error.InvalidChunkOutput;
         const raw = metadata.outputs_json orelse continue;
-        var values = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
+        var values = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
         defer values.deinit();
         var changed = false;
         for (values.value) |*value| {
@@ -9562,7 +9564,7 @@ fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, result_alloc: Al
     var cursor = media_pass.Cursor{ .input_digest = try mediaPassInputDigest(runtime, request, source_digest), .source_sequence = request.sequence, .source_generation = request.reprocess_generation };
     if (try storeGetOptionalAllocWithRetry(runtime, cursor_key)) |raw| {
         defer a.free(raw);
-        const parsed = try std.json.parseFromSliceLeaky(media_pass.Cursor, cursor_arena.allocator(), try media_pass.payload(raw), .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromSliceLeaky(media_pass.Cursor, cursor_arena.allocator(), try media_pass.payload(raw), .{ .allocate = .alloc_always });
         if (parsed.format != 1) return error.InvalidEnrichmentState;
         var current = !parsed.retiring and std.mem.eql(u8, &parsed.input_digest, &cursor.input_digest);
         if (current and parsed.page_count != 0) {
@@ -9626,9 +9628,9 @@ fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, result_alloc: Al
             defer arena.deinit();
             const scratch = arena.allocator();
             const O = @import("inference_chunker").outputs;
-            var consumers = try std.json.parseFromSliceLeaky(O.Config, scratch, supplied_config.outputs_json, .{});
+            var consumers = try record_reader.parseFromSliceLeaky(O.Config, scratch, supplied_config.outputs_json, .{});
             if (supplied_config.embedding) |legacy| consumers = try consumers.includingEmbedding(scratch, .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| @intCast(n) else null });
-            const identities = try std.json.parseFromSliceLeaky([]O.Result, scratch, observation.?.observedMetadata().?.outputs_json orelse "[]", .{});
+            const identities = try record_reader.parseFromSliceLeaky([]O.Result, scratch, observation.?.observedMetadata().?.outputs_json orelse "[]", .{});
             for (consumers.targets) |target| {
                 if (target.kind != .embedding or !std.mem.eql(u8, target.name, "embedding")) continue;
                 const identity = for (identities) |value| {
@@ -9636,7 +9638,7 @@ fn prepareModelPassChunksWithProbe(runtime: *EnrichmentRuntime, result_alloc: Al
                 } else return error.InvalidChunkOutput;
                 var needs_refresh = false;
                 for (page.chunks) |chunk| {
-                    const receipts = try std.json.parseFromSliceLeaky([]O.Result, scratch, chunk.metadata.?.outputs_json orelse "[]", .{});
+                    const receipts = try record_reader.parseFromSliceLeaky([]O.Result, scratch, chunk.metadata.?.outputs_json orelse "[]", .{});
                     var seen = false;
                     for (receipts) |value| if (std.mem.eql(u8, value.name, target.name)) {
                         seen = true;
@@ -15083,7 +15085,7 @@ const SharedPdfWindowScheduler = struct {
             // The transaction is closed before parsing, destination allocation
             // or reclamation. Only bounded serialized rows cross that boundary.
             for (rows.items) |row| {
-                const parsed = try std.json.parseFromSlice(document_extraction_mod.Unit, scratch, row.value, .{});
+                const parsed = try record_reader.parseFromSlice(document_extraction_mod.Unit, scratch, row.value, .{});
                 defer parsed.deinit();
                 const unit = &units[row.index];
                 if (!std.mem.eql(u8, parsed.value.unit_id, unit.unit_id)) return error.InvalidPdfRenderWindow;
@@ -15664,7 +15666,7 @@ const RuntimePdfPageTextSpool = struct {
             else => return err,
         };
         defer scratch.free(value);
-        const parsed = try std.json.parseFromSlice(document_extraction_mod.PdfPageText, scratch, value, .{});
+        const parsed = try record_reader.parseFromSlice(document_extraction_mod.PdfPageText, scratch, value, .{});
         defer parsed.deinit();
         const result = try parsed.value.clone(alloc);
         self.hits += 1;
@@ -20787,7 +20789,7 @@ const GroupedAssetText = struct {
 // The first consumer of a group root receives just the decoded text. Its
 // own consumer must reconstruct the same input when checking its receipt.
 fn groupedAssetText(a: Allocator, raw: []const u8) !std.json.Parsed(GroupedAssetText) {
-    return std.json.parseFromSlice(GroupedAssetText, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return record_reader.parseFromSlice(GroupedAssetText, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.GroupedSourceCorrupt,
     };
@@ -22074,7 +22076,7 @@ fn processDeferredAssets(
 fn compatibleAssetRequestOrder(alloc: Allocator, requests: []const enrichment_types.GeneratedEnrichmentRequest) ![]usize {
     const order = try alloc.alloc(usize, requests.len);
     for (order, 0..) |*index, i| index.* = i;
-    std.mem.sort(usize, order, requests, struct {
+    stable_sort.sort(usize, order, requests, struct {
         fn lessThan(items: []const enrichment_types.GeneratedEnrichmentRequest, a: usize, b: usize) bool {
             const lhs = items[a];
             const rhs = items[b];
@@ -22169,7 +22171,7 @@ fn recordAssetProducerFailure(runtime: *EnrichmentRuntime, window: *GeneratedRep
     const parsed = try std.json.parseFromSlice(std.json.Value, runtime.alloc, item.config_json, .{});
     defer parsed.deinit();
     const policy_value = parsed.value.object.get(@import("../../../privacy/document.zig").config_key) orelse return error.InvalidPrivacyProducer;
-    const policy = try std.json.parseFromValue(@import("../../../privacy/contract.zig").Policy, runtime.alloc, policy_value, .{});
+    const policy = try record_reader.parseFromValue(@import("../../../privacy/contract.zig").Policy, runtime.alloc, policy_value, .{});
     defer policy.deinit();
     const marker = try std.json.Stringify.valueAlloc(runtime.alloc, .{ .privacy_failure = .{
         .sequence = item.request.sequence,
@@ -22807,7 +22809,7 @@ fn prepareVectorLabelPrompts(runtime: *EnrichmentRuntime, provider: embedder_mod
 
 const MediaRepairDecision = struct { needed: bool };
 fn mediaRepairDecision(a: Allocator, desired: @import("inference_chunker").outputs.Target, metadata: *const @import("inference_chunker").types.ModelMetadata, current_identity: ?@import("inference_chunker").outputs.Result) !MediaRepairDecision {
-    const original = try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, a, metadata.outputs_json orelse "[]", .{});
+    const original = try record_reader.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, a, metadata.outputs_json orelse "[]", .{});
     var failed = false;
     var seen = false;
     var changed = false;
@@ -22841,7 +22843,7 @@ fn prepareMediaRepairPageWithSkips(runtime: *EnrichmentRuntime, supplied: chunki
     var config = try supplied.clone(a);
     defer config.deinit(a);
     const outputs = @import("inference_chunker").outputs;
-    var consumers = try std.json.parseFromSlice(outputs.Config, a, config.outputs_json, .{});
+    var consumers = try record_reader.parseFromSlice(outputs.Config, a, config.outputs_json, .{});
     defer consumers.deinit();
     if (config.embedding) |legacy| consumers.value = try consumers.value.includingEmbedding(consumers.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| @intCast(n) else null });
     const targets = try consumers.arena.allocator().dupe(outputs.Target, consumers.value.targets);
@@ -22874,10 +22876,10 @@ fn repairMediaOutputPrepared(runtime: *EnrichmentRuntime, request: enrichment_ty
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const original = try std.json.parseFromSliceLeaky([]outputs.Result, scratch, metadata.outputs_json orelse "[]", .{ .allocate = .alloc_always });
+    const original = try record_reader.parseFromSliceLeaky([]outputs.Result, scratch, metadata.outputs_json orelse "[]", .{ .allocate = .alloc_always });
     var config = try chunking_types_mod.parseConfigFromSlice(a, chunker_json);
     defer config.deinit(a);
-    var consumers = try std.json.parseFromSlice(outputs.Config, a, config.outputs_json, .{ .allocate = .alloc_always });
+    var consumers = try record_reader.parseFromSlice(outputs.Config, a, config.outputs_json, .{ .allocate = .alloc_always });
     defer consumers.deinit();
     if (config.embedding) |legacy| consumers.value = try consumers.value.includingEmbedding(consumers.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
     const desired = for (consumers.value.targets) |target| {
@@ -22911,7 +22913,7 @@ fn repairMediaOutputPrepared(runtime: *EnrichmentRuntime, request: enrichment_ty
     if (fresh_page) |page| {
         const ordinal = metadata.descriptor.ordinal;
         if (ordinal < page.start_ordinal or ordinal >= page.covered_through_ordinal) return error.InvalidChunkOutput;
-        const fresh = try std.json.parseFromSliceLeaky([]outputs.Result, scratch, page.chunks[@intCast(ordinal - page.start_ordinal)].metadata.?.outputs_json orelse return error.InvalidChunkOutput, .{});
+        const fresh = try record_reader.parseFromSliceLeaky([]outputs.Result, scratch, page.chunks[@intCast(ordinal - page.start_ordinal)].metadata.?.outputs_json orelse return error.InvalidChunkOutput, .{});
         for (fresh) |value| if (std.mem.eql(u8, value.name, name)) try replacements.append(scratch, value);
     } else for (original) |value| if (std.mem.eql(u8, value.name, name)) {
         var replacement = value;
@@ -22981,7 +22983,7 @@ fn persistMediaRepairs(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
             const scratch = arena.allocator();
             const cursor_raw = try storeGetOptionalAllocWithRetry(runtime, cursor_key) orelse return error.EnrichmentSourceChanged;
             defer a.free(cursor_raw);
-            var cursor = try std.json.parseFromSliceLeaky(media_pass.Cursor, scratch, try media_pass.payload(cursor_raw), .{});
+            var cursor = try record_reader.parseFromSliceLeaky(media_pass.Cursor, scratch, try media_pass.payload(cursor_raw), .{});
             if (cursor.retiring or cursor.source_sequence != request.sequence) return error.EnrichmentSourceChanged;
             var first: u32 = 0;
             var end = cursor.page_count;
@@ -23014,8 +23016,8 @@ fn persistMediaRepairs(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
                     const expected = update.metadata;
                     if (!std.mem.eql(u8, page.plan_id, expected.plan_id) or !std.mem.eql(u8, page.source_fingerprint, expected.source_fingerprint) or !std.mem.eql(u8, page.source_version, expected.source_version)) return error.EnrichmentSourceChanged;
                     const current = page.chunks[@intCast(expected.descriptor.ordinal - page.start_ordinal)].metadata.?;
-                    const values = try std.json.parseFromSliceLeaky([]outputs.Result, scratch, current.outputs_json orelse "[]", .{});
-                    const replacements = try std.json.parseFromSliceLeaky([]outputs.Result, scratch, update.outputs_json, .{});
+                    const values = try record_reader.parseFromSliceLeaky([]outputs.Result, scratch, current.outputs_json orelse "[]", .{});
+                    const replacements = try record_reader.parseFromSliceLeaky([]outputs.Result, scratch, update.outputs_json, .{});
                     var merged = std.ArrayList(outputs.Result).empty;
                     for (values) |value| if (!std.mem.eql(u8, value.name, name)) try merged.append(scratch, value);
                     try merged.appendSlice(scratch, replacements);
@@ -23079,7 +23081,7 @@ fn repairMediaOutputPage(runtime: *EnrichmentRuntime, request: enrichment_types.
         var skips = std.ArrayList(@import("inference_chunker").outputs.Target.Window).empty;
         for (chunks[first..end]) |chunk| {
             const parent = chunk.metadata.?;
-            const values = try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, decision_arena.allocator(), parent.outputs_json orelse "[]", .{});
+            const values = try record_reader.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, decision_arena.allocator(), parent.outputs_json orelse "[]", .{});
             for (values) |value| {
                 if (!std.mem.eql(u8, value.name, name) or !value.reusable()) continue;
                 const recipe = try target.receiptRecipeIdentity(decision_arena.allocator(), current_output orelse value);
@@ -23163,7 +23165,7 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
     const upstream = plan.plan().seed_catalog.getEnrichment(.chunk, request.upstream_artifact_name) orelse return error.InvalidEnrichmentConfig;
     var chunk_config = try chunking_types_mod.parseConfigFromSlice(a, upstream.chunker_json);
     defer chunk_config.deinit(a);
-    var desired_outputs = try std.json.parseFromSlice(@import("inference_chunker").outputs.Config, a, chunk_config.outputs_json, .{});
+    var desired_outputs = try record_reader.parseFromSlice(@import("inference_chunker").outputs.Config, a, chunk_config.outputs_json, .{});
     defer desired_outputs.deinit();
     const target = for (desired_outputs.value.targets) |value| {
         if (std.mem.eql(u8, value.name, config.value.output_name)) break value;
@@ -23185,7 +23187,7 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
     defer a.free(stage_key);
     if (try storeGetOptionalAllocWithRetry(runtime, stage_key)) |bytes| {
         defer a.free(bytes);
-        var cursor = try std.json.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(bytes), .{});
+        var cursor = try record_reader.parseFromSlice(media_pass.Cursor, a, try media_pass.payload(bytes), .{});
         defer cursor.deinit();
         source_request.reprocess_generation = cursor.value.source_generation;
     }
@@ -23204,7 +23206,7 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
     const prepared = try getOrCreateRequestChunksWithProvider(runtime, shared.backing_alloc, source_request, &shared.media_chunks, probe, shared, runtime.config.chunk_provider, .worker);
     var identity_arena = std.heap.ArenaAllocator.init(a);
     defer identity_arena.deinit();
-    const identities: []const @import("inference_chunker").outputs.Result = if (probe != null and probe.?.observedMetadata() != null) try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, identity_arena.allocator(), probe.?.observedMetadata().?.outputs_json orelse return error.InvalidChunkOutput, .{}) else &.{};
+    const identities: []const @import("inference_chunker").outputs.Result = if (probe != null and probe.?.observedMetadata() != null) try record_reader.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, identity_arena.allocator(), probe.?.observedMetadata().?.outputs_json orelse return error.InvalidChunkOutput, .{}) else &.{};
     const current_output: ?@import("inference_chunker").outputs.Result = for (identities) |identity| {
         if (std.mem.eql(u8, identity.name, config.value.output_name)) break identity;
     } else null;
@@ -23254,7 +23256,7 @@ fn processMediaOutput(runtime: *EnrichmentRuntime, request: enrichment_types.Gen
                 const persisted = try @import("../../../chunking/chunk.zig").modelMetadataAlloc(pa, member orelse return error.ArtifactPublicationPending) orelse return error.ArtifactPublicationPending;
                 const metadata = chunk.metadata orelse return error.InvalidChunkOutput;
                 if (!std.mem.eql(u8, metadata.plan_id, persisted.plan_id) or !std.mem.eql(u8, metadata.source_fingerprint, persisted.source_fingerprint) or !std.mem.eql(u8, metadata.source_version, persisted.source_version) or metadata.descriptor.ordinal != ordinal) return error.EnrichmentSourceChanged;
-                const results = try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, pa, metadata.outputs_json orelse return error.InvalidChunkOutput, .{});
+                const results = try record_reader.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, pa, metadata.outputs_json orelse return error.InvalidChunkOutput, .{});
                 var selected = std.ArrayList(@import("inference_chunker").outputs.Result).empty;
                 for (results) |result| if (std.mem.eql(u8, result.name, config.value.output_name)) {
                     var current = result;
@@ -23376,7 +23378,7 @@ fn processVectorLabels(runtime: *EnrichmentRuntime, request: enrichment_types.Ge
             var receipts: ?std.json.Parsed([]@import("inference_chunker").outputs.Result) = null;
             defer if (receipts) |*value| value.deinit();
             if (parent) |value| if (value.outputs_json) |raw| {
-                receipts = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
+                receipts = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
             };
             const results = if (receipts) |value| value.value else &.{};
             const text = if (parent != null) try @import("../../../chunking/chunk.zig").artifactTextAlloc(a, chunk_payload, upstream.source_field) else null;
@@ -23610,7 +23612,7 @@ fn retireIndexDocumentCheckpoint(runtime: *EnrichmentRuntime, request: enrichmen
     var context = IndexDocumentCheckpoint{ .runtime = runtime, .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)), .for_gc = true };
     const key = try document_checkpoints.rootKey(a, id);
     const observed = (try context.backend().get(&context, a, key)) orelse return;
-    const root = try std.json.parseFromSliceLeaky(document_checkpoints.Root, a, observed, .{});
+    const root = try record_reader.parseFromSliceLeaky(document_checkpoints.Root, a, observed, .{});
     // An older publication/deletion must not retire a newer source or producer
     // incarnation that has already started under the same document scope.
     if (root.binding.source_sequence > request.sequence or root.binding.generation != request.reprocess_generation or !std.mem.eql(u8, &root.binding.producer_digest, &document_checkpoints.hash(request.producer_json))) return;
@@ -23687,7 +23689,7 @@ fn maintainIndexDocumentCheckpoints(runtime: *EnrichmentRuntime) !void {
         defer root_arena.deinit();
         const root_alloc = root_arena.allocator();
         const raw = (try context.backend().get(&context, root_alloc, key)) orelse continue;
-        const root = try std.json.parseFromSliceLeaky(document_checkpoints.Root, root_alloc, raw, .{});
+        const root = try record_reader.parseFromSliceLeaky(document_checkpoints.Root, root_alloc, raw, .{});
         var obsolete = root.run.retired;
         if (!obsolete and root.binding.catalog_epoch == 0) {
             var matching = false;
@@ -23701,7 +23703,7 @@ fn maintainIndexDocumentCheckpoints(runtime: *EnrichmentRuntime) !void {
         }
         if (!obsolete) {
             if (root.binding.authority_json) |encoded| {
-                const command = try std.json.parseFromSliceLeaky(ordered_publication.Command, root_alloc, encoded, .{});
+                const command = try record_reader.parseFromSliceLeaky(ordered_publication.Command, root_alloc, encoded, .{});
                 var live_store = try RuntimePublicationStore.init(runtime);
                 defer live_store.deinit();
                 var transaction = try live_store.store(runtime).beginRead();
@@ -23819,7 +23821,7 @@ fn publishAssetProducerOutput(
         const version = private_consumer_version orelse blk: {
             var tree = try std.json.parseFromSlice(std.json.Value, runtime.alloc, item.config_json, .{});
             defer tree.deinit();
-            var policy = try std.json.parseFromValue(privacy.contract.Policy, runtime.alloc, tree.value.object.get(privacy.config_key).?, .{});
+            var policy = try record_reader.parseFromValue(privacy.contract.Policy, runtime.alloc, tree.value.object.get(privacy.config_key).?, .{});
             defer policy.deinit();
             break :blk try policy.value.identity(runtime.alloc);
         };
@@ -24557,7 +24559,7 @@ const ExtractionReuse = struct {
         const artifact = requestArtifactName(self.request);
         const state = self.state orelse return error.InvalidDocumentExtractionState;
         if (self.manifest == null) return error.InvalidDocumentExtractionManifest;
-        var parsed = std.json.parseFromSlice(ExtractionReceiptState, a, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(ExtractionReceiptState, a, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidDocumentExtractionState,
         };
@@ -24809,7 +24811,7 @@ fn skipRuntimeDocumentExtractionByFingerprint(
 const RepairPublication = @import("document_unit_payload.zig").RepairPublication;
 
 fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication, token: ?*const @import("../artifact_producer_context.zig").Token) !void {
-    const inventory = try std.json.parseFromSlice(struct { unit_descriptors: []const DocumentExtractionUnitDescriptor }, a, state, .{ .ignore_unknown_fields = true });
+    const inventory = try record_reader.parseFromSlice(struct { unit_descriptors: []const DocumentExtractionUnitDescriptor }, a, state, .{ .ignore_unknown_fields = true });
     defer inventory.deinit();
     try sink.on_begin(sink.ptr, info);
     for (inventory.value.unit_descriptors) |descriptor| {
@@ -26240,7 +26242,7 @@ const PrecommitResultCache = struct {
         self.lock();
         defer self.mutex.unlock();
         const value = self.rows.get(key) orelse return;
-        const parsed = try std.json.parseFromSlice(document_extraction_mod.Unit, alloc, value, .{});
+        const parsed = try record_reader.parseFromSlice(document_extraction_mod.Unit, alloc, value, .{});
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.unit_id, unit.unit_id)) return error.InvalidPdfRenderWindow;
         const replacement = try cloneDocumentExtractionUnit(alloc, parsed.value);
@@ -28476,7 +28478,7 @@ const RegionRecoveryOutcome = union(enum) {
 fn validPlainSource(work: Allocator, config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) !bool {
     const raw = unit.grounded_page_json orelse return false;
     if (raw.len > 2 * 1024 * 1024 or config.ocr_model.len == 0) return false;
-    var decoded = std.json.parseFromSlice(grounded_page.Page, work, raw, .{}) catch |err| switch (err) {
+    var decoded = record_reader.parseFromSlice(grounded_page.Page, work, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -29332,7 +29334,7 @@ fn retainPartialRecoveryRegions(alloc: Allocator, unit: *document_extraction_mod
             return a.span[0] < b.span[0] or (a.span[0] == b.span[0] and a.span[1] < b.span[1]);
         }
     };
-    std.mem.sort(document_extraction_mod.TextRegion, merged.items, {}, Order.less);
+    stable_sort.sort(document_extraction_mod.TextRegion, merged.items, {}, Order.less);
     const regions = try merged.toOwnedSlice(alloc);
     if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
     unit.text_regions = regions;
@@ -32130,7 +32132,7 @@ fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: 
     const scratch = arena.allocator();
     var generated = RuntimeParsedGeneratedUnitText{ .text = try scratch.dupe(u8, parsed.text) };
     const split = try visual.split(a, scratch, parsed, &generated, frame);
-    var page = if (unit.grounded_page_json) |raw| try std.json.parseFromSliceLeaky(grounded_page.Page, scratch, raw, .{}) else grounded_page.Page{ .width = unit.ocr_rendered_width.?, .height = unit.ocr_rendered_height.? };
+    var page = if (unit.grounded_page_json) |raw| try record_reader.parseFromSliceLeaky(grounded_page.Page, scratch, raw, .{}) else grounded_page.Page{ .width = unit.ocr_rendered_width.?, .height = unit.ocr_rendered_height.? };
     page.reader = model;
     page.generated = generated.regions;
     parsed.grounded_visual_count = generated.regions.len;
@@ -33768,7 +33770,7 @@ const RuntimeReaderProofAssembly = struct {
         var overrides: []const RuntimeReaderSpan = &.{};
         if (supplied) |part| {
             if (part.reader_provenance_json) |json| {
-                const proof = std.json.parseFromSliceLeaky(RuntimeReaderProof, a, json, .{ .allocate = .alloc_always }) catch |err| {
+                const proof = record_reader.parseFromSliceLeaky(RuntimeReaderProof, a, json, .{ .allocate = .alloc_always }) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     return self.add(a, scope);
                 };
@@ -33865,7 +33867,7 @@ fn collectRuntimeReaderSpans(alloc: Allocator, scratch: Allocator, spans: *std.A
             if (depth >= 16 or region.children.len > 1024) return false;
             const child_regions = try scratch.alloc(RuntimeReaderRegion, region.children.len);
             for (region.children, child_regions) |value, *child| {
-                child.* = std.json.parseFromValueLeaky(RuntimeReaderRegion, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| {
+                child.* = record_reader.parseFromValueLeaky(RuntimeReaderRegion, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     return false;
                 };
@@ -33885,7 +33887,7 @@ fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out
         reader_evidence: []const RuntimeReaderEvidence = &.{},
         regions: []const RuntimeReaderRegion = &.{},
     };
-    const decoded = std.json.parseFromSlice(Metadata, alloc, document_json, .{ .ignore_unknown_fields = true }) catch |err| {
+    const decoded = record_reader.parseFromSlice(Metadata, alloc, document_json, .{ .ignore_unknown_fields = true }) catch |err| {
         if (err == error.OutOfMemory) return err;
         return;
     };
@@ -34700,7 +34702,7 @@ const LiteralReference = struct {
         defer a.free(sk);
         const bytes = try storeGetOptionalWithAllocator(runtime, a, sk, false) orelse return error.OcrEvidenceRegression;
         defer a.free(bytes);
-        const state = try std.json.parseFromSlice(ExtractionReceiptState, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const state = try record_reader.parseFromSlice(ExtractionReceiptState, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         errdefer state.deinit();
         if (state.value.publishing_chunks or !try receiptNavigationMatches(runtime, a, doc, name, key, state.value, h.source_fingerprint, h.generation, count)) return error.OcrEvidenceRegression;
         return .{ .name = name, .generation = h.generation, .manifest_key = key, .witness = hash(raw), .count = count, .state = state };
@@ -34956,7 +34958,7 @@ pub fn matchesPreviousModel(a: std.mem.Allocator, binding: types.ModelRotation.B
         std.mem.eql(u8, unit.method, "reviewed_transcript") or std.mem.eql(u8, unit.method, "seeded") or
         std.mem.eql(u8, unit.method, "ocr_repair")) return false;
     if (binding[0] == types.ModelRotation.detector) {
-        const page = try std.json.parseFromSlice(struct { detector: []const u8 = "" }, a, unit.grounded_page_json orelse return false, .{ .ignore_unknown_fields = true });
+        const page = try record_reader.parseFromSlice(struct { detector: []const u8 = "" }, a, unit.grounded_page_json orelse return false, .{ .ignore_unknown_fields = true });
         defer page.deinit();
         if (page.value.detector.len == 0) return false;
         var digest: [32]u8 = undefined;
@@ -34970,7 +34972,7 @@ pub fn matchesPreviousModel(a: std.mem.Allocator, binding: types.ModelRotation.B
     }
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     if (unit.grounded_page_json) |raw| {
-        const page = try std.json.parseFromSlice(struct { reader: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true });
+        const page = try record_reader.parseFromSlice(struct { reader: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true });
         defer page.deinit();
         if (page.value.reader.len > 0) {
             hash.update(page.value.reader);
@@ -34979,7 +34981,7 @@ pub fn matchesPreviousModel(a: std.mem.Allocator, binding: types.ModelRotation.B
     }
     if (unit.ocr_output_quality) |raw| {
         if (std.mem.indexOf(u8, raw, "\"configured_reader_sha256\"") != null) {
-            const parsed = try std.json.parseFromSlice(struct { configured_reader_sha256: ?[]const u8 = null }, a, raw, .{ .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromSlice(struct { configured_reader_sha256: ?[]const u8 = null }, a, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             if (parsed.value.configured_reader_sha256) |digest| return std.mem.eql(u8, digest, &std.fmt.bytesToHex(binding[1..33].*, .lower));
         }
@@ -35307,7 +35309,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         defer a.free(key);
         const raw = try storeGetOptionalWithAllocator(self.runtime, a, key, false) orelse return error.OcrEvidenceRegression;
         defer a.free(raw);
-        var parsed = try std.json.parseFromSlice(document_extraction_mod.Unit, a, raw, .{});
+        var parsed = try record_reader.parseFromSlice(document_extraction_mod.Unit, a, raw, .{});
         defer parsed.deinit();
         const old = &parsed.value;
         if (old.page_number != number or !std.mem.eql(u8, old.unit_type, "page") or !std.mem.eql(u8, old.unit_id, native.unit_id) or
@@ -36144,7 +36146,7 @@ const OcrContinuation = struct {
         if (possible(runtime, std.mem.readInt(u64, self.key[prefix.len..][0..8], .big))) {
             if (try storeGetOptionalWithAllocator(runtime, a, &self.key, false)) |raw| {
                 defer a.free(raw);
-                self.saved = try std.json.parseFromSlice(Seal, a, raw, .{});
+                self.saved = try record_reader.parseFromSlice(Seal, a, raw, .{});
                 const seal = self.saved.?.value;
                 if (seal.waits == 0 or seal.waits > max_waits or seal.pending.len == 0 or seal.pending.len > seal.pages) return error.InvalidDocumentExtractionManifest;
                 var last: u32 = 0;
@@ -36399,7 +36401,7 @@ const RuntimeDocumentUnitSpool = struct {
         encoded: []const u8,
         sink: document_extraction_mod.UnitSink,
     ) !void {
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_reader.parseFromSlice(
             document_extraction_mod.Unit,
             unit_alloc,
             encoded,
@@ -36797,7 +36799,7 @@ const RuntimeDocumentPublicationSpool = struct {
                 const encoded = txn.get(record_key) catch |err| return segment_lease.mapError(err);
                 if (encoded.len > runtime_document_extraction_flush_write_bytes)
                     return error.DocumentExtractionWorkingSetTooLarge;
-                var parsed = std.json.parseFromSlice(
+                var parsed = record_reader.parseFromSlice(
                     RuntimeDocumentPublicationRecord,
                     alloc,
                     encoded,
@@ -40130,7 +40132,7 @@ fn resolveModelEmbeddingConsumerRecipe(arena: Allocator, provider: embedder_mod.
 fn terminalModelChunkEmbedding(a: Allocator, provider: embedder_mod.DenseEmbedder, request: enrichment_types.GeneratedEnrichmentRequest, parent: *const @import("inference_chunker").types.ModelMetadata) !bool {
     const raw = parent.outputs_json orelse return false;
     const O = @import("inference_chunker").outputs;
-    var parsed = try std.json.parseFromSlice([]O.Result, a, raw, .{});
+    var parsed = try record_reader.parseFromSlice([]O.Result, a, raw, .{});
     defer parsed.deinit();
     const receipt = selectTerminalModelChunkEmbeddingFailure(parsed.value, parent.output_sub_index orelse 0) orelse return false;
     var recipe_arena = std.heap.ArenaAllocator.init(a);
@@ -40260,7 +40262,7 @@ fn orderedPrecomputedVectorHash(a: Allocator, payload: []const u8, request: enri
 /// parent plan and descriptor continue to identify the boundary computation.
 fn modelEmbeddingMetadata(a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, parent: *const @import("inference_chunker").types.ModelMetadata) !*@import("inference_chunker").types.ModelMetadata {
     const raw = parent.outputs_json orelse return modelEmbeddingMetadataFromResults(a, request, parent, &.{});
-    var receipts = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
+    var receipts = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, a, raw, .{});
     defer receipts.deinit();
     return modelEmbeddingMetadataFromResults(a, request, parent, receipts.value);
 }
@@ -40611,7 +40613,7 @@ fn publishMediaWindowVectors(runtime: *EnrichmentRuntime, a: Allocator, request:
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const receipts = try std.json.parseFromSliceLeaky([]O.Result, scratch, if (metadata) |value| value.outputs_json orelse "[]" else "[]", .{});
+    const receipts = try record_reader.parseFromSliceLeaky([]O.Result, scratch, if (metadata) |value| value.outputs_json orelse "[]" else "[]", .{});
     var count: usize = 0;
     var terminal = false;
     var child_receipt = false;
@@ -48308,7 +48310,7 @@ fn reusablePrivateAsset(runtime: *EnrichmentRuntime, name: []const u8, artifact:
     const version = consumer_version orelse if (privacy.isProtectedArtifactName(name)) name[privacy.protected_artifact_prefix.len..][0..64].* else resolved: {
         const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, config_json, .{});
         if (tree != .object) return error.InvalidPrivacyProducer;
-        const policy = try std.json.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
+        const policy = try record_reader.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
         break :resolved try policy.identity(a);
     };
     var read = try runtime.store.beginProbe();
@@ -48645,7 +48647,7 @@ pub fn orderedExtractionProjection(
         const page = try pages.nextPage();
         const unit = try plan.unitAt(page.alloc, page.scope, @intCast(ordinal));
         if (unit_digests) |digests| digests[ordinal - 1] = unit.digest;
-        const parsed = std.json.parseFromSlice(struct { _artifact_unit_fingerprint: []const u8 }, page.alloc, unit.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(struct { _artifact_unit_fingerprint: []const u8 }, page.alloc, unit.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.ArtifactCatalogCorrupt,
         };
@@ -48842,7 +48844,7 @@ fn resumablePdfState(alloc: Allocator, state: []const u8, fingerprint: []const u
         children_pending: bool = false,
         chunk_unit_fingerprint_version: u32 = 0,
     };
-    const parsed = std.json.parseFromSlice(Header, alloc, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Header, alloc, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -49949,7 +49951,7 @@ fn chunkEmbeddingSourceSetForRequestWithProvider(runtime: *EnrichmentRuntime, al
             defer scratch.deinit();
             var indices = std.ArrayList(u32).empty;
             if (chunk.metadata) |parent| if (parent.outputs_json) |encoded| {
-                const rows = try std.json.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, scratch.allocator(), encoded, .{});
+                const rows = try record_reader.parseFromSliceLeaky([]@import("inference_chunker").outputs.Result, scratch.allocator(), encoded, .{});
                 for (rows) |row| if (row.kind == .embedding and std.mem.eql(u8, row.name, "embedding")) try indices.append(scratch.allocator(), row.sub_index);
             };
             if (indices.items.len == 0) try indices.append(scratch.allocator(), 0);
@@ -50085,7 +50087,7 @@ fn enrichmentConfigLessThan(_: void, lhs: types.EnrichmentConfig, rhs: types.Enr
 fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *index_manager_mod.IndexManager) !u64 {
     const configs = try index_manager.listEnrichmentsPublic(alloc);
     defer types.freeEnrichmentConfigs(alloc, configs);
-    std.mem.sort(types.EnrichmentConfig, configs, {}, enrichmentConfigLessThan);
+    stable_sort.sort(types.EnrichmentConfig, configs, {}, enrichmentConfigLessThan);
 
     var hasher = std.hash.Wyhash.init(0x41454a4341540001);
     var count_buf: [8]u8 = undefined;
@@ -51123,7 +51125,7 @@ fn applyCoverageOutcomeTransitionsGuarded(runtime: *EnrichmentRuntime, transitio
 
     const ordered = try runtime.alloc.dupe(CoverageOutcomeTransition, transitions);
     defer runtime.alloc.free(ordered);
-    std.mem.sort(CoverageOutcomeTransition, ordered, {}, struct {
+    stable_sort.sort(CoverageOutcomeTransition, ordered, {}, struct {
         fn lessThan(_: void, lhs: CoverageOutcomeTransition, rhs: CoverageOutcomeTransition) bool {
             const order = std.mem.order(u8, lhs.index_name, rhs.index_name);
             if (order != .eq) return order == .lt;
@@ -53888,7 +53890,7 @@ fn validateEnrichmentWriteFenceTxn(alloc: Allocator, txn: anytype, fence: ?Gener
         error.NotFound => return error.EnrichmentLeaseFenceLost,
         else => return err,
     };
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         lease_mod.LeaseRecord,
         alloc,
         raw,
@@ -54358,7 +54360,7 @@ fn declaredSourceProof(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []con
         proof.digest = contextSourceDigest(proof.digest, input.entry.context_sources_json, bindings.digest());
     }
     if (input.entry.prior_context_json.len != 0) {
-        const config = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, runtime.alloc, input.entry.prior_context_json, .{});
+        const config = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, runtime.alloc, input.entry.prior_context_json, .{});
         defer config.deinit();
         try config.value.validate();
         proof.prior_horizon = config.value.horizon_segments;
@@ -63290,7 +63292,7 @@ test "graph projection routing writer honors root tags without nested suppressio
 /// URL-based path; the producer itself validates its configuration.
 fn supportsBorrowedTranscriptionAudio(alloc: Allocator, config_json: []const u8) !bool {
     const transcribing = @import("antfly_transcribing");
-    var parsed = std.json.parseFromSlice(struct { provider: transcribing.Provider }, alloc, config_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(struct { provider: transcribing.Provider }, alloc, config_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };

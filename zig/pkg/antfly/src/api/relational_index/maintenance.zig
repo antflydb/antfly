@@ -16,6 +16,7 @@
 //! Bounded selected-owner maintenance admission. Every command is an ordinary
 //! replicated transaction; local build progress is observation, never Raft state.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_indexes_openapi").types;
 const native = @import("antfly_local_sources").storage_db_relational_index_maintenance_contract;
 const status_wire = @import("antfly_local_sources").storage_db_relational_index_status_contract;
@@ -86,7 +87,7 @@ const Owner = struct {
             }) orelse return error.Unavailable;
             defer observed.deinit(self.alloc);
             if (observed.json.len > status_wire.max_response_bytes) return error.ResourceBudgetExceeded;
-            var status = try std.json.parseFromSlice(status_wire.Status, self.alloc, observed.json, .{});
+            var status = try record_reader.parseFromSlice(status_wire.Status, self.alloc, observed.json, .{});
             defer status.deinit();
             try validateObservation(self.command, status.value, self.range_end);
             return std.mem.eql(u8, &status.value.last_maintenance_request, &self.command.fingerprint());
@@ -138,7 +139,7 @@ pub fn execute(alloc: std.mem.Allocator, source: anytype, reader: reads.TableRea
     try request.ensureActive();
     const control = @import("../index_maintenance_control.zig").Control{ .request = request };
     if (body.len > 128 * 1024) return error.InvalidIndexMaintenance;
-    var parsed = std.json.parseFromSlice(wire.IndexMaintenanceRequest, alloc, body, .{}) catch return error.InvalidIndexMaintenance;
+    var parsed = record_reader.parseFromSlice(wire.IndexMaintenanceRequest, alloc, body, .{}) catch return error.InvalidIndexMaintenance;
     defer parsed.deinit();
     const input = parsed.value;
     const schema_version = std.math.cast(u32, input.schema_version) orelse return error.InvalidIndexMaintenance;

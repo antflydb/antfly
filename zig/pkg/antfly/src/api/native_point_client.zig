@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const point = @import("native_point_operations.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const readiness = @import("../metadata/native_primary_readiness.zig");
@@ -124,7 +125,7 @@ pub const Client = struct {
                     return error.RaftBatchWriteOutcomeUnknown;
                 };
                 if (response.status == 200 and std.mem.eql(u8, outcome, wire.raft_mutation_outcome_committed)) {
-                    const parsed = std.json.parseFromSlice(point.WriteReceipt, a, response.body, .{}) catch return error.RaftBatchWriteOutcomeUnknown;
+                    const parsed = record_reader.parseFromSlice(point.WriteReceipt, a, response.body, .{}) catch return error.RaftBatchWriteOutcomeUnknown;
                     defer parsed.deinit();
                     if (parsed.value.term == 0 or parsed.value.index == 0 or
                         (!options.allow_historical_receipt and (parsed.value.term < mounted.term or parsed.value.index <= mounted.index)))
@@ -233,7 +234,7 @@ pub const Client = struct {
             503, 504 => return error.ReadUnavailable,
             else => return error.InvalidResponse,
         }
-        const parsed = std.json.parseFromSlice(Response, a, response.body, .{}) catch |err|
+        const parsed = record_reader.parseFromSlice(Response, a, response.body, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidResponse;
         defer parsed.deinit();
         return parsed.value;

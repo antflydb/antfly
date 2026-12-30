@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const vector_codec = @import("antfly_vector").codec;
 const regex_mod = @import("antfly_regex");
@@ -5097,13 +5098,9 @@ fn buildRelationalRowValueFromParsedInternal(
             if (isSpecialField(required_name) or root.object.get(required_name) == null)
                 return error.InvalidBatchRequest;
         }
-        std.mem.sort(relational_row_codec.Cell, cells.items, columns, struct {
-            fn lessThan(schema_columns: []const runtime_schema.RelationalColumn, lhs: relational_row_codec.Cell, rhs: relational_row_codec.Cell) bool {
-                return std.mem.lessThan(u8, schema_columns[lhs.ordinal].name, schema_columns[rhs.ordinal].name);
-            }
-        }.lessThan);
+        relational_row_codec.sortCellsByName(cells.items, columns);
         const digest = try document_content_hash.hashRelationalSparseCellsCanonicalWithLayout(scratch, cells.items, table_schema, physical_layout);
-        std.mem.sort(relational_row_codec.Cell, cells.items, {}, ordinalSort);
+        stable_sort.sort(relational_row_codec.Cell, cells.items, {}, ordinalSort);
         break :blk digest;
     } else blk: {
         // Dense rows use worker-local ordinal scratch. Its width is at most

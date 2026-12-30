@@ -18,6 +18,7 @@
 //! amplification. Data and values are never rewritten to replenish free space.
 //! A hierarchical bitmap locates free runs without scanning the page table.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const ledger_digest = @import("ledger_digest.zig");
 pub const free: u32 = 0x80000000;
@@ -269,7 +270,7 @@ pub const State = struct {
         defer self.allocator.free(keys);
         var pending_chunks = self.digest_cache.?.dirty_pending.keyIterator();
         for (keys) |*key| key.* = pending_chunks.next().?.*;
-        std.mem.sort(u64, keys, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, keys, {}, std.sort.asc(u64));
         for (keys) |chunk| {
             if (cancel) |flag| if (flag.load(.acquire)) return error.MaintenanceCanceled;
             try entries.append(self.allocator, .{ .key = chunk, .value = (try self.pendingValueDigest(chunk)).? });
@@ -865,7 +866,7 @@ pub const State = struct {
         defer ids.deinit(a);
         var keys = self.pending.keyIterator();
         while (keys.next()) |id| try ids.append(a, id.*);
-        std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids.items, {}, std.sort.asc(u64));
         for (ids.items) |id| {
             try io.checkCancel();
             const item = self.pending.getPtr(id).?;

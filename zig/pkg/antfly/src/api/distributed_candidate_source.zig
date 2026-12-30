@@ -28,6 +28,7 @@
 //! declares a `candidate_search` mode; storage never imports the api layer.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const raft_mod = @import("../raft/mod.zig");
 const table_reads = @import("antfly_local_sources").api_table_read_source;
@@ -499,7 +500,7 @@ fn prefixUpperBoundAlloc(allocator: std.mem.Allocator, prefix: []const u8) !?[]u
 
 /// Both scan formats reserve `_id`; every other document field is opaque.
 fn scanLineKey(a: std.mem.Allocator, line: []const u8) ![]const u8 {
-    const wire = std.json.parseFromSliceLeaky(struct { _id: []const u8 }, a, line, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCandidateResponse;
+    const wire = record_reader.parseFromSliceLeaky(struct { _id: []const u8 }, a, line, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCandidateResponse;
     return wire._id;
 }
 
@@ -514,7 +515,7 @@ fn consumeQueryHits(
     consume: CandidateSource.Consume,
 ) !void {
     const Wire = struct { responses: []const struct { status: ?u16 = null, hits: struct { hits: []const struct { _id: []const u8, _source: @import("antfly-json").BorrowedValue } } } };
-    const decoded = std.json.parseFromSlice(Wire, allocator, body, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCandidateResponse;
+    const decoded = record_reader.parseFromSlice(Wire, allocator, body, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCandidateResponse;
     defer decoded.deinit();
     const parsed = decoded.value;
     if (parsed.responses.len != 1 or (parsed.responses[0].status != null and parsed.responses[0].status.? >= 400)) return error.InvalidCandidateResponse;

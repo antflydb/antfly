@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const index_metadata = @import("../api/index_metadata.zig");
 const ant_json = @import("antfly-json");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -6513,7 +6514,7 @@ fn parseEmbeddingsIndexConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !std.json.Parsed(EmbeddingRecipe) {
-    return try std.json.parseFromValue(EmbeddingRecipe, alloc, value, .{
+    return try record_reader.parseFromValue(EmbeddingRecipe, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -8953,7 +8954,7 @@ fn embedBatchWithCohereRequest(
     });
     defer response.deinit();
     if (!response.ok()) return mapEmbedStatus(response.status.code);
-    var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyEmbeddingResponse, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyEmbeddingResponse, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try validateDenseBatch(parsed.value.embeddings.float, texts.len, dims);
     const vectors = try alloc.alloc([]const f32, texts.len);
@@ -9132,7 +9133,7 @@ fn embedBatchWithOpenAiCompatible(
     if (!response.ok()) return mapEmbedStatus(response.status.code);
     const response_body = response.body orelse return error.EmptyEmbeddingResponse;
 
-    var parsed = std.json.parseFromSlice(Response, alloc, response_body, .{ .ignore_unknown_fields = true }) catch |err| return err;
+    var parsed = record_reader.parseFromSlice(Response, alloc, response_body, .{ .ignore_unknown_fields = true }) catch |err| return err;
     defer parsed.deinit();
 
     if (parsed.value.data.len == 0) return error.EmptyEmbeddingResponse;
@@ -9352,7 +9353,7 @@ fn appendExecutionObjectIfPresent(
     // Reject unsupported namespaces and policy fields with the public domain
     // error before the generated parser can expose an incidental JSON error.
     try validateIndexExecutionObjectForCreateTable(execution);
-    var parsed = try std.json.parseFromValue(indexes_openapi.IndexExecutionConfig, alloc, execution, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromValue(indexes_openapi.IndexExecutionConfig, alloc, execution, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const encoded = try std.json.Stringify.valueAlloc(alloc, execution, .{});
     defer alloc.free(encoded);

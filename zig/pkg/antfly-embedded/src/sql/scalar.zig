@@ -18,6 +18,7 @@
 //! typed instruction indices with bounded work; lazy branches preserve SQL
 //! three-valued logic and do not evaluate unreachable errors.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ast = @import("ast.zig");
 const datetime = @import("../datetime.zig");
 const json_order = @import("json_order.zig");
@@ -453,7 +454,7 @@ pub const Type = struct {
         return writer.write(self.nativeJsonProjection());
     }
     pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Type {
-        const wire = try std.json.innerParse(Wire, a, source, options);
+        const wire = try record_reader.innerParse(Wire, a, source, options);
         if ((wire.named_type != null) != (wire.kind == .enumeration)) return error.UnexpectedToken;
         var result: Type = .{ .kind = wire.kind, .temporal_kind = wire.temporal_kind, .nullable = wire.nullable, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
         if (wire.named_type) |reference| {
@@ -473,7 +474,7 @@ pub const Type = struct {
         return result;
     }
     pub fn jsonParseFromValue(a: Allocator, value: Json, options: std.json.ParseOptions) std.json.ParseFromValueError!Type {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         if ((wire.named_type != null) != (wire.kind == .enumeration)) return error.UnexpectedToken;
         var result: Type = .{ .kind = wire.kind, .temporal_kind = wire.temporal_kind, .nullable = wire.nullable, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
         if (wire.named_type) |reference| {
@@ -1363,14 +1364,14 @@ pub const FunctionCall = struct {
         return writer.write(self.nativeJsonProjection());
     }
     pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
-        const wire = try std.json.innerParse(Wire, a, source, options);
+        const wire = try record_reader.innerParse(Wire, a, source, options);
         // Symbolic call graphs require a catalog-owned binding directory.
         // Ordinary native schema programs cannot deserialize process pointers.
         if (wire.routine != null or wire.function == .@"$routine") return error.UnexpectedToken;
         return .{ .function = wire.function, .args = wire.args, .setting_identity = wire.setting_identity };
     }
     pub fn jsonParseFromValue(a: Allocator, value: Json, options: std.json.ParseOptions) std.json.ParseFromValueError!@This() {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         if (wire.routine != null or wire.function == .@"$routine") return error.UnexpectedToken;
         return .{ .function = wire.function, .args = wire.args, .setting_identity = wire.setting_identity };
     }
@@ -1412,12 +1413,12 @@ pub const Cast = struct {
         return writer.write(self.nativeJsonProjection());
     }
     pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Cast {
-        const wire = try std.json.innerParse(Wire, a, source, options);
+        const wire = try record_reader.innerParse(Wire, a, source, options);
         if (wire.domain_check or wire.domain_source or wire.named_type != null or wire.type == .enumeration) return error.UnexpectedToken;
         return .{ .operand = wire.operand, .type = wire.type, .temporal_kind = wire.temporal_kind, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
     }
     pub fn jsonParseFromValue(a: Allocator, value: Json, options: std.json.ParseOptions) std.json.ParseFromValueError!Cast {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         if (wire.domain_check or wire.domain_source or wire.named_type != null or wire.type == .enumeration) return error.UnexpectedToken;
         return .{ .operand = wire.operand, .type = wire.type, .temporal_kind = wire.temporal_kind, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
     }
@@ -4169,7 +4170,7 @@ test "SQL PostgreSQL array search prepared frames keep input widths and bounded 
     std.debug.print("SQL array_position retained index: rows=10000 array_cells=16 evaluation_scratch_bytes=0 elapsed_ns={}\n", .{std.Io.Clock.now(.awake, std.testing.io).nanoseconds - started});
 }
 fn arrayStringScenario(a: Allocator) !void {
-    const fixture = try std.json.parseFromSlice(struct { entries: []const struct { expression: []const u8, expected: Json = .null, @"error": ?[]const u8 = null } }, a, @embedFile("fixtures/sql_array_string_reference.json"), .{});
+    const fixture = try record_reader.parseFromSlice(struct { entries: []const struct { expression: []const u8, expected: Json = .null, @"error": ?[]const u8 = null } }, a, @embedFile("fixtures/sql_array_string_reference.json"), .{});
     defer fixture.deinit();
     for (fixture.value.entries) |case| {
         var compiled = try @import("compiler.zig").compileScalar(a, case.expression, .{});
@@ -9584,7 +9585,7 @@ test "SQL PostgreSQL JSON path operators preserve typed paths comparison inputs 
 fn checkScalarKernelReference(bytes: []const u8) !void {
     const a = std.testing.allocator;
     const Golden = struct { entries: []const struct { sql: []const u8, value: Json = .null, sql_null: ?bool = null, oid: ?u32 = null, @"error": ?[]const u8 = null } };
-    const fixture = try std.json.parseFromSlice(Golden, a, bytes, .{ .ignore_unknown_fields = true });
+    const fixture = try record_reader.parseFromSlice(Golden, a, bytes, .{ .ignore_unknown_fields = true });
     defer fixture.deinit();
     for (fixture.value.entries) |case| {
         errdefer std.debug.print("scalar kernel fixture: {s}\n", .{case.sql});

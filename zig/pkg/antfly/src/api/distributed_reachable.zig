@@ -20,6 +20,7 @@
 //! are pinned and the acquisition fences have been released.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const query_authorization = @import("query_authorization.zig");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
@@ -104,7 +105,7 @@ fn parse(arena: std.mem.Allocator, req: types.SearchRequest) !Parsed {
     const specs = try arena.alloc(Spec, leaves.items.len);
     for (leaves.items, specs) |leaf, *spec| {
         const body = leaf.object.get("reachable").?;
-        spec.* = std.json.parseFromValueLeaky(Spec, arena, body, .{}) catch |err| {
+        spec.* = record_reader.parseFromValueLeaky(Spec, arena, body, .{}) catch |err| {
             return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
         };
         if (spec.index.len == 0 or spec.start.keys.len == 0) return error.InvalidQueryRequest;

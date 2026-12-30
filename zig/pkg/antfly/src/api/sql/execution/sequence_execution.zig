@@ -16,6 +16,7 @@
 //! Sequence effects use the native catalog allocator and exact receipt
 //! observation. Scalar callbacks only describe demands; all I/O is owned here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const effects = local.sql_sequence_effects;
 const session = local.sql_sequence_session;
@@ -33,7 +34,7 @@ fn snapshot(root: *execution.Adapter, a: A, request: sequences.SnapshotRequest) 
     context.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, context, .{ .sql_sequence_snapshot = request });
     defer a.free(bytes);
-    const result = try std.json.parseFromSliceLeaky(sequences.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(sequences.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try result.validate(request);
     return result;
 }
@@ -279,7 +280,7 @@ pub const Owner = struct {
             const bytes = self.root.server.source.systemCatalog(a, context, .{ .sql_sequence_counter_mutate = request }) catch null;
             var receipt: ?sequences.journal.Receipt = null;
             if (bytes) |encoded| {
-                const outcome = std.json.parseFromSliceLeaky(sequences.CounterOutcome, a, encoded, .{}) catch return error.SqlSequenceOutcomeUnknown;
+                const outcome = record_reader.parseFromSliceLeaky(sequences.CounterOutcome, a, encoded, .{}) catch return error.SqlSequenceOutcomeUnknown;
                 receipt = outcome.result() catch |err| switch (err) {
                     error.SequenceCounterChanged, error.SequenceCatalogChanged => {
                         var fresh = try byIdentity(self.root, a, live.reference.identity);
@@ -301,7 +302,7 @@ pub const Owner = struct {
                 // Observe the exact original request. An absent, evicted or
                 // no-longer-current result is unknown, never a fresh retry.
                 const recovered = self.root.server.source.systemCatalog(a, context, .{ .sql_sequence_counter_outcome = request }) catch return error.SqlSequenceOutcomeUnknown;
-                const outcome = (std.json.parseFromSliceLeaky(?sequences.CounterOutcome, a, recovered, .{}) catch return error.SqlSequenceOutcomeUnknown) orelse return error.SqlSequenceOutcomeUnknown;
+                const outcome = (record_reader.parseFromSliceLeaky(?sequences.CounterOutcome, a, recovered, .{}) catch return error.SqlSequenceOutcomeUnknown) orelse return error.SqlSequenceOutcomeUnknown;
                 receipt = outcome.result() catch return error.SqlSequenceOutcomeUnknown;
             }
             _ = sequences.journal.prepare(key, live.definition, receipt.?.state, request.request, receipt) catch return error.SqlSequenceOutcomeUnknown;

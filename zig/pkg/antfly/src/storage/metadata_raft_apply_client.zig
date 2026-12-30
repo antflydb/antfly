@@ -18,6 +18,7 @@
 //! transactions, cursors, and individual records remain inside the kernel.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const abi = @import("kernel_owner_abi");
 const error_identity = @import("kernel_error_identity");
 const contract = @import("../metadata/storage/raft_apply_contract.zig");
@@ -273,7 +274,7 @@ pub const RaftApplyStore = struct {
         var response: abi.OwnedBytes = .{};
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &request, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return std.json.parseFromSliceLeaky(T, self.alloc, response.slice(), .{
+        return record_reader.parseFromSliceLeaky(T, self.alloc, response.slice(), .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -287,7 +288,7 @@ pub const RaftApplyStore = struct {
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &request, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         if (std.mem.eql(u8, response.slice(), "null")) return null;
-        return try std.json.parseFromSlice(T, alloc, response.slice(), .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSlice(T, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn bindHotStandby(self: *RaftApplyStore, gate: ?@import("antfly_local_sources").storage_db_replication_contract.WriteGate, mirror: ?@import("antfly_local_sources").storage_db_replication_contract.AsyncEffectMirror) !void {
@@ -443,7 +444,7 @@ pub const RaftApplyStore = struct {
         var response: abi.OwnedBytes = .{};
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &request, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return std.json.parseFromSliceLeaky(T, alloc, response.slice(), .{
+        return record_reader.parseFromSliceLeaky(T, alloc, response.slice(), .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -1414,7 +1415,7 @@ pub const RaftApplyStore = struct {
         const Projection = @import("../metadata/schema_validation/read.zig").PublicationProjection;
         const bytes = try self.rawCatalogProjection(alloc, group, .{ .schema_validation_publication_projection = lookup }, Projection.max_wire_bytes);
         defer alloc.free(bytes);
-        return std.json.parseFromSlice(Projection, alloc, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(Projection, alloc, bytes, .{ .allocate = .alloc_always });
     }
 
     pub fn schemaValidationWork(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/schema_validation/work.zig").Query) ![]u8 {
@@ -1539,7 +1540,7 @@ pub const RaftApplyStore = struct {
         try request.validate();
         const bytes = try self.rawCatalogProjection(a, group, .{ .table_retirement_receipt = request }, 32768);
         defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Observation, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Observation, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.requireFor(request);
         return parsed;
@@ -1628,7 +1629,7 @@ pub const RaftApplyStore = struct {
         try query.validate();
         const bytes = try self.rawCatalogProjection(a, group, .{ .scope_retirement_observation = query }, 16384);
         errdefer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(@import("../metadata/retirement/scope/wire.zig").Observation, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(@import("../metadata/retirement/scope/wire.zig").Observation, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.requireFor(query);
         return bytes;

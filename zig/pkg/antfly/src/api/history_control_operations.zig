@@ -16,6 +16,7 @@
 //! Transport-neutral private history control. Service authentication belongs
 //! to ingress; route and result binding remain mandatory at this boundary.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const operation = @import("antfly_local_sources").api_operation;
 const metadata = @import("../metadata/api.zig");
 pub const wire = @import("../data/history_control_wire.zig");
@@ -34,7 +35,7 @@ pub fn execute(port: ?Port, a: std.mem.Allocator, group: u64, table: []const u8,
     try context.ensureActive();
     if (group == 0 or table.len == 0 or table.len > 1024) return error.InvalidCatalogRouteFence;
     if (context.catalog_route_fence_json.len == 0 or context.catalog_route_fence_json.len > 16384) return error.InvalidCatalogRouteFence;
-    var parsed = try std.json.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     var fence = parsed.value;
     try fence.validate();

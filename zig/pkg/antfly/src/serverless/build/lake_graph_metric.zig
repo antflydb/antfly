@@ -19,6 +19,7 @@
 //! std.Io instance for bounded deterministic fan-out.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const graph_mod = @import("antfly_local_sources").graph_graph;
@@ -2124,7 +2125,7 @@ fn buildSparseProjectionAlloc(alloc: Allocator, topology: CompiledTopology, opti
             count += 2;
         }
     }
-    std.mem.sort(u32, endpoints, {}, std.sort.asc(u32));
+    stable_sort.sort(u32, endpoints, {}, std.sort.asc(u32));
     try options.cancellation.check();
     var active_count: usize = 0;
     for (endpoints) |ordinal| {
@@ -3013,7 +3014,7 @@ fn makeScoresAlloc(alloc: Allocator, node_ids: []const []const u8, values: []con
     // legacy direct-projection test seam, but avoid an O(V log V) sort in the
     // production path.
     if (!std.sort.isSorted(metric_segment.Score, scores, {}, lessScore)) {
-        std.mem.sort(metric_segment.Score, scores, {}, lessScore);
+        stable_sort.sort(metric_segment.Score, scores, {}, lessScore);
     }
     try cancellation.check();
     return scores;
@@ -3039,7 +3040,7 @@ fn cloneSortedEdgeFilterAlloc(alloc: Allocator, filter: graph_mod.GraphMetricEdg
         edge_types[i] = try alloc.dupe(u8, edge_type);
         initialized += 1;
     }
-    std.mem.sort([]const u8, edge_types, {}, lessString);
+    stable_sort.sort([]const u8, edge_types, {}, lessString);
     return .{ .mode = filter.mode, .types = edge_types };
 }
 fn lessString(_: void, a: []const u8, b: []const u8) bool {

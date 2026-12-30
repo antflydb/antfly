@@ -15,6 +15,7 @@
 
 //! Transaction-owned table declarations for generation publication.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
@@ -113,7 +114,7 @@ pub fn create(root: *Root, allocators: catalog.DdlAllocators, input: catalog.Cre
             },
             else => return err,
         };
-        break :retry try std.json.parseFromSliceLeaky(creation.Prepared, a, bytes, .{ .allocate = .alloc_always });
+        break :retry try record_reader.parseFromSliceLeaky(creation.Prepared, a, bytes, .{ .allocate = .alloc_always });
     };
     if (!std.mem.eql(u8, prepared.child.name, physical)) return error.InvalidSqlBackendResponse;
     var nonce: [16]u8 = undefined;
@@ -233,13 +234,13 @@ pub fn truncate(root: *Root, alloc: A, ddl: local.sql_ast.CatalogDdl) !catalog.D
 fn publishedTruncateSource(root: *Root, a: A, target: domain.Target, expected: catalog.Table) !*const creation.Prepared {
     const server = root.server;
     const context = root.context;
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = &.{target} } }), .{});
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = &.{target} } }), .{});
     if (resolved.tables.len != 1) return error.InvalidSqlBackendResponse;
     const table = resolved.tables[0] orelse return error.TableNotFound;
     if (table.table_id != expected.id or !std.mem.eql(u8, table.name, expected.physical_name)) return error.CatalogGenerationChanged;
     try table.requireRequestAccess(context.native_service, context.sql_relation_owner);
     if (table.partition_family != null or table.native_service != null or table.logical_relation_id == null) return error.UnsupportedSqlExecution;
-    const state = try std.json.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, context, .snapshot), .{});
+    const state = try record_reader.parseFromSliceLeaky(domain.State, a, try server.source.systemCatalog(a, context, .snapshot), .{});
     var index = try domain.StateIndex.init(a, state);
     defer index.deinit(a);
     const namespace_record = try index.namespaceFor(target.database, target.namespace);

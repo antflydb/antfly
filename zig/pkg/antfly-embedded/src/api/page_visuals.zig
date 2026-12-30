@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const nav = @import("../storage/hierarchy_navigation.zig");
 const V = std.json.Value;
 const Allocator = std.mem.Allocator;
@@ -71,8 +72,8 @@ pub fn attach(a: Allocator, literal: *V, visual: V, artifact: []const u8) !void 
     const unit = try string(source.*, "unit_id");
     if (!std.mem.startsWith(u8, unit, "page:") or !std.mem.eql(u8, unit, try string(other, "unit_id"))) return error.HierarchyCursorStale;
     const Geometry = struct { page_number: u32, page_rotation: ?i32 = null, page_bbox: [4]f64 };
-    const left = try std.json.parseFromValueLeaky(Geometry, a, l, .{ .ignore_unknown_fields = true });
-    const right = try std.json.parseFromValueLeaky(Geometry, a, r, .{ .ignore_unknown_fields = true });
+    const left = try record_reader.parseFromValueLeaky(Geometry, a, l, .{ .ignore_unknown_fields = true });
+    const right = try record_reader.parseFromValueLeaky(Geometry, a, r, .{ .ignore_unknown_fields = true });
     if (!std.meta.eql(left, right) or left.page_number == 0 or (std.fmt.parseUnsigned(u32, unit[5..], 10) catch return invalid) != left.page_number) return error.HierarchyCursorStale;
     const method = try string(r, "method");
     const status = string(r, "extraction_status") catch "";
@@ -91,8 +92,8 @@ pub fn attach(a: Allocator, literal: *V, visual: V, artifact: []const u8) !void 
         for (revision) |c| if (!std.ascii.isHex(c)) return invalid;
         var offset: usize = 0;
         for (regions.array.items) |region| {
-            const box = try std.json.parseFromValueLeaky([4]f64, a, try field(region, "bbox"), .{});
-            const span = try std.json.parseFromValueLeaky([2]usize, a, try field(region, "span"), .{});
+            const box = try record_reader.parseFromValueLeaky([4]f64, a, try field(region, "bbox"), .{});
+            const span = try record_reader.parseFromValueLeaky([2]usize, a, try field(region, "span"), .{});
             if (box[0] >= box[2] or box[1] >= box[3] or span[0] != offset or span[1] <= offset or span[1] > text.len or span[1] - offset > 2048) return invalid;
             const caption = text[offset..span[1]];
             if (!std.unicode.utf8ValidateSlice(caption)) return invalid;

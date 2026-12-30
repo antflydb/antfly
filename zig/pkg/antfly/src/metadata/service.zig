@@ -17,6 +17,8 @@ const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const convergence = @import("catalog_convergence.zig");
 const CatalogSession = @import("catalog_session.zig");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
@@ -656,7 +658,7 @@ pub fn commentObjectWithContextReceipt(service: anytype, context: api_operation.
     try requireRelationMutationOwnerWithContext(service, table, request.guard, context);
     const bytes = try store.getSqlObjectAnnotation(service.alloc, service.metadata_group_id, request);
     defer service.alloc.free(bytes);
-    var snapshot = try std.json.parseFromSlice(annotation_store.Snapshot, service.alloc, bytes, .{});
+    var snapshot = try record_reader.parseFromSlice(annotation_store.Snapshot, service.alloc, bytes, .{});
     defer snapshot.deinit();
     const command: metadata_storage.ObjectDescriptionCommand = .{
         .request = request,
@@ -675,7 +677,7 @@ pub fn commentObjectWithContextReceipt(service: anytype, context: api_operation.
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     const applied_bytes = store.getSqlObjectAnnotation(service.alloc, service.metadata_group_id, request) catch return error.MetadataMutationOutcomeUnknown;
     defer service.alloc.free(applied_bytes);
-    var applied = std.json.parseFromSlice(annotation_store.Snapshot, service.alloc, applied_bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    var applied = record_reader.parseFromSlice(annotation_store.Snapshot, service.alloc, applied_bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
     defer applied.deinit();
     if (!std.meta.eql(applied.value.epoch, command.expected.epoch) or applied.value.object.id != command.expected.object_id) return error.MetadataMutationOutcomeUnknown;
     const note = applied.value.annotation orelse return error.MetadataMutationOutcomeUnknown;
@@ -1388,7 +1390,7 @@ fn orderedStatementGroups(scratch: std.mem.Allocator, alloc: std.mem.Allocator, 
             return std.mem.lessThan(u8, left.start_key, right.start_key);
         }
     };
-    std.mem.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
+    stable_sort.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
     const ids = try alloc.alloc(u64, selected.len);
     for (ids, selected) |*id, range| id.* = range.group_id;
     return ids;
@@ -3275,7 +3277,7 @@ fn collectReallocationBarrierNodeIds(
     var index: usize = 0;
     var it = required.keyIterator();
     while (it.next()) |node_id| : (index += 1) node_ids[index] = node_id.*;
-    std.mem.sort(u64, node_ids, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, node_ids, {}, std.sort.asc(u64));
     return node_ids;
 }
 
@@ -4030,7 +4032,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 topology: ?CatalogTopologyFeatures = null,
                 sql_security_label: ?struct { selinux_approval: ?struct {} = null } = null,
             };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4061,7 +4063,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 track_native_lifetime: bool = false,
                 child: ?struct { sql_persistence: ?struct {} = null } = null,
             } = null, child_receipt: ?struct { root_attestation: ?struct { mldsa87: ?[]const u8 = null } = null, native_attestation: ?struct { binding: ?struct { kind: []const u8 = "" } = null } = null } = null };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4104,7 +4106,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             if (command == .apply_fk_generation_publication and wire.requiresSqlCommandFence(bytes))
                 required = @max(required, metadata_topology_protocol.fenced_fk_generation_version);
             const Header = struct { plan: ?@import("restore_staging.zig").PlanGuard = null };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4122,7 +4124,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         },
         .apply_sql_policies, .apply_sql_policy_publication => |bytes| {
             const Header = struct { version: u16 = 1, expected_incarnation: ?[16]u8 = null, expected_schema_version: ?u32 = null };
-            var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
@@ -4717,7 +4719,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     }
     if (command == .apply_system_catalog) {
         const Header = struct { mutation: ?struct { kind: ?@import("antfly_local_sources").system_catalog_domain.Kind = null } = null };
-        var parsed = std.json.parseFromSlice(Header, a, command.apply_system_catalog, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Header, a, command.apply_system_catalog, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return metadata_topology_protocol.current_version,
         };
@@ -5864,7 +5866,7 @@ const CoordinatedDecoderAdmission = struct {
 
 fn topologyActivationAdmission(service: anytype, bytes: []const u8, readiness: TableTopologyProtocolReadiness) !CoordinatedDecoderAdmission {
     if (bytes.len > metadata_topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
-    var parsed = try std.json.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, bytes, .{});
     defer parsed.deinit();
     const activation = parsed.value;
     if (activation.statement_decoder_v1) return error.TableTopologyProtocolUpgradeRequired;
@@ -6148,7 +6150,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     for (commands) |command| if (command == .activate_topology_protocol) {
         const raw = command.activate_topology_protocol;
         if (raw.len > metadata_topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
-        var activation = try std.json.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, raw, .{});
+        var activation = try record_reader.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, raw, .{});
         defer activation.deinit();
         if (activation.value.statement_decoder_v1) return error.TableTopologyProtocolUpgradeRequired;
     };
@@ -7731,7 +7733,7 @@ const CoreProjectionChanges = struct {
             var it = ids.keyIterator();
             var i: usize = 0;
             while (it.next()) |id| : (i += 1) out[i] = id.*;
-            std.mem.sort(u64, out, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, out, {}, std.sort.asc(u64));
             return out;
         }
     };
@@ -11852,7 +11854,7 @@ pub const MetadataHttpService = struct {
         const conf = raft_status.conf_state;
         if (conf.voters.len != 3 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) return null;
         var members = conf.voters[0..3].*;
-        std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+        stable_sort.sort(u64, &members, {}, comptime std.sort.asc(u64));
         return members;
     }
 
@@ -20500,7 +20502,7 @@ fn syncLocalStoreStatus(
 /// retry the same command; stale bases never turn into partial overwrites.
 pub fn applyStoreReportBaseline(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
     if (bytes.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
-    var parsed = try std.json.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
     defer parsed.deinit();
     const envelope = parsed.value;
     try envelope.validate(alloc);
@@ -20594,7 +20596,7 @@ pub fn applyStoreReportBaseline(self: anytype, alloc: std.mem.Allocator, context
 }
 
 pub fn applyStoreReportUpdate(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_update.Cursor {
-    var parsed = try std.json.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
     defer parsed.deinit();
     const update = parsed.value;
     try update.validate(alloc);
@@ -22339,7 +22341,7 @@ fn assignSharedRootStoreAffinity(
         for (stores) |store| try candidates.append(alloc, store);
     }
 
-    std.mem.sort(metadata_table_manager.StoreRecord, candidates.items, {}, struct {
+    stable_sort.sort(metadata_table_manager.StoreRecord, candidates.items, {}, struct {
         fn lessThan(_: void, a: metadata_table_manager.StoreRecord, b: metadata_table_manager.StoreRecord) bool {
             return a.store_id < b.store_id;
         }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const raft_engine = @import("raft_engine");
 const file_snapshot_artifact = @import("../../replication/file_snapshot_artifact.zig");
@@ -5446,7 +5447,7 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     try std.testing.expectError(error.UnsupportedSnapshotFormat, native_input.install(a, null));
     var clear_receipt = try opened.openWitness(a, native_file.application_manifest);
     defer clear_receipt.deinit(a);
-    const receipt = try std.json.parseFromSlice(wire_format.MaterializationWitness, a, clear_receipt.bytes, .{});
+    const receipt = try record_reader.parseFromSlice(wire_format.MaterializationWitness, a, clear_receipt.bytes, .{});
     defer receipt.deinit();
     try std.testing.expectEqualDeep(capture.receipt.?, receipt.value.stream);
     try std.testing.expectError(error.InvalidSnapshot, receipt.value.requireFor(31, cut, 1, opened.bytes.len));

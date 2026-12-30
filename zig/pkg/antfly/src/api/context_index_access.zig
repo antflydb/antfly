@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const context_host = @import("context_host.zig");
 const indexes = @import("indexes.zig");
 const tables_api = @import("tables.zig");
@@ -570,7 +571,7 @@ pub fn producerScopeAlloc(
         const artifacts = try a.alloc([]const u8, visited.count());
         var keys = visited.keyIterator();
         for (artifacts) |*name| name.* = keys.next().?.*;
-        std.mem.sort([]const u8, artifacts, {}, lessThan);
+        stable_sort.sort([]const u8, artifacts, {}, lessThan);
         if (table.table_id == owner.table_id) {
             owner_artifacts = artifacts;
         } else try upstream.append(a, .{ .table = table, .artifacts = artifacts });

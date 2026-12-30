@@ -591,6 +591,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const openapi_root_check = addOpenApiRootCheckStep(b);
     openapi_check_step.dependOn(&openapi_root_check.step);
     const openapi_modules = pkg_antfly_build_codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
@@ -645,6 +646,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     openapi_check_httpx.addImport("antfly-json", openapi_check_json);
     const openapi_check_modules = pkg_antfly_build_codegen.createCommittedModules(b, .{
+        .create_decision_api = @import("../../lib/decisions/build.zig").createOpenApi,
         .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
         .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
         .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
@@ -660,6 +662,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     openapi_split_test_mod.addAnonymousImport("sql_routine_records_source.zig", .{ .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/routines.zig") });
     openapi_split_test_mod.addAnonymousImport("extension_client_types.zig", .{ .root_source_file = b.path("pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig") });
+    openapi_split_test_mod.addImport("antfly_admin_openapi", openapi_check_modules.admin);
+    openapi_split_test_mod.addImport("antfly_internal_openapi", openapi_check_modules.internal);
     openapi_split_test_mod.addImport("antfly_public_openapi", openapi_check_modules.public);
     openapi_split_test_mod.addImport("antfly_public_server_openapi", openapi_check_modules.public_server);
     openapi_split_test_mod.addImport("antfly_metadata_openapi", openapi_check_modules.metadata);
@@ -1320,6 +1324,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .optimize = optimize,
     });
     inference_bedrock_mod.addAnonymousImport("bedrock_api", .{ .root_source_file = b.path("pkg/antfly-embedded/src/openapi/generated/bedrock_api/root.zig") });
+    inference_bedrock_mod.addImport("antfly-json", json_mod);
     inference_bedrock_mod.addImport("antfly_cancellation", cancellation_mod);
     inference_bedrock_mod.addImport("httpx", httpx_mod);
     inference_bedrock_mod.addImport("antfly_hash", hash_mod);
@@ -1333,6 +1338,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    inference_local_mod.addImport("antfly-json", json_mod);
     inference_local_mod.addImport("antfly_cancellation", cancellation_mod);
     inference_local_mod.addImport("httpx", httpx_mod);
     inference_local_mod.addImport("inference_api", inference_api_mod);
@@ -1355,6 +1361,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    inference_list_models_mod.addImport("antfly-json", json_mod);
     inference_list_models_mod.addImport("httpx", httpx_mod);
     inference_list_models_mod.addImport("antfly_inference_bedrock", inference_bedrock_mod);
     inference_list_models_mod.addImport("antfly_inference_vertex", inference_vertex_mod);
@@ -1364,6 +1371,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    inference_remote_capabilities_mod.addImport("antfly-json", json_mod);
     inference_remote_capabilities_mod.addImport("antfly_platform", platform_mod);
     inference_remote_capabilities_mod.addImport("httpx", httpx_mod);
     inference_remote_capabilities_mod.addImport("antfly_inference_work", inference_work_mod);

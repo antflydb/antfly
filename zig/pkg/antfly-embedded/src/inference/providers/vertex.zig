@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const data_uri = @import("antfly_scraping").data_uri;
 const httpx = @import("httpx");
 const google_auth = @import("antfly_google").auth;
@@ -195,7 +196,7 @@ pub const GeminiProvider = struct {
         defer response.deinit();
         if (!response.ok()) return mapEmbeddingStatus(response.status.code);
         const Response = struct { embeddings: []const struct { values: []const f32 } = &.{} };
-        var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         return try copyEmbeddingValues(alloc, parsed.value.embeddings);
     }
@@ -423,7 +424,7 @@ pub const Provider = struct {
                 score: f32,
             } = &.{},
         };
-        var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         return try scoresByStringIndexAlloc(alloc, documents.len, parsed.value.records);
     }
@@ -544,7 +545,7 @@ pub const Provider = struct {
                 embeddings: struct { values: []const f32 },
             } = &.{},
         };
-        var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const Values = struct { values: []const f32 };
         const values = try alloc.alloc(Values, parsed.value.predictions.len);
@@ -743,7 +744,7 @@ fn parseGenerateResponseAlloc(alloc: Allocator, body: []const u8, history_len: u
             content: struct { parts: []const std.json.Value = &.{} },
         } = &.{},
     };
-    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value.candidates.len == 0) return error.GenerateRequestFailed;
     const parts = parsed.value.candidates[0].content.parts;
@@ -764,7 +765,7 @@ fn parseGenerateResponseAlloc(alloc: Allocator, body: []const u8, history_len: u
                 args: ?std.json.Value = null,
             } = null,
         };
-        const part = try std.json.parseFromValue(Part, alloc, raw, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+        const part = try record_reader.parseFromValue(Part, alloc, raw, .{ .ignore_unknown_fields = true, .parse_numbers = false });
         defer part.deinit();
         if (!part.value.thought) {
             if (part.value.text) |text| try out.appendSlice(alloc, text);
@@ -935,7 +936,7 @@ fn appendVertexToolResponse(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), 
             if (!std.mem.eql(u8, call.id, id)) continue;
             name = call.name;
             if (previous.google_parts_json) |json| {
-                raw_parts = try std.json.parseFromSlice([]const std.json.Value, alloc, json, .{ .parse_numbers = false });
+                raw_parts = try record_reader.parseFromSlice([]const std.json.Value, alloc, json, .{ .parse_numbers = false });
                 wire_id = null;
                 var call_index: usize = 0;
                 for (raw_parts.?.value) |part| {
@@ -989,7 +990,7 @@ fn appendVertexTools(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), options
                 parameters: ?std.json.Value = null,
             },
         };
-        const tools = try std.json.parseFromSlice([]const Tool, alloc, json, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+        const tools = try record_reader.parseFromSlice([]const Tool, alloc, json, .{ .ignore_unknown_fields = true, .parse_numbers = false });
         defer tools.deinit();
         if (tools.value.len > 0) {
             try out.appendSlice(alloc, ",\"tools\":[{\"functionDeclarations\":[");
@@ -1019,7 +1020,7 @@ fn appendVertexTools(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), options
             },
             .object => {
                 const Forced = struct { type: []const u8, function: struct { name: []const u8 } };
-                const forced = try std.json.parseFromValue(Forced, alloc, choice.value, .{});
+                const forced = try record_reader.parseFromValue(Forced, alloc, choice.value, .{});
                 defer forced.deinit();
                 if (!std.mem.eql(u8, forced.value.type, "function") or forced.value.function.name.len == 0) return error.InvalidGeneratorConfig;
                 mode = "ANY";
@@ -1196,7 +1197,7 @@ fn embedContent(alloc: Allocator, http: *httpx.Client, observer: ?httpx.AttemptO
     defer response.deinit();
     if (!response.ok()) return mapEmbeddingStatus(response.status.code);
     const Response = struct { embedding: struct { values: []const f32 } };
-    var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyResponse, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const values = [_]@TypeOf(parsed.value.embedding){parsed.value.embedding};
     return copyEmbeddingValues(alloc, &values);
@@ -1592,7 +1593,7 @@ fn expectVertexEmbeddingRequest(req: httpx.testing_mod.RequestInfo) !void {
             task_type: []const u8,
         },
     };
-    var parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, req.body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Parsed, std.testing.allocator, req.body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.instances.len);
     try std.testing.expect(

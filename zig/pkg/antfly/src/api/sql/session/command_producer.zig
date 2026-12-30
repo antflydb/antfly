@@ -18,6 +18,7 @@
 //! one execution permit through a local native CAS before any SQL is evaluated.
 //! This is an outbox, not a transaction decision or an SQL replay log.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const authority = @import("../../../system_catalog/lock_authority.zig");
 const connections = @import("connection_record.zig");
 const transactions = @import("../../transactions.zig");
@@ -415,7 +416,7 @@ pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
 
 fn parseRecord(a: A, raw: []const u8, id: [32]u8) !std.json.Parsed(Record) {
     if (raw.len > max_bytes) return error.InvalidSqlConnection;
-    var parsed = try std.json.parseFromSlice(Record, a, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Record, a, raw, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate(a);
     if (!std.mem.eql(u8, &parsed.value.registration.connection, &id)) return error.InvalidSqlConnection;
@@ -1185,7 +1186,7 @@ pub const Port = struct {
         const bytes = try self.call(self.ptr, a, .{ .sql_lock_read = .{ .incarnation = value.registration.lease.backend.incarnation, .standalone = value.registration.standalone, .actor = value.actor, .database = value.registration.lease.database, .backend = value.registration.lease.backend, .effect = value.control_effect } });
         defer a.free(bytes);
         if (bytes.len > max_bytes) return error.InvalidSqlBackendResponse;
-        var parsed = try std.json.parseFromSlice(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         if (!std.mem.eql(u8, &parsed.value.incarnation, &value.registration.lease.backend.incarnation) or parsed.value.standalone != value.registration.standalone or parsed.value.group != value.registration.group) return error.CatalogGenerationChanged;
         if (parsed.value.scope) |scope| {
@@ -1228,7 +1229,7 @@ pub const Port = struct {
         const bytes = try self.call(self.ptr, a, input);
         defer a.free(bytes);
         if (bytes.len > authority.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        var parsed = try std.json.parseFromSlice(?authority.outcomes.Outcome, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(?authority.outcomes.Outcome, a, bytes, .{});
         defer parsed.deinit();
         if (parsed.value) |outcome| switch (outcome) {
             .success => |result| try result.validate(),

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 const builtin = @import("builtin");
 
@@ -282,7 +283,7 @@ const NativePrimaryOwners = struct {
     remaining: Map,
 
     fn init(a: Allocator, json: []const u8) !NativePrimaryOwners {
-        var parsed = std.json.parseFromSlice(Wire, a, json, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Wire, a, json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidNativePrimaryOwners,
         };
@@ -730,7 +731,7 @@ pub fn inspectEmbeddedLite(allocator: Allocator, io: std.Io, backend: *lite_back
     defer if (catalog) |*value| value.deinit();
     if (raw) |bytes| {
         if (bytes.len > stores.options.max_metadata_bytes) return error.PreflightLimitExceeded;
-        catalog = try std.json.parseFromSlice(embedded_catalog.Catalog, allocator, bytes, .{});
+        catalog = try record_reader.parseFromSlice(embedded_catalog.Catalog, allocator, bytes, .{});
         if (catalog.?.value.tables.len >= stores.options.max_definitions) return error.PreflightLimitExceeded;
         try embedded_catalog.validate(allocator, catalog.?.value);
     }
@@ -1739,7 +1740,7 @@ pub fn embeddedTableDefinition(
         else => return err,
     };
     if (embedded_tables) |raw| {
-        var catalog = try std.json.parseFromSlice(embedded_catalog.Catalog, alloc, raw, .{ .ignore_unknown_fields = true });
+        var catalog = try record_reader.parseFromSlice(embedded_catalog.Catalog, alloc, raw, .{ .ignore_unknown_fields = true });
         defer catalog.deinit();
         if (catalog.value.tables.len != 0) {
             std.log.err("embedded Lite adoption supports only the default root table; transfer additional embedded tables through a supported explicit restore", .{});

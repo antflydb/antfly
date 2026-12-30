@@ -25,6 +25,7 @@
 //! apply exactly as for any other reader of the table.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const context_resolution = @import("enrichment/context_resolution.zig");
 const context_sources = @import("enrichment/context_sources.zig");
@@ -623,7 +624,7 @@ pub const RemoteReader = struct {
         const raw = try self.source.artifactInputs(a, self.target(table_id), key, names);
         defer a.free(raw);
         const wire = @import("context_host_wire.zig");
-        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
+        const capture = try record_reader.parseFromSliceLeaky(wire.CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
         return capture.resolved();
     }
 
@@ -637,7 +638,7 @@ pub const RemoteReader = struct {
         defer a.free(raw);
         const wire = @import("context_host_wire.zig");
         const store = @import("enrichment/context_dependency_store.zig");
-        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactRowEvidence, a, raw, .{ .allocate = .alloc_always });
+        const capture = try record_reader.parseFromSliceLeaky(wire.CapturedArtifactRowEvidence, a, raw, .{ .allocate = .alloc_always });
         var resolved = capture.capture.resolved();
         if (capture.rows) |rows| {
             if (!resolved.complete) return error.InvalidDependencyState;
