@@ -104,6 +104,9 @@ pub const Runtime = struct {
     pending_lock: std.atomic.Mutex = .unlocked,
     pending: [max_active_requests]*Slot = undefined,
     pending_count: usize = 0,
+    /// Requests in their greedy decode loop: a cohort leader waits briefly
+    /// for those not yet waiting, so their steps share one batched step.
+    active_greedy: std.atomic.Value(u32) = .init(0),
 
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest, kind: opener.Backend) !backends.Session {
         if (manifest.inkling2_adapter_config_path != null) return error.UnsupportedInkling2AdapterBackend;
@@ -199,6 +202,18 @@ pub const Runtime = struct {
 
     /// One step of the waiting requests; the caller holds the gate.
     fn runCohort(self: *Runtime, allocator: std.mem.Allocator) void {
+        // Peers that are between steps (reading their token, streaming it)
+        // join within a few microseconds; wait up to 200 us for them.
+        const deadline = clock.monotonicNs() + 200 * std.time.ns_per_us;
+        while (clock.monotonicNs() < deadline) {
+            const waiting = blk: {
+                sync.lockYielding(&self.pending_lock);
+                defer self.pending_lock.unlock();
+                break :blk self.pending_count;
+            };
+            if (waiting >= @min(max_active_requests, self.active_greedy.load(.acquire))) break;
+            std.Thread.yield() catch {};
+        }
         var slots: [max_active_requests]*Slot = undefined;
         const count = blk: {
             sync.lockYielding(&self.pending_lock);
@@ -530,6 +545,11 @@ pub const Pipeline = struct {
             .tools = self.options.tools,
         };
         defer output.deinit();
+        const batched = draft == null and greedy and !lookup.enabled();
+        if (batched) _ = model.active_greedy.fetchAdd(1, .acq_rel);
+        defer if (batched) {
+            _ = model.active_greedy.fetchSub(1, .acq_rel);
+        };
         var stats: generation.SpeculativeDecodeStats = .{
             .speculation_policy = config.speculation_policy,
             .speculation_policy_decision = if (draft == null) .disabled_unavailable else if (config.speculation_policy == .force) .forced else .active,
