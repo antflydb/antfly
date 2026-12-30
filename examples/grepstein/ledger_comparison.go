@@ -22,6 +22,18 @@ import (
 
 const frameStart = `<table border="1" class="dataframe">`
 
+// Republishing a sibling can reclassify the same completed extraction as
+// partial because of the invisible PDF layer alone. Only admit that case
+// to the exact row comparison. The layer warning still belongs in review.
+func ledgerTaskEligible(ocr, native, warning, status string, reasons []string, layer *nativeLayer) bool {
+	if ocr == "completed" {
+		return hybridWarning(warning)
+	}
+	return ocr == "partial" && native == "completed" && warning == "ocr_numeric_table_hybrid" &&
+		status == "needs_review" && len(reasons) == 1 && reasons[0] == "unverified_text_layer" &&
+		layer.corroboratable()
+}
+
 // Only recognize the two exact numeric dataframe encodings produced by
 // older readers. Consume every cell in lockstep with the PDF row stream.
 // Headers, empty cells, row labels and leading zeroes remain significant
