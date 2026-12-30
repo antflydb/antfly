@@ -79,6 +79,10 @@ const Harness = struct {
     model: inkling2.Model,
 
     fn init(allocator: std.mem.Allocator, dir: []const u8) !*Harness {
+        return initWith(allocator, dir, .{});
+    }
+
+    fn initWith(allocator: std.mem.Allocator, dir: []const u8, options: inkling2.Model.LoadOptions) !*Harness {
         const self = try allocator.create(Harness);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
@@ -86,7 +90,7 @@ const Harness = struct {
         errdefer self.source.deinit();
         self.opened = try cli.open(allocator, std.testing.io, backendKind());
         errdefer self.opened.close(allocator);
-        self.model = try inkling2.Model.load(&self.opened.cb, allocator, &self.source);
+        self.model = try inkling2.Model.loadWith(&self.opened.cb, allocator, &self.source, options);
         return self;
     }
 
@@ -746,6 +750,16 @@ fn firstTokenAgainst(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator
 }
 
 test "Inkling 2 ops image prompts agree with vLLM's first token" {
+    try checkVllmFirstToken(.bf16, true);
+}
+
+test "Inkling 2 ops image prompts with Q8_0 attention agree with vLLM's first token" {
+    try checkVllmFirstToken(.q8_0, false);
+}
+
+/// `all_arms` adds the eager wide and one-row arms, printed beside the
+/// served and 8-row arms the check reads.
+fn checkVllmFirstToken(format: ops.DenseWeightFormat, all_arms: bool) !void {
     // Reference: scripts/inkling2/vllm_first_token.py, whose JSON lists
     // each image prompt's vLLM first-token top-k log-probabilities. The
     // prompt goes in as the served session sends it: planned wide appends
@@ -762,7 +776,7 @@ test "Inkling 2 ops image prompts agree with vLLM's first token" {
     const parsed = try std.json.parseFromSlice([]const Case, allocator, reference_bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
-    const h = try Harness.init(allocator, dir);
+    const h = try Harness.initWith(allocator, dir, .{ .attention_format = format });
     defer h.deinit();
     const cb = h.cb();
     const vocab = h.vocab();
@@ -802,6 +816,7 @@ test "Inkling 2 ops image prompts agree with vLLM's first token" {
         for (arms, 0..) |arm, arm_index| {
             // One-row appends of a long prompt take minutes in Debug.
             if (arm.rows == 1 and prompt.count() > 900) continue;
+            if (!all_arms and arm_index != 0 and arm.rows != 8) continue;
             const result = try firstTokenAgainst(cb, allocator, &h.model, &tower, if (arm.planned) plan else null, prompt, arm.rows, vocab, case.top);
             std.debug.print("Inkling ops against vLLM first token ({s}, {d} tokens, {s}): winners {d}/{d}, vLLM margin {d:.4}, total variation over vLLM's top {d} {d:.4} (vLLM's own drift {d:.4}), probabilities of vLLM's top two {d:.4}/{d:.4} against {d:.4}/{d:.4}\n", .{
                 std.fs.path.basename(case.image), prompt.count(),       arm.name,             result.best, @as(usize, @intFromFloat(case.top[0][0])),
@@ -820,7 +835,7 @@ test "Inkling 2 ops image prompts agree with vLLM's first token" {
         const spread = armDistance(&wide, &narrow.?, case.top.len);
         const bound = case.drift + spread;
         const agrees = wide.best == @as(usize, @intFromFloat(case.top[0][0])) and wide.distance <= bound;
-        std.debug.print("Inkling ops against vLLM first token ({s}): served distance {d:.4}, bound {d:.4} (vLLM drift {d:.4} + wide against 8-row {d:.4}), {s}\n", .{ std.fs.path.basename(case.image), wide.distance, bound, case.drift, spread, if (agrees) "agrees" else "DISAGREES" });
+        std.debug.print("Inkling ops against vLLM first token ({s}, {s} attention): served distance {d:.4}, bound {d:.4} (vLLM drift {d:.4} + wide against 8-row {d:.4}), {s}\n", .{ std.fs.path.basename(case.image), @tagName(format), wide.distance, bound, case.drift, spread, if (agrees) "agrees" else "DISAGREES" });
         if (!agrees) failures += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), failures);
