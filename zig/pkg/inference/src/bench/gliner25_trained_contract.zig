@@ -650,4 +650,4 @@ test "trained execution preloader and final verification reject same size substi
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Test.run, .{ io, directory, envelope });
 }
 
-const built_architectures = @import("../architectures/built.zig");
+const built_architectures = @import("inference_internal").architectures.built;

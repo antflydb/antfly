@@ -36,4 +36,4 @@ test {
     _ = @import("finetune/tools/eval_embedding_gemma2_retrieval.zig");
 }
 
-const built_architectures = @import("architectures/built.zig");
+const built_architectures = @import("inference_internal").architectures.built;

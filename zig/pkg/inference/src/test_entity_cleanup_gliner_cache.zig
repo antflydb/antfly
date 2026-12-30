@@ -18,4 +18,4 @@ test "entity cleanup GLiNER cache declarations compile" {
     _ = @import("inference_internal").finetune.entity_cleanup_gliner_cache;
 }
 
-const built_architectures = @import("architectures/built.zig");
+const built_architectures = @import("inference_internal").architectures.built;

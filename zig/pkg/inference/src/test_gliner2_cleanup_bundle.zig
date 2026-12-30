@@ -18,4 +18,4 @@ test "GLiNER2 cleanup bundle declarations compile" {
     _ = @import("inference_internal").finetune.gliner2;
 }
 
-const built_architectures = @import("architectures/built.zig");
+const built_architectures = @import("inference_internal").architectures.built;
