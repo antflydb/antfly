@@ -625,8 +625,9 @@ Notable deletions:
   median of 34.7 s off and 113.6 s on, with "on" slower in every pair. At
   16,121 tokens the medians were 163.5 s off and 85.4 s on. The host was
   loaded (load 15–22), so both rows are noisy. "On" was not faster at every
-  size, so the widening is deleted. A quiet 16K rerun is the open question
-  for the ops session.
+  size, so the widening is deleted. The 16K result says wider prompt
+  batches may pay at long prompts: the ops session's Metal work should
+  measure its prompt batching width at 16K on a quiet host.
 
 Diagnostics kept, all cheap when off:
 
