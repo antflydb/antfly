@@ -51,18 +51,30 @@ pub const State = struct {
     /// escaped slot: state the caller carries into the next forward, such
     /// as a convolution's next history). The arena cannot place them, so
     /// each replay would allocate them as usual, which a relaunched frame
-    /// cannot repeat. Each escaped slot of a layout gets one buffer of its
-    /// own instead, served to the replay while its last result has been
-    /// released (`Escape.live` false).
+    /// cannot repeat. Each escaped slot of a layout gets two buffers of its
+    /// own: a replay takes the first one whose last result was released.
+    /// A forward whose result the next forward under the same key still
+    /// reads (one key for every decode step) so alternates between the
+    /// two, and each side's recordings relaunch (`plan_frame` keys them by
+    /// the arena state, which holds which side is live).
     escapes: [max_escapes]Escape = undefined,
     escape_count: usize = 0,
     escape_bytes: usize = 0,
     /// The escapes' liveness at `replayCheckpoint`.
-    saved_live: [max_escapes]bool = @splat(false),
+    saved_live: [max_escapes][2]bool = @splat(@splat(false)),
+    /// Escapes by forward key and slot, and by their buffers' addresses
+    /// (index * 2 + side): a release looks one up for every buffer it frees.
+    escape_slots: std.AutoHashMapUnmanaged([2]u64, u32) = .empty,
+    escape_addresses: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 };
 
-const Escape = struct { key: u64, index: usize, buffer: buffer_mod.DeviceBuffer, live: bool = false };
-const max_escapes = 256;
+const Escape = struct {
+    key: u64,
+    index: usize,
+    buffers: [2]buffer_mod.DeviceBuffer,
+    live: [2]bool = .{ false, false },
+};
+const max_escapes = 1024;
 /// Escaped slots this large or larger stay ordinary allocations, and the
 /// escapes together stay under `max_escape_total`: they are kept for the
 /// backend's life.
@@ -70,64 +82,101 @@ const max_escape_bytes = 4 << 20;
 const max_escape_total = 64 << 20;
 
 fn findEscape(state: *State, key: u64, index: usize) ?*Escape {
-    for (state.escapes[0..state.escape_count]) |*escape| if (escape.key == key and escape.index == index) return escape;
-    return null;
+    const at = state.escape_slots.get(.{ key, index }) orelse return null;
+    return &state.escapes[at];
 }
 
-/// After a recording: storage for its escaped slots.
+/// After a recording: storage for its escaped slots. A slot that already
+/// has storage keeps it (a re-recorded layout whose result changed size
+/// allocates it as usual).
 fn provideEscapes(self: *CudaCompute, key: u64) void {
     const state = &self.plan_arena;
     const planner = &state.planner.?;
-    var slots: [64]layout.Planner.EscapedSlot = undefined;
+    var slots: [max_escapes]layout.Planner.EscapedSlot = undefined;
     const count = planner.escapedSlots(key, &slots);
     for (slots[0..count]) |slot| {
         if (slot.bytes >= max_escape_bytes or state.escape_count == max_escapes) continue;
-        if (findEscape(state, key, slot.index)) |known| if (known.buffer.len == slot.bytes) continue;
-        if (state.escape_bytes + slot.bytes > max_escape_total) continue;
-        const buffer = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
-        if (findEscape(state, key, slot.index)) |known| {
-            // A re-recorded layout whose result changed size: the old
-            // buffer stays until its last result is released, then goes.
-            if (!known.live) {
-                state.escape_bytes -= known.buffer.len;
-                cuda_compute.deferFreeWithoutWait(self, &known.buffer);
-                known.buffer = buffer;
-                state.escape_bytes += slot.bytes;
-            } else {
-                var unused = buffer;
-                unused.free(&self.ctx);
-            }
+        if (findEscape(state, key, slot.index) != null) continue;
+        if (state.escape_bytes + 2 * slot.bytes > max_escape_total) continue;
+        var buffers: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+        buffers[0] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
+        buffers[1] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch {
+            buffers[0].free(&self.ctx);
+            continue;
+        };
+        const at: u32 = @intCast(state.escape_count);
+        const indexed = blk: {
+            state.escape_slots.ensureUnusedCapacity(self.allocator, 1) catch break :blk false;
+            state.escape_addresses.ensureUnusedCapacity(self.allocator, 2) catch break :blk false;
+            break :blk true;
+        };
+        if (!indexed) {
+            for (&buffers) |*buffer| buffer.free(&self.ctx);
             continue;
         }
-        state.escapes[state.escape_count] = .{ .key = key, .index = slot.index, .buffer = buffer };
+        state.escape_slots.putAssumeCapacity(.{ key, slot.index }, at);
+        for (buffers, 0..) |buffer, side| state.escape_addresses.putAssumeCapacity(buffer.ptr, at * 2 + @as(u32, @intCast(side)));
+        state.escapes[state.escape_count] = .{ .key = key, .index = slot.index, .buffers = buffers };
         state.escape_count += 1;
-        state.escape_bytes += slot.bytes;
+        state.escape_bytes += 2 * slot.bytes;
     }
 }
 
-/// The replay's next allocation from its escaped slot's own storage, when
-/// that is free.
+/// The replay's next allocation from its escaped slot's own storage, the
+/// first side whose last result was released.
 fn takeEscape(state: *State, planner: *layout.Planner, len: usize) ?u64 {
     if (state.escape_count == 0) return null;
     const index = planner.nextEscaped(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse return null;
-    const escape = findEscape(state, planner.key, index) orelse return null;
-    if (escape.live) return null;
+    const escape = findEscape(state, planner.key, index) orelse {
+        noteEscapeMiss(planner.key, index, len, "no storage", state.escape_count);
+        return null;
+    };
+    const side: usize = if (!escape.live[0]) 0 else if (!escape.live[1]) 1 else {
+        noteEscapeMiss(planner.key, index, len, "both sides still held", state.escape_count);
+        return null;
+    };
     planner.skipEscaped();
-    escape.live = true;
-    return escape.buffer.ptr;
+    escape.live[side] = true;
+    noteEscapeEvent("take", planner.key, index, escape.buffers[side].ptr);
+    return escape.buffers[side].ptr;
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first escaped slots a replay
+/// could not take from their own storage, and why.
+var escape_miss_logged: u8 = 0;
+fn noteEscapeMiss(key: u64, index: usize, len: usize, why: []const u8, count: usize) void {
+    if (escape_miss_logged >= 16 or !statsLogging()) return;
+    escape_miss_logged += 1;
+    std.log.info("cuda plan arena: forward {x} escaped slot {d} ({d} bytes): {s} ({d} escapes kept)", .{ key, index, len, why, count });
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_ESCAPE_TRACE=1`, each escape taken and
+/// released (the first 400).
+var escape_events_logged: u16 = 0;
+fn noteEscapeEvent(what: []const u8, key: u64, index: usize, address: u64) void {
+    // The first two escaped slots of each forward tell the story.
+    if (index > 8 and index != std.math.maxInt(usize)) return;
+    if (escape_events_logged >= 3000 or !platform.env.getenvBool("ANTFLY_INFERENCE_PLAN_ESCAPE_TRACE")) return;
+    escape_events_logged += 1;
+    std.log.info("cuda plan arena escape: {s} forward {x} slot {d} at {x}", .{ what, key, index, address });
 }
 
 fn releaseEscape(state: *State, address: u64) bool {
-    for (state.escapes[0..state.escape_count]) |*escape| if (escape.live and escape.buffer.ptr == address) {
-        escape.live = false;
-        return true;
-    };
-    return false;
+    const code = state.escape_addresses.get(address) orelse return false;
+    const escape = &state.escapes[code / 2];
+    const side = code % 2;
+    if (!escape.live[side]) {
+        noteEscapeEvent("release of an idle escape", escape.key, escape.index, address);
+        return false;
+    }
+    escape.live[side] = false;
+    noteEscapeEvent("release", escape.key, escape.index, address);
+    return true;
 }
 
 fn escapesHash(state: *const State) u64 {
     var hasher = std.hash.Wyhash.init(0x657363);
-    for (state.escapes[0..state.escape_count]) |escape| hasher.update(&.{@intFromBool(escape.live)});
+    for (state.escapes[0..state.escape_count]) |escape| hasher.update(&.{ @intFromBool(escape.live[0]), @intFromBool(escape.live[1]) });
     return hasher.final();
 }
 
@@ -210,6 +259,7 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     }
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
+    noteEscapeEvent(if (planner.recording()) "forward begins recording" else if (planner.idle()) "forward begins unplanned" else "forward begins replaying", key, std.math.maxInt(usize), 0);
     if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
     if (planner.recording()) dropIdleArenaForRecording(self);
     return !planner.recording();
@@ -250,6 +300,7 @@ pub fn endForward(ctx: *anyopaque, keep: bool) void {
     const planner = if (state.planner) |*planner| planner else return;
     const key = planner.key;
     const recorded = planner.recording();
+    noteEscapeEvent(if (keep) "forward ends" else "forward ends, failed", key, std.math.maxInt(usize), 0);
     planner.end(keep);
     if (recorded and keep) provideEscapes(compute(ctx), key);
     if (planner.first_divergence) |parted| {
@@ -456,7 +507,9 @@ pub fn deinit(self: *CudaCompute) void {
     if (!busy and state.buffer.ptr != 0) cuda_compute.retireDeviceBuffer(self, &state.buffer);
     if (state.idle_probe != null) self.ctx.destroyEventChecked(&state.idle_probe) catch {};
     // A result still held outside the backend keeps its storage.
-    for (state.escapes[0..state.escape_count]) |*escape| if (!escape.live) cuda_compute.retireDeviceBuffer(self, &escape.buffer);
+    for (state.escapes[0..state.escape_count]) |*escape| for (&escape.buffers, escape.live) |*buffer, live| if (!live) cuda_compute.retireDeviceBuffer(self, buffer);
     state.escape_count = 0;
+    state.escape_slots.deinit(self.allocator);
+    state.escape_addresses.deinit(self.allocator);
     state.buffer = .{};
 }
