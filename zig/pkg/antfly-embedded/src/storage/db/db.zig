@@ -10317,10 +10317,13 @@ pub const DB = struct {
                 opts.ordered_history_commit_time_ns = stamp;
             }
         } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
-        if (request.prepared_enrichments_json != null) {
-            // A retry of an applied packet must never validate its old
-            // sources against their own postimages. Verify lineage and
-            // position first. The real commit repeats this check atomically.
+        // On cold replay the serving schema can be newer than an applied
+        // row, just as a prepared packet can observe its own postimages.
+        // Verify the bound receipt before preparation in either case.
+        // The commit path repeats this check under the apply lock.
+        const schema_rows = (request.writes.len != 0 or request.transforms.len != 0) and
+            self.core.index_manager.activeSchemaVersion() != null;
+        if (request.prepared_enrichments_json != null or schema_rows) {
             if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
             defer self.core.unlockApplyShared();
             var early: apply_receipts.visibility.MetadataReceipt = .{};
