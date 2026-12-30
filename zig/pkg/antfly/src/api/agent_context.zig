@@ -67,8 +67,9 @@ pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.Age
         .summary_model = result.event.summary_model,
         .latency_ms = (time.monotonicNs() -| started) / std.time.ns_per_ms,
     }, .{ .emit_null_optional_fields = false });
-    const event = try ant_json.openApi.parseFromSlice(api.AgentContextEvent, a, encoded, .{});
-    return .{ .messages = result.messages, .next = result.next, .event = event.value };
+    // The encoded event and prepared messages share the caller's request arena.
+    const event = try ant_json.openApi.parseFromSliceLeaky(api.AgentContextEvent, a, encoded, .{ .allocate = .alloc_if_needed });
+    return .{ .messages = result.messages, .next = result.next, .event = event };
 }
 
 /// Completed retrieval/research evidence remains data, with a separate live

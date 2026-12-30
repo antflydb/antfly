@@ -909,6 +909,21 @@ test "record descriptor reads strict and nullable fields" {
     try std.testing.expect(result.count == null and result.flag == null);
 }
 
+test "request arena borrows plain record strings and owns unescaped bytes" {
+    const T = struct {
+        plain: []const u8,
+        escaped: []const u8,
+        pub const openApiFieldMetadata = .{ .{ "plain", "plain", false }, .{ "escaped", "escaped", false } };
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var input = "{\"plain\":\"abc\",\"escaped\":\"a\\u0062c\"}".*;
+    const result = try openApi.parseFromSliceLeaky(T, arena.allocator(), &input, .{ .allocate = .alloc_if_needed });
+    try std.testing.expect(result.plain.ptr == input[10..].ptr);
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("abc", result.escaped);
+}
+
 test "OpenAPI record lookup handles collisions, ownership, duplicates and unknown values" {
     const T = struct {
         a: []const u8,

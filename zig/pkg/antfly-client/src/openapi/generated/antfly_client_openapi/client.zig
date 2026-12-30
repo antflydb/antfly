@@ -36,9 +36,15 @@ const OpenApiBody = union(enum) { empty, failure: ?[]const u8, json: []const u8 
 
 // JSON borrows the response until decoding finishes. Error bodies outlive it.
 noinline fn openApiBody(allocator: std.mem.Allocator, resp: *httpx.Response) !OpenApiBody {
-    if (!resp.ok()) return .{ .failure = if (resp.body) |body| try allocator.dupe(u8, body) else null };
+    if (!resp.ok()) return .{ .failure = if (resp.body != null) try resp.takeBodyAlloc(allocator) else null };
     if (resp.status.code == 204 or resp.status.code == 205) return .empty;
     return .{ .json = resp.body orelse return error.InvalidApiResponse };
+}
+
+noinline fn openApiNegotiatedBytes(allocator: std.mem.Allocator, resp: *httpx.Response, media: []const u8) !struct { []const u8, []const u8 } {
+    const owned_type = try allocator.dupe(u8, media);
+    errdefer allocator.free(owned_type);
+    return .{ try resp.takeBodyAlloc(allocator), owned_type };
 }
 
 pub fn ApiResponse(comptime T: type) type {
@@ -61,16 +67,15 @@ pub fn ApiResponse(comptime T: type) type {
 
         pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {
             defer resp.deinit();
-            const body = switch (try openApiBody(allocator, resp)) {
+            const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else switch (try openApiBody(allocator, resp)) {
                 .empty => return .{ .status_code = resp.status.code, .allocator = allocator },
                 .failure => |bytes| return .{ .status_code = resp.status.code, .err_body = bytes, .allocator = allocator },
                 .json => |bytes| bytes,
             };
             const parse_result = if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) T.parseResponse(allocator, resp.status.code, body) else response_json.parseFromSlice(T, allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-            const parsed = parse_result catch |err| {
+            return .{ .status_code = resp.status.code, .allocator = allocator, .data = parse_result catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
-            };
-            return .{ .status_code = resp.status.code, .data = parsed, .allocator = allocator };
+            } };
         }
 
         /// Same as `fromResponse`, for an operation whose success response the
@@ -81,9 +86,7 @@ pub fn ApiResponse(comptime T: type) type {
             // An empty or JSON body, and every failure, stay on the typed path.
             if (!resp.ok() or resp.body == null or negotiated == null or isJsonContentType(negotiated.?)) return fromResponse(allocator, resp);
             defer resp.deinit();
-            const owned = try allocator.dupe(u8, resp.body.?);
-            errdefer allocator.free(owned);
-            const owned_type = try allocator.dupe(u8, negotiated.?);
+            const owned, const owned_type = try openApiNegotiatedBytes(allocator, resp, negotiated.?);
             return .{ .status_code = resp.status.code, .bytes = owned, .content_type = owned_type, .allocator = allocator };
         }
     };

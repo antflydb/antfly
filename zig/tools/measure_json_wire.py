@@ -19,6 +19,7 @@
 import argparse
 import contextlib
 import json
+import math
 import platform
 import re
 import shutil
@@ -80,6 +81,25 @@ def paired_samples(paths, rounds):
     return results
 
 
+def paired_change(before, after):
+    """Median paired difference with a conservative binomial sign interval.
+
+    Drop k observations from each end while the probability of at most k
+    successes in n fair trials stays below 2.5%. Short runs may lack a
+    finite two-sided interval. Differences are candidate minus reference.
+    """
+    diffs = sorted(b - a for a, b in zip(before, after, strict=True))
+    n = len(diffs)
+    tail = 0
+    interval = None
+    for k in range(n // 2):
+        tail += math.comb(n, k)
+        if 40 * tail > 2**n:
+            break
+        interval = [diffs[k], diffs[-1 - k]]
+    return {"median_ns": statistics.median(diffs), "ci95_ns": interval}
+
+
 def timings(samples):
     return {
         "ns_per_op": {k: statistics.median(v) for k, v in samples.items()},
@@ -132,7 +152,12 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
     for _ in range(rounds):
         for row in run(exe).splitlines():
             name, ns, checksum, *metrics = row.split()
-            if op == "populated":
+            if op == "populated" and name not in (
+                "ArenaInit",
+                "ArenaDecode",
+                "ArenaCleanup",
+                "SuccessDispatch",
+            ):
                 calls, peak = map(int, metrics)
                 usage = {
                     "allocations": calls,
@@ -154,7 +179,9 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
-            "populated": 9,
+            "populated": 10
+            if reader == "handler"
+            else (15 if reader == "check" else 9),
             "records": 1,
             "responses": 1,
         }[op]
@@ -203,7 +230,15 @@ def summary(path, mode, op, before, after):
                 f"| {label} range (ns) | {spread(before)} → {spread(after)} |",
                 file=report,
             )
-            if "memory" in before:
+            if "ref" in before:
+                diff = after["paired"][label]
+                limits = diff["ci95_ns"]
+                ci = f"[{limits[0]}, {limits[1]}]" if limits else "insufficient rounds"
+                print(
+                    f"| {label} paired median Δ ns (95% CI) | {diff['median_ns']} {ci} |",
+                    file=report,
+                )
+            if label in before.get("memory", {}):
                 for metric in ("allocations", "peak_bytes"):
                     print(
                         f"| {label} {metric} | {change(before['memory'][label][metric], after['memory'][label][metric])} |",
@@ -235,8 +270,11 @@ def check_budget(mode, op, variants):
         for name, stats in reference["memory"].items():
             other = candidate["memory"][name]
             for metric in ("allocations", "peak_bytes"):
-                check(f"{name} {metric}", stats[metric], other[metric])
+                limit = 1 if "handler" in variants and metric == "allocations" else 1.2
+                check(f"{name} {metric}", stats[metric], other[metric], limit)
     for name, elapsed in reference["ns_per_op"].items():
+        if "handler" in variants:
+            continue  # Checked against the owning reference below.
         limit = (
             1.05
             if mode == "debug"
@@ -246,7 +284,7 @@ def check_budget(mode, op, variants):
         check(
             f"{name} ns/op", elapsed, candidate["ns_per_op"][name], limit, advisory=True
         )
-    if "previous" in variants and op in ("client", "server"):
+    if "previous" in variants and (op in ("client", "server") or "handler" in variants):
         previous = variants["previous"]
         check(
             "previous stripped bytes",
@@ -255,15 +293,18 @@ def check_budget(mode, op, variants):
             1,
             advisory=True,
         )
-        if mode == "fast":
-            for name, elapsed in previous["ns_per_op"].items():
-                check(
-                    f"previous {name} ns/op",
-                    elapsed,
-                    candidate["ns_per_op"][name],
-                    1.03,
-                    advisory=True,
-                )
+        for name, elapsed in previous["ns_per_op"].items():
+            diff = candidate.get("paired", {}).get(name, {})
+            interval = diff.get("ci95_ns")
+            if interval and interval[0] <= 0:
+                continue
+            check(
+                f"previous {name} ns/op",
+                elapsed,
+                candidate["ns_per_op"][name],
+                1.01 if mode == "fast" else 1.02,
+                advisory=True,
+            )
     a, b = reference["builds"][0], candidate["builds"][0]
     if "peak" in a and "peak" in b:
         check("build seconds", a["wall_s"], b["wall_s"], advisory=True)
@@ -284,7 +325,7 @@ def main():
     parser.add_argument(
         "--summary", type=Path, help="Append Markdown comparison tables"
     )
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--mode", choices=["debug", "fast"])
     parser.add_argument(
         "--operation",
@@ -316,13 +357,15 @@ def main():
     parser.add_argument(
         "--handlers",
         action="store_true",
-        help="Time owning generated HTTP adapters against --previous for --operation client or server",
+        help="Time owning generated HTTP adapters against --previous for --operation client, server or populated",
     )
     args = parser.parse_args()
     if args.handlers and (
-        not args.previous or args.operation not in ("client", "server")
+        not args.previous or args.operation not in ("client", "server", "populated")
     ):
-        parser.error("--handlers requires --previous and --operation client or server")
+        parser.error(
+            "--handlers requires --previous and --operation client, server or populated"
+        )
     failures = []
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -407,7 +450,15 @@ def main():
                             dir=cache, prefix="json-wire-"
                         ) as local
                     ):
-                        result = measure(mode, op, False, args.rounds, local, reader)
+                        # Paired runs below provide the timed samples for both revisions.
+                        rounds = (
+                            1
+                            if previous
+                            and reader == candidate
+                            and op in ("client", "server", "populated")
+                            else args.rounds
+                        )
+                        result = measure(mode, op, False, rounds, local, reader)
                         del result["hashes"]
                         variants[reader] = result
                 if previous and op in ("client", "server", "populated"):
@@ -431,12 +482,12 @@ def main():
                         prior["ref"] = previous
                         variants["previous"] = prior
                         references += ("previous",)
-                        for result, samples in zip(
-                            (prior, variants[candidate]),
-                            paired_samples((exe, current_exe), args.rounds),
-                            strict=True,
-                        ):
-                            result.update(timings(samples))
+                        old, new = paired_samples((exe, current_exe), args.rounds)
+                        prior.update(timings(old))
+                        variants[candidate].update(timings(new))
+                        variants[candidate]["paired"] = {
+                            k: paired_change(old[k], new[k]) for k in old
+                        }
                 if args.budgets and op in ENDPOINTS:
                     failures.extend(check_budget(mode, op, variants))
                 if args.summary:

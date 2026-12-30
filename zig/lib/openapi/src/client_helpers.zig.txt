@@ -28,7 +28,13 @@ const OpenApiBody = union(enum) { empty, failure: ?[]const u8, json: []const u8 
 
 // JSON borrows the response until decoding finishes. Error bodies outlive it.
 noinline fn openApiBody(allocator: std.mem.Allocator, resp: *httpx.Response) !OpenApiBody {
-    if (!resp.ok()) return .{ .failure = if (resp.body) |body| try allocator.dupe(u8, body) else null };
+    if (!resp.ok()) return .{ .failure = if (resp.body != null) try resp.takeBodyAlloc(allocator) else null };
     if (resp.status.code == 204 or resp.status.code == 205) return .empty;
     return .{ .json = resp.body orelse return error.InvalidApiResponse };
+}
+
+noinline fn openApiNegotiatedBytes(allocator: std.mem.Allocator, resp: *httpx.Response, media: []const u8) !struct { []const u8, []const u8 } {
+    const owned_type = try allocator.dupe(u8, media);
+    errdefer allocator.free(owned_type);
+    return .{ try resp.takeBodyAlloc(allocator), owned_type };
 }

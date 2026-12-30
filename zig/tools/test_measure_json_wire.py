@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from attribute_json_wire import attribute
-from measure_json_wire import check_budget, paired_samples, timings
+from measure_json_wire import check_budget, paired_change, paired_samples, timings
 
 
 def result(size=100, peak=100, calls=10, ns=100):
@@ -72,6 +72,17 @@ class MeasurementTests(unittest.TestCase):
         ):
             paired_samples(("old", "new"), 1)
 
+    def test_paired_change_uses_corresponding_rounds(self):
+        self.assertEqual(
+            paired_change([100, 5, 6], [99, 4, 70]), {"median_ns": -1, "ci95_ns": None}
+        )
+        self.assertEqual(
+            paired_change([0] * 31, list(range(31))),
+            {"median_ns": 15, "ci95_ns": [9, 21]},
+        )
+        with self.assertRaises(ValueError):
+            paired_change([1], [2, 3])
+
     def test_previous_latency_and_escape_targets(self):
         variants = {
             "standard": result(),
@@ -92,6 +103,16 @@ class MeasurementTests(unittest.TestCase):
         with contextlib.redirect_stderr(output):
             self.assertEqual([], check_budget("fast", "client", variants))
         self.assertIn("previous Query ns/op", output.getvalue())
+
+    def test_populated_handler_allocation_and_timing(self):
+        variants = {"previous": result(), "handler": result(calls=11, ns=106)}
+        variants["handler"]["paired"] = {"Query": {"ci95_ns": [-1, 7]}}
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            failures = check_budget("debug", "populated", variants)
+        self.assertEqual(1, len(failures))
+        self.assertIn("allocations", failures[0])
+        self.assertEqual("", output.getvalue())
 
     def test_text_ranges_exclude_data_and_final_symbol(self):
         labels = [

@@ -52,6 +52,7 @@ test "generated client rejects wrong-status malformed missing and undeclared suc
         .{ .status = 200, .body = "{\"job_id\":\"rewrite-1\"}" },
         .{ .status = 202, .body = "{\"name\":\"documents\"}" },
         .{ .status = 202, .body = "{" },
+        .{ .status = 200, .body = null },
         .{ .status = 202, .body = null },
         .{ .status = 201, .body = "{\"name\":\"documents\"}" },
     }) |case| {
@@ -67,8 +68,10 @@ test "generated client preserves no-content errors and exact-before-wildcard sem
     defer empty.deinit();
     try std.testing.expect(empty.data == null);
     var conflict_http = try httpx.Response.init(409, "conflict");
+    const original = conflict_http.body.?.ptr;
     var conflict = try Response.fromResponse(std.testing.allocator, &conflict_http);
     defer conflict.deinit();
+    try std.testing.expect(original == conflict.err_body.?.ptr);
     try std.testing.expectEqualStrings("conflict", conflict.err_body.?);
 
     var wildcard_http = try httpx.Response.init(203, "{\"job_id\":\"rewrite-2\"}");
@@ -102,4 +105,37 @@ test "generated client encodes path and ordered query components into one URL" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "negotiated responses own bytes and media type through allocation failures" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var http = try httpx.Response.init(200, "binary");
+            http.media_type = "application/octet-stream";
+            var parsed = try Response.fromNegotiatedResponse(allocator, &http);
+            defer parsed.deinit();
+            try std.testing.expect(http.body == null);
+            try std.testing.expectEqualStrings("binary", parsed.bytes.?);
+            try std.testing.expectEqualStrings("application/octet-stream", parsed.content_type.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "reset content ignores the response body" {
+    var http = try httpx.Response.init(205, "ignored");
+    var parsed = try Response.fromResponse(std.testing.allocator, &http);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.data == null);
+    try std.testing.expect(http.body == null);
+}
+
+test "negotiated bytes transfer directly within the same allocator" {
+    var http = try httpx.Response.init(200, "binary");
+    const original = http.body.?.ptr;
+    http.media_type = "application/octet-stream";
+    var parsed = try Response.fromNegotiatedResponse(std.testing.allocator, &http);
+    defer parsed.deinit();
+    try std.testing.expect(original == parsed.bytes.?.ptr);
+    try std.testing.expect(http.body == null);
 }

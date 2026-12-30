@@ -149,7 +149,7 @@ pub const ClientGenerator = struct {
         try self.w.line("pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {{", .{});
         self.w.indent();
         try self.w.line("defer resp.deinit();", .{});
-        try self.w.line("const body = switch (try openApiBody(allocator, resp)) {{", .{});
+        try self.w.line("const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else switch (try openApiBody(allocator, resp)) {{", .{});
         self.w.indent();
         try self.w.line(".empty => return .{{ .status_code = resp.status.code, .allocator = allocator }},", .{});
         try self.w.line(".failure => |bytes| return .{{ .status_code = resp.status.code, .err_body = bytes, .allocator = allocator }},", .{});
@@ -157,12 +157,11 @@ pub const ClientGenerator = struct {
         self.w.dedent();
         try self.w.line("}};", .{});
         try self.w.line("const parse_result = if (comptime @typeInfo(T) == .@\"union\" and @hasDecl(T, \"parseResponse\")) T.parseResponse(allocator, resp.status.code, body) else {s}.parseFromSlice(T, allocator, body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }});", .{self.response_json});
-        try self.w.line("const parsed = parse_result catch |err| {{", .{});
+        try self.w.line("return .{{ .status_code = resp.status.code, .allocator = allocator, .data = parse_result catch |err| {{", .{});
         self.w.indent();
         try self.w.line("return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;", .{});
         self.w.dedent();
-        try self.w.line("}};", .{});
-        try self.w.line("return .{{ .status_code = resp.status.code, .data = parsed, .allocator = allocator }};", .{});
+        try self.w.line("}} }};", .{});
         self.w.dedent();
         try self.w.line("}}", .{});
         try self.w.blank();
@@ -176,9 +175,7 @@ pub const ClientGenerator = struct {
         try self.w.line("// An empty or JSON body, and every failure, stay on the typed path.", .{});
         try self.w.line("if (!resp.ok() or resp.body == null or negotiated == null or isJsonContentType(negotiated.?)) return fromResponse(allocator, resp);", .{});
         try self.w.line("defer resp.deinit();", .{});
-        try self.w.line("const owned = try allocator.dupe(u8, resp.body.?);", .{});
-        try self.w.line("errdefer allocator.free(owned);", .{});
-        try self.w.line("const owned_type = try allocator.dupe(u8, negotiated.?);", .{});
+        try self.w.line("const owned, const owned_type = try openApiNegotiatedBytes(allocator, resp, negotiated.?);", .{});
         try self.w.line("return .{{ .status_code = resp.status.code, .bytes = owned, .content_type = owned_type, .allocator = allocator }};", .{});
         self.w.dedent();
         try self.w.line("}}", .{});

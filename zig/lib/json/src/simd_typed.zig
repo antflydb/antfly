@@ -303,7 +303,7 @@ pub const Parser = struct {
         const address = if (destination) |p| p + field.offset else null;
         if (field.nested) {
             const child = field.payload.nested;
-            const present = !(field.optional and self.consumeNull());
+            const present = !(field.optional and !field.reject_null and self.consumeNull());
             const output = if (field.optional and address != null) child.set_optional(address.?, present) else address;
             if (present) try self.readRecord(child, output);
             return;
@@ -313,7 +313,7 @@ pub const Parser = struct {
             inline else => |kind| {
                 const T = kind.Type();
                 if (field.optional) {
-                    const value: ?T = if (self.consumeNull()) null else try self.parseType(T);
+                    const value: ?T = if (!field.reject_null and self.consumeNull()) null else try self.parseType(T);
                     if (destination) |p| {
                         const ptr: *?T = @ptrCast(@alignCast(p + field.offset));
                         ptr.* = value;
@@ -1168,7 +1168,11 @@ pub const Parser = struct {
     }
 
     fn startsWith(self: *const Parser, comptime needle: []const u8) bool {
-        return self.pos + needle.len <= self.input.len and std.mem.eql(u8, self.input[self.pos .. self.pos + needle.len], needle);
+        if (self.pos + needle.len > self.input.len) return false;
+        // Compare null, true or false with a single fixed-width load.
+        const Word = @Int(.unsigned, needle.len * 8);
+        const input = self.input[self.pos..][0..needle.len];
+        return std.mem.readInt(Word, input, .little) == comptime std.mem.readInt(Word, needle[0..needle.len], .little);
     }
 
     fn currentStringClosingQuote(self: *Parser) json.ParseError(json.Scanner)!usize {

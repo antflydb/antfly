@@ -204,10 +204,121 @@ const mixed = [_]Case{
     ),
 };
 
+// Exercise the owning HTTP adapters with real payloads. Raw server decoding
+// uses the identical generated type, input lifetime and parse options.
+fn requestCase(comptime parseBody: anytype, comptime raw: []const u8, comptime own: bool) Case {
+    return .{ .raw = raw, .run = struct {
+        fn run(a: Allocator, input: []const u8) !void {
+            const T = @FieldType(@typeInfo(@typeInfo(@TypeOf(parseBody)).@"fn".return_type.?).error_union.payload, "value");
+            const options = std.json.ParseOptions{ .ignore_unknown_fields = true };
+            if (own) {
+                const result = try parseBody(a, input);
+                defer result.deinit();
+                std.mem.doNotOptimizeAway(&result.value);
+                if (reader == .check) {
+                    const direct = try probe.openApi.parseFromSliceLeaky(T, a, input, options);
+                    try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(a, direct, .{}), try std.json.Stringify.valueAlloc(a, result.value, .{}));
+                }
+            } else {
+                const value = try probe.openApi.parseFromSliceLeaky(T, a, input, options);
+                std.mem.doNotOptimizeAway(&value);
+            }
+        }
+    }.run };
+}
+
+fn responseCase(comptime status: u16, comptime raw: []const u8) Case {
+    return .{ .raw = raw, .run = struct {
+        fn run(a: Allocator, input: []const u8) !void {
+            var response = @import("httpx").Response.init(a, status);
+            if (status != 204) response.body = input;
+            var result = try @import("client").ApiResponse(client.QueryResult).fromResponse(a, &response);
+            defer result.deinit();
+            if (result.status_code != status or (result.data != null) != (status == 200)) return error.InvalidResponse;
+            std.mem.doNotOptimizeAway(&result);
+            if (reader == .check and status == 200) {
+                const expected = try std.json.parseFromSliceLeaky(client.QueryResult, a, input, opts);
+                try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(a, expected, .{}), try std.json.Stringify.valueAlloc(a, result.data.?.value, .{}));
+            }
+        }
+    }.run };
+}
+
+// Batch the phases so reading the clock is outside the per-request cost.
+// Deinitialize in reverse order to allow the fixed buffer to reclaim storage.
+fn arenaPhases() !void {
+    const data = @import("populated.zig");
+    const Arena = std.heap.ArenaAllocator;
+    const count = 16;
+    const rounds = if (builtin.mode == .debug) 4 else 32;
+    var arenas: [count]*Arena = undefined;
+    var storage: [1024 * 1024]u8 align(64) = undefined;
+    var pool = std.heap.FixedBufferAllocator.init(&storage);
+    const a = pool.allocator();
+    // A no-op response hook separates successful HTTP dispatch from JSON
+    // decoding. Each result uses an arena allocated in the setup phase and
+    // released by the cleanup phase below. The benchmark is single-threaded.
+    const Dispatch = union(enum) {
+        code: u16,
+        var ready: *Arena = undefined;
+        pub noinline fn parseResponse(_: Allocator, status: u16, _: []const u8) !std.json.Parsed(@This()) {
+            return .{ .arena = ready, .value = .{ .code = status } };
+        }
+    };
+    var elapsed = [_]u64{ 0, 0, 0, 0 };
+    for (0..rounds) |_| {
+        pool.reset();
+        const t0 = nowNs();
+        for (&arenas) |*slot| {
+            slot.* = try a.create(Arena);
+            slot.*.* = Arena.init(a);
+        }
+        const t1 = nowNs();
+        for (arenas) |arena| {
+            Dispatch.ready = arena;
+            var http = @import("httpx").Response.init(a, 200);
+            http.body = "{}";
+            const result = try @import("client").ApiResponse(Dispatch).fromResponse(a, &http);
+            std.mem.doNotOptimizeAway(&result);
+        }
+        const classified = nowNs();
+        for (arenas) |arena| {
+            const request = try probe.openApi.parseFromSliceLeaky(client.QueryRequest, arena.allocator(), data.query, .{ .ignore_unknown_fields = true });
+            std.mem.doNotOptimizeAway(&request);
+        }
+        const t2 = nowNs();
+        for (0..count) |i| {
+            const arena = arenas[count - 1 - i];
+            arena.deinit();
+            a.destroy(arena);
+        }
+        elapsed[2] += nowNs() - t2;
+        elapsed[3] += classified - t1;
+        elapsed[1] += t2 - classified;
+        elapsed[0] += t1 - t0;
+    }
+    for ([_][]const u8{ "ArenaInit", "ArenaDecode", "ArenaCleanup", "SuccessDispatch" }, elapsed) |label, ns| {
+        std.debug.print("{s} {d} 0\n", .{ label, ns / (count * rounds) });
+    }
+}
+
 pub fn main() !void {
     @setEvalBranchQuota(12_000_000);
     if (sample == .populated) {
         const data = @import("populated.zig");
+        if (reader == .handler or reader == .check) {
+            const server = @import("server").server;
+            const transport = comptime [_]Case{
+                requestCase(server.parseQueryTableBody, data.query, true),
+                requestCase(server.parseQueryTableBody, data.query, false),
+                requestCase(server.parseBatchWriteBody, data.batch, true),
+                requestCase(server.parseBatchWriteBody, data.batch, false),
+                responseCase(200, data.results),
+                responseCase(204, ""),
+            };
+            try data.run(&transport, &.{ "QueryOwned", "QueryBorrowed", "BatchOwned", "BatchBorrowed", "ResultsOwned", "NoContent" }, reader == .check, nowNs);
+            if (reader == .handler) return arenaPhases();
+        }
         const populated = comptime [_]Case{
             makeCase(client.QueryRequest, data.query),
             makeCase(client.QueryResult, data.results),
@@ -219,7 +330,7 @@ pub fn main() !void {
             makeCase(client.QueryRequest, "{}"),
             makeCase(struct { values: []const f64 }, data.numbers),
         };
-        return data.run(&populated, reader == .check, nowNs);
+        return data.run(&populated, &data.labels, reader == .check, nowNs);
     }
     const cases: []const Case = comptime if (sample == .mixed) &mixed else if (sample != .flat) endpoints() else blk: {
         // Fixed sample of the six eligible types returned directly by client

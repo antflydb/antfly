@@ -275,7 +275,21 @@ const OpenApiValueField = struct {
     fn reader(comptime Field: type) @FieldType(OpenApiValueField, "read") {
         return struct {
             fn read(dest: [*]u8, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
-                const parsed = try std.json.innerParseFromValue(Field, allocator, value, options);
+                // Elide the optional wrapper and delegate custom types directly
+                // to the same hook used by innerParseFromValue.
+                const optional = @typeInfo(Field) == .optional;
+                const Child = if (optional) @typeInfo(Field).optional.child else Field;
+                const custom = switch (@typeInfo(Child)) {
+                    .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
+                    .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
+                    else => false,
+                };
+                const parsed: Field = if (optional and value == .null)
+                    null
+                else if (custom)
+                    try Child.jsonParseFromValue(allocator, value, options)
+                else
+                    try std.json.innerParseFromValue(Child, allocator, value, options);
                 if (@sizeOf(Field) != 0) {
                     const field: *Field = @ptrCast(@alignCast(dest));
                     field.* = parsed;

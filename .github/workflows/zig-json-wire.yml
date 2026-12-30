@@ -77,10 +77,10 @@ jobs:
             fi
           fi
           if [[ -n "$PREVIOUS" ]]; then flags+=(--previous "$PREVIOUS"); fi
-          python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 7 --budgets --summary "$GITHUB_STEP_SUMMARY"
+          python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY"
           if [[ -n "$PREVIOUS" ]]; then
-            for side in client server; do
-              python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --operation "$side" --handlers --rounds 7 --budgets --summary "$GITHUB_STEP_SUMMARY"
+            for side in client server populated; do
+              python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --operation "$side" --handlers --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY"
             done
           fi
         shell: bash

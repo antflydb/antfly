@@ -87,10 +87,10 @@ const Meter = struct {
 };
 
 var storage: [4 * 1024 * 1024]u8 align(64) = undefined;
-pub fn run(cases: anytype, comptime check: bool, nowNs: *const fn () u64) !void {
+pub fn run(cases: anytype, comptime names: []const []const u8, comptime check: bool, nowNs: *const fn () u64) !void {
     const repeats = if (check) 1 else if (@import("builtin").mode == .debug) 12 else 160;
     var buffer = Buffer.init(&storage);
-    for (cases, labels) |case, label| {
+    for (cases, names) |case, label| {
         buffer.reset();
         var meter = Meter{ .buffer = &buffer };
         try case.run(.{ .ptr = &meter, .vtable = &.{ .alloc = Meter.alloc, .resize = Meter.resize, .remap = Meter.remap, .free = Meter.free } }, case.raw);
