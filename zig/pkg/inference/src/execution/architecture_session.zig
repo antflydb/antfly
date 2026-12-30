@@ -4717,25 +4717,38 @@ fn archRunResidentTextEmbeddingImpl(
     if (self.arch_config == .embedding_gemma2 and self.backend_type == .cuda) {
         const cfg = self.arch_config.embedding_gemma2.resident orelse return error.UnsupportedEmbeddingGemma2Config;
         const encoder_request = try parseEmbeddingGemma2Inputs(inputs, cfg);
-        const embedding = if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
-            allocator,
-            cfg,
-            switch (encoder_request.input) {
-                .token_ids => |values| .{ .token_ids = values },
-                .input_embeddings => |values| .{ .input_embeddings = values },
-            },
-            encoder_request.attention_mask,
-            encoder_request.batch,
-            encoder_request.sequence,
-            cfg.outputDim(),
-            control,
-        ) else return error.CudaNotEnabled;
-        defer allocator.free(embedding);
-        try validateEmbeddingGemma2Output(embedding, encoder_request.batch, cfg.outputDim());
         const cb = try allocator.create(ops.ComputeBackend);
         errdefer allocator.destroy(cb);
         cb.* = try makeComputeBackend(self, allocator, null);
         errdefer cb.deinit();
+        // Token ids run the text forward on ops through the model's plans;
+        // projected media rows (`inputs_embeds`) still take the resident
+        // encoder until the media towers move.
+        const embedding = switch (encoder_request.input) {
+            .token_ids => |ids| planned: {
+                if (control) |active| cb.execution_control = active;
+                const rows = try @import("../pipelines/embedding_gemma2.zig").preparedTextsPlanned(cb, allocator, self.arch_config.embedding_gemma2, ids, encoder_request.attention_mask, encoder_request.batch, encoder_request.sequence, cfg.outputDim(), if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) null else try planCache(self));
+                defer {
+                    for (rows) |row| allocator.free(row);
+                    allocator.free(rows);
+                }
+                const flat = try allocator.alloc(f32, rows.len * cfg.outputDim());
+                for (rows, 0..) |row, item| @memcpy(flat[item * cfg.outputDim() ..][0..cfg.outputDim()], row);
+                break :planned flat;
+            },
+            .input_embeddings => |values| if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
+                allocator,
+                cfg,
+                .{ .input_embeddings = values },
+                encoder_request.attention_mask,
+                encoder_request.batch,
+                encoder_request.sequence,
+                cfg.outputDim(),
+                control,
+            ) else return error.CudaNotEnabled,
+        };
+        defer allocator.free(embedding);
+        try validateEmbeddingGemma2Output(embedding, encoder_request.batch, cfg.outputDim());
         const output_shape = [_]i32{ @intCast(encoder_request.batch), @intCast(cfg.outputDim()) };
         const output = try cb.fromFloat32Shape(embedding, &output_shape);
         errdefer cb.free(output);
@@ -9642,19 +9655,32 @@ fn archDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.
             if (self.backend_type == .cuda) {
                 const resident = cfg.resident orelse return error.UnsupportedEmbeddingGemma2Config;
                 const request = try parseEmbeddingGemma2Inputs(inputs, resident);
-                const values = if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
-                    allocator,
-                    resident,
-                    switch (request.input) {
-                        .token_ids => |ids| .{ .token_ids = ids },
-                        .input_embeddings => |embeddings| .{ .input_embeddings = embeddings },
+                // Token ids run the text forward on ops (through the model's
+                // plans unless this backend is already a plan); projected
+                // media rows still take the resident encoder.
+                const values = switch (request.input) {
+                    .token_ids => |ids| planned: {
+                        const cache = if (cb.vtable.wraps or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) null else try planCache(self);
+                        const rows = try @import("../pipelines/embedding_gemma2.zig").preparedTextsPlanned(cb, allocator, cfg, ids, request.attention_mask, request.batch, request.sequence, resident.outputDim(), cache);
+                        defer {
+                            for (rows) |row| allocator.free(row);
+                            allocator.free(rows);
+                        }
+                        const flat = try allocator.alloc(f32, rows.len * resident.outputDim());
+                        for (rows, 0..) |row, item| @memcpy(flat[item * resident.outputDim() ..][0..resident.outputDim()], row);
+                        break :planned flat;
                     },
-                    request.attention_mask,
-                    request.batch,
-                    request.sequence,
-                    resident.outputDim(),
-                    control,
-                ) else return error.CudaNotEnabled;
+                    .input_embeddings => |embeddings| if (comptime build_options.enable_cuda) try self.backend_data.cuda.compute.runEmbeddingGemma2(
+                        allocator,
+                        resident,
+                        .{ .input_embeddings = embeddings },
+                        request.attention_mask,
+                        request.batch,
+                        request.sequence,
+                        resident.outputDim(),
+                        control,
+                    ) else return error.CudaNotEnabled,
+                };
                 var owns_values = true;
                 defer if (owns_values) allocator.free(values);
                 try validateEmbeddingGemma2Output(values, request.batch, resident.outputDim());

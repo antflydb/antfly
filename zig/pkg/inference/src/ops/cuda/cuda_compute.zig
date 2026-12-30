@@ -5488,13 +5488,13 @@ pub const CudaCompute = struct {
         return result;
     }
 
-    fn embeddingGemma2Device(self: *const CudaCompute) embedding_gemma2_policy_mod.Device {
-        return .{ .name = self.ctx.info.nameSlice(), .major = self.ctx.info.compute_major, .minor = self.ctx.info.compute_minor, .has_wmma = cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor), .has_blas = self.cublaslt != null };
-    }
-
+    /// The resident encoder's policy for a run: its explicit settings (no
+    /// device-dependent promotion).
     pub fn embeddingGemma2Policy(self: *const CudaCompute, stage: embedding_gemma2_policy_mod.Stage, batch: usize, sequence: usize) embedding_gemma2_policy_mod.Policy {
-        if (self.embedding_gemma2.policy.automatic_bits == 0) return self.embedding_gemma2.policy;
-        return self.embedding_gemma2.policy.resolve(self.embeddingGemma2Device(), stage, batch, sequence);
+        _ = stage;
+        _ = batch;
+        _ = sequence;
+        return self.embedding_gemma2.policy.explicit();
     }
 
     pub fn initWithDeviceMemoryLimit(allocator: std.mem.Allocator, limit: usize) !CudaCompute {

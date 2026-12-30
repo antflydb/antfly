@@ -20,8 +20,8 @@
 //! The cohort holds `--batch` copies of the text's tokens, cycled to
 //! `--tokens` (default: the text's own length); unless `--uniform`, item `i`
 //! keeps `N - i * N / (2 * B)` of them, so the cohort carries padding. The
-//! forward runs through the model's plans, or eagerly with `--eager`
-//! (CUDA: the resident engine). `--compare` runs both each pass and prints
+//! forward runs through the model's plans, or eagerly with `--eager`.
+//! `--compare` runs both each pass and prints
 //! their largest difference and lowest cosine. Prints each pass's time and
 //! a hash of the first pass's vectors. `--dump <prefix>` writes the cohort's
 //! ids, mask and each arm's first-pass vectors to `<prefix>.<arm>.json`, for
@@ -185,16 +185,7 @@ pub fn embed(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerr
 }
 
 fn run(cb: *const @import("../ops/ops.zig").ComputeBackend, allocator: std.mem.Allocator, cfg: @import("../architectures/embedding_gemma2.zig").Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*@import("../plan/root.zig").Cache, arm: Arm) ![][]f32 {
-    if (cb.kind() == .cuda and arm == .eager) {
-        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-        const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        const gpu: *Cuda = @ptrCast(@alignCast(cb.ptr));
-        const flat = try gpu.runEmbeddingGemma2(allocator, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, .{ .token_ids = ids }, mask, batch, sequence, dimensions, cb.execution_control);
-        defer allocator.free(flat);
-        const rows = try allocator.alloc([]f32, batch);
-        for (rows, 0..) |*row, item| row.* = try allocator.dupe(f32, flat[item * dimensions ..][0..dimensions]);
-        return rows;
-    }
+    _ = arm;
     return pipeline.preparedTextsPlanned(cb, allocator, cfg, ids, mask, batch, sequence, dimensions, cache);
 }
 

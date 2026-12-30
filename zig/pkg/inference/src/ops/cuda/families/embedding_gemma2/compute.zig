@@ -160,8 +160,9 @@ pub fn validateEmbeddingGemma2Weights(self: *CudaCompute, config: embedding_gemm
     self.embedding_gemma2.weights_validated = true;
 }
 
+/// The resident encoder's inputs: projected media rows only. Text token
+/// ids run the ops forward through the model's plans.
 pub const EmbeddingGemma2Input = union(enum) {
-    token_ids: []const i64,
     input_embeddings: []const f32,
     /// Borrowed F32 rows produced by this session; caller retains ownership.
     resident_embeddings: CT,
@@ -193,7 +194,6 @@ pub fn runEmbeddingGemma2(
     if (!config.isOfficialTextTopology()) return error.UnsupportedEmbeddingGemma2Topology;
     const request = embedding_gemma2_arch.Request{
         .input = switch (input) {
-            .token_ids => |values| .{ .token_ids = values },
             .input_embeddings => |values| .{ .input_embeddings = values },
             .resident_embeddings => .{ .token_ids = &.{} },
         },
@@ -220,8 +220,6 @@ pub fn runEmbeddingGemma2(
     var encoder_sequence = sequence;
     var encoder_input = input;
     var encoder_attention_mask = attention_mask;
-    var padded_ids: ?[]i64 = null;
-    defer if (padded_ids) |values| allocator.free(values);
     var padded_embeddings: ?[]f32 = null;
     defer if (padded_embeddings) |values| allocator.free(values);
     var padded_mask: ?[]i64 = null;
@@ -247,16 +245,6 @@ pub fn runEmbeddingGemma2(
         encoder_attention_mask = mask_values;
         switch (input) {
             .resident_embeddings => {}, // Pad the device rows below.
-            .token_ids => |ids| {
-                const values = try allocator.alloc(i64, padded_rows);
-                padded_ids = values;
-                @memset(values, 0);
-                for (0..batch) |bi| @memcpy(
-                    values[bi * candidate ..][0..sequence],
-                    ids[bi * sequence ..][0..sequence],
-                );
-                encoder_input = .{ .token_ids = values };
-            },
             .input_embeddings => |embeddings| {
                 const padded_count = std.math.mul(usize, padded_rows, config.hidden_size) catch return error.InvalidEmbeddingGemma2Shape;
                 const values = try allocator.alloc(f32, padded_count);
@@ -366,12 +354,6 @@ pub fn runEmbeddingGemma2(
                 const src = try source_tensor.buffer.borrowRange(bi * row_bytes, row_bytes);
                 if (source_tensor.dtype == .bf16) try copyFromDeviceTracked(self, dst, src, sequence * hidden * 2) else try self.kernels.launchF32ToBf16(&self.ctx, dst, src, sequence * hidden);
             }
-        },
-        .token_ids => |ids| {
-            if (ids.len != rows) return error.InvalidEmbeddingGemma2Shape;
-            const idbuf = try buffers[4].borrowRange(0, rows * 8);
-            try copyFromHostTracked(self, idbuf, std.mem.sliceAsBytes(ids));
-            try module.launchLookup(&self.ctx, immutable, try self.embeddingGemma2Bf16Weight(embedding_gemma2_arch.WeightNames.token_embedding), idbuf, @intCast(rows), config.vocab_size, @intCast(hidden), 22.625);
         },
         .input_embeddings => |values| {
             if (values.len != rows * hidden) return error.InvalidEmbeddingGemma2Shape;
