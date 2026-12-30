@@ -82,7 +82,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
     var receipt = try recovery.newReceipt(allocators.result, a, observation, cut.revision);
     errdefer receipt.deinit(allocators.result);
     try root.context.ensureActive();
-    const reply = root.server.source.systemCatalog(a, private, .{ .sql_cast_mutate = request }) catch null;
+    const reply = try common.journaledReply(root.server.source.systemCatalog(a, private, .{ .sql_cast_mutate = request }));
     var outcome = if (reply) |value| recovery.decodeOutcome(a, value, observation, cut.revision) else null;
     if (outcome == null) outcome = recovery.observe(root.server, root.identity.*, root.context, a, observation, cut.revision);
     if (outcome) |known| {

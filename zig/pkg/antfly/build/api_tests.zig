@@ -2857,6 +2857,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "mounted SQL original maintenance preserves all owners rows authorization and cold progress",
             "SQL statistics cache cannot start owner work after native read admission",
             "mounted SQL original authorization preserves PostgreSQL matrices credential caps filtered mutations and cold revocation",
+            "SQL role admission observes a lost reply once and never replays a proven rejection",
             "SQL privileges staged intent survives private recovery without public injection or native authority loss",
             "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants",
             "SQL privileges integrity normalization preserves admitted intent and discovered native participants",
@@ -3223,7 +3224,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_routine_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original routine declarations preserve typed calls overloads mutations receipts and cold owners", "mounted SQL original planner SUPPORT rejects absent internal signatures without publication across cold owners", "SQL planner SUPPORT", "SQL prepared routine manifests" });
     sql_routine_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-routine-test", "Run original callable DDL, typed calls, overloads and cold native recovery").dependOn(&sql_routine_run.step);
-    const sql_authorization_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{"mounted SQL original authorization preserves PostgreSQL matrices credential caps filtered mutations and cold revocation"});
+    const sql_authorization_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original authorization preserves PostgreSQL matrices credential caps filtered mutations and cold revocation", "SQL role admission observes a lost reply once and never replays a proven rejection" });
     sql_authorization_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-authorization-test", "Run original SQL authorization through native HTTP and cold catalog recovery").dependOn(&sql_authorization_run.step);
     const sql_privileges_runtime_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL privileges staged intent survives private recovery without public injection or native authority loss", "SQL privileges commit cuts fence revocation credential caps incarnations and physical identity without native grants", "SQL privileges integrity normalization preserves admitted intent and discovered native participants", "SQL privileges integrity proof caches remain bound to their admission authority", "SQL privileges legacy policy owners require a matching forward identity" });
