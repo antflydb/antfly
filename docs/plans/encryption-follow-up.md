@@ -14,7 +14,8 @@ files from those experiments still count toward key retirement.
 
 ## Current acceptance criteria for PR #2300
 
-The [lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
+The [storage and authorization checks](#december-30-utc-storage-and-authorization-checks),
+[lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
 and [statement and recovery results](#december-30-utc-statement-proofs-and-retained-recovery)
 identify the builds tested. Earlier results stay attached to those builds.
 
@@ -153,6 +154,50 @@ tests but was below the minimum for the locked SQLx dependency. The same
 macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
+
+### December 30 UTC storage and authorization checks
+
+The following checkpoint includes `origin/main` at `977aae4178`. The
+macOS arm64 Debug build used one Zig job with `-Dstrip=true`,
+`-Dlocal-inference=false`, `-Dmetal=false` and `-Dcuda=false`. All
+386 steps succeeded. The 23 component summaries reported 1,347 passes
+with no skips, failures or leaks.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| Source manifest, 7,297 entries | `565dfa85139e0d062fea8443f21e0752f03bc868f8004a78001f771c1b929eb3` |
+| Component log | `ad4341b756f89a76e8afa0989f4f4282a19a9767d83ecc09a731486a41f1940c` |
+| CLI | `70d0909bfa584e81b4c5f76e247744e16556038343efd5c5f4816fc0e1d15dca` |
+| Embedded library | `47d52788d3152b3c06233fcdea02f69417bf4f87ce6f47a9fb1e7c8de027cc8c` |
+
+The [checkpoint rollout](../../zig/pkg/antfly/src/metadata/managed_checkpoint_rollout.zig)
+tests include restarting after a partial set of votes. Publication checks
+each voter's stored approval against its enrollment and the current
+membership. The 4,096-placement test used three issuers and 64 pages.
+The largest page occupied 462,073 bytes and the activation command
+1,278,064 bytes. The partial checkpoint before the last page occupied
+32,014,455 bytes. This tests paging, replay and cold recovery on this
+topology. Signature size still counts against retained storage.
+
+| Local test with these binaries | Passed | Seconds |
+| --- | ---: | ---: |
+| Retirement evidence with packaged inspectors | 2,371 | 164.02 |
+| Restore, managed operation and fleet adapters | 217 | 345.54 |
+| Recovery authority, including cold projected grants | 138 | 1.37 |
+| Embedded file, archive, concurrency and loopback KMS | 116 | 224.10 |
+
+The first five-case QuePaxa authorization run passed four cases. The
+Boolean ranked case returned HTTP 503 on the setup write, before its
+authorization assertions. It passed alone in 74.56 seconds with the same
+binary and timeouts. A second five-case run passed on QuePaxa in
+305.56 seconds. All five passed on Raft in 168.56 seconds. These
+reruns did not establish the cause of the original setup failure.
+
+This checkpoint predates the final archive output, storage lease,
+nested SQL accounting and historical verifier changes. The focused
+log does not cover every case in the
+[release gate](../../scripts/recovery/encryption_release.py). Keep its
+results separate from the full matrix and from hosted qualification.
 
 ### December 30 UTC lifecycle and query planning
 

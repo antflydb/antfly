@@ -353,7 +353,9 @@ jobs:
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
-            scripts/ci/test_zig_scratch_policy.py scripts/ci/proof_domains.json scripts/ci/zig_storage_io.json \
+            scripts/ci/test_zig_scratch_policy.py scripts/ci/test_retained_receipts.py \
+            scripts/ci/test_storage_io_adapters.py \
+            scripts/ci/proof_domains.json scripts/ci/zig_storage_io.json \
             scripts/ci/toolchain-policy.json \
             .github/actions/load-toolchain-policy/action.yml \
             scripts/test-backup-s3-integration.sh \
@@ -886,7 +888,10 @@ jobs:
           node-version-file: ts/package.json
 
       - name: Check storage, authorization and hybrid proof boundaries
-        run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
+        run: |
+          python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
+          python3 -m unittest discover -s scripts/ci -p test_retained_receipts.py
+          python3 -m unittest discover -s scripts/ci -p test_storage_io_adapters.py
 
       - name: Verify encrypted auth directories, user storage and API key revocation
         if: needs.changes.outputs.zig_tests == 'true'

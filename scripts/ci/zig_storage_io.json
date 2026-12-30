@@ -1,6 +1,157 @@
 {
+  "antfly-embedded/src/api/backups.zig": [
+    ["consume", "writePositionalAll"],
+    ["copySmallFileVerified", "writePositionalAll"],
+    ["copyFileFromLocationVerifiedUsingIo", "openFileAbsolute", "openFile", "copyFileVerified"],
+    ["fileArtifactIntegrityAllocWithIdentityAndCancellation", "openFileAbsolute", "openFile"],
+    ["directoryArtifactIntegrityCapturing", "openFile"],
+    ["hashFileContentsStreaming", "writePositionalAll"],
+    ["writeFileToLocation", "writeFileAbsolute"],
+    ["copyFileAndHashCancellable", "openFileAbsolute", "openFile", "createPrivate"],
+    ["publishFileIfAbsent", "openFile", "createPrivate", "Publication.writeIfAbsent"],
+    ["readFileAbsoluteAllocWithIo", "openFileAbsolute", "openFile"],
+    ["copyFileAbsoluteWithIoOptions", "openFileAbsolute", "openFile", "writer", "createPrivate"],
+    ["copyFileAbsoluteWithIoOptionsCancellable", "openFileAbsolute", "openFile", "writePositionalAll", "createPrivate", "copyFileAbsoluteWithIoOptions"],
+    ["readFileFromLocationUsingIoLimited", "openFileAbsolute", "openFile"],
+    ["writeManifest", "writeFileAbsoluteIfAbsent"],
+    ["copyDirectoryToLocationUsingIoWithCancellation", "copyDirectoryRecursiveWithIo"],
+    ["copyDirectoryFromLocationUsingIoWithCancellation", "copyDirectoryRecursiveWithIo", "downloadDirectoryRecursiveWithCancellation"],
+    ["copyDirectoryRecursiveUsingIo", "copyDirectoryRecursiveUsingIoWithCancellation"],
+    ["copyDirectoryRecursiveUsingIoWithCancellation", "copyDirectoryRecursiveWithIo", "copyDirectoryRecursiveWithIo"],
+    ["copyNativeDirectoryWithIntegrityUsingIo", "copyFileAndHashCancellable"],
+    ["writeFileAbsolute", "createPrivate"],
+    ["writeFileAbsoluteIfAbsent", "writeFileAbsoluteIfAbsentWithIo"],
+    ["writeFileAbsoluteIfAbsentWithIo", "writeFileAbsoluteIfAbsentWithIoAndCancellation"],
+    ["readFileWithCancellation", "getFileWithIo"],
+    ["run", "getFileVersionWithIo", "getFileWithIo"],
+    ["downloadDirectoryRecursive", "downloadDirectoryRecursiveWithPageSizeAndCancellation"],
+    ["downloadDirectoryRecursiveWithCancellation", "downloadDirectoryRecursiveWithPageSizeAndCancellation"],
+    ["downloadDirectoryRecursiveWithPageSize", "downloadDirectoryRecursiveWithPageSizeAndCancellation"],
+    ["downloadDirectoryRecursiveWithPageSizeAndCancellation", "getPrefixWithControl"],
+    ["copyDirectoryToLocation", "copyDirectoryToLocationWithCancellation"],
+    ["copyDirectoryToLocationWithCancellation", "copyDirectoryToLocationUsingIoWithCancellation"],
+    ["init", "stageDownload"],
+    ["publish", "publishDownload"],
+    ["copyDirectoryRecursive", "copyDirectoryRecursiveUsingIo"],
+    ["copyDirectoryRecursiveWithIo", "copyFileAbsoluteWithIoOptionsCancellable"],
+    ["copyFileFromLocationUsingIo", "copyFileFromLocationUsingIoWithCancellation"],
+    ["copyFileFromLocationUsingIoWithCancellation", "copyFileAbsoluteWithIoOptionsCancellable", "readFileWithCancellation"],
+    ["readFile", "readFileWithCancellation"]
+  ],
+  "antfly-embedded/src/api/table_writes.zig": [
+    ["importPortableBackupFileWithOptions", "openFileAbsolute", "openFile"],
+    ["backupTable", "copyNativeDirectoryWithIntegrityUsingIo"]
+  ],
+  "antfly-embedded/src/bench/lite_mp_bench.zig": [
+    ["runProcesses", "native.write"]
+  ],
+  "antfly-embedded/src/capi/database_backup.zig": [
+    ["writeManagedSnapshots", "openFile"],
+    ["open", "openFile"],
+    ["stageManaged", "writePositionalAll", "createPrivate"]
+  ],
+  "antfly-embedded/src/capi/db.zig": [
+    ["capiRenameFilePath", "renameAbsolute", "rename"],
+    ["restorePortableSourceToLiteFile", "capiRenameFilePath"]
+  ],
+  "antfly-embedded/src/capi/directory_keys.zig": [
+    ["verifyReplacement", "IoStorage"]
+  ],
+  "antfly-embedded/src/capi/handles.zig": [
+    ["ensureIdSpace", "mmap"]
+  ],
+  "antfly-embedded/src/capi/lite_connection.zig": [
+    ["testPathReplacementAdmission", "createFile"],
+    ["leaveMaintenanceWriter", "writer"],
+    ["acquireMaintenanceTurnGuard", "createFile"],
+    ["waitRetainMaintenanceTurn", "createFile"],
+    ["open", "openFile"]
+  ],
+  "antfly-embedded/src/capi/protected_tables.zig": [
+    ["migrationLocks", "openFile"]
+  ],
+  "antfly-embedded/src/capi/tables.zig": [
+    ["migratePlaintext", "renamePreserve"]
+  ],
+  "antfly-embedded/src/chatgpt/manager.zig": [
+    ["init", "createFilePortable"],
+    ["save", "createFilePortable", "writer", "rename"]
+  ],
+  "antfly-embedded/src/cmd/cli/io.zig": [
+    ["writeStderrLine", "writeStreamingAll", "writeStreamingAll"],
+    ["writeStdout", "writeStreamingAll"],
+    ["writeResponse", "writeStreamingAll"]
+  ],
+  "antfly-embedded/src/cmd/lite.zig": [
+    ["publishRestoreFromSourceFileLocked", "openFileAbsolute", "openFile"],
+    ["writeFileAtomically", "createFilePortable", "writer"],
+    ["renameFilePath", "renameAbsolute", "rename"]
+  ],
   "antfly-embedded/src/common/backup_files.zig": [
-    ["linkTemporaryFile", "hardLink"]
+    ["linkTemporaryFile", "hardLink"],
+    ["createPrivate", "createFile", "createPrivate"],
+    ["stage", "createFileAtomic"],
+    ["writeAndSync", "writer"],
+    ["verifyStream", "openFile"],
+    ["verifyDirectoryKey", "openFile"],
+    ["open", "openFile", "openFile"],
+    ["postingAuthorityDigest", "openFile"],
+    ["writeArchive", "openFile", "writer"],
+    ["begin", "writer"],
+    ["create", "createPrivate"],
+    ["createPlainReplacement", "createPrivate"],
+    ["ensure", "openFile"],
+    ["copyPlainArchive", "openFile"],
+    ["replaceChecked", "rename"]
+  ],
+  "antfly-embedded/src/common/http/std_http_listener.zig": [
+    ["serveRegisteredStream", "writer"]
+  ],
+  "antfly-embedded/src/common/lake_cache_key.zig": [
+    ["publish", "createFileAtomic", "writeStreamingAll"],
+    ["audit", "openFile"]
+  ],
+  "antfly-embedded/src/common/secrets.zig": [
+    ["statFileMetadataWithIo", "openFileAbsolute"],
+    ["writeFileAtomicallyWithIo", "createFilePortable", "writer", "renameAbsolute", "rename"]
+  ],
+  "antfly-embedded/src/index.zig": [
+    [null, "mmap"],
+    ["fromMapped", "mmap"],
+    ["initReader", "mmap"],
+    ["bytes", "mmap"],
+    ["isMapped", "mmap"],
+    ["madviseAccessPattern", "mmap"],
+    ["madviseDiscardCleanPages", "mmap"],
+    ["deinit", "mmap"]
+  ],
+  "antfly-embedded/src/inference/managed_embedder.zig": [
+    ["testFileBackedApiKeyRotation", "writeFile", "writeFile"],
+    ["testBedrockCredentialTrafficBypassesModelQuota", "writeFile"]
+  ],
+  "antfly-embedded/src/inference/providers/bedrock.zig": [
+    ["testConverseSignedRequest", "writeFile"]
+  ],
+  "antfly-embedded/src/leann_storage_benchmark.zig": [
+    ["main", "writer"]
+  ],
+  "antfly-embedded/src/memory/schema_export.zig": [
+    ["main", "writer"]
+  ],
+  "antfly-embedded/src/serverless/query/lake_parquet_rowgroup.zig": [
+    ["readMapped", "openFile", "mmap"],
+    ["initializeInventory", "createFile"],
+    ["saveInventoryCheckpoint", "createFile", "writePositionalAll", "writePositionalAll"],
+    ["persistentObjectRangeReadEntryWithIoAlloc", "openFileAbsolute", "openFile"],
+    ["persistentObjectRangeWriteFilePartsAtomicallyWithIo", "createFileAbsolute", "createFile", "writer", "renameAbsolute", "rename"],
+    ["persistentCachedKeyProtected", "openFile"]
+  ],
+  "antfly-embedded/src/sql/spill.zig": [
+    ["create", "createFile"],
+    ["write", "writePositionalAll"],
+    ["writeStored", "writePositionalAll", "writePositionalAll"],
+    ["allocate", "setLength"],
+    ["release", "setLength"]
   ],
   "antfly-embedded/src/storage/background_runtime.zig": [
     [null, "IoStorage"],
@@ -13,60 +164,195 @@
     ["scanIncludedBlobs", "createFilePortable", "writePositionalAll"],
     ["verifyFileDigest", "openFileAbsolute", "openFile"],
     ["copyFileBoundedCancellable", "openFileAbsolute", "openFile", "createFilePortable", "writePositionalAll"],
-    ["writeTestFile", "createFilePortable", "writePositionalAll"]
+    ["writeTestFile", "createFilePortable", "writePositionalAll"],
+    ["renameFilePortable", "renameAbsolute", "rename"],
+    ["extractReaderToStagingDirectory", "renameFilePortable"]
   ],
   "antfly-embedded/src/storage/backup_restore.zig": [
     ["restoreCheckpointVersion", "openFile"],
     ["rewriteRestorePrimary", "openFile"],
     ["applyPortableRestore", "openFileAbsolute", "openFile"],
     ["writeFile", "writeFile"],
-    [null, "writeFile"]
+    [null, "writeFile", "writeFile"],
+    ["copy", "copyFileFromLocationVerifiedUsingIo"],
+    ["stageRestoreSnapshot", "copyDirectoryFromLocationUsingIoWithCancellation"],
+    ["stageRestoreFile", "copyFileFromLocationUsingIoWithCancellation"]
   ],
   "antfly-embedded/src/storage/benchmark_device_io.zig": [
     ["sampleFile", "openFile"],
     ["processMemoryKiB", "openFile"]
   ],
+  "antfly-embedded/src/storage/db/backfill_state.zig": [
+    ["publishEncodedWithIo", "beginAtomicWrite"],
+    ["renameWithIo", "renameAbsolute", "rename"],
+    ["writeStateFile", "createFilePortable", "writer"]
+  ],
   "antfly-embedded/src/storage/db/catalog/index_manager.zig": [
     [null, "NativeStorage"],
-    ["initWithOptions", "NativeStorage", "NativeStorage", "NativeStorage"],
+    ["initBound", "NativeStorage", "NativeStorage", "NativeStorage"],
     ["snapshotTextMemoryAttributionWithDetail", "mmap"],
     ["installEmptyLiteDenseV2Fixture", "writeFileAbsolute"],
     ["createGenerationDirectory", "writeFileAbsolute"],
     ["markRepairShadow", "writeFileAbsolute"],
-    ["writeCertifiedIndexRootPointer", "writeFileAbsolute"],
-    ["writeFileAtomicallyDurable", "createFilePortable", "writer"],
-    ["checkRestoredNativeGeneration", "writeFile"],
+    ["writeCertifiedIndexRootPointer", "writeFileAbsolute", "renameAbsolute", "writeFileAtomicallyDurable"],
+    ["writeFileAtomicallyDurable", "createFilePortable", "writer", "rename"],
+    ["checkRestoredNativeGeneration", "writeFile", "writeFileAtomicallyDurable", "writeFileAtomicallyDurable"],
     ["exerciseTextMergeFileProvenance", "writePositionalAll", "writePositionalAll"],
     ["exerciseSplitMatrix", "NativeStorage", "openFile"],
     ["sparseScratchOptions", "scratchDirectory"],
-    ["textBuildSpoolDirectory", "authenticatedScratchDirectory"]
+    ["textBuildSpoolDirectory", "authenticatedScratchDirectory"],
+    ["writeRepairShadowInProgressMarker", "writeFileAtomicallyDurable"],
+    ["publishRestoredNativePhysicalGeneration", "rename"]
+  ],
+  "antfly-embedded/src/storage/db/core.zig": [
+    ["importStoreSnapshotWithIo", "openFile"],
+    ["writeLogicalSnapshotManifest", "createFilePortable", "writer"],
+    ["materializeWithSink", "createFilePortable", "writer"],
+    ["writeFileAbsolute", "createFilePortable", "writer"]
+  ],
+  "antfly-embedded/src/storage/db/db.zig": [
+    ["writeRestoreMarkerAtomicWithIo", "createFilePortable", "writer", "renameAbsolute", "rename"],
+    [null, "NativeStorage"],
+    ["openSourceVectorsObserved", "NativeStorage", "NativeStorage", "NativeStorage"],
+    ["exportBackupCohortPortable", "NativeStorage"],
+    ["captureQueryCutAttempt", "IoStorage", "rename", "writeFileDurable"],
+    ["restoreSnapshotStoreTo", "openFile"],
+    ["materializeRestoreSourceDecoder", "openFile"],
+    ["copyFileIfPresent", "openFileAbsolute", "createFilePortable", "writer"],
+    ["publishSnapshotStaging", "renameAbsolute", "rename"],
+    ["acquirePortableImportStageLease", "createFile", "writePositionalAll"],
+    ["scavengePortableImportStages", "openFile"],
+    ["writeRawProjectionCheckpointSidecarForTest", "createFilePortable", "writer"],
+    ["verifyManagedDirectoryCheckpointRecovery", "writeFile", "writeFile", "writeFile", "writeFile"],
+    ["corruptNonEmptyFilesUnderDir", "writeFile"],
+    ["testEncryptedSplitParent", "writeFile"],
+    ["testLeannNativeSnapshot", "NativeStorage"],
+    ["copyFrozenPassageShard", "copyFile"],
+    ["prepare", "openFile", "mmap"],
+    ["createMarkedRepairShadowBase", "renamePreserve"]
+  ],
+  "antfly-embedded/src/storage/db/derived/index_generation_manifest.zig": [
+    ["writeReadyForPhysicalFormatWithStorage", "writeFileAbsolute", "renameAbsolute", "createFilePortable", "writer", "rename"]
+  ],
+  "antfly-embedded/src/storage/db/derived/index_repair_state.zig": [
+    ["writeUnlockedAt", "beginAtomicWrite", "createFilePortable", "writer", "rename"]
+  ],
+  "antfly-embedded/src/storage/db/enrichment/enrichment_runtime.zig": [
+    ["answer", "writer"]
+  ],
+  "antfly-embedded/src/storage/db/generation_lifecycle.zig": [
+    ["openPathLockWithIo", "createFile"],
+    ["writePublicationMarker", "createFilePortable", "writer", "rename"],
+    ["writeCleanupIntent", "createFilePortable", "writer", "rename"],
+    ["deleteRetiredGenerationPaths", "createFile"],
+    ["syncTreePortable", "openFileAbsolute", "openFile"],
+    ["publishPreparedWithIo", "renamePreserve", "rename"],
+    ["rollbackPublicationWithIo", "rename"],
+    ["rollbackPreparedPublishedGeneration", "rename"],
+    ["exchangeDirectoriesAtomicSentinel", "renameat2"]
+  ],
+  "antfly-embedded/src/storage/db/managed_primary_transfer.zig": [
+    ["readControl", "openFile"],
+    ["copyRuns", "openFile", "createFile", "writer"],
+    ["enrollPinnedPrimary", "openFile", "createFile", "writer", "writeFile", "writeFile"],
+    ["verifyCheckpointWithAnchor", "openFile"],
+    ["writeHistoricalRestore", "writeFile", "writeFile"]
   ],
   "antfly-embedded/src/storage/db/native_audit_tree.zig": [
-    ["open", "openImmutableSource"]
+    ["open", "openImmutableSource", "openFile"]
   ],
   "antfly-embedded/src/storage/db/native_backup.zig": [
     ["pinArtifactFile", "hardLink"],
-    ["copyArtifact", "snapshot_files.createFile"],
-    ["copyLeasedPrefixDurable", "snapshot_files.createFile"],
-    ["writeFileDurable", "snapshot_files.createFile"]
+    ["copyArtifact", "snapshot_files.createFile", "openFileAbsolute", "openFile", "createFile", "writer"],
+    ["copyLeasedPrefixDurable", "snapshot_files.createFile", "createFile", "writer"],
+    ["writeFileDurable", "snapshot_files.createFile", "createFile", "writer"],
+    ["statRegularFile", "openFileAbsolute", "openFile"],
+    ["hashFile", "openFileAbsolute", "openFile"],
+    ["readFileAlloc", "openFileAbsolute", "openFile"],
+    ["reopenStagingFile", "openFile"],
+    ["pinExplicitArtifacts", "writeFileDurable"],
+    ["writeManifestFromArtifacts", "writeFileDurable"],
+    ["copyPinnedFileDurable", "copyFileDurableCancellableWithSink"]
+  ],
+  "antfly-embedded/src/storage/db/native_backup_origin.zig": [
+    ["loadInstallation", "openFile"]
+  ],
+  "antfly-embedded/src/storage/db/native_backup_seal.zig": [
+    ["acquire", "createFile"],
+    ["reclaim", "writeFileDurable"],
+    ["recordExport", "writeFileDurable"],
+    ["finish", "writeFileDurable", "writeFileDurable"],
+    ["exportTo", "copyFileDurableCancellableWithSink"]
   ],
   "antfly-embedded/src/storage/db/native_query_cut.zig": [
-    ["clone", "hardLink"]
+    ["clone", "hardLink", "rename", "writeFileDurable"],
+    ["readLeasePath", "createFile"],
+    ["lock", "createFile"],
+    ["discardInvalidCache", "createFile"],
+    ["admitPass", "createFile", "createFile"],
+    ["writeManifest", "writeFileDurable"],
+    ["renewWarm", "writeFileDurable"]
+  ],
+  "antfly-embedded/src/storage/db/native_query_cut_gc.zig": [
+    ["step", "createFile", "createFile", "rename", "rename"]
   ],
   "antfly-embedded/src/storage/db/native_query_remote_storage.zig": [
-    ["view", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"]
+    ["view", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"],
+    ["linkedPageSlice", "openFile"]
+  ],
+  "antfly-embedded/src/storage/db/native_query_warming.zig": [
+    ["writeState", "rename", "writeFileDurable"]
+  ],
+  "antfly-embedded/src/storage/db/online_merge_snapshot.zig": [
+    ["executeJson", "openFile"]
+  ],
+  "antfly-embedded/src/storage/db/passage_cold_cover.zig": [
+    ["seal", "writeStreamingAll"]
   ],
   "antfly-embedded/src/storage/db/protection.zig": [
     ["scratchDirectory", "privateScratchDirectory"]
   ],
+  "antfly-embedded/src/storage/db/relational/rows/frozen_image.zig": [
+    ["finish", "writeFileDurable"]
+  ],
+  "antfly-embedded/src/storage/db/relational/schema_change/rewrite_staging_test.zig": [
+    ["runRewrite", "openFile"]
+  ],
+  "antfly-embedded/src/storage/db/root_audit_checkpoint_io.zig": [
+    ["read", "openFile"],
+    ["write", "createFile", "writer", "rename"],
+    ["open", "createFile", "openFile"]
+  ],
+  "antfly-embedded/src/storage/db/root_identity.zig": [
+    ["installStaged", "createFile", "writeStreamingAll"],
+    ["createLocked", "createFilePortable", "createFilePortable"],
+    ["writePath", "createFilePortable", "writer", "rename"]
+  ],
   "antfly-embedded/src/storage/db/root_signing_identity.zig": [
-    ["writePath", "hardLink"]
+    ["writePath", "hardLink", "createFilePortable", "writePositionalAll", "renamePreserve"],
+    ["createLocked", "createFilePortable", "createFilePortable"],
+    ["loadPath", "openFile"]
+  ],
+  "antfly-embedded/src/storage/db/source_artifact_file.zig": [
+    ["logicalSize", "openFile"],
+    ["initInternal", "setLength", "writePositionalAll"],
+    ["append", "writePositionalAll", "writePositionalAll"],
+    ["sync", "setLength"]
   ],
   "antfly-embedded/src/storage/db/source_artifact_transfer.zig": [
-    ["receive", "snapshot_files.createFile"]
+    ["receive", "snapshot_files.createFile", "openFile", "openFile", "createFile"],
+    ["read", "openFile"],
+    ["saveReceipt", "rename", "writeFileDurable"],
+    ["finish", "rename", "rename", "reopenStagingFile", "reopenStagingFile", "writeFileDurable"]
   ],
   "antfly-embedded/src/storage/db/source_pin.zig": [
-    ["preparePublication", "snapshot_files.createFile"]
+    ["preparePublication", "snapshot_files.createFile", "createFile", "rename", "writeFileDurable"],
+    ["tryCleanupLock", "createFile"],
+    ["ensureAssumeApply", "rename"],
+    ["writeAtomicReceipt", "rename", "writeFileDurable"]
+  ],
+  "antfly-embedded/src/storage/db/test_support.zig": [
+    ["corruptNonEmptyFilesUnderDir", "writeFile"]
   ],
   "antfly-embedded/src/storage/generation_publication.zig": [
     ["replaceImmutable", "beginAtomicWrite"],
@@ -81,7 +367,8 @@
     ["openIfAuthoritative", "NativeStorage", "NativeStorage", "NativeStorage"]
   ],
   "antfly-embedded/src/storage/host_file_storage.zig": [
-    [null, "append_file_absolute", "write_file_absolute"]
+    [null, "append_file_absolute", "write_file_absolute", "writeFileAbsolute", "renameAbsolute"],
+    ["renameAbsolute", "rename"]
   ],
   "antfly-embedded/src/storage/leann_store.zig": [
     [null, "NativeStorage"],
@@ -89,8 +376,8 @@
     ["loadProtectedGraph", "openFile"],
     ["pinStatementClassified", "openFile"],
     ["stageProtectedPublication", "beginAtomicWrite"],
-    ["writePublication", "beginAtomicWrite"],
-    ["writeFileAtomicallyDurable", "createFilePortable", "writer"]
+    ["writePublication", "beginAtomicWrite", "writeFileAtomicallyDurable"],
+    ["writeFileAtomicallyDurable", "createFilePortable", "writer", "rename"]
   ],
   "antfly-embedded/src/storage/lite/artifact_source.zig": [
     ["createMarker", "createFile"],
@@ -106,12 +393,17 @@
     ["mapArtifact", "mmap"]
   ],
   "antfly-embedded/src/storage/lite/bridge.zig": [
-    ["openLockedFile", "createFilePortable"],
+    ["openLockedFile", "createFilePortable", "openFilePortable"],
     ["openFilePortable", "openFile", "openFile", "openFileAbsolute"],
     ["writeFile", "createFilePortable"],
     ["rewriteOpenFile", "setLength", "writer"],
     ["appendFile", "createFilePortable", "writer"],
-    [null, "append_file_absolute", "begin_atomic_write", "write_file_absolute"]
+    [null, "append_file_absolute", "begin_atomic_write", "write_file_absolute", "writeFileAbsolute", "renameAbsolute"],
+    ["vacuum", "writeFile"],
+    ["loadOrCreate", "writeFile", "writeFile"],
+    ["readFile", "openFilePortable"],
+    ["statPath", "openFilePortable"],
+    ["parseRecord", "rename"]
   ],
   "antfly-embedded/src/storage/lite/crash_sim_io.zig": [
     ["applyPowerLoss", "createFile", "writePositionalAll"]
@@ -124,7 +416,7 @@
   ],
   "antfly-embedded/src/storage/lite/index_storage.zig": [
     ["checkAtomicWriteCacheAdmission", "writeFileAbsolute", "beginAtomicWrite", "beginAtomicWrite"],
-    [null, "append_file_absolute", "begin_atomic_write", "finish_mapped", "finish_mapped", "finish_source", "map_immutable_artifact", "map_immutable_artifact", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"]
+    [null, "append_file_absolute", "begin_atomic_write", "finish_mapped", "finish_mapped", "finish_source", "map_immutable_artifact", "map_immutable_artifact", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute", "writeFileAbsolute", "renameAbsolute"]
   ],
   "antfly-embedded/src/storage/lite/inode_lock.zig": [
     ["acquireStandalone", "openFile"],
@@ -177,7 +469,10 @@
     ["damageEncryptedRecordForTest", "writePositionalAll", "writePositionalAll"],
     ["testEncryptedNativeRedoRecovery", "writeFile", "openFile", "writePositionalAll"],
     ["testEncryptedCheckpointLifecycle", "writeFile", "writeFile"],
-    ["testEpochAliasCase", "hardLink"]
+    ["testEpochAliasCase", "hardLink", "symLink"],
+    ["renameFilePath", "renameAbsolute", "rename"],
+    ["exerciseDeadFairWriterRecovery", "native.write"],
+    ["publishSnapshotFile", "renamePreserve"]
   ],
   "antfly-embedded/src/storage/lite/portable_restore.zig": [
     ["scavengePortableRestoreGenerations", "openFile"]
@@ -185,7 +480,11 @@
   "antfly-embedded/src/storage/lite/protected_documents.zig": [
     ["migrationDigest", "openFile"],
     ["preparePlaintext", "openFile"],
-    ["exportReplicaCheckpoint", "createFile", "writer"]
+    ["exportReplicaCheckpoint", "createFile", "writer"],
+    ["migratePlaintext", "renamePreserve"],
+    ["createWithSchema", "renamePreserve"],
+    ["stageReplicaCheckpointWithKeys", "renamePreserve"],
+    ["copyArchiveSnapshotAt", "renamePreserve"]
   ],
   "antfly-embedded/src/storage/lite/reader_coordinator.zig": [
     ["init", "createFile"],
@@ -207,13 +506,24 @@
     ["openInputFile", "openFileAbsolute", "openFile"],
     ["exportPromotion", "writer"],
     ["stageAfbRestoreBackupWithOptions", "openFileAbsolute", "openFile"],
-    ["publishDirectPortableShard", "writePositionalAll"],
     ["publishIndexedNativeShard", "createFilePortable", "writePositionalAll"],
     ["readFileAlloc", "openFileAbsolute"],
-    ["encryptPreflightFixture", "writeFile"]
+    ["encryptPreflightFixture", "writeFile"],
+    ["publishLocalNativeShard", "copyNativeDirectoryWithIntegrityUsingIo"],
+    ["renameNativeShard", "renamePreserve"]
   ],
   "antfly-embedded/src/storage/lite/shared_lock_region.zig": [
-    ["openSizedUntil", "setLength", "setLength", "writePositionalAll", "setLength", "mmap"]
+    ["openSizedUntil", "setLength", "setLength", "writePositionalAll", "setLength", "mmap"],
+    ["acquireProcessFdOnce", "openat"]
+  ],
+  "antfly-embedded/src/storage/lite/write_amplification_cpu_bench_test.zig": [
+    [null, "pwrite", "pwrite"],
+    ["reset", "pwrite"],
+    ["fileWritePositional", "pwrite"],
+    ["syscallsPerWrite", "pwrite"],
+    ["snapshotReport", "pwrite", "pwrite"],
+    ["printReport", "pwrite"],
+    ["modeJson", "pwrite"]
   ],
   "antfly-embedded/src/storage/lsm_backend.zig": [
     ["writeCheckpointBytes", "createFilePortable", "writer"],
@@ -224,7 +534,8 @@
     ["transferNativeStorageOwnership", "NativeStorage"],
     ["writeMarkerForTest", "writeFile"],
     ["writeUnknownTombstoneFixture", "writeFileAbsolute"],
-    ["openRunSource", "openLeasedImmutableSource"]
+    ["openRunSource", "openLeasedImmutableSource"],
+    ["writeSignalForTest", "native.write"]
   ],
   "antfly-embedded/src/storage/lsm_backend/compaction.zig": [
     ["checkPersistedBoundsMerge", "writeFileAbsolute", "writeFileAbsolute"]
@@ -272,7 +583,9 @@
   "antfly-embedded/src/storage/lsm_backend/scratch_storage.zig": [
     [null, "IoStorage", "append_file_absolute", "begin_atomic_write", "write_file_absolute"],
     ["open", "openFile"],
-    ["create", "createFile"]
+    ["create", "createFile"],
+    ["rename", "renameAbsolute"],
+    ["publish", "renameAbsolute"]
   ],
   "antfly-embedded/src/storage/lsm_backend/storage_io.zig": [
     ["openNativePathFile", "openFileAbsolute", "openFile"],
@@ -281,7 +594,7 @@
     ["appendFileAbsoluteChecked", "writeFileAbsolute", "writeFileAbsolute", "append_file_absolute", "append_file_absolute_checked"],
     ["reserveWalExtent", "openFileAbsolute", "openFile"],
     ["writeFileAbsolute", "writeFile", "write_file_absolute"],
-    ["finish", "writeFileAbsolute"],
+    ["finish", "writeFileAbsolute", "renameAbsolute"],
     ["writeFileAbsoluteWithIo", "writer"],
     ["appendFileAbsoluteWithIo", "writer"],
     ["openFilePathForWriteWithIo", "createFilePortable"],
@@ -300,7 +613,19 @@
     ["mapValidatedImmutableArtifact", "mapDirectImmutableArtifact", "mapFreshImmutableArtifact", "mapImmutableArtifact"],
     ["openImmutableSource", "open_immutable_source"],
     ["openLeasedImmutableSource", "open_leased_immutable_source"],
-    [null, "append_file_absolute", "append_file_absolute", "append_file_absolute", "append_file_absolute", "append_file_absolute_checked", "begin_atomic_write", "begin_atomic_write", "map_fresh_immutable_artifact", "map_immutable_artifact", "write_file_absolute", "write_file_absolute", "write_file_absolute", "write_file_absolute"]
+    [null, "append_file_absolute", "append_file_absolute", "append_file_absolute", "append_file_absolute", "append_file_absolute_checked", "begin_atomic_write", "begin_atomic_write", "map_fresh_immutable_artifact", "map_immutable_artifact", "write_file_absolute", "write_file_absolute", "write_file_absolute", "write_file_absolute", "writeFileAbsolute", "renameAbsolute", "writeFileAbsolute", "renameAbsolute", "writeFileAbsolute", "renameAbsolute"],
+    ["renameAbsolutePosix", "openat", "openat", "renameat"],
+    ["createAtomicWriteFdPosix", "openat"],
+    ["writeAllAtOffset", "pwrite"],
+    ["createWithCache", "openat"],
+    ["openCold", "openat", "openat"],
+    ["createWithPermit", "createAtomicWriteFdPosix"],
+    ["syncParentDirectoryPosix", "openat"],
+    ["retainWithAdmission", "native.openatZ"],
+    ["renameAbsoluteDirectPosix", "native.rename", "rename"],
+    ["renameAbsolute", "rename"],
+    ["renamePathWithIo", "rename"],
+    ["renameAbsoluteWithIo", "rename"]
   ],
   "antfly-embedded/src/storage/lsm_backend/wal.zig": [
     ["appendRecordOnce", "appendFileAbsolute", "appendFileAbsolute", "appendFileAbsolute"],
@@ -314,7 +639,7 @@
     ["replaceFileAtomically", "beginAtomicWrite"]
   ],
   "antfly-embedded/src/storage/native_bundle_storage.zig": [
-    ["storage", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute"]
+    ["storage", "open_immutable_source", "open_leased_immutable_source", "write_file_absolute", "writeFile"]
   ],
   "antfly-embedded/src/storage/persistent.zig": [
     [null, "NativeStorage", "NativeStorage", "NativeStorage"],
@@ -326,7 +651,7 @@
     ["materializeWithSink", "createFilePortable", "writer"],
     ["indexSegmentFromSinkBuilder", "beginAtomicWrite", "finishMapped", "finishSource"],
     ["prepareMergedSegmentToFileWithSourceMap", "beginAtomicWrite", "finishMapped", "finishSource"],
-    ["mapSegmentFile", "mmap"],
+    ["mapSegmentFile", "mmap", "openat"],
     ["authenticatedScratchDirectory", "privateScratchDirectory"],
     ["loadSegmentRange", "openImmutableSource"],
     ["mergeScratch", "authenticatedScratchDirectory"],
@@ -337,8 +662,9 @@
   "antfly-embedded/src/storage/portable_source_verifier.zig": [
     ["writeLocator", "writePositionalAll", "writePositionalAll"],
     ["initialize", "writer", "setLength"],
-    ["stepReader", "openFile", "createFile"],
-    ["openReader", "openFile"]
+    ["stepReader", "openFile", "createFile", "snapshot_files.createFile", "reopenStagingFile"],
+    ["openReader", "openFile"],
+    ["atomicWrite", "rename", "writeFileDurable"]
   ],
   "antfly-embedded/src/storage/portable_wal.zig": [
     ["appendBatch", "writeFileAbsolute"],
@@ -371,10 +697,11 @@
     ["open", "openFileAbsolute", "openFile"]
   ],
   "antfly-embedded/src/storage/rewrite_tail_spool.zig": [
-    ["resetCorruptCopy", "createFile", "setLength"],
-    ["receiveScoped", "createFile", "setLength", "setLength"],
+    ["resetCorruptCopy", "createFile", "setLength", "snapshot_files.createFile"],
+    ["receiveScoped", "createFile", "setLength", "setLength", "snapshot_files.createFile", "rename", "writeFileDurable"],
     ["contiguousSpool", "createFilePortable", "writePositionalAll"],
-    ["chunkedSpool", "createFilePortable", "createFilePortable", "setLength", "writePositionalAll"]
+    ["chunkedSpool", "createFilePortable", "createFilePortable", "setLength", "writePositionalAll"],
+    ["persistReceipt", "rename", "writeFileDurable"]
   ],
   "antfly-embedded/src/storage/segmented_hbc_bench.zig": [
     ["init", "createFile", "writeStreamingAll", "mmap"],
@@ -384,13 +711,15 @@
     ["writeArtifact", "createFileAtomic", "writeStreamingAll"]
   ],
   "antfly-embedded/src/storage/sim_runtime.zig": [
-    [null, "append_file_absolute", "write_file_absolute"]
+    [null, "append_file_absolute", "write_file_absolute"],
+    ["rename", "rename"],
+    ["modeledRenameAbsolute", "rename"]
   ],
   "antfly-embedded/src/storage/vector_block_recovery.zig": [
     ["consume", "writePositionalAll"],
     ["scan", "openFile"],
     ["mapBlock", "createMemoryMap"],
-    ["recover", "openFile", "createFile", "writeStreamingAll"]
+    ["recover", "openFile", "createFile", "writeStreamingAll", "renamePreserve"]
   ],
   "antfly-embedded/src/storage/vector_block_store.zig": [
     ["flush", "appendFileAbsolute"],
@@ -407,31 +736,249 @@
     ["corrupt", "writeFileAbsolute"],
     ["measureLiveSharing", "openFile"],
     ["measureSharingCheckpoint", "NativeStorage"],
-    ["sealQuerySnapshot", "hardLink", "hardLink"]
+    ["sealQuerySnapshot", "hardLink", "hardLink", "copyFileDurableCancellableWithSink", "writeFileDurable"]
   ],
   "antfly-embedded/src/storage/write.zig": [
     ["createNativeSnapshotAttemptMarker", "createFile", "writer"],
     ["reclaimStaleNativeSnapshotAttempts", "openFile"],
-    ["exportPortableBackupFileWithSource", "createFilePortable", "writer"]
+    ["copyPreparedNativeBackupShardSnapshot", "copyNativeDirectoryWithIntegrityUsingIo"]
+  ],
+  "antfly-embedded/src/test_runner.zig": [
+    ["open", "createFile"],
+    ["record", "writeStreamingAll"]
+  ],
+  "antfly-embedded/src/tracing/stderr_writer.zig": [
+    ["getTraceFd", "native.open"],
+    ["writeAllFd", "native.write"]
+  ],
+  "antfly-embedded/src/tracing/trace_file.zig": [
+    ["openProcessFile", "native.open"]
+  ],
+  "antfly-embedded/src/wasm_root.zig": [
+    [null, "rename"]
+  ],
+  "antfly/src/api/backups.zig": [
+    ["putBlobFromFile", "openFileAbsolute", "openFile", "openFileAbsolute", "openFile"],
+    ["readCurrentGoStableMarkerFile", "openFileAbsolute", "openFile"],
+    ["readFileFromBackupRootAlloc", "openFile"],
+    ["fileExistsFromBackupRoot", "openFile"],
+    ["openOrCreateBackupLockFile", "openFile", "createPrivate"],
+    ["verifiedBackupRootFileIdentity", "openFile"],
+    ["artifactVerificationCacheKey", "openFileAbsolute", "openFile"],
+    ["readRangesFromLocationUsingIo", "openFile"],
+    ["copyFileToLocationUsingIoWithCancellation", "writeFile", "copyFileAbsoluteWithIoOptionsCancellable"],
+    [null, "writeFileAbsolute", "writeFileAbsolute", "copyFileFromLocationVerifiedUsingIo", "copyFileFromLocationVerifiedUsingIo", "writeFileToLocation", "writeFileToLocation", "copyDirectoryRecursiveUsingIoWithCancellation", "copyDirectoryRecursiveUsingIoWithCancellation", "copyNativeDirectoryWithIntegrityUsingIo", "copyNativeDirectoryWithIntegrityUsingIo", "copyDirectoryRecursiveWithIo", "copyDirectoryRecursiveWithIo", "writeFileAbsoluteIfAbsent", "writeFileAbsoluteIfAbsent", "writeFileAbsoluteIfAbsentWithIo", "writeFileAbsoluteIfAbsentWithIo", "writeFileAbsoluteIfAbsentWithIoAndCancellation", "writeFileAbsoluteIfAbsentWithIoAndCancellation", "copyDirectoryToLocation", "copyDirectoryToLocation", "copyDirectoryToLocationWithCancellation", "copyDirectoryToLocationWithCancellation", "copyDirectoryToLocationUsingIoWithCancellation", "copyDirectoryToLocationUsingIoWithCancellation", "copyDirectoryFromLocationUsingIoWithCancellation", "copyDirectoryFromLocationUsingIoWithCancellation", "copyFileFromLocationUsingIo", "copyFileFromLocationUsingIo", "copyFileFromLocationUsingIoWithCancellation", "copyFileFromLocationUsingIoWithCancellation", "copyDirectoryRecursive", "copyDirectoryRecursive", "copyDirectoryRecursiveUsingIo", "copyDirectoryRecursiveUsingIo", "copyFileAbsoluteWithIoOptions", "copyFileAbsoluteWithIoOptions", "copyFileAbsoluteWithIoOptionsCancellable", "copyFileAbsoluteWithIoOptionsCancellable"],
+    ["writePortableListValidationFixture", "writeFileAbsolute"],
+    ["materializeBlobToFile", "copyFileFromLocationVerifiedUsingIo"],
+    ["replaceFileInBackupRootUnderHeldLockWithHookAndCancellation", "createPrivate", "rename"],
+    ["replaceFileFromBackupStagingDirUnderHeldLockWithHook", "createPrivate", "rename"],
+    ["writeClusterManifest", "writeFileAbsoluteIfAbsent"],
+    ["writeClusterManifestToLocationWithIoAndCancellation", "writeFileAbsoluteIfAbsentWithIoAndCancellation"],
+    ["writeFileToBackupRootIfAbsentWithCancellation", "Publication.writeIfAbsent"],
+    ["copyFileToBackupRootIfAbsentLocked", "Publication.stage", "Publication.commit"],
+    ["renameLocalBackupAttemptReclaimTicket", "rename"],
+    ["copyDirectoryFromLocation", "copyDirectoryFromLocationUsingIo"],
+    ["copyDirectoryFromLocationUsingIo", "copyDirectoryFromLocationUsingIoWithCancellation"],
+    ["copyFileFromLocation", "copyFileFromLocationUsingIo"],
+    ["copyFileToLocation", "copyFileToLocationWithCancellation"],
+    ["copyFileToLocationWithCancellation", "copyFileToLocationUsingIoWithCancellation"],
+    ["copyFileAbsoluteWithDurability", "copyFileAbsoluteWithIoOptions"]
+  ],
+  "antfly/src/api/http_server.zig": [
+    ["writeTestRestoreManifestAndArtifact", "createFilePortable"],
+    ["executeReservedTableBackup", "copyFileToLocationUsingIoWithCancellation", "copyDirectoryToLocationUsingIoWithCancellation"],
+    ["executeInternalTableBackupShardCohort", "copyFileToLocationUsingIoWithCancellation", "copyDirectoryToLocationUsingIoWithCancellation"],
+    ["admitExternalRestoreArtifactIntegrity", "copyFileFromLocationUsingIoWithCancellation"],
+    ["restoreOwnedTableWithLifecycle", "copyFileFromLocationUsingIoWithCancellation", "copyDirectoryFromLocationUsingIoWithCancellation"]
+  ],
+  "antfly/src/api/inference_source.zig": [
+    ["serve", "writer"]
+  ],
+  "antfly/src/api/kernel_owner_source.zig": [
+    ["qualifyVolatileFailedClose", "createFile"]
+  ],
+  "antfly/src/api/lake_execution_qualification_support.zig": [
+    ["set", "writeFile", "rename"]
+  ],
+  "antfly/src/api/lake_execution_runtime_probe.zig": [
+    ["run", "writeFile", "writeFile"]
   ],
   "antfly/src/api/lake_index_native_files.zig": [
-    [null, "append_file_absolute", "begin_atomic_write", "write_file_absolute", "write_file_absolute"]
+    [null, "append_file_absolute", "begin_atomic_write", "write_file_absolute", "write_file_absolute"],
+    ["copy", "beginAtomicWrite"],
+    ["write", "writeFileAbsolute"],
+    ["append", "appendFileAbsolute"],
+    ["rename", "renameAbsolute"],
+    ["atomicWrite", "beginAtomicWrite"]
+  ],
+  "antfly/src/api/lake_index_public_order.zig": [
+    ["next", "openFile", "openFile", "openFile"]
+  ],
+  "antfly/src/api/native_backup_recovery.zig": [
+    ["visitReplayBatches", "openFileAbsolute"],
+    ["openCatalog", "openFileAbsolute"],
+    ["verifyShard", "openFileAbsolute"]
+  ],
+  "antfly/src/api/native_backup_repository.zig": [
+    ["download", "createFileAbsolute", "writer"],
+    ["writeCatalog", "createFileAbsolute", "writer"]
+  ],
+  "antfly/src/api/native_backup_transfer.zig": [
+    ["open", "openFileAbsolute"]
+  ],
+  "antfly/src/api/native_query_link_gc.zig": [
+    ["extendRetention", "createFile", "replaceFileDurable"],
+    ["replaceFileDurable", "createFile", "writer", "rename"],
+    ["init", "createFile"],
+    ["step", "createFile", "createFile", "rename"]
   ],
   "antfly/src/api/native_query_repository.zig": [
-    ["linkGenerationAs", "hardLink"]
+    ["linkGenerationAs", "hardLink", "rename", "writeFileDurable"],
+    ["beginFirstPage", "createFile"],
+    ["finishBinding", "createFile", "rename", "writeFileDurable", "writeFileDurable"],
+    ["acquireLinkedLock", "createFile"],
+    ["openReadLinked", "createFile"],
+    ["publishLimitedImpl", "openFile", "writeFileDurable", "writeFileDurable", "writeFileDurable"],
+    ["recoverImpl", "createFilePortable", "writePositionalAll", "rename"],
+    ["protectedRepository", "writeFile"],
+    ["reuseLinked", "replaceFileDurable"],
+    ["markCommitted", "writeFileDurable"],
+    ["exerciseRetainedStorage", "writeFileDurable", "writeFileDurable"]
+  ],
+  "antfly/src/api/restore_materialization.zig": [
+    ["applyDownloadRange", "setLength", "writeAtomic"],
+    ["applyNativeRange", "createFilePortable", "writePositionalAll", "setLength"],
+    ["writeAtomic", "rename", "writeFileDurable"],
+    ["installDurableTree", "rename"],
+    ["save", "writeAtomic"],
+    ["pinLegacyNativeForOwner", "writeAtomic"],
+    ["stepWithBudget", "writeAtomic", "writeAtomic", "writeAtomic"]
+  ],
+  "antfly/src/api/restore_peer_materialization.zig": [
+    ["step", "setLength"],
+    ["save", "rename", "writeFileDurable"]
+  ],
+  "antfly/src/api/restore_spool.zig": [
+    ["open", "createFilePortable"],
+    ["openTreeFile", "openFile", "createFilePortable"],
+    ["append", "writePositionalAll"],
+    ["writeFrame", "writePositionalAll"],
+    ["openCipher", "rename", "writeFileDurable"]
   ],
   "antfly/src/api/restore_vector_spool.zig": [
     [null, "open_leased_immutable_source", "write_file_absolute"],
-    ["link", "hardLink"]
+    ["link", "hardLink"],
+    ["primaryCipher", "writeAtomic"],
+    ["openTree", "writeAtomic"],
+    ["finish", "writeAtomic"]
+  ],
+  "antfly/src/api/restore_worker_fixture.zig": [
+    ["runWithPolicy", "createFile", "writer"]
+  ],
+  "antfly/src/api/source_payload_retention.zig": [
+    ["exerciseSharedSpool", "writeFile", "writeFile", "writeFile", "writeFile"]
+  ],
+  "antfly/src/api/sql/copy/io.zig": [
+    ["open", "openFile", "createFile"]
+  ],
+  "antfly/src/api/sql/copy/server.zig": [
+    ["write", "writerStreaming"]
+  ],
+  "antfly/src/api/sql/testing/lifecycle/sql_copy_server_integration_test.zig": [
+    ["beforeRestart", "createFileAbsolute", "writePositionalAll", "setLength", "writePositionalAll"]
+  ],
+  "antfly/src/api/sql/testing/lifecycle/sql_extension_integration_test.zig": [
+    ["packages", "writeFile", "writeFile"]
+  ],
+  "antfly/src/api/sql/testing/lifecycle/sql_security_label_lifecycle_integration_test.zig": [
+    ["verifyLiveSelinuxPgwire", "writer"]
+  ],
+  "antfly/src/api/standby_reader_test.zig": [
+    ["prepare", "writeFile"],
+    ["runMode", "writeFile", "writeFile"]
+  ],
+  "antfly/src/api/table_writes.zig": [
+    ["writeReplicaRetirementBatch", "createFilePortable", "writer", "rename"],
+    ["writeReplicaRetirementIntent", "createFilePortable", "writer", "rename"],
+    ["persistDroppedTableRepairIntent", "createFilePortable", "writer", "rename"],
+    ["startupCatchUpStatsForPath", "NativeStorage"],
+    ["quarantineRecoveryIntent", "rename"],
+    ["moveRetiredReplicaPathToTrash", "rename"],
+    ["moveDroppedGroupPathToTrash", "rename"],
+    ["moveRestorePathToTrashIfPresent", "rename"]
+  ],
+  "antfly/src/backup_stream_benchmark.zig": [
+    ["trial", "createFile", "writer", "createFile", "writer"]
+  ],
+  "antfly/src/capi/db_test.zig": [
+    [null, "capiRenameFilePath", "capiRenameFilePath"]
+  ],
+  "antfly/src/capi/server_owner.zig": [
+    ["publishEnrollment", "createFile"],
+    ["persistNativeImportOrigin", "createFile", "writeStreamingAll"],
+    ["captureOwnerSeedSnapshot", "copyDirectoryRecursive"]
+  ],
+  "antfly/src/cmd/cli/backup.zig": [
+    ["writeManifestArtifact", "writeControlFile"],
+    ["publishPortableBackup", "copyPlainArchive"]
+  ],
+  "antfly/src/cmd/cli/data.zig": [
+    ["runLoad", "openFileAbsolute", "openFile"],
+    ["statFile", "openFileAbsolute"],
+    ["writeCheckpointAtomically", "createFileAbsolute", "createFile", "writer", "rename"]
+  ],
+  "antfly/src/cmd/cli/maintenance.zig": [
+    ["init", "createFile"],
+    ["append", "writer"]
+  ],
+  "antfly/src/cmd/cli/sync.zig": [
+    ["run", "writeStreamingAll", "writeStreamingAll"]
+  ],
+  "antfly/src/cmd/managed_checkpoint.zig": [
+    ["write", "writer"],
+    ["runOwner", "writer"],
+    ["exercise", "writeFile", "writeFile"]
+  ],
+  "antfly/src/cmd/standby.zig": [
+    ["emitOrFail", "writeStreamingAll"],
+    ["writeTestFile", "writeFile"]
+  ],
+  "antfly/src/cmd/storage.zig": [
+    ["inspectDirectory", "NativeStorage"],
+    ["runLocalStorage", "writer"],
+    ["printVerification", "writer"]
+  ],
+  "antfly/src/common/data_format.zig": [
+    ["writeMarkerAtomically", "createFilePortable", "writer", "rename"]
+  ],
+  "antfly/src/common/migration_files.zig": [
+    ["lockCatalog", "createFile"],
+    ["writeAtomic", "snapshot_files.replaceControl"]
+  ],
+  "antfly/src/common/remote_content_runtime.zig": [
+    ["readFileImageWithIo", "openFileAbsolute", "openFile"],
+    ["statFileMetadataWithIo", "openFileAbsolute", "openFile"],
+    ["writeTestConfigAtomically", "createFile", "writer", "rename"],
+    ["writeTestConfigInPlacePreservingMtime", "createFile", "writer"]
+  ],
+  "antfly/src/common/secret_projection_test_support.zig": [
+    ["init", "writeFile", "symLink", "symLink"],
+    ["rotate", "symLink", "rename"]
+  ],
+  "antfly/src/completion_generator.zig": [
+    ["main", "writer"]
   ],
   "antfly/src/data/fk_retirement_worker.zig": [
     ["persist", "createFile"],
-    ["persistBytes", "createFilePortable", "writer"],
+    ["persistBytes", "createFilePortable", "writer", "rename"],
     ["loadGcFromDir", "openFile"],
-    ["testWritePublication", "createFilePortable", "writer"]
+    ["testWritePublication", "createFilePortable", "writer"],
+    ["process", "rename"],
+    ["run", "rename"]
   ],
   "antfly/src/data/managed_learner.zig": [
-    ["exerciseReplacement", "writeFile", "writeFile"]
+    ["exerciseReplacement", "writeFile", "writeFile", "renamePreserve", "renamePreserve"],
+    ["rotatePublished", "rename", "rename"]
   ],
   "antfly/src/data/managed_membership_admission.zig": [
     ["keyPath", "writeFile"]
@@ -439,14 +986,17 @@
   "antfly/src/data/managed_replica.zig": [
     ["readCohortSelectionRecord", "openFile"],
     ["lockCohortSelection", "createFilePortable"],
-    ["writeSelectorBytes", "createFile", "writePositionalAll"],
+    ["writeSelectorBytes", "createFile", "writePositionalAll", "renamePreserve", "rename"],
     ["importIncomingPrimary", "openFile"],
     ["stageCheckpointWithKeys", "openFile"],
     ["lockLocalPublication", "createFilePortable"],
-    ["publishLocalRotationCapture", "writeFile", "writeFile"],
+    ["publishLocalRotationCapture", "writeFile", "writeFile", "rename"],
     ["stageCohortPersistence", "writeFile"],
     ["prepareIncomingGeneration", "writeFile"],
-    ["sealFile", "createFile", "writer"]
+    ["sealFile", "createFile", "writer"],
+    ["reclaimNativeDirectory", "renamePreserve"],
+    ["publishFreshReplica", "renamePreserve"],
+    ["promoteSuccessor", "renamePreserve"]
   ],
   "antfly/src/data/native_initial_fk_retirement.zig": [
     ["reserveReplacement", "createFileAtomic", "writeStreamingAll"],
@@ -467,33 +1017,38 @@
     ["removeSnapshotCopy", "openFile"],
     ["open", "openFile"],
     ["verifySnapshot", "openFile", "openFile"],
-    ["publishWithSnapshotSource", "writeStreamingAll", "snapshot_files.create"],
-    ["preserveSnapshot", "writeFile", "snapshot_files.create"],
-    ["linkSnapshot", "snapshot_files.retain"]
+    ["publishWithSnapshotSource", "writeStreamingAll", "snapshot_files.create", "renamePreserve"],
+    ["preserveSnapshot", "writeFile", "snapshot_files.create", "renamePreserve"],
+    ["linkSnapshot", "snapshot_files.retain"],
+    ["reclaimOriginalRecoveryFiles", "renamePreserve"]
   ],
   "antfly/src/data/quepaxa_replica.zig": [
     ["compactOfflineWithImage", "writeStreamingAll", "snapshot_files.create"],
-    ["prepareLearnerCheckpoint", "writeFile", "snapshot_files.create"],
-    ["copyLearnerCheckpoint", "openFile", "setLength", "setLength", "snapshot_files.create"],
+    ["prepareLearnerCheckpoint", "writeFile", "snapshot_files.create", "rename"],
+    ["copyLearnerCheckpoint", "openFile", "setLength", "setLength", "snapshot_files.create", "rename"],
     ["stageMountedCompaction", "writeStreamingAll", "snapshot_files.create"],
     ["stageCompactionSnapshot", "openFile"],
     ["prepareSnapshotCatchUp", "openFile"],
-    ["openReplica", "openFile", "openFile", "snapshot_files.create"],
+    ["openReplica", "openFile", "openFile", "snapshot_files.create", "renamePreserve", "renamePreserve"],
     ["verifyVoterSnapshot", "openFile"],
     ["checkedVoterSnapshot", "openFile"],
     ["openSuccessorSnapshot", "openFile"],
-    ["selectCompactedSuccessor", "copyFile", "openFile", "openFile", "openFile", "openFile", "writeStreamingAll", "snapshot_files.create"],
-    ["adoptLearnerCheckpoint", "openFile", "openFile"],
-    ["restoreSuccessorApplication", "openFile", "snapshot_files.create"]
+    ["selectCompactedSuccessor", "copyFile", "openFile", "openFile", "openFile", "openFile", "writeStreamingAll", "snapshot_files.create", "rename"],
+    ["adoptLearnerCheckpoint", "openFile", "openFile", "rename"],
+    ["restoreSuccessorApplication", "openFile", "snapshot_files.create", "renamePreserve"]
+  ],
+  "antfly/src/data/quepaxa_shards.zig": [
+    ["reclaimSupersededHistory", "renamePreserve"]
   ],
   "antfly/src/data/runtime.zig": [
     ["hotStandbySeedSnapshotFileSha256HexAlloc", "openFile"],
     [null, "IoStorage"],
     ["initApiServer", "IoStorage"],
-    ["prepareDefaultHotStandbySeedSnapshot", "writeStreamingAll"],
+    ["prepareDefaultHotStandbySeedSnapshot", "writeStreamingAll", "renameAbsolute", "rename", "seed_files.atomic"],
     ["statFilePath", "openFileAbsolute"],
     ["runFromIterator", "writer"],
-    ["prepare", "createFile", "writeStreamingAll"]
+    ["prepare", "createFile", "writeStreamingAll", "copyDirectoryRecursive"],
+    ["captureHotStandbySeedExtensionArtifacts", "seed_files.copy"]
   ],
   "antfly/src/data/storage/apply_store.zig": [
     ["stageCohortProjection", "openFile"],
@@ -511,7 +1066,11 @@
   "antfly/src/data/storage/managed_checkpoint_donor.zig": [
     ["openFile", "openFile"],
     ["writeSmall", "writePositionalAll", "snapshot_files.create"],
-    ["stream", "writePositionalAll", "snapshot_files.create"]
+    ["stream", "writePositionalAll", "snapshot_files.create", "openFile"],
+    ["readSmall", "openFile"],
+    ["save", "renamePreserve"],
+    ["retireSource", "renamePreserve"],
+    ["cleanup", "renamePreserve"]
   ],
   "antfly/src/data/storage/managed_checkpoint_transfer.zig": [
     ["init", "openFile"],
@@ -519,17 +1078,35 @@
     ["encrypt", "writer", "snapshot_files.create"],
     ["open", "snapshot_files.create"]
   ],
+  "antfly/src/data_runtime_test_root.zig": [
+    ["stage", "writeFile", "writeFile", "writeFile", "writeFile", "rename", "rename"],
+    ["runQuePaxaRoutedRestart", "writeFile", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve"],
+    ["ring", "writeFile"],
+    ["runVoterSnapshotCatchUp", "openFile", "openFile", "setLength", "openFile", "setLength", "openFile", "writePositionalAll", "writePositionalAll", "openFile", "writePositionalAll", "writePositionalAll", "renamePreserve", "renamePreserve"],
+    ["verifyImportWalAdmission", "writeFile", "writeFile", "writeFile", "rename", "rename"],
+    ["writeCliReturnFixture", "writeFile", "writeFile"],
+    ["writeReturnBundle", "writeFile", "writeFile", "writeFile", "writeFile"],
+    ["prepareLiveFixtureRoots", "writeFile"],
+    ["verifyReturnQuorum", "rename", "rename", "rename", "rename", "copyDirectoryRecursiveUsingIo"],
+    ["retrySnapshotWithDurableSuffix", "rename", "rename"]
+  ],
+  "antfly/src/main.zig": [
+    ["runCompletion", "writer"]
+  ],
   "antfly/src/metadata/agent_authority_test.zig": [
-    ["exerciseRaftAgentAuthority", "writeFile", "writeFile", "openFile", "openFile", "openFile", "openFile", "openFile"]
+    ["exerciseRaftAgentAuthority", "writeFile", "writeFile", "openFile", "openFile", "openFile", "openFile", "openFile", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve"]
   ],
   "antfly/src/metadata/agent_backup.zig": [
     ["write", "createFileAtomic", "writerStreaming"],
     ["open", "openFile"],
-    ["stageFreshVoter", "createFile"],
-    ["publishFile", "createFileAtomic", "writeStreamingAll"]
+    ["stageFreshVoter", "createFile", "publishFile"],
+    ["publishFile", "createFileAtomic", "writeStreamingAll"],
+    ["admitFreshVoter", "publishFile"],
+    ["ensureEmptyMarker", "publishFile"]
   ],
   "antfly/src/metadata/agent_placement.zig": [
-    ["publishSeal", "createFile", "openFile"]
+    ["publishSeal", "createFile", "openFile"],
+    ["publish", "renamePreserve"]
   ],
   "antfly/src/metadata/fk_initial_retirement_contract.zig": [
     ["loadFromDir", "openFile"]
@@ -541,14 +1118,16 @@
     ["restoreProjection", "openFile"]
   ],
   "antfly/src/metadata/quepaxa_rebuild.zig": [
-    ["publish", "createFile", "writePositionalAll"]
+    ["publish", "createFile", "writePositionalAll", "rename"],
+    ["seed", "rename"],
+    ["rebuild", "rename"]
   ],
   "antfly/src/metadata/quepaxa_replica_host.zig": [
     ["compactLiveCatalog", "snapshot_files.create"],
     ["writeCatalogGeneration", "snapshot_files.create"]
   ],
   "antfly/src/metadata/quepaxa_snapshot.zig": [
-    ["openGeneration", "openFile"],
+    ["openGeneration", "openFile", "openFile"],
     ["openFile", "openFile", "createMemoryMap"],
     ["writeGeneration", "writeFile", "writeFile"],
     ["writeFile", "writerStreaming"]
@@ -571,15 +1150,34 @@
     ["seedCheckpointCohortForTest", "writeFile"],
     ["writeHotStandbyCheckpointTxn", "createFile"],
     ["importHotStandbyCheckpoint", "openFile"],
-    ["runManagedHiddenTableRecovery", "writeFile", "writeFile", "writeFile", "writeFile", "writeFile", "writeFile", "writeFile"],
-    ["testSubmitManagedFencedRotation", "writeFile"]
+    ["runManagedHiddenTableRecovery", "writeFile", "writeFile", "writeFile", "writeFile", "writeFile", "writeFile", "writeFile", "renamePreserve"],
+    ["testSubmitManagedFencedRotation", "writeFile", "rename", "rename"],
+    ["applySqlViewLifecycleWithEffectsTxn", "rename"],
+    ["testResumeManagedRotationFence", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve"]
   ],
   "antfly/src/metadata/verifier_archive.zig": [
     ["process", "openFile", "openFile"],
-    ["run", "createFile"]
+    ["run", "createFile", "renamePreserve"]
+  ],
+  "antfly/src/pg_spool_stream_test.zig": [
+    ["run", "writer"]
+  ],
+  "antfly/src/pgwire/protocol_test.zig": [
+    ["clientStartup", "writer"],
+    ["sendQuery", "writer"],
+    ["sendCancel", "writer"],
+    ["replicationClientStartAt", "writer"]
+  ],
+  "antfly/src/pgwire/selinux_bootstrap.zig": [
+    ["readSeed", "openFileAbsolute"]
+  ],
+  "antfly/src/pgwire/server.zig": [
+    ["readCancelProbe", "writer"],
+    ["serveConnection", "writer"]
   ],
   "antfly/src/quepaxa/application_snapshot.zig": [
     ["requireSource", "openFile"],
+    ["openTransfer", "openFile"],
     ["openCompacted", "openFile"],
     ["writeNativeFile", "writer", "writePositionalAll"]
   ],
@@ -603,14 +1201,11 @@
     ["load", "openFile"],
     ["save", "snapshot_files.replaceControl"],
     ["downloadApplicationSnapshotWith", "writePositionalAll"],
-    ["stageVoterSnapshot", "snapshot_files.create"],
+    ["stageVoterSnapshot", "snapshot_files.create", "renamePreserve"],
     ["downloadChunks", "setLength", "setLength", "setLength", "setLength", "writePositionalAll"]
   ],
   "antfly/src/quepaxa/peer.zig": [
-    ["handleLearnerSnapshot", "openFile"],
-    ["retainedSnapshot", "openFile"],
-    ["handoffArchive", "openFile", "writeFile", "snapshot_files.create"],
-    ["openVoterSnapshot", "openFile"]
+    ["handoffArchive", "writeFile", "snapshot_files.create", "renamePreserve"]
   ],
   "antfly/src/quepaxa/results.zig": [
     ["installSnapshotArchive", "createFileAtomic", "setLength"],
@@ -632,18 +1227,19 @@
     ["writeBatch", "writeFile"]
   ],
   "antfly/src/raft/storage/backup_restore.zig": [
-    [null, "writeFile"]
+    [null, "writeFile", "writeFile"]
   ],
   "antfly/src/raft/storage/catalog.zig": [
     ["load", "openFileAbsolute", "openFile"],
-    ["writeCatalogAtomicallyDurableWithFailure", "createFilePortable", "writer"]
+    ["writeCatalogAtomicallyDurableWithFailure", "snapshot_files.create", "writer", "renameAbsolute", "rename"],
+    ["commitOpaque", "renameAbsolute", "rename"]
   ],
   "antfly/src/raft/storage/file_snapshot_store.zig": [
-    ["putSnapshotLocked", "writer", "snapshot_files.create"],
+    ["putSnapshotLocked", "writer", "snapshot_files.create", "rename"],
     ["committedSnapshotMatches", "openFile"],
     ["beginChunkedSnapshotLocked", "openFile", "writePositionalAll", "writePositionalAll", "setLength", "snapshot_files.create"],
     ["putSnapshotChunk", "openFile", "openFile", "writePositionalAll"],
-    ["commitChunkedSnapshot", "openFile", "openFile", "mmap", "openFile"],
+    ["commitChunkedSnapshot", "openFile", "openFile", "mmap", "openFile", "rename"],
     ["getSnapshotChunk", "openFile"],
     ["readEncodedManifestForPolicy", "openFile"]
   ],
@@ -655,8 +1251,11 @@
     ["extractCheckpoint", "createFilePortable", "writer"],
     ["keyring", "writeFile"]
   ],
+  "antfly/src/raft/storage/native_snapshot_receiver.zig": [
+    ["adoptEnrollment", "renamePreserve", "renamePreserve"]
+  ],
   "antfly/src/raft/storage/replica_state.zig": [
-    ["persist", "createFilePortable", "writer"]
+    ["persist", "createFilePortable", "writer", "rename"]
   ],
   "antfly/src/raft/storage/retained_cohort_evidence.zig": [
     ["verifyInto", "openFile"],
@@ -678,10 +1277,10 @@
     ["verifyTransferFile", "openFile"],
     ["readProtectedIfPresent", "openFile"],
     ["pinWithKeyring", "openFile", "openFile", "hardLink"],
-    ["publishCopy", "writePositionalAll", "openFile", "snapshot_files.create"],
+    ["publishCopy", "writePositionalAll", "openFile", "snapshot_files.create", "renamePreserve"],
     ["openRetainedWithKeyring", "openFile"],
     ["releaseReferenceWithKeyring", "openFile"],
-    ["stageArtifactImpl", "writeFile", "snapshot_files.create"],
+    ["stageArtifactImpl", "writeFile", "snapshot_files.create", "renamePreserve"],
     ["writeClearFile", "writer", "writePositionalAll"],
     ["pin", "openFile"],
     ["readPayload", "openFile"],
@@ -693,7 +1292,7 @@
   "antfly/src/raft/storage/snapshot_rotation.zig": [
     ["verifyInner", "openFile"],
     ["openSource", "openFile"],
-    ["run", "createFile"]
+    ["run", "createFile", "rename"]
   ],
   "antfly/src/raft/storage/wal_replica_state.zig": [
     ["openOwner", "openFile"],
@@ -716,10 +1315,127 @@
   ],
   "antfly/src/replication/hot_standby/replay_floor.zig": [
     ["load", "openFile"],
-    ["advance", "createFile", "writeStreamingAll"]
+    ["advance", "createFile", "writeStreamingAll", "rename"]
   ],
   "antfly/src/replication/replica_root.zig": [
     ["lockReplica", "createFile"]
+  ],
+  "antfly/src/secret_store_abi_test_provider.zig": [
+    [null, "openFile"]
+  ],
+  "antfly/src/serverless/artifacts/fs_inventory_scan.zig": [
+    ["save", "createFile", "writePositionalAll", "rename"],
+    ["build", "createFile", "createFile", "setLength", "setLength", "setLength", "writePositionalAll", "setLength", "writePositionalAll", "writePositionalAll", "writePositionalAll", "rename", "rename"]
+  ],
+  "antfly/src/serverless/artifacts/fs_store.zig": [
+    ["createProtected", "createFile", "writeFileAtomically"],
+    ["rewrap", "openFile", "writeAtomicMember"],
+    ["lockFile", "createFile"],
+    ["spoolIdentity", "openFile", "writeControlWithCancellation"],
+    ["getVerifiedRangeWithBudget", "openFile"],
+    ["statWithCancellation", "openFile"],
+    ["readScopeFloor", "openFile"],
+    ["readInventoryIdentity", "openFile"],
+    ["uploadJournal", "createFile", "createFile", "writePositionalAll", "openFile", "setLength", "openFile", "writePositionalAll", "rename"],
+    ["reclaimEmptyScopedAttempt", "openFile", "writePositionalAll", "createFile", "rename"],
+    ["verifyPathContent", "openFile"],
+    ["readFileAllocWithCancellation", "openFile"],
+    ["readFileRangeAllocWithCancellation", "openFile"],
+    ["publishFile", "createFile", "writer", "rename"],
+    ["writeRetention", "writeAtomicMember"],
+    ["putInScope", "publishFile", "publishFile"],
+    ["retireScopedUploads", "publishFile"],
+    ["writeFileAtomically", "writeControlWithCancellation"],
+    ["writeFileAtomicallyWithCancellation", "writeControlWithCancellation"],
+    ["writeControlWithCancellation", "writeAtomicMember"],
+    ["writeAtomicMember", "publishFile"]
+  ],
+  "antfly/src/serverless/artifacts/protected_file.zig": [
+    ["copyFrom", "writer"],
+    ["verifyAt", "openFile"],
+    ["readAt", "openFile"]
+  ],
+  "antfly/src/serverless/artifacts/retained_closure.zig": [
+    ["invalidate", "writeRetention"],
+    ["remember", "writeRetention"]
+  ],
+  "antfly/src/serverless/artifacts/root_audit.zig": [
+    ["run", "openFile", "openFile"]
+  ],
+  "antfly/src/serverless/artifacts/root_copy.zig": [
+    ["member", "openFile", "createFile", "writePositionalAll", "writePositionalAll"],
+    ["run", "openFile", "renamePreserve"]
+  ],
+  "antfly/src/serverless/artifacts/spool_mount.zig": [
+    ["requireBytes", "openFile"]
+  ],
+  "antfly/src/serverless/catalog/fs_progress_store.zig": [
+    ["writeHeadUnlocked", "writeFileAtomically"],
+    ["compareAndSwapManifestReadDeadline", "writeFileAtomically"],
+    ["writeU64Unlocked", "writeFileAtomically"],
+    ["writeStageProgressUnlocked", "writeFileAtomically"],
+    ["writeFileAtomically", "createFileAbsolute", "writer", "renameAbsolute", "rename"],
+    ["openNamespaceLock", "createFilePortable"]
+  ],
+  "antfly/src/serverless/catalog/fs_store.zig": [
+    ["applyCatalogUpdate", "createFile"],
+    ["saveState", "writeFileAtomically"],
+    ["saveTableBindings", "writeFileAtomically"],
+    ["writeFileAtomically", "createFileAbsolute", "writer", "renameAbsolute", "rename"]
+  ],
+  "antfly/src/serverless/manifest/fs_store.zig": [
+    ["put", "writeFileAtomically"],
+    ["lockManifestMutations", "createFile"],
+    ["writeFileAtomically", "createFile", "writer", "renamePreserve"]
+  ],
+  "antfly/src/serverless/query/cache.zig": [
+    ["initWithConfig", "createFilePortable"],
+    ["advanceCacheCoordinationGeneration", "setLength", "writePositionalAll"],
+    ["acquireCacheWriteOwnerLease", "createFilePortable"],
+    ["reserveTempFile", "createFilePortable"],
+    ["writeReservedTempFileWithCancellation", "openFileAbsolute", "openFile", "setLength", "writer"],
+    ["tryAcquireCachePublicationLease", "createFilePortable"],
+    ["removeUnlockedCacheWrite", "openFile"],
+    ["cacheWriteOwnerState", "openFileAbsolute", "openFile"],
+    ["pruneDeadCacheWriteOwnerLeases", "openFile"],
+    ["cacheRecordFramingValid", "openFile"],
+    ["openFilePath", "openFileAbsolute", "openFile"],
+    ["renameFilePath", "renameAbsolute", "rename"],
+    ["overwriteFile", "createFilePortable", "writer"]
+  ],
+  "antfly/src/serverless/query/graph_metric_reader.zig": [
+    ["testAuthenticatedMetricReadsWithPrefix", "createFile"]
+  ],
+  "antfly/src/serverless/sql/runtime_test.zig": [
+    ["hostedLakeSource", "writeFile"],
+    ["exportSkewFixture", "writeFile"]
+  ],
+  "antfly/src/serverless/wal/fs_store.zig": [
+    ["appendRecords", "openFile", "createFileAtomic", "writePositionalAll"],
+    ["latestLsn", "openFile"],
+    ["truncatePrefix", "openFile", "createFileAtomic"],
+    ["copyRange", "writer"],
+    ["prepareNextState", "createFileAtomic", "writePositionalAll"],
+    ["open", "createFile"]
+  ],
+  "antfly/src/source_models.zig": [
+    ["run", "writeStreamingAll"]
+  ],
+  "antfly/src/standalone/data_sync.zig": [
+    ["syncJsonAlloc", "openFile", "writer", "openFile", "openFile"],
+    ["publishOutput", "renamePreserve"]
+  ],
+  "antfly/src/standalone/lease_executor.zig": [
+    ["spawnOptionalClientAuthServer", "writeFile", "writeFile", "writeFile"]
+  ],
+  "antfly/src/standalone/offline_catalog.zig": [
+    ["publish", "writeAtomic"]
+  ],
+  "antfly/src/standalone/root_lease.zig": [
+    ["acquire", "createFile", "openFile"]
+  ],
+  "antfly/src/standalone/runtime.zig": [
+    ["writeFileAtomically", "createFilePortable", "writer", "rename"]
   ],
   "antfly/src/storage/backup_repository.zig": [
     ["verifyFileDigest", "openFileAbsolute", "openFile"],
@@ -741,49 +1457,63 @@
     ["writeTestFile", "writeFile"]
   ],
   "antfly/src/storage/hot_standby/kubernetes_lease_watchdog.zig": [
-    ["persistFence", "createFilePortable", "writer"],
+    ["persistFence", "createFilePortable", "writer", "rename"],
     ["sentinelExists", "openFileAbsolute", "openFile"],
-    ["persistRepairReceipt", "createFilePortable", "writer"],
-    ["rotateSentinelAfterValidatedRepair", "createFilePortable", "writer"]
+    ["persistRepairReceipt", "createFilePortable", "writer", "rename"],
+    ["rotateSentinelAfterValidatedRepair", "createFilePortable", "writer", "rename"]
   ],
   "antfly/src/storage/hot_standby/layout.zig": [
-    ["writeTestFile", "createFile", "writeStreamingAll"]
+    ["writeTestFile", "createFile", "writeStreamingAll"],
+    ["migrateRoot", "rename", "rename"]
   ],
   "antfly/src/storage/hot_standby/lifecycle_receipt_inventory_test.zig": [
-    ["writeFile", "createFile", "writeStreamingAll"]
+    ["writeFile", "createFile", "writeStreamingAll"],
+    ["writeAuthoritativeReceipt", "writeFile", "writeFile"]
   ],
   "antfly/src/storage/hot_standby/local_generation_gc.zig": [
     ["writeImmutableFile", "createFileAtomic", "writeStreamingAll"],
-    ["writeTestFile", "createFile", "writeStreamingAll"]
+    ["writeTestFile", "createFile", "writeStreamingAll"],
+    ["pruneWithOptions", "rename"]
   ],
   "antfly/src/storage/hot_standby/metadata_checkpoint.zig": [
-    ["seal", "writer"],
+    ["seal", "writer", "seed_files.atomic"],
     ["scan", "openFile"]
   ],
   "antfly/src/storage/hot_standby/metadata_effects.zig": [
     ["write", "writeStreamingAll"],
     ["finish", "writeStreamingAll"]
   ],
+  "antfly/src/storage/hot_standby/restore_owner_registry.zig": [
+    ["record", "rename", "writeFileDurable"]
+  ],
   "antfly/src/storage/hot_standby/restore_terminal_ledger.zig": [
     ["exportFile", "createFile", "writeStreamingAll", "writeStreamingAll"],
     ["importFile", "openFile"]
   ],
   "antfly/src/storage/hot_standby/seed_activation.zig": [
-    ["writeImmutableFile", "writeStreamingAll"],
-    ["replaceActiveFile", "writeStreamingAll"],
+    ["writeImmutableFile", "writeStreamingAll", "seed_files.atomic"],
+    ["replaceActiveFile", "writeStreamingAll", "seed_files.atomic"],
     ["prepareTestStagingWithBinding", "createFile", "writeStreamingAll"],
-    ["prepareMaterializedTestStaging", "createFile", "writeStreamingAll"]
+    ["prepareMaterializedTestStaging", "createFile", "writeStreamingAll"],
+    ["renameDirectoryNoReplace", "rename"],
+    ["activateWithOptions", "rename"],
+    ["copyFileDurably", "seed_files.copy"]
   ],
   "antfly/src/storage/hot_standby/seed_artifact.zig": [
     ["publishWithOptions", "openFile"],
     ["checksumLocalFile", "openFile"],
-    ["restoreArtifactFile", "writer"],
-    ["writeFileAtomically", "writeStreamingAll"]
+    ["restoreArtifactFile", "writer", "seed_files.atomic"],
+    ["writeFileAtomically", "writeStreamingAll", "seed_files.atomic"],
+    ["restoreToStaging", "writeFileAtomically", "writeFileAtomically"],
+    ["prepareStaging", "writeFileAtomically"],
+    ["writeTestFile", "writeFileAtomically"]
   ],
   "antfly/src/storage/hot_standby/seed_capture.zig": [
     ["checksumFile", "openFile"],
-    ["writeImmutableFile", "writeStreamingAll"],
-    ["writeTestFile", "createFile", "writeStreamingAll"]
+    ["writeImmutableFile", "writeStreamingAll", "seed_files.atomic"],
+    ["writeTestFile", "createFile", "writeStreamingAll"],
+    ["finishDurableSnapshot", "rename"],
+    ["copyAndChecksum", "seed_files.copy"]
   ],
   "antfly/src/storage/hot_standby/seed_files.zig": [
     ["atomic", "createFileAtomic"],
@@ -791,10 +1521,14 @@
   ],
   "antfly/src/storage/hot_standby/seed_materialization.zig": [
     ["fileSha256HexAlloc", "openFile"],
-    ["writeNewFileDurably", "createFile", "writeStreamingAll"]
+    ["writeNewFileDurably", "createFile", "writeStreamingAll"],
+    ["materialize", "seed_files.copy"]
+  ],
+  "antfly/src/storage/hot_standby/seed_snapshot.zig": [
+    ["capture", "copyDirectoryRecursive"]
   ],
   "antfly/src/storage/hot_standby/seed_topology.zig": [
-    ["writeAuthFile", "writer"],
+    ["writeAuthFile", "writer", "seed_files.atomic"],
     ["fileSha256HexAlloc", "openFile"],
     ["readAuthFile", "openFile"]
   ],
@@ -803,9 +1537,9 @@
     ["init", "IoStorage"]
   ],
   "antfly/src/storage/kernel_owner_test.zig": [
-    ["checkQuePaxaEnrollment", "writeFile", "writeFile", "writeFile"],
-    ["checkRaftEnrollment", "openFile", "writeFile", "writeFile", "writeFile"],
-    ["exerciseNativePrimaryReopen", "writeFile"]
+    ["checkQuePaxaEnrollment", "writeFile", "writeFile", "writeFile", "rename"],
+    ["checkRaftEnrollment", "openFile", "writeFile", "writeFile", "writeFile", "rename"],
+    ["exerciseNativePrimaryReopen", "writeFile", "rename", "rename"]
   ],
   "antfly/src/storage/quepaxa_metadata_migration.zig": [
     ["migrateVoter", "createFile"]
@@ -813,16 +1547,333 @@
   "antfly/src/storage/restore_owner.zig": [
     ["testRestoreCohortLineage", "createFile", "writer"],
     ["writeLegacyLogicalReferenceFixture", "createFile", "writer"],
-    ["testVerifiedDecoderOrigin", "createFile", "createFile", "writeStreamingAll", "writer", "openFile", "openFile", "openFile", "openFile", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll"]
+    ["testVerifiedDecoderOrigin", "createFile", "createFile", "writeStreamingAll", "writer", "openFile", "openFile", "openFile", "openFile", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable"],
+    ["ensureSource", "copyFileFromLocationVerifiedUsingIo", "writeFileDurable", "writeFileDurable", "copyDirectoryFromLocationUsingIoWithCancellation"],
+    ["publishSinglePassDecoder", "writeFileDurable", "writeFileDurable"],
+    ["releaseSourceAt", "writeFileDurable"],
+    ["testInterruptedRelease", "writeFileDurable"],
+    ["testReleasedDecoderCuts", "writeFileDurable"],
+    ["testInterruptedPlaintextDownload", "writeFileDurable", "writeFileDurable"],
+    ["testProtectedPrimaryInterruption", "writeFileDurable", "writeFileDurable"]
   ],
   "antfly/src/storage/server_db_integration_test.zig": [
     ["checkBoundedAdoption", "writeFile"]
   ],
   "antfly/src/storage/snapshot_files.zig": [
-    [null, "createFile", "snapshot_files.retain"],
+    [null, "createFile", "snapshot_files.retain", "snapshot_files.createFile"],
     ["replaceControl", "createFileAtomic", "writeStreamingAll"]
   ],
   "antfly/src/storage/vector_migration_offline.zig": [
-    ["copyChunk", "openFile", "createFile", "writePositionalAll", "setLength"]
+    ["copyChunk", "openFile", "createFile", "writePositionalAll", "setLength"],
+    ["save", "writeAtomic"]
+  ],
+  "antfly/src/storage_contract_main.zig": [
+    ["main", "writer"]
+  ],
+  "antfly/src/testing/maintenance_process.zig": [
+    ["runClaimDegreePageHoldMode", "writeFile"],
+    ["runClaimMetricPageHoldMode", "writeFile"]
+  ],
+  "antfly/src/testing/maintenance_worker.zig": [
+    ["writeReadyFile", "writeFile"],
+    ["runLaunchedConfigured", "createFile", "createFile"],
+    ["acquireLocalDbWriterLock", "createFile"],
+    ["writeJson", "writeStreamingAll", "writeStreamingAll"],
+    ["writeJsonFile", "writeFile"]
+  ],
+  "antfly/src/tools/hbc_parity.zig": [
+    ["main", "writer"]
+  ],
+  "antfly/src/vector_payload_bench.zig": [
+    ["main", "NativeStorage", "writeFileAbsolute"]
+  ],
+  "antfly/src/vopr/backfill_marker_discovery.zig": [
+    ["run", "writeFile", "writeFile", "rename"]
+  ],
+  "antfly/src/vopr/cli.zig": [
+    ["runCommand", "writeFile"],
+    ["corpusMergeCommand", "writeFile", "writeFile"],
+    ["tlaCommand", "writeFile"],
+    ["explainCommand", "writeFile"],
+    ["writeDebugArtifact", "writeFile"],
+    ["writeAtomicArtifact", "writeFile", "rename"],
+    ["writeReducedArtifact", "writeFile"],
+    ["promoteRecordedToDir", "writeFile"],
+    ["runHistory", "writeFile"],
+    ["writeFailureDiagnostics", "writeFile", "writeFile"],
+    ["reportSummary", "writeFile", "writeFile"],
+    ["exportQuarantineArtifacts", "writeFile", "writeFile"]
+  ],
+  "antfly/src/vopr/config_extension_lifecycle.zig": [
+    ["writeFile", "createFile", "writeStreamingAll"],
+    ["coldValid", "writeFile"],
+    ["coldRejected", "writeFile"],
+    ["secretConfigCrash", "writeFile", "writeFile"],
+    ["remoteRefreshRollback", "writeFile", "writeFile", "writeFile", "writeFile"],
+    ["packageRecovery", "writeFile", "writeFile"],
+    ["wasmFailedStartup", "writeFile"]
+  ],
+  "antfly/src/vopr/domain_vopr.zig": [
+    ["init", "createFile"],
+    ["execute", "writer", "writeStreamingAll", "createFileAtomic", "writeStreamingAll", "openFile"]
+  ],
+  "antfly/src/vopr/generation_lifecycle.zig": [
+    ["writePayload", "writeFile"],
+    ["run", "writeFile"]
+  ],
+  "antfly/src/vopr/production_standby.zig": [
+    [null, "IoStorage"],
+    ["create", "IoStorage"]
+  ],
+  "antfly/src/vopr/provisioning_startup.zig": [
+    ["run", "writeFile"]
+  ],
+  "antfly/src/vopr/resource_pressure.zig": [
+    ["writerHolder", "createFile", "writePositionalAll"],
+    ["verifyPressure", "createFile"]
+  ],
+  "antfly/src/vopr/restore_admission.zig": [
+    ["publishWithLease", "writeFile"]
+  ],
+  "antfly/src/vopr/secrets.zig": [
+    ["write", "createFile", "writeStreamingAll"]
+  ],
+  "antfly/src/vopr/upgrade_compatibility.zig": [
+    ["futureDataDirRejected", "writeFile"]
+  ],
+  "lib/credentials/src/aws.zig": [
+    ["checkStsExchange", "writeFile"],
+    ["testCredentialFilesUseSuppliedFilesystemAuthority", "writeFile", "writeFile", "writeFile", "writeFile"]
+  ],
+  "lib/credentials/src/controlled_file.zig": [
+    ["readAlloc", "openFile"]
+  ],
+  "lib/httpx/src/client/client.zig": [
+    ["expectChunkedCompressedResponse", "writeFile", "writeFile", "writeFile"]
+  ],
+  "lib/httpx/src/server/server.zig": [
+    ["file", "openFile"]
+  ],
+  "lib/httpx/src/tls/certificate_compat/Bundle.zig": [
+    ["addCertsFromFilePath", "openFile"],
+    ["addCertsFromFilePathAbsolute", "openFileAbsolute"]
+  ],
+  "lib/image/src/image_bench.zig": [
+    ["timeOpenJpegDecodeCli", "writeFile"]
+  ],
+  "lib/image/src/jpeg2000/conformance.zig": [
+    ["writeCanonicalGrayFixture", "writeFile"],
+    ["writeCanonicalRgbFixture", "writeFile"]
+  ],
+  "lib/image/src/jpeg2000/cross_validation.zig": [
+    ["decodeWithOpj", "writeFile"],
+    ["writePortableImage", "writeFile"]
+  ],
+  "lib/image/src/jpeg2000/encode.zig": [
+    ["writeEncodedFile", "writeFile", "writeFile"]
+  ],
+  "lib/image/src/jpeg2000/p1_debug.zig": [
+    ["writePgxU16", "writeFile"]
+  ],
+  "lib/image/src/webp_fixture_gen.zig": [
+    ["writeFixture", "writeFile"]
+  ],
+  "lib/linalg/src/cpu_budget.zig": [
+    ["read", "openat"]
+  ],
+  "lib/objectstore/src/azure.zig": [
+    ["putFileWithThreshold", "openFile", "openFileAbsolute"]
+  ],
+  "lib/objectstore/src/client.zig": [
+    ["getFileWithIo", "writePositionalAll", "stageDownload", "publishDownload"],
+    ["openFilePath", "openFile", "openFileAbsolute"],
+    ["run", "writePositionalAll"],
+    ["getFile", "getFileWithIo"],
+    ["downloadFile", "stageDownload", "publishDownload"],
+    ["getPrefixWithIo", "getPrefixWithControl"]
+  ],
+  "lib/objectstore/src/filesystem.zig": [
+    ["cleanupStaleStagingFiles", "openFile"],
+    ["lockObject", "createFile", "createFileAbsolute"],
+    ["openFilePath", "openFile", "openFileAbsolute"],
+    ["writeFileAtomically", "writePositionalAll", "stageDownload", "publishDownload"],
+    ["writeObjectAtomically", "renameAbsolute", "rename", "createUploadStage"],
+    ["writeObjectFileAtomically", "renameAbsolute", "writePositionalAll", "rename", "createUploadStage"],
+    ["erasedGetFile", "getFile"],
+    ["streamVerifiedObjectToFile", "stageDownload", "publishDownload"]
+  ],
+  "lib/objectstore/src/gcs.zig": [
+    ["openFilePath", "openFile", "openFileAbsolute"]
+  ],
+  "lib/objectstore/src/s3.zig": [
+    ["openFilePath", "openFile", "openFileAbsolute"]
+  ],
+  "lib/objectstore/src/transfer.zig": [
+    ["createUploadStage", "createFile"],
+    ["stageDownload", "createFileAtomic"]
+  ],
+  "lib/onnx/src/export.zig": [
+    ["createExternalDataFile", "createFile", "createFileAbsolute"],
+    ["writeExternalBytes", "writeStreamingAll"]
+  ],
+  "lib/onnx/src/tensor.zig": [
+    ["writeTestFile", "writeFile"]
+  ],
+  "lib/onnx/src/tensor_data.zig": [
+    ["readExternalRegion", "openFile"]
+  ],
+  "lib/openapi/src/main.zig": [
+    ["main", "writeFile", "writeFile", "writeFile", "writeFile"],
+    ["writeFile", "createFile", "writePositionalAll"]
+  ],
+  "lib/pdf/src/pdf_bench.zig": [
+    ["dumpExtraction", "writeFile"],
+    ["samplingReport", "writeFile"]
+  ],
+  "lib/pjrt/src/gliner25_runner.zig": [
+    ["main", "writeFile"]
+  ],
+  "lib/pjrt/src/media_runner.zig": [
+    ["main", "writeFile"]
+  ],
+  "lib/pjrt/src/model_runner.zig": [
+    ["main", "writeFile"]
+  ],
+  "lib/platform/src/dispatch_compat.zig": [
+    ["dirCreateFile", "openat"],
+    ["dirHardLink", "linkat"],
+    ["dirOpenDir", "openat"],
+    ["dirOpenFile", "openat"],
+    ["dirRealPathFile", "openat"],
+    ["dirRename", "renameat"],
+    ["dirSymLink", "symlinkat"],
+    ["fileMemoryMapCreate", "mmap"],
+    ["fileSetLength", "ftruncate"],
+    ["fileWritePositional", "pwritev"],
+    ["fileWriteStreamingLimit", "writev"],
+    ["linkat", "linkat"]
+  ],
+  "lib/platform/src/filesystem.zig": [
+    ["openRegularFile", "openFileAbsolute", "openat"]
+  ],
+  "lib/platform/src/io_bench.zig": [
+    ["main", "createFile", "createFile", "setLength", "writePositionalAll"],
+    ["run", "writePositionalAll"]
+  ],
+  "lib/platform/src/io_uring_compat.zig": [
+    ["dirCreateFile", "openat"],
+    ["dirCreateFileAtomic", "openat", "tmpfile", "tmpfile", "tmpfile"],
+    ["dirHardLink", "linkat"],
+    ["dirOpenDir", "openat"],
+    ["dirOpenFile", "openat"],
+    ["dirRealPathFile", "openat"],
+    ["dirRename", "renameat"],
+    ["dirRenamePreserve", "renameat"],
+    ["fileHardLink", "linkat"],
+    ["fileMemoryMapCreate", "mmap"],
+    ["fileWritePositional", "pwritev"],
+    ["fileWriteStreaming", "pwritev"],
+    ["open", "openat"],
+    ["writeSync", "native.write"]
+  ],
+  "lib/platform/src/one_shot_process.zig": [
+    ["runParent", "native.write"]
+  ],
+  "lib/platform/src/process_memory.zig": [
+    ["probeCgroupMounts", "openat"],
+    ["readProcFile", "openFileAbsolute"],
+    ["readSmallLinuxFile", "openat"]
+  ],
+  "lib/platform/src/scratch.zig": [
+    ["create", "createFile", "createFile"],
+    ["open", "openFile"],
+    ["truncate", "setLength"],
+    ["writeFrame", "writePositionalAll"]
+  ],
+  "lib/protobuf/src/codegen/main.zig": [
+    ["main", "createFile", "writePositionalAll"]
+  ],
+  "lib/raft/src/runtime/file_replica_catalog.zig": [
+    ["loadRecordsAtPath", "openFileAbsolute"],
+    ["saveRecords", "writeFileAtomicallyDurable"],
+    ["writeFileAtomicallyDurable", "copyFile", "createFileAbsolute", "openFileAbsolute", "renameAbsolute"]
+  ],
+  "lib/raft/src/runtime/local_snapshot_transport.zig": [
+    ["fetchSnapshot", "openFile"],
+    ["sendSnapshot", "createFile", "createFile"]
+  ],
+  "lib/regex/src/jit.zig": [
+    ["allocate", "mmap"]
+  ],
+  "lib/runtime/src/fs_paths.zig": [
+    ["copyFileDurablePortable", "createFilePortable", "openFile", "openFileAbsolute"],
+    ["createAbsoluteDirPathPosix", "native.openatZ"],
+    ["createAbsoluteFilePortable", "createFileAbsolute", "createFileAbsolute"],
+    ["createAbsoluteFileViaAbsolutePath", "openat"],
+    ["createAbsoluteFileViaParentDir", "openat", "openat"],
+    ["createFilePortable", "createFile"],
+    ["openDirAtPathPosix", "native.openatZ"],
+    ["syncFilePortable", "openFile", "openFileAbsolute"]
+  ],
+  "lib/runtime/src/snapshot_files.zig": [
+    ["createFile", "createFile", "openFile", "setLength"],
+    ["openFile", "openFile"],
+    ["retain", "copyFile", "hardLink", "openFile"]
+  ],
+  "lib/scraping/src/mod.zig": [
+    ["init", "writeFile"]
+  ],
+  "lib/sql_regex/src/parity_probe.zig": [
+    ["main", "writeFile"]
+  ],
+  "lib/syntax/src/grammar_check.zig": [
+    ["main", "writeStreamingAll"]
+  ],
+  "lib/tokenizer/src/hf_tokenizer.zig": [
+    ["loadFromDir", "openFile"]
+  ],
+  "lib/vectorindex/passage_contention.zig": [
+    ["file", "mkstemp"],
+    ["write", "pwrite"],
+    ["verify", "mmap"],
+    ["main", "mmap"]
+  ],
+  "lib/vectorindex/posting_pressure.zig": [
+    ["sparse", "createFile", "writeStreamingAll", "mmap"],
+    ["main", "createFile", "writeStreamingAll", "mmap"]
+  ],
+  "lib/vectorindex/src/posting_directory_bench.zig": [
+    ["appendSlice", "writePositionalAll"]
+  ],
+  "lib/video/src/benchmark.zig": [
+    ["main", "openFile"]
+  ],
+  "lib/video/src/live_coordinator_benchmark.zig": [
+    ["main", "writeFile"]
+  ],
+  "lib/video/src/qualification.zig": [
+    ["main", "openFile"]
+  ],
+  "lib/video/src/webm_benchmark.zig": [
+    ["main", "openFile"]
+  ],
+  "lib/vopr/src/vopr_io.zig": [
+    ["dirCreateFile", "createFile"],
+    ["dirCreateFileAtomic", "createFileAtomic"],
+    ["dirOpenFile", "openFile"],
+    ["fileSetLength", "setLength"],
+    ["fileWritePositional", "writePositional"],
+    ["memoryMapCreate", "createMemoryMap"],
+    ["operate", "writeStreaming"],
+    ["dirRename", "rename"],
+    ["dirRenamePreserve", "rename"]
+  ],
+  "lib/vopr/src/vopr_io_file.zig": [
+    ["createFileAtomic", "createFile"],
+    ["writeMemoryMap", "writePositional"],
+    ["writeStreaming", "writePositional"]
+  ],
+  "lib/yacc/src/main.zig": [
+    ["main", "writeFile"]
   ]
 }

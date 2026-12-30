@@ -253,9 +253,17 @@ every durable copy when introducing a new backend.
 | Decision | Implementation |
 |---|---|
 | Where can an operator write temporary bytes? | Use the [SQL spill manager](pkg/antfly-embedded/src/sql/spill.zig) for queries and [platform scratch](lib/platform/src/scratch.zig) for disposable streams and rewritable blocks. Include tags and page metadata in the budget. |
-| When should a provider resolve a key? | For Lite and portable backup keys, construct [`KeyEnvelope`](pkg/antfly-embedded/src/common/secret_record.zig) from the trusted owner and revision. For directory keys, use `KeyEnvelopeSet` with the exact payload sizes supported by the directory format. Unlock once at open. Keep the encoded envelope alive while using its borrowed dependency descriptor. |
+| When should a provider resolve a key? | Use the owner and revision to construct [`KeyEnvelope`](pkg/antfly-embedded/src/common/secret_record.zig). `wrapTracked` returns the issued bytes and their dependency together. `unlock` returns the authenticated dependency at open. [Directory material](pkg/antfly-embedded/src/common/directory_key.zig) owns its registration and transfers it with `takeRegistration`. Keep provider calls off the page path. |
 | Which keys and ciphers must survive rotation? | Report wrapper and payload dependencies separately. [Retained inventory](../scripts/verify_retained_backup_keys.py) collects them and [fleet verification](../scripts/verify_key_retirement_evidence.py) reconciles copies. An incomplete inventory cannot clear retirement. |
 | Who can read the result? | Check row and field grants before releasing values or derived results. Storage keys confer no SQL privileges. Keep pgcrypto inputs, transport identities and signing keys separate from storage keys. |
+
+A wrapper receipt borrows the identity in the encoded bytes. Register it
+before releasing that buffer if a mount, writer or transfer will outlive
+it. For replacement envelopes, reopen with the destination provider and
+check the identity and recovered payload before publishing. Use
+`verifyIssued` for fixed-size payloads and the directory verifier for a
+managed store. A transfer claim can describe incoming bytes, but only
+the authenticated reader can supply recovery evidence.
 
 Extend the [storage source checks](../scripts/ci/test_zig_scratch_policy.py)
 and test the bytes on disk, including abandoned staging files. For durable
@@ -852,6 +860,22 @@ envelope rewrap can proceed while the first reader runs. Closing the old
 mount waits for its last storage reference. A retained version or archive
 can still require the old key after that reader closes, so retirement
 also checks the independent retained-copy inventory.
+
+A [managed checkpoint](pkg/antfly-embedded/src/storage/lsm_backend.zig)
+pins its immutable envelope separately from the live directory writer.
+The directory report lists `pinned_checkpoints` by envelope digest and
+counts concurrent references to the same generation. It omits the field
+when the last pin drains. [Retirement verification](../scripts/recovery/key_dependency.py)
+requires a fresh report with no outstanding pins. A clean report from one
+process cannot clear a detached volume or a retained backup.
+
+[Snapshot and seed receipts](pkg/antfly/src/storage/retained_receipt.zig)
+bind physical files to their authenticated key dependencies. The owner
+keeps a verified snapshot file open through donor reselection. A sparse
+transfer records pending work until the reader verifies its contents.
+The [inventory check](../scripts/recovery/retained_roots.py) reconciles
+independently approved roots, including interrupted transfers and standby
+archives. An empty archive declaration still requires a physical check.
 
 The [registry](pkg/antfly/src/storage/retained_read_registry.zig) revokes
 a handle on observed expiry and signals active work. Destruction waits
@@ -5742,6 +5766,17 @@ antfly lite --file-keyring db-keys.json rekey patients.aflite --out rekeyed.afli
 
 Both commands publish a new file containing a consistent snapshot. Rewrap keeps the file ID and data key. It can copy existing encrypted pages directly and verifies the redo prefix before copying it. If the snapshot requires reconstruction from redo, it materializes the pinned state under the same key. Rekey copies live documents, catalog records and indexes into a compact generation encrypted from its first data write with a fresh key and file ID. Budget disk space for the source and the new output. Verify the output with `antfly lite --file-keyring next-keys.json check FILE` before switching consumers. Other physical copies still require their own rotation, and writes committed after the captured snapshot belong to the source.
 
+The [archive writer](pkg/antfly-embedded/src/common/backup_files.zig)
+requires a choice of sealed output, new plaintext export or explicit
+plaintext replacement. The CLI, embedded file APIs and repository staging
+share that choice. A sealed write finishes the authenticated stream
+before publication and returns the wrapping dependency borrowed from the
+writer. Copy its descriptor before releasing the writer. Optional SHA-256
+receipts cover the exact bytes written. A clear archive with a companion
+manifest verifies the expected length and hash, publishes the companion
+first and commits the archive last. A retry may reuse an identical
+companion. A companion alone does not indicate a successful backup.
+
 A portable `.afb` export contains plaintext. For encrypted portable archives, server input restore and offline inspection read the AFB and its table manifest from authenticated frames. Plaintext multi-shard bundles also use direct reads from the open archive. Multi-shard restore validates all logical shards before copying them into the backup repository, which needs its own at-rest encryption. Server input restore of a full native bundle verifies shard trees before writing files to the destination repository. Offline inspection reads ordinary and managed checkpoints through the same [bundle index](pkg/antfly-embedded/src/storage/backup_bundle_io.zig). AFE authenticates frames. For plaintext AFB2, the reader pins page digests during validation and rechecks each page on reload. Neither path extracts a plaintext scratch tree. Legacy logical shard inspection still uses a private database with a task-local data key. The single-table Lite CLI authenticates the source once and reopens bounded groups of encrypted frames as the AFB reader seeks. Native tests recovered a Go-produced AFB1 fixture and a released server AFB2 fixture through this path.
 
 The embedded and server filesystem backup APIs use a shared
@@ -5793,6 +5828,30 @@ also modified a sealed page before publication. Authentication failed
 before the destination repository was created.
 
 ## Shared storage protection
+
+A statement frontier names a logical cut. The storage snapshot owns the
+open files, index readers, checkpoint references and authenticated key
+dependencies that supply it. Rewriting a file at the same frontier can
+change the wrapping key. An outstanding borrow still reads its original
+generation. Closing or revoking a handle stops new borrows. Storage
+releases the physical resources after the last borrow and closes the
+provider last. A replica's key ID stays local to the storage owner.
+
+The [LSM checkpoint](pkg/antfly-embedded/src/storage/lsm_backend.zig)
+acquires its storage lease before flushing. An adapter with no lease
+must establish an enclosing owner lifetime explicitly. The
+[retained file and seed receipts](pkg/antfly/src/storage/retained_receipt.zig)
+copy public identities from authenticated reads. A Raft transfer keeps
+the open file across pathname changes. A standby seed binds the
+generation member and the hash of the sealed stream. These descriptors
+belong to the physical copy and stay outside the logical frontier.
+
+The [storage guard](../scripts/ci/test_zig_scratch_policy.py) checks
+file acquisition, writes, links, rename and snapshot helpers against the
+[reviewed sites](../scripts/ci/zig_storage_io.json) by source, function
+and operation. It covers flat and nested runtime packages and libraries.
+Review each new site for its storage owner, key lifetime and publication
+rules. A matching count alone cannot establish protection of the bytes.
 
 At database open, the [mounted primary](pkg/antfly-embedded/src/storage/db/core.zig)
 supplies the [storage mount](pkg/antfly-embedded/src/storage/db/protection.zig).
@@ -9095,6 +9154,15 @@ A filter that happens to match no rows cannot substitute for a grant.
   include private cells per alias, authenticated framing, transient input
   and the cost of writing and rereading protected spill. Only proved bounds
   can limit results. Estimates affect plan choices.
+- The [access walk](pkg/antfly-embedded/src/sql/relation_access.zig)
+  resolves grouping ordinals and aliases through the same
+  [binding](pkg/antfly-embedded/src/sql/aggregate_binding.zig) used
+  for execution. A derived relation retains the protection of the
+  grouping key even if the outer query only consumes an aggregate.
+  The [managed read budget](pkg/antfly/src/api/sql/execution/managed_relation.zig)
+  accumulates join, buffering and key retention requirements from nested
+  producers. Both cursor and materialized reads consume that budget.
+  Each bind starts with an empty set of requirements.
 - The [plan cache](pkg/antfly/src/sql/plan_cache.zig) can reuse parameterized
   syntax. It skips retention for managed literal queries. Execution binds
   schema, policy, role grants and access bounds again. A retained cursor
@@ -15787,6 +15855,22 @@ backend. A restart or leadership change cannot reuse an earlier observer
 response. The controller checks cancellation and deadlines at safe
 boundaries. A submitted database job can continue independently.
 
+The [turn budget](../scripts/recovery/operation_control.py) travels with
+nested commands, observers and restore workers. A child cannot extend its
+parent's deadline or increase the admitted limits. Restore input and
+its end-of-stream check share the original deadline. A cancelled reader
+may exit while a writer finishes an admitted batch under its lease.
+Recheck status before retrying a write with an uncertain result.
+
+Use the [retained root register](../docs/operations/standby-key-retirement.md)
+to declare detached, interrupted, archived and installed copies
+independently of the engine reports. The version 9 retirement plan
+requires `retained_roots` on each local audit, including an explicit
+empty map when appropriate. Mount ownership includes a declared archive
+directory even after its last file disappears. The retirement adapter
+rechecks physical generations and plan authority before publishing its
+receipt. A missing, conflicting or expired observation blocks retirement.
+
 For a local cohort the controller serializes mutations and publication.
 It can verify up to eight independent members in parallel when the
 parent memory budget covers their combined reservations. A failure drains
@@ -19406,8 +19490,14 @@ crash and restart. A second validation on the recovered table repeated
 the signer check. This covers local restart of a native owner. Archived
 metadata import requires separate qualification.
 
-The [shared historical verifier](pkg/antfly/src/metadata/hybrid_proof.zig)
-resolves the original store ID and root incarnation for schema receipts,
+A live [proof policy](pkg/antfly/src/metadata/hybrid_proof.zig) requires
+an activated decoder, a prepared reporter and the enrolled ML-DSA-87
+verifier. Admission cannot select a classical floor. Before activation,
+only the replay of a committed index delivery and the observation of an
+already acknowledged foreign key retirement can use the corresponding
+released owner decisions. A historical decision grants no signing rights.
+
+The shared historical verifier resolves the original store ID and root incarnation for schema receipts,
 managed replica cohorts and managed file installation and rotation records.
 Relational index publication uses the same verifier for live receipt
 lookups, including acknowledgment status, replay and predecessor grants.
@@ -19419,6 +19509,11 @@ and replay rejected the incomplete records.
 A retained classical receipt still needs its original enrollment. For
 hybrid evidence, the public ML-DSA-87 key must also match the enrolled
 fingerprint. Live admission separately checks the current reporter.
+New retained readers call `retainedRootVerifier`, which always returns
+a key on success. The four `ReleasedRecord` readers isolate the older
+index owner, index delivery, schema and managed file layouts. They
+inspect the stored evidence after the corresponding lineage checks.
+A missing or changed verifier for a countersigned record fails recovery.
 
 For managed tables, a file offer, reservation work list or checkpoint
 rollout depends on the entire signed cohort. Verify each member against

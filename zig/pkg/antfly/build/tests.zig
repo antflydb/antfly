@@ -365,6 +365,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "serverless aggregation errors preserve invalid and unsupported classes",
             "serverless public table query adapter preserves structured error content type",
             "serverless fallback semantic query reuses embeddings",
+            "serverless http handler serves the table public lifecycle and consistency routes",
+            "semantic query planning reuses equivalent embeddings",
             "time series public aggregation failures retain client and operational classes",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -1488,6 +1490,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_http_runtime_test_mod,
         .filters = &.{
             "api.sql.execution.managed_relation.",
+            "pgwire protected grouped keys spill",
             "SQL lake statement wrapper preserves",
             "SQL pgwire mixed prepared statements",
             "SQL pgwire warm catalog probe",
@@ -3256,6 +3259,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "retrieval agent generation preserves canonical chain order and retry policy",
         "retrieval agent generation requires a canonical generator when the step is present",
         "retrieval agent authenticated row filter conjoins generated filter",
+        "retrieval agent binds source authorization",
         "query builder infers graph multi hop pattern from intent",
         "query builder maps canonical graph queries",
         "retrieval root scan pushes row inclusion and exclusion predicates into one filter",
@@ -4210,6 +4214,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed document term binding",
             "managed copy work shares cancellation",
             "managed public candidate selection",
+            "lite encrypted snapshot rotation preserves",
+            "lite encrypted native checkpoint file",
+            "encrypted backup stream",
+            "encrypted backup rewrap",
+            "inspection retains small authenticated frames",
+            "managed directory key enrollment reopens after crash",
+            "managed directory key binds the owner and preserves store identity",
+            "db republish managed primary enrolls a one-pass plaintext checkpoint",
+            "index generation manifest",
+            "index repair state",
+            "secret record storage key envelope",
+            "external lake range cache",
+            "lake persistent encrypted ranges bind",
+            "db portable resolver activation stops partial startup",
+            "pins context hydration",
+            "filters a named context ranking",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -4593,6 +4613,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed table file initial cohort",
             "managed checkpoint proof",
             "managed checkpoint route digest",
+            "retained public envelope keeps",
+            "incomplete transfer enrollment",
+            "ranked primary filters bind",
+            "file checkpoint preserves metadata snapshot",
+            "QuePaxa learner resumes interrupted copy",
+            "QuePaxa packages protected native snapshots",
+            "file replica catalog persists records across reopen",
             "managed checkpoint activation",
             "managed replacement control",
             "managed checkpoint snapshot retention",
@@ -5234,7 +5261,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     serverless_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_runtime_tests = b.addTest(.{
         .root_module = serverless_runtime_test_mod,
-        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers", "serverless S3 client pool" }),
+        .filters = selectTestFilters(b, &.{ "managed runtime", "external lake retained closure", "background publisher", "serverless named producers", "serverless S3 client pool" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_serverless_runtime_tests = addFilteredTestRunArtifact(b, serverless_runtime_tests);
@@ -5343,7 +5370,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configure(b, native_source_mod, true);
-    const native_source_filters = selectTestFilters(b, &.{"external lake execution"});
+    const native_source_filters = selectTestFilters(b, &.{
+        "external lake execution",
+        "external lake protected filesystem artifacts",
+        "external lake immutable native files reopen",
+    });
     const native_source_tests = b.addTest(.{
         .root_module = native_source_mod,
         .filters = native_source_filters,
@@ -6098,7 +6129,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const vector_migration_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{"source vector migration"},
+        .filters = &.{ "source vector migration", "offline migration rejects authoritative metadata" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("vector-migration-test", "Run source ownership migration and recovery tests").dependOn(&b.addRunArtifact(vector_migration_tests).step);
@@ -9320,7 +9351,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db dense algebraic doc facts feed native dense and sparse symbolic filters",
             "db sparse vector index routes knn search",
             "LEANN statement reader ",
-            "protected rebuild state binds ",
+            "rebuild state ",
+            "privacy rebuild cursor ",
             "ordered artifact inventory completion checkpoint ",
             "ordered artifact inventory sparse projection ",
             "ordered artifact inventory generated sparse projection ",
