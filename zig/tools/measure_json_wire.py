@@ -66,6 +66,10 @@ def previous_sources(ref, dest):
 
 def paired_samples(paths, rounds):
     """Interleave the two binaries, reversing order on alternating rounds."""
+    # Executable path length can change process stack layout. Identical
+    # binaries at different path lengths differed by 14% on arm64 macOS.
+    if len(bytes(Path(paths[0]))) != len(bytes(Path(paths[1]))):
+        raise ValueError("paired executable paths must be equal in byte length")
     results = [{}, {}]
     for i in range(rounds):
         for side in (0, 1) if i % 2 == 0 else (1, 0):
@@ -482,7 +486,9 @@ def main():
                         prior["ref"] = previous
                         variants["previous"] = prior
                         references += ("previous",)
-                        old, new = paired_samples((exe, current_exe), args.rounds)
+                        prior_exe = folder / "earlier"
+                        shutil.copy2(exe, prior_exe)
+                        old, new = paired_samples((prior_exe, current_exe), args.rounds)
                         prior.update(timings(old))
                         variants[candidate].update(timings(new))
                         variants[candidate]["paired"] = {

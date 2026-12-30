@@ -54,6 +54,10 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual([], check_budget("fast", "server", variants))
         self.assertEqual(3, output.getvalue().count("::warning::"))
 
+    def test_paired_paths_have_equal_encoded_lengths(self):
+        with self.assertRaisesRegex(ValueError, "byte length"):
+            paired_samples(("old", "néw"), 1)
+
     def test_interleaved_samples_and_ranges(self):
         with patch(
             "measure_json_wire.run", side_effect=["X 1 0", "X 2 0", "X 4 0", "X 3 0"]
