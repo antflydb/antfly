@@ -63281,6 +63281,12 @@ pub const ApplyStore = struct {
     pub var test_query_destination_reads: std.atomic.Value(usize) = .init(0);
     pub var test_query_destination_fallbacks: std.atomic.Value(usize) = .init(0);
     pub var test_query_profile_loads: std.atomic.Value(usize) = .init(0);
+    // Lite owns cursor rows only through the next movement or close. Both
+    // descriptor scans retain names as map keys and nested fields as values.
+    fn resolverCursorConfig(a: std.mem.Allocator, row: []const u8) !QueryConfig {
+        return std.json.parseFromSliceLeaky(QueryConfig, a, row, .{ .allocate = .alloc_always });
+    }
+
     fn resolverQueryDescriptorsTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, source: u64, input: @import("../resolver_catalog_read.zig").Request, compact: bool) !QueryDescriptors {
         var compacted: std.StringHashMapUnmanaged(?[]const u8) = .empty;
         var selected: std.StringArrayHashMapUnmanaged(QueryConfig) = .empty;
@@ -63303,7 +63309,7 @@ pub const ApplyStore = struct {
                     var row = try cursor.seekAtOrAfter(prefix);
                     while (row) |entry| {
                         if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-                        const sibling = try std.json.parseFromSliceLeaky(QueryConfig, a, entry.value, .{});
+                        const sibling = try resolverCursorConfig(a, entry.value);
                         const eligible = for (originals) |original| {
                             if (original.sharesRoutingDomain(sibling) and std.mem.eql(u8, original.source_artifact, sibling.source_artifact) and original.source_artifact_kind.overlaps(sibling.source_artifact_kind)) break true;
                         } else false;
@@ -63336,7 +63342,7 @@ pub const ApplyStore = struct {
             var row = try cursor.seekAtOrAfter(prefix);
             while (row) |entry| {
                 if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-                const cfg = try std.json.parseFromSliceLeaky(QueryConfig, a, entry.value, .{});
+                const cfg = try resolverCursorConfig(a, entry.value);
                 try selected.put(a, cfg.name, cfg);
                 row = try cursor.next();
             }
@@ -102322,6 +102328,54 @@ test "resolver curation namespace propagation compact replay fences stale jobs w
     const indexes = try ApplyStore.resolverBindingIndexesTxn(a, &txn, group, 2, unchanged.indexes_json);
     const identities = try resolver_curation.metadataFromValue(a, try std.json.parseFromSliceLeaky(std.json.Value, a, indexes, .{}));
     try std.testing.expectEqual(@as(u64, 2), identities.identities[0].revision);
+}
+
+test "resolver curation namespace propagation owns Lite query descriptors across cursor movement" {
+    const t = std.testing;
+    const local = @import("antfly_local_sources");
+    const wire = @import("../resolver_catalog_read.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var lite = try local.storage_lite_backend.Handle.createWithOptions(t.allocator, try std.fs.path.join(a, &.{ root, "catalog.aflite" }), .{ .io = t.io, .reclamation = .{ .enabled = false } });
+    defer lite.deinit();
+    var store = try ApplyStore.init(t.allocator, .{ .root_dir = "", .borrowed_store = try lite.runtimeStoreForNamespace("system/metadata") });
+    defer store.deinit();
+    const group: u64 = 41;
+    const configs = [_]ApplyStore.QueryConfig{
+        .{ .name = "facts", .table = "entities", .key_template = "entity/{{_key}}", .source_artifact = "kg", .resolution_artifact = "facts-out", .promote = false },
+        .{ .name = "people", .table = "entities", .key_template = "entity/{{_key}}", .source_artifact = "kg", .resolution_artifact = "people-out", .promote = false, .labels = &.{"person"} },
+    };
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 1, .name = "entities" } });
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 2, .name = "source", .indexes_json = try std.json.Stringify.valueAlloc(a, .{ .resolvers = configs }, .{}) } });
+
+    // Rendering retains the sibling header. Execution uses its name to
+    // load a descriptor. Listing walks the entire descriptor prefix.
+    for ([_]wire.Request{
+        .{ .table_name = "source", .projection_names = &.{"facts"}, .routing_siblings = true, .query_execution = false },
+        .{ .table_name = "source", .projection_names = &.{"facts"}, .routing_siblings = true },
+        .{ .table_name = "source" },
+    }) |request| {
+        var input = request;
+        input.standalone = true;
+        input.policy_descriptors = true;
+        const bytes = try store.resolverCatalogRead(a, group, input);
+        const page = try std.json.parseFromSliceLeaky(wire.Page, a, bytes, .{});
+        const selected = page.configs.?;
+        try t.expectEqual(configs.len, selected.len);
+        for (configs, selected) |expected, actual| {
+            try t.expectEqualStrings(expected.name, actual.name);
+            try t.expectEqualStrings(expected.table, actual.table);
+            try t.expectEqualStrings(expected.resolution_artifact, actual.resolution_artifact);
+        }
+        try t.expectEqual(@as(usize, 1), selected[1].labels.len);
+        try t.expectEqualStrings("person", selected[1].labels[0]);
+        input.expected_query_fingerprint = page.query_fingerprint;
+        _ = try store.resolverCatalogRead(a, group, input);
+    }
 }
 
 test "resolver curation namespace propagation query descriptors and policy reads avoid namespace exports" {

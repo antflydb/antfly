@@ -33,19 +33,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The Lite smoke runs on one shard and does not retain cross-request cuts.
-// Keep the multi-shard continuation checks mandatory on the native owner.
-func nativeMemberLite() bool {
-	return os.Getenv("ANTFLY_SOURCE_SMOKE_ENGINE") == "lite"
-}
-
-func nativeMemberShards() int {
-	if nativeMemberLite() {
-		return 1
-	}
-	return 3
-}
-
 func TestNativeMemberNavigationIntegration(t *testing.T) {
 	endpoint := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT")
 	binary := os.Getenv("GREPAF_TEST_BINARY")
@@ -61,7 +48,7 @@ func TestNativeMemberNavigationIntegration(t *testing.T) {
 		}},
 		"pieces": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "pieces", "field": "text"}}},
 	}
-	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": nativeMemberShards(), "indexes": indexes})
+	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": nativeSourceShards(3), "indexes": indexes})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 	records := map[string]any{}
@@ -276,7 +263,7 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 		}},
 		"fields": []string{"text"}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 1,
 	}
-	if nativeMemberLite() {
+	if nativeSourceLite() {
 		require.True(t, parent.LiveRead)
 		require.Empty(t, parent.Snapshot)
 	} else {
@@ -323,7 +310,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	}
 	publisher := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("native_batch_%d", time.Now().UnixNano())
-	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": nativeMemberShards(), "indexes": map[string]any{"summary_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary"}}, "enrichments": []any{map[string]any{"name": "summary", "kind": "asset", "template": "Tuesday", "producer": json.RawMessage(`{"type":"copy"}`)}}}}})
+	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": nativeSourceShards(3), "indexes": map[string]any{"summary_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary"}}, "enrichments": []any{map[string]any{"name": "summary", "kind": "asset", "template": "Tuesday", "producer": json.RawMessage(`{"type":"copy"}`)}}}}})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 	records := map[string]any{}
@@ -399,7 +386,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	// Traverse both source prefixes in one live statement on Lite and
 	// across a retained snapshot and its continuation on the local owner.
 	query := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"parent": map[string]any{"level": "source", "ids": []string{"doc-0000", "doc-0001"}}, "level": "member", "artifact": "summary"}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 1}
-	if nativeMemberLite() {
+	if nativeSourceLite() {
 		query["limit"] = 2 // Both prefixes must be visible in the same live statement.
 	}
 	raw, err := publisher.call(t.Context(), "POST", tablePath(table)+"/query", query)
@@ -417,7 +404,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(raw, &first))
 	require.Len(t, first.Responses, 1)
-	if nativeMemberLite() {
+	if nativeSourceLite() {
 		require.True(t, first.Responses[0].LiveRead)
 		require.Empty(t, first.Responses[0].Snapshot)
 		hits := first.Responses[0].Hits.Hits

@@ -43,6 +43,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Lite runs one shard per table and supports live statements. Keep
+// multi-shard and retained continuation assertions on the local owner.
+func nativeSourceLite() bool {
+	return os.Getenv("ANTFLY_SOURCE_SMOKE_ENGINE") == "lite"
+}
+
+func nativeSourceShards(requested int) int {
+	if nativeSourceLite() {
+		return 1
+	}
+	return requested
+}
+
 // Opt in with a dedicated loopback Antfly, never a shared or Cloud instance.
 // The destination, CLI, query snapshots and merges are real; only upstream S3
 // and acknowledgement loss are local fixtures. Run with -timeout 20m.
