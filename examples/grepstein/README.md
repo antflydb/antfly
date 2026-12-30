@@ -1750,7 +1750,9 @@ with different headings. Inspect each suggestion against the original.
 Only a whole-page reading with the expected identifier can supply a draft.
 The draft can omit sequential image placeholders when the entire grid and
 heading match. Crops remain separate observations even when their labels
-agree. The original suggestion stays visible. These checks preserve review
+agree. If a detected region times out, the private preview can still show
+bound observations from earlier slots. It marks the interruption. The
+failed retry cursor stays intact and no crop can supply a page draft. The original suggestion stays visible. These checks preserve review
 fingerprints, warnings, corrections and the `complete` policy.
 
 To replay a private, independently checked snapshot without serving data,
