@@ -17109,6 +17109,12 @@ test "CUDA step frames break on a row view at a step's row and on batched lanes"
         .{ .step = .{ .position = 8, .length = 9 }, .start = 8, .broken = true },
         .{ .step = lanes_step, .start = 0, .broken = true },
     }, 0..) |case, index| {
+        // A frame logs inside a replayed forward: record an empty one first.
+        const forward_key: u64 = 0x51cf0 + index;
+        _ = plan_arena.beginForward(ctx, forward_key);
+        plan_arena.endForward(ctx, true);
+        if (!plan_arena.beginForward(ctx, forward_key)) return error.SkipZigTest;
+        defer plan_arena.endForward(ctx, true);
         const frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = 0x51ce0 + index, .relaunchable = true, .step = case.step, .inputs = &inputs, .dying = &dying };
         if (!try plan_frame_mod.beginFrame(ctx, &frame)) return error.SkipZigTest;
         const view = try sliceRows2DOp(ctx, source, case.start, 1, 4);
