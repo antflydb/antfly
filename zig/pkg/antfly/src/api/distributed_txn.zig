@@ -1244,7 +1244,17 @@ test "distributed txn acknowledgement windows bind cross-table identities and re
     defer freeTxnBeginRequest(a, &parsed);
     try std.testing.expectEqualStrings(second, parsed.participants[1]);
     begin.retain_terminal = true;
-    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnBeginRequest(a, begin));
+    const retained_bytes = try encodeTxnBeginRequest(a, begin);
+    defer a.free(retained_bytes);
+    var retained = try parseTxnBeginRequest(a, retained_bytes);
+    defer freeTxnBeginRequest(a, &retained);
+    try std.testing.expect(retained.retain_terminal);
+    try std.testing.expectEqualStrings(first, retained.participants[0]);
+    try std.testing.expectEqualStrings(second, retained.participants[1]);
+    var guarded = members;
+    defer guarded[1].range_guards.deinit(a);
+    try guarded[1].range_guards.append(a, .{ .bucket = 19, .generation = 7 });
+    try std.testing.expectEqual(roster, try statementParticipants(&guarded));
     begin.retain_terminal = false;
     begin.route_fence = (try statementReadbackFixture(2)).fence;
     begin.route_fence.?.requires_statement_timeline = true;
@@ -1379,7 +1389,7 @@ fn explicitStatementRoster(names: []const []const u8, allow_seal: bool) !bool {
 
 fn validateStatementBegin(req: TxnBeginRequest) !void {
     if (!try explicitStatementRoster(req.participants, false)) return;
-    if (req.external_decision_owner != null or req.source_producer != .ordinary or req.retain_terminal or
+    if (req.external_decision_owner != null or req.source_producer != .ordinary or
         req.restore_staging_scope != null or req.restore_staging_plan_id != null or
         req.document_revision_scope != null or req.sql_locks != null) return error.InvalidTxnRequest;
     const fence = req.route_fence orelse return error.InvalidTxnRequest;
@@ -5252,7 +5262,10 @@ fn executeMultiTableCommitOnce(
     // transaction still has exactly one decision and one ordered seal.
     const roster = try statementParticipants(participants.items);
     if (roster == .cross_table) {
-        if (special_routes or options.retain_terminal) return error.IncompatibleTimeline;
+        // Each participant persists its explicit lineage roster and the
+        // same terminal-retention bit as a single-table statement. This
+        // permits recovery of a lost session reply without a second begin.
+        if (special_routes) return error.IncompatibleTimeline;
         // Entity promotion includes a version predicate on the source and
         // writes to the entity table. Both are ordinary statement members.
         // The source prepare still passes through the owner's fenced writer,
@@ -9261,7 +9274,7 @@ fn statementParticipants(participants: []const ParticipantTxn) !StatementRoster 
         if (member.table_name.len == 0 or fence.route.execution != .replicated or !fence.requires_statement_timeline or
             fence.metadata_group_id != first.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, first.metadata_incarnation) or
             fence.catalog_revision != first.catalog_revision or fence.topology_epoch == 0 or fence.topology_epoch != member.topology_epoch or
-            member.document_revision_handoff != null or member.range_guards.items.len != 0 or member.relational_schema_version != null or
+            member.document_revision_handoff != null or member.relational_schema_version != null or
             member.relational_repair or member.relational_integrity_generation_set != null or member.relational_activation != null or
             member.relational_retirement != null or member.relational_index_maintenance != null or member.integrity.items.len != 0 or
             member.integrity_commands.items.len != 0 or member.source_producer != .ordinary) return error.IncompatibleTimeline;
