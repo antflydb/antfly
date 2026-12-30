@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:antfly:schema:encryption-operation-plan:v1",
+  "title": "Antfly encryption lifecycle plan v1",
+  "description": "One input to scripts/encryption_operation.py --plan FILE or --plan -. This schema checks the common envelope, resource limits, advertised routes and local cohort structure. Use capabilities to choose a route. Omit spec.scope when spec_scope is null. Run plan with the installed adapter before approval.",
+  "$comment": "Use unique JSON fields, integer tokens and at most 1 MiB of input. Those encoding rules, adapter-specific fields, distinct operation IDs, child budgets within the parent, artifact identities, authorization and live safety checks are enforced by the controller and adapters. Example paths and digests are placeholders.",
+  "$ref": "#/$defs/envelope",
+  "oneOf": [
+    {
+      "title": "Local managed operation or retained inventory reconciliation",
+      "properties": {
+        "backend": { "const": "local" },
+        "spec": { "$ref": "#/$defs/implicitScope" }
+      }
+    },
+    {
+      "title": "Detached portable archive",
+      "properties": {
+        "backend": { "const": "local" },
+        "operation": { "enum": ["rewrap", "rotate"] },
+        "spec": {
+          "required": ["scope"],
+          "properties": { "scope": { "const": "portable_archive" }, "members": false }
+        }
+      }
+    },
+    {
+      "title": "Raft or QuePaxa operation within one backend",
+      "properties": {
+        "backend": { "enum": ["raft", "quepaxa"] },
+        "operation": { "enum": ["migrate", "rotate", "rewrap", "restore", "retire"] },
+        "spec": { "$ref": "#/$defs/implicitScope" }
+      }
+    },
+    {
+      "title": "Independently retained voter copy",
+      "properties": {
+        "backend": { "enum": ["raft", "quepaxa"] },
+        "operation": { "enum": ["recover", "rewrap"] },
+        "spec": {
+          "required": ["scope"],
+          "properties": { "scope": { "const": "detached_voter" }, "members": false }
+        }
+      }
+    },
+    {
+      "title": "Hot standby",
+      "properties": {
+        "backend": { "const": "hot_standby" },
+        "operation": { "enum": ["migrate", "rewrap", "recover", "restore", "retire"] },
+        "spec": { "$ref": "#/$defs/implicitScope" }
+      }
+    },
+    { "$ref": "#/$defs/localCohort" }
+  ],
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation_id", "backend", "operation", "limits", "spec"],
+      "properties": {
+        "version": { "const": 1 },
+        "operation_id": {
+          "description": "Choose a fresh nonzero 128-bit ID for each operation and keep it unchanged on retry.",
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[0-9a-f]{32}$",
+          "not": { "const": "00000000000000000000000000000000" }
+        },
+        "backend": { "enum": ["local", "raft", "quepaxa", "hot_standby"] },
+        "operation": { "enum": ["migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire"] },
+        "limits": { "$ref": "#/$defs/limits" },
+        "spec": {
+          "type": "object",
+          "description": "The selected adapter owns the fields beyond scope and members. Use references to protected files for keys and credentials."
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_rows", "memory_bytes", "max_bytes", "concurrency"],
+      "properties": {
+        "max_rows": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "memory_bytes": { "type": "integer", "minimum": 4194304, "maximum": 1125899906842624 },
+        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+        "concurrency": { "const": 1 }
+      }
+    },
+    "implicitScope": {
+      "description": "Omit the scope selector and the cohort wrapper.",
+      "properties": { "scope": false, "members": false }
+    },
+    "localCohort": {
+      "title": "Local managed cohort",
+      "description": "Each member is a complete individual local plan for the parent's operation. Use distinct IDs and disjoint destinations. The controller checks their relationships and the aggregate budget.",
+      "properties": {
+        "backend": { "const": "local" },
+        "spec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["members"],
+          "properties": {
+            "members": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/envelope",
+                "properties": {
+                  "backend": { "const": "local" },
+                  "spec": { "$ref": "#/$defs/implicitScope" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "operation": { "const": "migrate" },
+            "spec": { "properties": { "members": { "items": { "properties": { "operation": { "const": "migrate" } } } } } }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "rotate" },
+            "spec": { "properties": { "members": { "items": { "properties": { "operation": { "const": "rotate" } } } } } }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "rewrap" },
+            "spec": { "properties": { "members": { "items": { "properties": { "operation": { "const": "rewrap" } } } } } }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "recover" },
+            "spec": { "properties": { "members": { "items": { "properties": { "operation": { "const": "recover" } } } } } }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "restore" },
+            "spec": { "properties": { "members": { "items": { "properties": { "operation": { "const": "restore" } } } } } }
+          }
+        },
+        {
+          "properties": {
+            "operation": { "const": "retire" },
+            "spec": { "properties": { "members": { "items": { "properties": { "operation": { "const": "retire" } } } } } }
+          }
+        }
+      ]
+    }
+  },
+  "examples": [
+    {
+      "version": 1,
+      "operation_id": "cec06980795341ff85657641cf57d159",
+      "backend": "local",
+      "operation": "reconcile",
+      "limits": { "max_rows": 16, "max_bytes": 16777216, "memory_bytes": 67108864, "concurrency": 1 },
+      "spec": {
+        "plan": "/srv/antfly/audit/retained-inventory.json",
+        "plan_sha256": "100a8d1043174d66ac9660debe25797256effcdcfda6d38cc7820519e0472bc7",
+        "scopes": ["reports"],
+        "keys": ["file-v1"],
+        "archive_ciphers": []
+      }
+    },
+    {
+      "version": 1,
+      "operation_id": "f16a7b6ab1504556942b5f27a00eb041",
+      "backend": "local",
+      "operation": "recover",
+      "limits": { "max_rows": 64, "max_bytes": 1073741824, "memory_bytes": 67108864, "concurrency": 1 },
+      "spec": {
+        "directory": "/srv/antfly/reports",
+        "directory_owner": "reports",
+        "directory_keyring": "/run/keys/directory.json",
+        "options": "/etc/antfly/managed.json",
+        "operator_secret": "/run/keys/database-operator",
+        "plan": {
+          "operation": "recover",
+          "table": "invoices",
+          "expected_file_id": "1e57d0a71fdf4186ad3c74218349e799",
+          "version": null,
+          "envelope_sha256": "7a2308674983af216aee203c54ba5f55b7273323c53857fd4a54d83493b6c288"
+        }
+      }
+    }
+  ]
+}

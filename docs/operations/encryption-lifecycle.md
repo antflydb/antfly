@@ -8,6 +8,11 @@ the installed controller before choosing a plan.
 python3 scripts/encryption_operation.py capabilities
 ```
 
+Check the plan against the [approved plan schema](encryption-operation-plan-v1.schema.json).
+It covers the operation envelope, supported routes, limits and local cohort
+structure. Preview the exact plan with the installed controller to validate
+the chosen adapter's fields. Live checks run again during execution.
+
 Select an advertised `backend`, `operation` and scope. If `spec_scope` is
 `null`, omit `spec.scope`. Otherwise set it to exactly the advertised value.
 The scope chooses which artifact the operation owns. Keep the backend
