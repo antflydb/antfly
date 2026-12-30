@@ -2977,7 +2977,24 @@ class HybridProofPolicy(unittest.TestCase):
         seed = function_flow(store, "seedStatementCover")
         guard = seed.index('if(!@import("builtin").is_test)@compileError(')
         self.assertLess(guard, seed.index("Ed25519.KeyPair.generateDeterministic("))
-        self.assertLess(guard, seed.index("trytxn.put(trystore_root_enrollment.pqKey("))
+        # Exercise the same verified enrollment path on every scale-test
+        # issuer. No fixture is allowed to seed a verifier row directly.
+        issue = seed.index(".hybridEnrollment(a,incarnation,place.node,place.store,")
+        self.assertLess(guard, issue)
+        self.assertLess(
+            issue,
+            seed.index("trystore.applyStoreRootEnrollmentTxn(&txn,group,enrollment);"),
+        )
+        self.assertNotIn(".pqKey(", seed)
+        fixture = function_flow(source, "signCoverFixture")
+        self.assertLess(
+            fixture.index('if(!@import("builtin").is_test)@compileError('),
+            fixture.index("returnsignCoverUsing("),
+        )
+        self.assertIn(
+            "returnsignCoverUsing(a,intent,installed,&.{signer});",
+            function_flow(source, "signCover"),
+        )
         current = function_flow(store, "statementCurrentPinTxn")
         self.assertIn("self.storeRootEnrollmentTxn(txn,group,", current)
         self.assertIn(
@@ -3951,7 +3968,6 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "enrolledKeyRowTxn"),
                 ("storage/apply_store.zig", "persistRootEnrollmentTxn"),
                 ("storage/apply_store.zig", "validateSnapshotRootEnrollment"),
-                ("storage/apply_store.zig", "seedStatementCover"),
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
                 ("storage/apply_store.zig", "expectReturnTargetPreflight"),
                 ("storage/apply_store.zig", "exerciseNativeSettlement"),
@@ -9125,7 +9141,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     # Includes the four mainline hierarchy and vector
                     # routing fixtures in consumerTests, not live callers.
                     ("table_reads.zig", "consumerTests"): 36,
-                    ("table_reads.zig", "implementationTests"): 24,
+                    ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
                     ("local_search_cohort_test.zig", "checkOwnerPair"): 2,
                     ("local_search_cohort_test.zig", "hybridOwners"): 2,
@@ -11239,6 +11255,197 @@ class StorageKeyPolicy(unittest.TestCase):
             controls.index("trytarget.finish()"),
             controls.index("file.writeStreamingAll("),
         )
+
+    def test_published_graph_reads_pin_before_access_and_recheck_delivery(self):
+        db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
+        cut = db.split("const GraphReadCut = struct", 1)[1]
+        capture = function_flow(cut, "open")
+        self.assertLess(
+            capture.index("Generation.pinPrimary(database)"),
+            capture.index("database.core.store.beginReadTxn()"),
+        )
+        for check in (
+            "errdeferpin.deinit()",
+            "trydatabase.requireNativeRestoreServing(&primary)",
+            "checkExternalReadAdmission(&primary)",
+            "currentIdentityReadGenerationForRequest(requested)",
+            "trydatabase.requireStatementWindow(window)",
+        ):
+            self.assertIn(check, capture)
+        close = function_flow(cut, "deinit")
+        self.assertLess(close.index("primary.abort()"), close.index("pin.deinit()"))
+        edges = function_flow(cut, "edges")
+        self.assertLess(
+            edges.index("entry.apply_mutex.tryLock()"),
+            edges.index("source.requireProjection(&self.primary,entry)"),
+        )
+        self.assertLess(
+            edges.index("source.requireProjection(&self.primary,entry)"),
+            edges.rindex("beginEdgeReadContextWithProof("),
+        )
+        source = db.split("const GraphSourceCut = struct", 1)[1]
+        checkpoint = function_flow(source, "requireProjection")
+        for check in (
+            "checkpoint.status!=.clean",
+            "checkpoint.config_hash!=types.indexConfigHash(entry.config)",
+            "checkpoint.applied_sequence<self.graph_sequence",
+            "checkpoint.applied_sequence>self.sequence",
+        ):
+            self.assertIn(check, checkpoint)
+        for method, operation in (
+            ("graphEdgesForInternalRead", "readGraphEdgesInContext("),
+            (
+                "graphHasIncomingEdgesForInternalReadBoundedAt",
+                "paired.hasIncomingEdgesManyAllocBoundedAt(",
+            ),
+            ("traverseEdges", "traverseWithEdgeReader("),
+            ("getEdges", "paired.read.collectAt("),
+            ("findShortestPathWithOptions", "findShortestPathWithEdgeReader("),
+            ("findKShortestPathsWithOptions", "findKShortestPathsWithEdgeReader("),
+        ):
+            with self.subTest(method=method):
+                body = function_flow(db, method)
+                self.assertLess(
+                    body.index("enterRawRead()"), body.index("GraphReadCut.open(")
+                )
+                self.assertLess(body.index("defercut.deinit()"), body.index(operation))
+                self.assertLess(
+                    body.index(operation), body.rindex("row_policy_lease.check")
+                )
+        hydrate = function_flow(db, "graphHydrateKeysForInternalRead")
+        self.assertLess(
+            hydrate.index("GraphReadCut.open("),
+            hydrate.index("filterGraphKeysWithOrdinalsAlloc("),
+        )
+        self.assertLess(
+            hydrate.index("projectOwnedStoredBytesForSearch("),
+            hydrate.index("tryraw_graph.check()"),
+        )
+        for method, operation, final in (
+            (
+                "executeNamedGraphQueries",
+                "executeGraphQueriesWithSets(",
+                "tryrow_policy_lease.checkCurrent()",
+            ),
+            ("searchGraph", "finishGraphSearch(", "tryraw_graph.check()"),
+        ):
+            body = function_flow(db, method)
+            self.assertLess(body.index("Generation.pinPrimary("), body.index(operation))
+            self.assertLess(body.index(operation), body.index(final))
+
+    def test_named_vector_delivery_binds_captured_and_current_audiences(self):
+        storage = ROOT / "antfly-embedded/src/storage/db"
+        db = (storage / "db.zig").read_text()
+        projection = function_flow(db, "namedVectorProjection")
+        self.assertIn(
+            "req.recorded_context_audienceorelsereturnerror.Forbidden", projection
+        )
+        self.assertIn(
+            "trydb_query_projection.requireProjectionAudience(req.fields,audience)",
+            projection,
+        )
+        self.assertIn("field.len!=prefix.len+name.len", projection)
+        self.assertIn("std.mem.eql(u8,list.index_name,name)", projection)
+        capture = function_flow(db, "captureRankedStatement")
+        self.assertIn("constvector_only=fence!=nullandhybrid", capture)
+        self.assertIn(
+            "constnamed_vectors=vector_onlyandtrynamedVectorProjection(req)", capture
+        )
+        self.assertNotIn("req.recorded_context_audience=null", capture)
+        self.assertLess(
+            capture.index(
+                "tryself.requirePublicationAudienceAt(tryinput.pins[0].documentReadTxn(),req.recorded_context_audience.?)"
+            ),
+            capture.index("input.reader.request.defer_stored_projection=false"),
+        )
+        delivery = function_flow(db, "validateDelivery")
+        self.assertLess(
+            delivery.index(
+                "trystatement.reader.db.requireRecordedContextAudience(audience)"
+            ),
+            delivery.index("if(!statement.unprotected_primary)"),
+        )
+        stamp = function_flow(db, "stampResult")
+        self.assertLess(
+            stamp.index("reported!=reader.generation"),
+            stamp.index("result.identity_read_generation=reader.generation"),
+        )
+
+    def test_ordered_statement_routes_do_not_replicate_local_cache_epochs(self):
+        data = ROOT / "antfly/src/data"
+        entries = (data / "statement_entry.zig").read_text()
+        bind = function_flow(entries, "fromMount")
+        self.assertIn(
+            "ordered.lsm_root_generation=local.api_local_query_contract.backend_current_root_generation",
+            bind,
+        )
+        self.assertIn(".mount_generation=observed.lsm_root_generation", bind)
+        self.assertIn(
+            "route.mount_generation=null", function_flow(entries, "admissionDigest")
+        )
+        self.assertIn(
+            "self.mountedDescriptor()", function_flow(entries, "catalogDigest")
+        )
+        self.assertIn(
+            "parseOwnerControl(", function_flow(entries, "encodeOwnerControl")
+        )
+        for backend in ("runtime", "quepaxa_table"):
+            with self.subTest(backend=backend):
+                src = (data / f"{backend}.zig").read_text()
+                self.assertIn("Target.fromMount(", src)
+                self.assertNotRegex(
+                    src,
+                    r"\.Target(?:\s*=\s*\.)?\s*\{[^{}]*\.descriptor\s*=\s*[\w?.]+\.view\(\)",
+                )
+        owner = (ROOT / "antfly/src/api/kernel_owner_source.zig").read_text()
+        descriptor = function_flow(owner, "statementApplyDescriptor")
+        self.assertLess(
+            descriptor.index(
+                "ordered.lsm_root_generation==table_reads.backend_current_root_generation"
+            ),
+            descriptor.index("self.visibleRootGeneration(group)"),
+        )
+        for method in (
+            "verifyStatementPredecessor",
+            "installStatementAtOrderedEntry",
+            "applyDecodedStatementAtRaftEntry",
+        ):
+            self.assertIn(
+                "self.statementApplyDescriptor(", function_flow(owner, method)
+            )
+
+    def test_successor_claim_rechecks_predecessor_slots_under_the_peer_lock(self):
+        data = ROOT / "antfly/src/data"
+        table = (data / "quepaxa_table.zig").read_text()
+        claim = function_flow(table, "claimInstalledWork")
+        self.assertLess(
+            claim.index("successorClaimClose("),
+            claim.index("self.requireMountedPrefixAfter("),
+        )
+        self.assertLess(
+            claim.index("self.requireMountedPrefixAfter("),
+            claim.index("self.chooseStatement("),
+        )
+        observe = function_flow(
+            table.split("const WorkObservation = struct", 1)[1], "open"
+        )
+        self.assertLess(
+            observe.index("immediatelyPrecedesHandoffs("),
+            observe.index("if(capture.prefix_only)return"),
+        )
+        replay = function_flow(
+            (data / "quepaxa_replica.zig").read_text(), "replayInherited"
+        )
+        self.assertLess(
+            replay.index("deferbinding.inherited=null"),
+            replay.index("tryreplaySuccessor("),
+        )
+        check = function_flow(
+            (data / "quepaxa_replica.zig").read_text(), "requireInheritedEntry"
+        )
+        self.assertIn("binding!=&self.application_binding", check)
+        self.assertIn("self.log.executedCommand(index,bytes)", check)
+        self.assertIn("original.epoch!=term", check)
 
     def test_statement_pins_outlive_each_retained_reader_and_native_cursor(self):
         api = ROOT / "antfly/src/api"

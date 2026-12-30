@@ -43,7 +43,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(antfly-statement-proof-scale-test)
+    targets+=(antfly-statement-proof-scale-test antfly-native-raft-snapshot-test antfly-retained-graph-db-test capi-cypher-test)
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
@@ -61,6 +61,13 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=committed owner apply")
     release_checks+=(
         "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
+        "SQL relation access filters managed joins before decryption and preserves per-alias grants"
+        "SQL relation access narrows managed joins from explicit public prefix functions"
+        "SQL relation access cancels public prefix planning before publishing either bound"
+        "relational index system native Raft snapshot rebuilds protected LEANN bindings in the receiving voter mode"
+        "retained graph statement cut gates encrypted owner probes on visibility, generation and replay"
+        "retained graph statement cut raw admission drains existing calls and rejects new calls throughout policy activation"
+        "capi embedded graph and SQL keep one protected generation per statement owner"
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
         "db dense stored symbolic filter candidate window covers offset pagination"
         "db dense algebraic doc facts feed native dense and sparse symbolic filters"
@@ -361,6 +368,8 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
     -Dtest-filter="membership reducer" \
+    -Dtest-filter="data raft apply store verifies transfer keys" \
+    -Dtest-filter="data raft apply store managed snapshot seals spool" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
     -Dtest-filter="shard state native replay preserves split bounds and statement lineage across control refills" \
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
@@ -373,6 +382,9 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
+    -Dtest-filter="statement proof decoder cannot be inferred" \
+    -Dtest-filter="QuePaxa inherited statement replay" \
+    -Dtest-filter="QuePaxa successor work reasserts" \
     -Dtest-filter="raft DAG" \
     -Dtest-filter="Raft logical publication rejects" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
@@ -399,6 +411,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
+    "${build[@]}" sql-test "${flags[@]}" -- "SQL relation access" 2>&1 | tee -a "$reports/component.log"
     cat "$reports/maintenance.log" >> "$reports/component.log"
 fi
 # Some test owners permit empty filters. A renamed or moved regression
@@ -799,6 +812,15 @@ for required in \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
+    "QuePaxa inherited statement replay requires the verified successor log and ends before mount" \
+    "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" \
+    "statement proof decoder cannot be inferred from an activated storage marker" \
+    "docstore statement timeline native mount verifies the donor and moves sealed receipts across pages" \
+    "storage.db snapshot admission rechecks scan authority at progress rows and completion" \
+    "data raft apply store verifies transfer keys and pins Raft and QuePaxa journals through publication" \
+    "data raft apply store managed snapshot seals spool and logical export for an independent recipient" \
+    "storage.db snapshot admission pins named embedding values and rechecks their source grants" \
+    "retained read client search cohort obtains a published generation for an authorized graph-only traversal" \
     "aggregation completeness over pinned ranked rows requires proof for every clipped group count" \
     "source owner visibility wait bounds descriptor acquisition" \
     "retained read client search cohort cancels routing on the first lookup, refresh and retry" \
