@@ -295,8 +295,10 @@ pub const StdHttpExecutor = struct {
         var adapter = Adapter{ .alloc = alloc, .downstream = downstream };
         var options = wire.requestOptions(req, header_pairs);
         options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else null;
+        try wire.checkOwnerCancellation(req);
         var response = try client.requestToWriter(wire.requestMethod(req.method), req.uri, options, &adapter, null, null);
         defer response.deinit();
+        try wire.checkOwnerCancellation(req);
         try downstream.flush();
     }
 
@@ -485,6 +487,9 @@ pub const StdHttpExecutor = struct {
             })
         else
             null;
+        // The buffered transport runs in a child task. The owner already
+        // polls during the wait and arbitrates completion after joining it.
+        if (self.cfg.usesHttpx(req.uri)) try wire.checkOwnerCancellation(req);
         var state = ControlledRequestState{};
         var group: std.Io.Group = .init;
         try group.concurrent(io, Task.requestTask, .{
