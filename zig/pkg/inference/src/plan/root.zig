@@ -305,6 +305,9 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     // Metal (15 rows) otherwise took the four-row GEMV and differed from the
     // eager embedding in the last bits.
     options.parallel_row_kernels = false;
+    // A forward retries once after a wrong guess, so a new shape may defer
+    // entries the model answered at every other shape.
+    options.share_entry_outcomes = true;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
 }
@@ -373,7 +376,7 @@ pub fn stats_requested() bool {
 
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
-    std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
+    std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined, {d} shared answers", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames, stats.shared_answers });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
     if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
     if (plan.declined_error) |err| {
@@ -3137,6 +3140,105 @@ test "plan compute reuses recorded outcomes of optional operators" {
     // Guided, it is deferred; only the readback runs eagerly.
     try std.testing.expectEqual(@as(u64, 3), plan.stats.eager_calls);
     try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
+}
+
+test "plan compute defers an optional entry at a new shape when the model's plans always saw it answer" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    // zeroTensor answers at two rows and declines at four.
+    const Entry = struct {
+        var inner: ops.ComputeBackend = undefined;
+        var calls: usize = 0;
+        fn zeroTensor(ctx: *anyopaque, rows: usize, dim: usize) anyerror!?ops.CT {
+            calls += 1;
+            if (rows == 4) return null;
+            const zeros = try std.testing.allocator.alloc(f32, rows * dim);
+            defer std.testing.allocator.free(zeros);
+            @memset(zeros, 0);
+            return try inner.vtable.fromFloat32Shape(ctx, zeros, &.{ @intCast(rows), @intCast(dim) });
+        }
+    };
+    Entry.inner = native.cb;
+    Entry.calls = 0;
+    var vtable = native.cb.vtable.*;
+    vtable.zeroTensor = Entry.zeroTensor;
+    const wrapped: ops.ComputeBackend = .{ .ptr = native.cb.ptr, .vtable = &vtable };
+    var guides = compute.Guides.init(a);
+    defer guides.deinit();
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, rows: usize) ![]f32 {
+            const values = try allocator.alloc(f32, rows * 2);
+            defer allocator.free(values);
+            for (values, 0..) |*value, i| value.* = @floatFromInt(i + 1);
+            const ones = try backend.fromFloat32Shape(values, &.{ @intCast(rows), 2 });
+            defer backend.free(ones);
+            const zeros = (try backend.zeroTensor(rows, 2)) orelse try backend.fromFloat32Shape(values, &.{ @intCast(rows), 2 });
+            defer backend.free(zeros);
+            const sum = try backend.add(zeros, ones);
+            defer backend.free(sum);
+            return backend.toFloat32(sum, allocator);
+        }
+    };
+    const options: compute.Options = .{ .guides = &guides, .share_entry_outcomes = true };
+    // Two rows, unguided: the entry is asked and answers.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{2}));
+        const out = try Forward.run(&cb, a, 2);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, out);
+        try std.testing.expectEqual(@as(u64, 2), plan.stats.eager_calls);
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.answered, guides.entryOutcome(.zeroTensor));
+    }
+    // Three rows in a new plan: deferred on the model's record, one fewer
+    // eager call, same values.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{3}));
+        const out = try Forward.run(&cb, a, 3);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, out);
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.eager_calls);
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.shared_answers);
+    }
+    // Four rows: the guess is wrong, the forward diverges, the entry is
+    // marked and asked on the retry, which takes the fallback.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{4}));
+        try std.testing.expectError(error.PlanDiverged, Forward.run(&cb, a, 4));
+        plan.abandon();
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.declined, guides.entryOutcome(.zeroTensor));
+        plan.begin(key("shape", &.{4}));
+        const out = try Forward.run(&cb, a, 4);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 10, 12, 14, 16 }, out);
+    }
+    // Off by default: a plan without the option asks at a new shape.
+    {
+        var fresh = compute.Guides.init(a);
+        defer fresh.deinit();
+        fresh.noteEntry(.zeroTensor, false);
+        const plan = try PlanCompute.create(a, wrapped, .{ .guides = &fresh });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{5}));
+        const out = try Forward.run(&cb, a, 5);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 2), plan.stats.eager_calls);
+        try std.testing.expectEqual(@as(u64, 0), plan.stats.shared_answers);
+    }
 }
 
 test "plan compute releases a failed segment's tensors once, after their last reader" {

@@ -278,8 +278,33 @@ pub const Guides = struct {
     // Immutable, pointer-free schedules can be shared even while a plan
     // is running. A topology miss stays local once the cache fills.
     schedules: std.AutoHashMapUnmanaged(u64, call_ir.Schedule) = .empty,
+    /// What each optional entry has answered at any shape, in any plan of
+    /// the model (`EntryOutcome`), for plans that opt in with
+    /// `Options.share_entry_outcomes`.
+    entry_outcomes: [entry_count]std.atomic.Value(u8) = @splat(.init(@backingInt(EntryOutcome.unknown))),
 
     pub const default_max_plans = 64;
+    const entry_count = @typeInfo(Op).@"enum".field_names.len;
+
+    /// `unknown` until the entry is first asked; `answered` while every ask
+    /// at every shape answered; `declined` once one declined. An entry that
+    /// declined is asked again at each new shape.
+    pub const EntryOutcome = enum(u8) { unknown, answered, declined };
+
+    pub fn entryOutcome(self: *const Guides, op: Op) EntryOutcome {
+        return @fromBackingInt(@intCast(self.entry_outcomes[@backingInt(op)].load(.monotonic)));
+    }
+
+    /// Record one ask of `op`. A decline is final; an answer only sets an
+    /// entry that has never declined.
+    pub fn noteEntry(self: *Guides, op: Op, declined: bool) void {
+        const slot = &self.entry_outcomes[@backingInt(op)];
+        if (declined) {
+            slot.store(@backingInt(EntryOutcome.declined), .monotonic);
+            return;
+        }
+        _ = slot.cmpxchgStrong(@backingInt(EntryOutcome.unknown), @backingInt(EntryOutcome.answered), .monotonic, .monotonic);
+    }
 
     const Recorded = struct { records: []CallRecord, last_use: u64 };
 
@@ -408,6 +433,9 @@ pub const Stats = struct {
     eager_calls: u64 = 0,
     /// Optional operators answered from the recorded outcome.
     predicted_null: u64 = 0,
+    /// Optional entries deferred on the model's record at other shapes
+    /// (`Options.share_entry_outcomes`).
+    shared_answers: u64 = 0,
     dead_nodes: u64 = 0,
     fused_nodes: u64 = 0,
     /// Nodes run inside a backend rewrite, and rewrites that declined.
@@ -534,6 +562,14 @@ pub const Options = struct {
     /// entries the backend takes (shapes that never repeat, such as prompt
     /// chunks, then pay one recording instead of two).
     assume_optional_answers: bool = false,
+    /// With `guides`: an optional entry nothing has answered at these exact
+    /// operands is expected to answer when it has answered at every shape
+    /// any plan of the model asked it (`Guides.entryOutcome`), so a forward
+    /// at a new shape defers it instead of ending its segment to ask. A
+    /// wrong guess surfaces as `error.PlanDiverged`, the entry is asked from
+    /// then on, and the caller retries the forward once (`root.runCached`
+    /// does). Off for callers that cannot retry.
+    share_entry_outcomes: bool = false,
     /// What architecture code sees of the wrapped backend's
     /// `VTable.regions`. `hidden`: nothing, so it takes its generic
     /// fallbacks (for models converted to plans). `fallback`: the regions
@@ -2244,6 +2280,7 @@ pub const PlanCompute = struct {
     fn requirePredicted(self: *PlanCompute, comptime op: Op, stored: *const Wrapper(op).Arguments, result: ?CT) !CT {
         return result orelse {
             self.outcomes.put(self.allocator, Wrapper(op).shapeKey(stored), .mixed) catch {};
+            if (self.options.guides) |guides| guides.noteEntry(op, true);
             return error.PlanDiverged;
         };
     }
@@ -2777,17 +2814,28 @@ pub const PlanCompute = struct {
     /// forwards. Null when it has to be asked. A wrong `true` only sends the
     /// caller down its fallback; a wrong `false` surfaces as `PlanDiverged`
     /// when the node runs and is not predicted again.
-    fn expectNull(self: *PlanCompute, sig: u64, shape: u64) ?bool {
+    fn expectNull(self: *PlanCompute, sig: u64, shape: u64, op: Op) ?bool {
         if (self.guard(sig)) |recorded| return recorded;
         if (self.key == null) return null;
-        return switch (self.outcomes.get(shape) orelse return if (self.options.assume_optional_answers) false else null) {
+        return switch (self.outcomes.get(shape) orelse return self.expectUnseen(op)) {
             .declined => true,
             .answered => false,
             .mixed => null,
         };
     }
 
-    fn learn(self: *PlanCompute, shape: u64, declined: bool) void {
+    /// An optional entry never asked at these operands.
+    fn expectUnseen(self: *PlanCompute, op: Op) ?bool {
+        if (self.options.assume_optional_answers) return false;
+        if (!self.options.share_entry_outcomes) return null;
+        const guides = self.options.guides orelse return null;
+        if (guides.entryOutcome(op) != .answered) return null;
+        self.stats.shared_answers += 1;
+        return false;
+    }
+
+    fn learn(self: *PlanCompute, shape: u64, op: Op, declined: bool) void {
+        if (self.options.guides) |guides| guides.noteEntry(op, declined);
         const entry = self.outcomes.getOrPut(self.allocator, shape) catch return;
         const seen: Outcome = if (declined) .declined else .answered;
         if (!entry.found_existing) {
@@ -3659,7 +3707,7 @@ fn Wrapper(comptime op: Op) type {
         fn ask(self: *PlanCompute, args: *const Args, sig: u64) R {
             const result = eager(self, args, sig);
             if (comptime fallible and @typeInfo(Payload(R)) == .optional and traits.entry(op).behavior != .stateful) {
-                if (result) |value| self.learn(shapeKey(args), value == null) else |_| {}
+                if (result) |value| self.learn(shapeKey(args), op, value == null) else |_| {}
             }
             return result;
         }
@@ -3739,6 +3787,7 @@ fn Wrapper(comptime op: Op) type {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
                 self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
+                if (self.options.guides) |guides| guides.noteEntry(op, true);
                 return error.PlanDiverged;
             } else result;
             if (comptime @TypeOf(value) == CT) {
@@ -3883,7 +3932,7 @@ fn Wrapper(comptime op: Op) type {
                 logDivergeIfPending(self, args);
             }
             if (nullable) {
-                const predicted = self.expectNull(sig, shapeKey(args));
+                const predicted = self.expectNull(sig, shapeKey(args), op);
                 logDivergeIfPending(self, args);
                 const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
@@ -4005,7 +4054,7 @@ fn Wrapper(comptime op: Op) type {
                     // without ending the segment. Its caller takes the same
                     // fallback either way.
                     if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
-                        if (self.expectNull(sig, shapeKey(&args)) orelse false) {
+                        if (self.expectNull(sig, shapeKey(&args), op) orelse false) {
                             self.stats.predicted_null += 1;
                             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
                             return null;
