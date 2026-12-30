@@ -71,13 +71,17 @@ fn configure(db: anytype, a: std.mem.Allocator) !void {
 }
 
 fn ingest(db: anytype, rows: usize, controlled: bool) !u64 {
+    return ingestRange(db, 0, rows, controlled);
+}
+
+fn ingestRange(db: anytype, first: usize, rows: usize, controlled: bool) !u64 {
     const routing = rows == 65536 and try studyMode() == .routing;
     var pending: [128]types.BatchWrite = undefined;
     var held = false;
     defer if (held) db.abortDenseAutoBulkIngestSession();
-    var start: usize = 0;
+    var start = first;
     while (start < rows) : (start += pending.len) {
-        if (controlled and start == pending.len) {
+        if (controlled and start == @max(first, pending.len)) {
             try db.waitForCurrentSyncLevel(.full_index);
             try db.beginDenseAutoBulkIngestSession();
             held = true;
@@ -205,8 +209,13 @@ fn searchSample(db: anytype, rows: usize, q: usize, work: ?*Work, sample: ?*Samp
         const scorer = execution.passage_selected orelse return error.MissingRouteDecision;
         if (sample) |s| {
             s.exact = std.mem.eql(u8, scorer, "exact_native_filter");
-            if (s.interleaved and (profile.native_filter_candidate_count != rows / groups.len or
-                (s.exact and profile.exact_candidate_count != rows / groups.len))) return error.WrongFilterPopulation;
+            if (s.interleaved) {
+                // Row zero belongs to the first group, so a partial last
+                // cycle gives the first rows % groups.len groups one extra row.
+                const population = rows / groups.len + @as(usize, @intFromBool(q % groups.len < rows % groups.len));
+                if (profile.native_filter_candidate_count != population or
+                    (s.exact and profile.exact_candidate_count != population)) return error.WrongFilterPopulation;
+            }
             if (s.tier) |t| {
                 if (profile.native_filter_candidate_count != tiers[t].rows) return error.WrongFilterPopulation;
                 if (s.exact and profile.exact_candidate_count != tiers[t].rows) return error.IncompleteExactScan;
@@ -343,7 +352,34 @@ const Snapshot = struct {
     }
 };
 
-fn load(comptime DB: type, active: *DB, db: *DB, rows: usize, controlled: bool) !void {
+// Test-only stable tip. The fixture owns the catalog and the sole writer.
+// Serialize with normal backup/publication and index mutation, without
+// taking DB admission or promoting the generation to mutation authority.
+fn consolidate(db: anytype) !void {
+    const entry = db.core.index_manager.denseIndex("vec") orelse return error.IndexNotFound;
+    const deadline = now() + 30 * std.time.ns_per_s;
+    while (now() < deadline) {
+        if (db.core.index_manager.native_backup_pin_mu.tryLock()) {
+            defer db.core.index_manager.native_backup_pin_mu.unlock();
+            if (entry.apply_mutex.tryLock()) {
+                defer entry.apply_mutex.unlock();
+                _ = try entry.index.requestExperimentalPostingFullCheckpointForReadiness();
+                _ = try entry.index.finishExperimentalPostingCheckpointForReadiness();
+                if (!entry.index.nativePostingBaseHasVectors()) return error.MissingPostingBase;
+                return;
+            }
+        }
+        platform.time.sleepNs(std.time.ns_per_ms);
+    }
+    return error.CheckpointAdmissionTimeout;
+}
+
+fn load(comptime DB: type, active: *DB, db: *DB, rows: usize, controlled: bool, seed_rows: usize) !void {
+    if (seed_rows != 0) {
+        _ = try ingest(db, seed_rows, true);
+        try consolidate(db);
+        emit("seed", .{ .rows = seed_rows });
+    }
     const before = try Snapshot.sample();
     var reader: Serving(DB) = .{ .db = active, .start = now() };
     const thread = try std.Thread.spawn(.{}, Serving(DB).runReader, .{&reader});
@@ -352,18 +388,34 @@ fn load(comptime DB: type, active: *DB, db: *DB, rows: usize, controlled: bool) 
         reader.stop.store(now(), .release);
         thread.join();
     };
-    const ack = try ingest(db, rows, controlled);
+    const ack = try ingestRange(db, seed_rows, rows, controlled);
     const searchable = now();
-    reader.stop.store(searchable, .release);
+    if (seed_rows != 0) {
+        // This interval includes concurrent serving. It excludes seed creation
+        // and any automatic checkpoints that completed before catch-up.
+        const prior = try Snapshot.sample();
+        emit("rewrite_start", .{ .rows = rows });
+        const start = now();
+        try consolidate(db);
+        const elapsed = now() - start;
+        const after = try Snapshot.sample();
+        emit("rewrite", .{
+            .elapsed_us = elapsed / std.time.ns_per_us,
+            .device = try after.io.difference(prior.io),
+        });
+    }
+    const end = if (seed_rows != 0) now() else searchable;
+    reader.stop.store(end, .release);
     thread.join();
     joined = true;
     if (reader.failure) |err| return err;
-    const scheduled = (searchable - reader.start + interval - 1) / interval;
+    const scheduled = (end - reader.start + interval - 1) / interval;
     if (reader.first_end >= ack or reader.completed > scheduled) return error.NoConcurrentIngestion;
     try (try Snapshot.sample()).report(before, "load", 0);
     emit("load", .{
         .ack_us = (ack - reader.start) / std.time.ns_per_us,
         .searchable_us = (searchable - reader.start) / std.time.ns_per_us,
+        .serving_us = (end - reader.start) / std.time.ns_per_us,
         .completed = reader.completed,
         .skipped = scheduled - reader.completed,
         .latency = try distribution(reader.times[0..reader.completed]),
@@ -579,6 +631,10 @@ fn truth(rows: usize, answers: []const Result) !void {
 // remain in a pinned WAL at checkpoint time. An empty plan would preserve
 // the digest too, so require the native range scorer on both opens.
 pub fn checkSubgroupPublication(comptime DB: type, path: []const u8) !void {
+    return checkPublication(DB, path, 0);
+}
+
+fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usize) !void {
     const rows = 8192;
     const a = std.heap.page_allocator;
     var first: [8]Result = undefined;
@@ -597,17 +653,29 @@ pub fn checkSubgroupPublication(comptime DB: type, path: []const u8) !void {
         defer db.closeOwned();
         if (iteration == 0) {
             try configure(db, a);
-            _ = try ingest(db, rows, true);
+            if (seed_rows != 0) {
+                _ = try ingest(db, seed_rows, true);
+                try consolidate(db);
+            }
+            _ = try ingestRange(db, seed_rows, rows, true);
+            if (seed_rows != 0) {
+                for (&first, 0..) |*expected, q| {
+                    var work = Work{};
+                    var request = Sample{ .mode = "hbc", .interleaved = true };
+                    expected.* = try searchSample(db, rows, q, &work, &request);
+                }
+                try consolidate(db);
+            }
             try db.runUntilIdle();
             try db.sync(false);
         }
         try db.waitForCurrentSyncLevel(.full_index);
         for (&first, 0..) |*expected, q| {
             var work = Work{};
-            var request = Sample{ .mode = "hbc" };
+            var request = Sample{ .mode = "hbc", .interleaved = seed_rows != 0 };
             const answer = try searchSample(db, rows, q, &work, &request);
-            try std.testing.expect(work.hbc_subgroup_leaves_scored != 0);
-            if (iteration == 0) {
+            if (seed_rows == 0) try std.testing.expect(work.hbc_subgroup_leaves_scored != 0);
+            if (iteration == 0 and seed_rows == 0) {
                 expected.* = answer;
             } else {
                 try std.testing.expectEqualSlices(u32, &expected.ids, &answer.ids);
@@ -777,6 +845,7 @@ fn reportCache(cache: *const Cache, manager: *Manager, phase: []const u8) void {
 }
 
 pub fn run(comptime DB: type, temporary_path: []const u8, schedule: []const u8) !void {
+    if (std.mem.eql(u8, schedule, "check-seed")) return checkPublication(DB, temporary_path, 6144);
     const controlled = std.mem.eql(u8, schedule, "controlled");
     if (!controlled and !std.mem.eql(u8, schedule, "live")) return error.InvalidSchedule;
     const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 65536;
@@ -828,7 +897,9 @@ pub fn run(comptime DB: type, temporary_path: []const u8, schedule: []const u8) 
         });
         defer db.closeOwned();
         try configure(db, a);
-        try load(DB, active, db, rows, controlled);
+        const seed_rows = platform.env.getenvUsize("ANTFLY_BENCH_PASSAGE_SEED_ROWS") orelse 0;
+        if (seed_rows != 0 and (!controlled or fixed != null or study != .none or callers != 1 or !std.mem.eql(u8, route, "hbc") or seed_rows < active_rows or seed_rows % 128 != 0 or seed_rows > rows - 1024)) return error.InvalidSeed;
+        try load(DB, active, db, rows, controlled, seed_rows);
         try pass(db, &manager, rows, answers, "indexed");
         const table = cache.snapshotStats().run_table_index;
         emit("navigation", .{
