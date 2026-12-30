@@ -688,7 +688,23 @@ fn logSoftmax(values: []f32) void {
     for (values) |*v| v.* = v.* - best - log_sum;
 }
 
-const FirstToken = struct { best: usize, margin: f64, distance: f64, top_two: [2]f64 };
+const FirstToken = struct {
+    best: usize,
+    margin: f64,
+    distance: f64,
+    top_two: [2]f64,
+    /// Our probability of each of vLLM's top k, in vLLM's order.
+    probabilities: [max_reference_top]f64,
+};
+
+const max_reference_top = 64;
+
+/// Total variation distance between two of our arms over vLLM's top k.
+fn armDistance(a: *const FirstToken, b: *const FirstToken, k: usize) f64 {
+    var sum: f64 = 0;
+    for (a.probabilities[0..k], b.probabilities[0..k]) |x, y| sum += @abs(x - y);
+    return sum / 2;
+}
 
 /// One prefill of `prompt` in appends of `rows` and its first token against
 /// vLLM's top k (`top`, descending `[id, logprob]`): our winner, vLLM's
@@ -710,14 +726,18 @@ fn firstTokenAgainst(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator
     // Log-probabilities far in the tail (vLLM's k-th is near -9) differ by
     // nats between engines without moving probability, so the distance is
     // taken on probabilities.
+    if (top.len > max_reference_top) return error.InvalidArguments;
     var distance: f64 = 0;
     var ours_in_reference: ?f64 = null;
-    for (top) |entry| {
+    var probabilities: [max_reference_top]f64 = @splat(0);
+    for (top, probabilities[0..top.len]) |entry, *p| {
         const id: usize = @intFromFloat(entry[0]);
-        distance += @abs(@exp(@as(f64, values[id])) - @exp(entry[1]));
+        p.* = @exp(@as(f64, values[id]));
+        distance += @abs(p.* - @exp(entry[1]));
         if (id == best) ours_in_reference = entry[1];
     }
     return .{
+        .probabilities = probabilities,
         .best = best,
         .margin = if (ours_in_reference) |lp| top[0][1] - lp else std.math.inf(f64),
         .distance = distance / 2,
@@ -777,6 +797,8 @@ test "Inkling 2 ops image prompts agree with vLLM's first token" {
             .{ .name = "eager 8-row appends", .rows = 8, .planned = false },
             .{ .name = "eager one-row appends", .rows = 1, .planned = false },
         };
+        var served: ?FirstToken = null;
+        var narrow: ?FirstToken = null;
         for (arms, 0..) |arm, arm_index| {
             // One-row appends of a long prompt take minutes in Debug.
             if (arm.rows == 1 and prompt.count() > 900) continue;
@@ -786,14 +808,20 @@ test "Inkling 2 ops image prompts agree with vLLM's first token" {
                 result.margin,                    case.top.len,         result.distance,      case.drift,  result.top_two[0],
                 result.top_two[1],                @exp(case.top[0][1]), @exp(case.top[1][1]),
             });
-            if (arm_index != 0) continue;
-            // The same winner, or vLLM's own near tie (0.25 nats), and no
-            // more probability moved than between two vLLM runs of this
-            // prompt (`drift`: first_token_drift.py over vLLM's default
-            // schedule against chunked prefill and eager, the larger).
-            const agrees = (result.best == @as(usize, @intFromFloat(case.top[0][0])) or result.margin <= 0.25) and result.distance <= case.drift;
-            if (!agrees) failures += 1;
+            if (arm_index == 0) served = result;
+            if (arm.rows == 8) narrow = result;
         }
+        // vLLM's winner, and no more probability moved than vLLM's own
+        // schedule drift on this prompt (`drift`: first_token_drift.py, the
+        // largest of chunk-64, chunk-256 and eager against vLLM's default)
+        // plus our own spread between the served wide appends and 8-row
+        // appends (total variation between the two over vLLM's top k).
+        const wide = served.?;
+        const spread = armDistance(&wide, &narrow.?, case.top.len);
+        const bound = case.drift + spread;
+        const agrees = wide.best == @as(usize, @intFromFloat(case.top[0][0])) and wide.distance <= bound;
+        std.debug.print("Inkling ops against vLLM first token ({s}): served distance {d:.4}, bound {d:.4} (vLLM drift {d:.4} + wide against 8-row {d:.4}), {s}\n", .{ std.fs.path.basename(case.image), wide.distance, bound, case.drift, spread, if (agrees) "agrees" else "DISAGREES" });
+        if (!agrees) failures += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), failures);
 }

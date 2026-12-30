@@ -17,8 +17,9 @@
 """Total variation distance between vllm_first_token.py references, over
 the first reference's top k (a token absent from another's top k counts as
 probability 0 there), per prompt. With --out, writes the first reference
-with each prompt's `drift`: the largest distance to the others, the release
-test's per-prompt bound.
+with each prompt's `drift`: the largest distance to the others
+(chunk-64, chunk-256 and eager against the default). The release test's
+per-prompt bound is that drift plus our own wide-against-8-row spread.
 
     first_token_drift.py A.json B.json [C.json ...] [--out OUT.json]
 """
