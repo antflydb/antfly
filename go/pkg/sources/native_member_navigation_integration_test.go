@@ -33,6 +33,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The Lite smoke runs on one shard and does not retain cross-request cuts.
+// Keep the multi-shard continuation checks mandatory on the native owner.
+func nativeMemberLite() bool {
+	return os.Getenv("ANTFLY_SOURCE_SMOKE_ENGINE") == "lite"
+}
+
+func nativeMemberShards() int {
+	if nativeMemberLite() {
+		return 1
+	}
+	return 3
+}
+
 func TestNativeMemberNavigationIntegration(t *testing.T) {
 	endpoint := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT")
 	binary := os.Getenv("GREPAF_TEST_BINARY")
@@ -48,7 +61,7 @@ func TestNativeMemberNavigationIntegration(t *testing.T) {
 		}},
 		"pieces": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "pieces", "field": "text"}}},
 	}
-	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 3, "indexes": indexes})
+	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": nativeMemberShards(), "indexes": indexes})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 	records := map[string]any{}
@@ -159,7 +172,8 @@ func TestNativeMemberNavigationIntegration(t *testing.T) {
 	require.Error(t, err, "public requests must reject private parent admission")
 }
 
-// Current readiness must never certify a retained cut containing unfinished work.
+// Later completion must not make a generated member visible at an older cut.
+// Lite exposes live statements only, so verify each side of generation there.
 func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 	endpoint := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT")
 	if endpoint == "" {
@@ -167,7 +181,7 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 	}
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var startOnce, releaseOnce sync.Once
+	var startOnce sync.Once
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		startOnce.Do(func() { close(started) })
@@ -179,17 +193,30 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 		content := `{"items":[{"item":0,"value":{"text":"finished summary"}}]}`
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "fixture", "object": "chat.completion", "model": "gpt-4o-mini", "choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}}})
 	}))
-	defer func() {
-		releaseOnce.Do(func() { close(release) })
-		provider.Close()
-	}()
+	defer provider.Close()
+	finishGeneration := sync.OnceFunc(func() { close(release) })
 	publisher := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("native_cut_%d", time.Now().UnixNano())
 	producer, _ := json.Marshal(map[string]any{"type": "generator", "config": map[string]any{"generator": map[string]any{"provider": "openai", "model": "gpt-4o-mini", "url": provider.URL + "/v1", "api_key": "fixture"}, "output": "json_schema", "output_schema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}, "required": []string{"text"}, "additionalProperties": false}}})
 	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "indexes": map[string]any{"summaries": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary", "field": "text"}}, "enrichments": []any{map[string]any{"name": "input", "kind": "asset", "template": "{{content.text}}", "producer": json.RawMessage(`{"type":"copy"}`)}, map[string]any{"name": "summary", "kind": "asset", "source_artifact_name": "input", "content_type": "application/json", "producer": json.RawMessage(producer)}}}}})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
-	require.NoError(t, publisher.Batch(t.Context(), table, map[string]any{"source-doc": map[string]any{"content": map[string]any{"text": "draft text"}}}, nil))
+	defer finishGeneration() // Unblock the producer before deleting its table on failure.
+	// Deliberately pin a read after the primary write and before generation.
+	// Publisher.Batch waits for full_index, which depends on the generator
+	// that this test only releases after capturing its snapshot.
+	ack, err := publisher.call(t.Context(), "POST", tablePath(table)+"/batch", map[string]any{
+		"sync_level": "write",
+		"inserts":    map[string]any{"source-doc": map[string]any{"content": map[string]any{"text": "draft text"}}},
+	})
+	require.NoError(t, err)
+	var batch struct {
+		Inserted int    `json:"inserted"`
+		Status   string `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal(ack, &batch))
+	require.Equal(t, 1, batch.Inserted)
+	require.Equal(t, "committed", batch.Status)
 	select {
 	case <-started:
 	case <-time.After(30 * time.Second):
@@ -206,17 +233,67 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &initial))
 	require.False(t, initial.Status.Milestones.Complete.Reached)
 	incarnation := initial.Status.Incarnation
-	raw, err = publisher.call(t.Context(), "POST", tablePath(table)+"/query", map[string]any{"query": map[string]any{"match_all": map[string]any{}}, "fields": []string{}, "order_by": []any{map[string]any{"field": "_id"}}, "limit": 1})
-	require.NoError(t, err)
-	var captured struct {
-		Responses []struct {
-			Snapshot string `json:"remote_snapshot"`
-		} `json:"responses"`
+	type page struct {
+		queryFreshness
+		Status int `json:"status"`
+		Hits   struct {
+			Total struct {
+				Value    int    `json:"value"`
+				Relation string `json:"relation"`
+			} `json:"total"`
+			Hits []struct {
+				ID     string `json:"_id"`
+				Source struct {
+					Text string `json:"text"`
+				} `json:"_source"`
+			} `json:"hits"`
+		} `json:"hits"`
 	}
-	require.NoError(t, json.Unmarshal(raw, &captured))
-	require.Len(t, captured.Responses, 1)
-	require.NotEmpty(t, captured.Responses[0].Snapshot)
-	releaseOnce.Do(func() { close(release) })
+	read := func(body map[string]any) page {
+		t.Helper()
+		raw, err := publisher.call(t.Context(), "POST", tablePath(table)+"/query", body)
+		require.NoError(t, err)
+		var result struct {
+			Responses []page `json:"responses"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &result))
+		require.Len(t, result.Responses, 1)
+		r := result.Responses[0]
+		require.Equal(t, http.StatusOK, r.Status, "%s", raw)
+		require.True(t, r.readable(), "%s", raw)
+		return r
+	}
+	parent := read(map[string]any{
+		"query": map[string]any{"match_all": map[string]any{}}, "fields": []string{},
+		"order_by": []any{map[string]any{"field": "_id"}}, "limit": 1,
+	})
+	require.Len(t, parent.Hits.Hits, 1)
+	require.Equal(t, "source-doc", parent.Hits.Hits[0].ID)
+	query := map[string]any{
+		"hierarchy": map[string]any{"children": map[string]any{
+			"parent": map[string]any{"level": "source", "id": "source-doc"},
+			"level":  "member", "artifact": "summary",
+		}},
+		"fields": []string{"text"}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 1,
+	}
+	if nativeMemberLite() {
+		require.True(t, parent.LiveRead)
+		require.Empty(t, parent.Snapshot)
+	} else {
+		require.NotEmpty(t, parent.Snapshot)
+		query["remote_snapshot"] = parent.Snapshot
+	}
+	unpublished := func() {
+		t.Helper()
+		r := read(query)
+		require.Equal(t, parent.queryFreshness, r.queryFreshness)
+		require.Empty(t, r.Hits.Hits)
+		require.Zero(t, r.Hits.Total.Value)
+		// An empty enumeration is a lower bound, not a coverage certificate.
+		require.Equal(t, "gte", r.Hits.Total.Relation)
+	}
+	unpublished()
+	finishGeneration()
 	require.Eventually(t, func() bool {
 		raw, err := publisher.call(t.Context(), "GET", tablePath(table)+"/indexes/summaries", nil)
 		if err != nil {
@@ -230,22 +307,13 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 		}
 		return json.Unmarshal(raw, &body) == nil && body.Status.Milestones.Complete.Reached && body.Status.Incarnation == incarnation
 	}, 60*time.Second, 50*time.Millisecond)
-	query := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"parent": map[string]any{"level": "source", "id": "source-doc"}, "level": "member", "artifact": "summary"}}, "fields": []string{"text"}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 1, "remote_snapshot": captured.Responses[0].Snapshot}
-	raw, err = publisher.call(t.Context(), "POST", tablePath(table)+"/query", query)
-	if err == nil {
-		var result struct {
-			Responses []struct {
-				Status int `json:"status"`
-			} `json:"responses"`
-		}
-		require.NoError(t, json.Unmarshal(raw, &result))
-		require.Len(t, result.Responses, 1)
-		require.NotEqual(t, 200, result.Responses[0].Status, "current completion certified an incomplete retained cut: %s", raw)
+	if parent.Snapshot != "" {
+		unpublished()
+		delete(query, "remote_snapshot")
 	}
-	delete(query, "remote_snapshot")
-	raw, err = publisher.call(t.Context(), "POST", tablePath(table)+"/query", query)
-	require.NoError(t, err)
-	require.Contains(t, string(raw), "finished summary")
+	current := read(query)
+	require.Len(t, current.Hits.Hits, 1)
+	require.Equal(t, "finished summary", current.Hits.Hits[0].Source.Text)
 }
 
 func TestNativeMemberBatchIntegration(t *testing.T) {
@@ -255,7 +323,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	}
 	publisher := &Publisher{Endpoint: endpoint}
 	table := fmt.Sprintf("native_batch_%d", time.Now().UnixNano())
-	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 3, "indexes": map[string]any{"summary_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary"}}, "enrichments": []any{map[string]any{"name": "summary", "kind": "asset", "template": "Tuesday", "producer": json.RawMessage(`{"type":"copy"}`)}}}}})
+	_, err := publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": nativeMemberShards(), "indexes": map[string]any{"summary_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": "summary"}}, "enrichments": []any{map[string]any{"name": "summary", "kind": "asset", "template": "Tuesday", "producer": json.RawMessage(`{"type":"copy"}`)}}}}})
 	require.NoError(t, err)
 	defer publisher.call(context.Background(), "DELETE", tablePath(table), nil)
 	records := map[string]any{}
@@ -328,15 +396,18 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 		}
 		require.Len(t, result.Responses[0].Hits.Hits, expected)
 	}
-	// A direct public traversal establishes its own retained snapshot, and its
-	// continuation resumes across two independent source prefixes.
+	// Traverse both source prefixes in one live statement on Lite and
+	// across a retained snapshot and its continuation on the local owner.
 	query := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"parent": map[string]any{"level": "source", "ids": []string{"doc-0000", "doc-0001"}}, "level": "member", "artifact": "summary"}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 1}
+	if nativeMemberLite() {
+		query["limit"] = 2 // Both prefixes must be visible in the same live statement.
+	}
 	raw, err := publisher.call(t.Context(), "POST", tablePath(table)+"/query", query)
 	require.NoError(t, err)
 	var first struct {
 		Responses []struct {
-			Snapshot string `json:"remote_snapshot"`
-			Hits     struct {
+			queryFreshness
+			Hits struct {
 				Hits []struct {
 					ID   string `json:"_id"`
 					Sort []any  `json:"_sort"`
@@ -346,13 +417,23 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(raw, &first))
 	require.Len(t, first.Responses, 1)
+	if nativeMemberLite() {
+		require.True(t, first.Responses[0].LiveRead)
+		require.Empty(t, first.Responses[0].Snapshot)
+		hits := first.Responses[0].Hits.Hits
+		require.Len(t, hits, 2)
+		require.NotEqual(t, hits[0].ID, hits[1].ID)
+		return
+	}
 	require.NotEmpty(t, first.Responses[0].Snapshot)
 	require.Len(t, first.Responses[0].Hits.Hits, 1)
+	require.NotEmpty(t, first.Responses[0].Hits.Hits[0].Sort)
 	query["remote_snapshot"], query["search_after"] = first.Responses[0].Snapshot, first.Responses[0].Hits.Hits[0].Sort
 	raw, err = publisher.call(t.Context(), "POST", tablePath(table)+"/query", query)
 	require.NoError(t, err)
 	var second struct {
 		Responses []struct {
+			queryFreshness
 			Hits struct {
 				Hits []struct {
 					ID string `json:"_id"`
@@ -362,6 +443,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(raw, &second))
 	require.Len(t, second.Responses, 1)
+	require.Equal(t, first.Responses[0].Snapshot, second.Responses[0].Snapshot)
 	require.Len(t, second.Responses[0].Hits.Hits, 1)
 	require.NotEqual(t, first.Responses[0].Hits.Hits[0].ID, second.Responses[0].Hits.Hits[0].ID)
 }
