@@ -33,6 +33,10 @@ const Options = struct {
     paired: bool = false,
     decoder: ?[]const u8 = null,
     limit: usize = 64,
+    head: ?[]const u8 = null,
+    encoder: ?[]const u8 = null,
+    prompts: ?[]const u8 = null,
+    task: ?[]const u8 = null,
 
     fn parse(args: []const []const u8) !Options {
         var out = Options{};
@@ -55,9 +59,21 @@ const Options = struct {
                 out.control = value;
             } else if (std.mem.eql(u8, key, "--decoder")) {
                 out.decoder = value;
+            } else if (std.mem.eql(u8, key, "--span-head")) {
+                out.head = value;
+            } else if (std.mem.eql(u8, key, "--encoder")) {
+                out.encoder = value;
+            } else if (std.mem.eql(u8, key, "--prompts")) {
+                out.prompts = value;
+            } else if (std.mem.eql(u8, key, "--task")) {
+                out.task = value;
             } else if (std.mem.eql(u8, key, "--max-tokens")) {
                 out.limit = try std.fmt.parseInt(usize, value, 10);
             } else return error.InvalidArguments;
+        }
+        if (out.head != null or out.encoder != null or out.prompts != null or out.task != null) {
+            if (out.head == null or out.encoder == null or out.prompts == null or out.task == null or out.full == null or out.decoder == null) return error.IncompleteHybridEvaluation;
+            if (out.projection != null or out.control != null) return error.InvalidArguments;
         }
         if (out.paired and out.decoder == null) return error.MissingDecoder;
         if (out.limit == 0 or out.limit > 512) return error.InvalidMaxTokens;
@@ -84,12 +100,12 @@ fn indexTraining(a: A, split: *metrics.Split, path: []const u8) !usize {
     return count;
 }
 
-fn reference(tmp: A, decoder: *service.PooledDecoder, item: Example) ![]const u8 {
+fn reference(tmp: A, tok: @import("inference_tokenizer").Tokenizer, item: Example) ![]const u8 {
     if (item.prompt_ids.len == 0 or item.prompt_ids.len > 512 or item.answer_ids.len == 0 or item.answer_ids.len > 128) return error.InvalidTrainingSequence;
     for (item.answer_ids, 0..) |id, i| {
         if (id == 258880 or ((id == 1 or id == 50 or id == 106) and i + 1 != item.answer_ids.len)) return error.InvalidAnswerToken;
     }
-    const text = try service.decodeAnswer(tmp, decoder.tok, item.answer_ids);
+    const text = try service.decodeAnswer(tmp, tok, item.answer_ids);
     if (text.len == 0) return error.EmptyReferenceAnswer;
     return text;
 }
@@ -117,6 +133,11 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
     const training_examples = try indexTraining(a, &split, args.rest[0]);
     const data = try file.readFileMax(a, args.rest[1], max_manifest);
     defer a.free(data);
+
+    if (opts.head != null) {
+        if (comptime !@import("../architectures/built.zig").has(.embedding_gemma2)) return error.ArchitectureNotBuilt;
+        return evaluateHybrid(a, io, args.model, opts, data, &split, training_examples);
+    }
 
     var models: [4]Model = undefined;
     const base = try service.Weights.create(io, args.model, true);
@@ -160,7 +181,7 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
             const target = if (item.evidence.len != 0) try base.reader.read(&base.cb, tmp, try trainer.evidenceRows(tmp, rows, item.evidence), q) else null;
             const gold = if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) blk: {
                 if (decoder == null) decoder = try service.PooledDecoder.init(opts.decoder orelse return error.MissingDecoder, true);
-                break :blk try reference(tmp, &decoder.?, item);
+                break :blk try reference(tmp, decoder.?.tok, item);
             } else null;
             if (target == null and gold == null) return error.UnlabeledEvaluationExample;
             var baseline: metrics.Result = undefined;
@@ -194,5 +215,132 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
     if (examples == 0) return error.EmptyEvaluationSet;
     for (models[0..count]) |model| {
         try emit(a, io, .{ .kind = "summary", .model = model.label, .reader = base.reader, .training_examples = training_examples, .examples = examples, .shared_passage_examples = split.shared_passage_examples, .max_tokens = opts.limit, .metrics = model.summary, .counterfactuals = if (opts.paired) model.pairs else null });
+    }
+}
+
+const Arm = struct {
+    model: enum { released, full },
+    hybrid: bool,
+    weights: *service.Weights,
+    summary: metrics.Summary = .{},
+    gate: metrics.GateSummary = .{},
+    timings: std.ArrayList(f64) = .empty,
+    both_correct: usize = 0,
+};
+
+const Observation = struct {
+    answer: metrics.Answer,
+    proposal: ?metrics.Proposal,
+    latency_ms: f64,
+    generated_tokens: usize,
+};
+
+fn observe(a: A, io: std.Io, svc: *service.Service, arm: Arm, request: service.Request, limit: usize, item: Example, gold: []const u8) !Observation {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const start = std.Io.Clock.awake.now(io);
+    const result = try svc.inferForEvaluation(io, tmp, request, limit, arm.weights, arm.hybrid);
+    const ms = direct.elapsedMs(io, start);
+    if (result.evidence == null or !result.evidence.?.open) {
+        if (!std.mem.eql(i64, result.prompt_ids.?, item.prompt_ids)) return error.EvaluationPromptMismatch;
+    }
+    return .{
+        .latency_ms = ms,
+        .generated_tokens = result.generated_ids.?.len,
+        .answer = try metrics.score(tmp, result.answer, gold),
+        .proposal = if (result.evidence) |ev| .{
+            .span = try metrics.score(tmp, ev.span_text, gold),
+            .document = ev.document,
+            .document_hit = if (item.evidence.len == 0) null else std.mem.indexOfScalar(usize, item.evidence, ev.document) != null,
+            .window_supported = @import("../pipelines/gemmarilla_span.zig").supported(ev.window_text, gold),
+            .open = ev.open,
+            .margin = ev.margin,
+        } else null,
+    };
+}
+
+fn evaluateHybrid(a: A, io: std.Io, model: []const u8, opts: Options, data: []const u8, split: *metrics.Split, training_examples: usize) !void {
+    const svc = try service.Service.create(io, .{
+        .cuda = true,
+        .encoder = opts.encoder.?,
+        .head = opts.head.?,
+        .generation = .{ .weights = model, .decoder = opts.decoder.?, .prompts = opts.prompts.?, .task = opts.task.? },
+    });
+    defer svc.destroy();
+    const full = try service.Weights.createWithAdapter(io, model, true, null, opts.full.?);
+    defer full.destroy();
+    const qa = &svc.qa.?;
+    const limit = @min(opts.limit, qa.prompt.max_new_tokens);
+    var arms = [_]Arm{
+        .{ .model = .released, .hybrid = false, .weights = qa.weights },
+        .{ .model = .released, .hybrid = true, .weights = qa.weights },
+        .{ .model = .full, .hybrid = false, .weights = full },
+        .{ .model = .full, .hybrid = true, .weights = full },
+    };
+    defer for (&arms) |*arm| arm.timings.deinit(a);
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    var count: usize = 0;
+    while (true) {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        const group = try @import("gemmarilla.zig").readGroup(tmp, &lines, if (opts.paired) 0 else null) orelse break;
+        var first: [arms.len]bool = undefined;
+        var first_gold: []const u8 = undefined;
+        for (group, 0..) |sample, index| {
+            errdefer std.debug.print("hybrid example {d} failed\n", .{count + 1});
+            const item = sample.item;
+            const docs = item.documents orelse return error.MissingDocument;
+            const request = service.Request{ .question = item.question orelse return error.MissingQuestion, .documents = docs };
+            try trainer.validateRows(qa.weights.reader, sample.rows);
+            if (docs.len != sample.rows.len / width - 1) return error.BadDocumentCount;
+            if (index == 1) for (docs, group[0].item.documents.?) |doc, other| {
+                if (!std.mem.eql(u8, doc, other)) return error.CounterfactualDocumentMismatch;
+            };
+            if (item.evidence.len != 0) _ = try trainer.evidenceRows(tmp, sample.rows, item.evidence);
+            try split.check(a, sample.rows, item.prompt_ids);
+            const gold = try reference(tmp, qa.tok, item);
+            if (index == 0) {
+                first_gold = gold;
+            } else if ((try metrics.score(tmp, gold, first_gold)).exact) return error.IdenticalCounterfactualAnswers;
+            // Warm all four paths, then rotate the first arm across questions.
+            if (count == 0) for (arms) |arm| {
+                _ = try observe(a, io, svc, arm, request, limit, item, gold);
+            };
+            var scores: [arms.len]Observation = undefined;
+            for (0..arms.len) |offset| {
+                const i = (count + offset) % arms.len;
+                scores[i] = try observe(a, io, svc, arms[i], request, limit, item, gold);
+            }
+            for (&arms, scores, 0..) |*arm, score, i| {
+                const baseline = scores[if (arm.hybrid) i - 1 else i];
+                arm.summary.add(.{ .answer = score.answer }, .{ .answer = baseline.answer });
+                if (score.proposal) |p| arm.gate.add(p, score.answer);
+                try arm.timings.append(a, score.latency_ms);
+                if (index == 0) first[i] = score.answer.exact else arm.both_correct += @intFromBool(first[i] and score.answer.exact);
+                try emit(tmp, io, .{ .kind = "example", .index = count + 1, .model = arm.model, .hybrid = arm.hybrid, .scores = score });
+            }
+            count += 1;
+        }
+    }
+    if (count == 0) return error.EmptyEvaluationSet;
+    for (arms) |arm| {
+        try emit(a, io, .{
+            .kind = "summary",
+            .model = arm.model,
+            .hybrid = arm.hybrid,
+            .reader = qa.weights.reader,
+            .training_examples = training_examples,
+            .examples = count,
+            .shared_passage_examples = split.shared_passage_examples,
+            .max_tokens = limit,
+            .metrics = arm.summary,
+            .head_sha256 = if (arm.hybrid) svc.loaded.?.config.weights_sha256 else null,
+            .threshold = if (arm.hybrid) svc.loaded.?.spec.gate_threshold else null,
+            .gate = if (arm.hybrid) arm.gate else null,
+            .latency = metrics.Latency.summarize(arm.timings.items),
+            .counterfactuals = if (opts.paired) .{ .pairs = count / 2, .both_correct = arm.both_correct } else null,
+        });
     }
 }

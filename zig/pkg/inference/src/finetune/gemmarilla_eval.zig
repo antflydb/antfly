@@ -261,3 +261,78 @@ test "Gemmarilla counterfactual scoring separates correct pairs, repeated guesse
     try std.testing.expectApproxEqAbs(250 + 0.5 * @log(@as(f64, 2)), stats.mean_ranking_loss, 1e-10);
     try std.testing.expectEqualDeep(PairSummary{ .pairs = 4, .both_correct = 1, .one_correct = 1, .neither_correct = 2, .same_prediction = 2, .swapped = 1, .preferred_answers = 2, .tied_answers = 4, .both_preferred = 1, .mean_ranking_loss = stats.mean_ranking_loss }, stats);
 }
+
+/// Score the raw proposal even for a closed gate. Count literal support
+/// separately from normalized span accuracy and final answer accuracy.
+pub const Proposal = struct {
+    span: Answer,
+    document: usize,
+    document_hit: ?bool,
+    window_supported: bool,
+    open: bool,
+    margin: f64,
+};
+
+pub const GateSummary = struct {
+    proposals: usize = 0,
+    labeled_documents: usize = 0,
+    document_hits: usize = 0,
+    span_exact: usize = 0,
+    mean_span_f1: f64 = 0,
+    opened: usize = 0,
+    opened_exact: usize = 0,
+    opened_supported: usize = 0,
+    answered_supported: usize = 0,
+
+    pub fn add(self: *GateSummary, p: Proposal, answer: Answer) void {
+        self.proposals += 1;
+        if (p.document_hit) |hit| {
+            self.labeled_documents += 1;
+            self.document_hits += @intFromBool(hit);
+        }
+        self.span_exact += @intFromBool(p.span.exact);
+        self.mean_span_f1 = Summary.mean(self.mean_span_f1, p.span.f1, self.proposals);
+        if (!p.open) return;
+        self.opened += 1;
+        self.opened_exact += @intFromBool(p.span.exact);
+        self.opened_supported += @intFromBool(p.window_supported);
+        self.answered_supported += @intFromBool(p.window_supported and answer.exact);
+    }
+};
+
+pub const Latency = struct {
+    mean_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+
+    pub fn summarize(samples: []f64) Latency {
+        std.debug.assert(samples.len != 0);
+        std.mem.sort(f64, samples, {}, std.sort.asc(f64));
+        var total: f64 = 0;
+        for (samples) |ms| total += ms;
+        return .{
+            .mean_ms = total / @as(f64, @floatFromInt(samples.len)),
+            .p50_ms = samples[(samples.len - 1) / 2],
+            .p95_ms = samples[(samples.len * 95 - 1) / 100],
+        };
+    }
+};
+
+test "Gemmarilla hybrid counts closed proposals, window support and final answers separately" {
+    try @import("../architectures/built.zig").skipUnless(.gpt);
+    const yes = Answer{ .exact = true, .f1 = 1 };
+    const no = Answer{ .exact = false, .f1 = 0 };
+    var stats = GateSummary{};
+    var p = Proposal{ .span = yes, .document = 0, .document_hit = true, .window_supported = true, .open = false, .margin = -2 };
+    stats.add(p, yes);
+    p.open = true;
+    stats.add(p, no);
+    p.span = no;
+    p.document_hit = null;
+    stats.add(p, yes);
+    p.window_supported = false;
+    stats.add(p, yes);
+    try std.testing.expectEqualDeep(GateSummary{ .proposals = 4, .labeled_documents = 2, .document_hits = 2, .span_exact = 2, .mean_span_f1 = 0.5, .opened = 3, .opened_exact = 1, .opened_supported = 2, .answered_supported = 1 }, stats);
+    var ms = [_]f64{ 4, 1, 3, 2 };
+    try std.testing.expectEqualDeep(Latency{ .mean_ms = 2.5, .p50_ms = 2, .p95_ms = 4 }, Latency.summarize(&ms));
+}

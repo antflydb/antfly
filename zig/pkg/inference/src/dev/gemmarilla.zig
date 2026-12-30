@@ -25,6 +25,8 @@ const projection = @import("../models/gemmarilla_projection.zig");
 
 pub const Example = struct {
     vectors: []const u8,
+    question: ?[]const u8 = null,
+    documents: ?[]const []const u8 = null,
     evidence: []const usize = &.{},
     prompt_ids: []const i64 = &.{},
     answer_ids: []const i64 = &.{},

@@ -403,6 +403,17 @@ pub const Service = struct {
 
     /// Result slices borrow the request arena. Detach all cancellation state before reuse.
     pub fn infer(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission) !Result {
+        return self.inferImpl(io, tmp, request, max_tokens, limits, control, admission, if (self.loaded) |*h| h else null, null);
+    }
+
+    /// Run one arm of the dev evaluator without swapping service-owned state.
+    /// Both readers share the frozen encoder, span head and decoder, never KV.
+    pub fn inferForEvaluation(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, limit: usize, weights: *Weights, hybrid: bool) !Result {
+        if (self.qa == null or self.loaded == null or self.policy != .learned or weights.reader != self.qa.?.weights.reader) return error.InvalidMemorillaConfig;
+        return self.inferImpl(io, tmp, request, limit, .{}, .{ .io = io, .native_call_policy = .in_process }, null, if (hybrid) &self.loaded.? else null, weights);
+    }
+
+    fn inferImpl(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission, span_head: ?*const copy.Loaded, reader_override: ?*Weights) !Result {
         try control.check();
         const limit = if (self.qa) |qa| @min(max_tokens orelse qa.prompt.max_new_tokens, qa.prompt.max_new_tokens) else 1;
         if (limit == 0) return error.InvalidMaxTokens;
@@ -424,7 +435,7 @@ pub const Service = struct {
         defer if (retained) |*held| held.release();
         const vectors = try encode(&self.sp, &self.enc, texts, limits, control, admission);
         defer a.free(vectors);
-        const evidence = if (self.loaded) |*h| blk: {
+        const evidence = if (span_head) |h| blk: {
             // Selection sees at most two 512-token passages. Re-encoding
             // adds up to 256 question tokens and the two framing tokens.
             const rows = @as(usize, 512) * @min(2, request.documents.len);
@@ -439,7 +450,8 @@ pub const Service = struct {
             const ev = evidence.?;
             return .{ .answer = if (ev.open) ev.span_text else "UNKNOWN", .evidence = ev };
         };
-        const reader = @tagName(qa.weights.reader);
+        const weights = reader_override orelse qa.weights;
+        const reader = @tagName(weights.reader);
         const tok = qa.tok;
         const prompt = qa.prompt;
         if (policy == .required and !evidence.?.open) {
@@ -466,10 +478,10 @@ pub const Service = struct {
         } else try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ system, user }));
         if (encoded.len > prompt.max_length) return error.PromptTooLong;
         try common.validateInputTokenLimit(limits, encoded.len);
-        qa.weights.compute.io = io;
-        defer qa.weights.compute.io = null;
-        qa.weights.cb.execution_control = control;
-        defer qa.weights.cb.execution_control = null;
+        weights.compute.io = io;
+        defer weights.compute.io = null;
+        weights.cb.execution_control = control;
+        defer weights.cb.execution_control = null;
         qa.dec.cb.execution_control = control;
         defer qa.dec.cb.execution_control = null;
         const ids = try tmp.alloc(i64, encoded.len);
@@ -480,7 +492,7 @@ pub const Service = struct {
             const workspace = 128 * 1024 * 1024 + request.documents.len * 768 * 16 * @sizeOf(f32);
             var pooled = if (admission) |owner| try owner.scratch(cuda, workspace, 0) else null;
             defer if (pooled) |*held| held.release();
-            break :blk try qa.weights.reader.read(&qa.weights.cb, a, vectors[768..], vectors[0..768]);
+            break :blk try weights.reader.read(&weights.cb, a, vectors[768..], vectors[0..768]);
         };
         defer a.free(memory);
         var lease = if (admission) |owner| try owner.acquire(&qa.dec, encoded.len, limit) else null;

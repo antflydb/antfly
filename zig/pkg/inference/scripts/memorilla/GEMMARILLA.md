@@ -298,6 +298,52 @@ prefix. Greedy generation always starts from the unmodified prompt.
 A positive margin can still lead to an incorrect answer if a third
 token has a higher score or the completion goes wrong later.
 
+### Compare pooled and hybrid fact recall
+
+Build the dev CLI with both architectures. Use the same frozen encoder,
+dual-layer span bundle and decoder for the entire comparison. This mode
+runs the released reader and one full checkpoint with and without the
+learned gate used by `--ask-copy`.
+
+```sh
+# From zig/pkg/inference
+ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" python3 ../../tools/run_bounded_zig_build.py -- \
+  build dev-cli -Ddev-architectures=gpt,embedding_gemma2 -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+DEV=zig-out/bin/antfly-inference-dev
+"$DEV" gpt eval-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  train-pairs.jsonl heldout-text.jsonl --full-reader control.safetensors \
+  --decoder "$DECODER" --encoder "$ENCODER" --span-head "$HEAD" \
+  --prompts "$GEMMARILLA/prompts.json" --task triviaqa --max-tokens 32 \
+  --counterfactuals > hybrid-scores.jsonl
+```
+
+Add a `question` string and a `documents` array of strings to each
+answer-labeled held-out row. Keep documents in vector order. The evaluator
+checks the original vectors for split overlap and pair consistency, then
+re-encodes the text in every arm. This can change pooled results relative
+to offline embeddings. The pooled prompt must match `prompt_ids` exactly.
+The evaluator checks document counts and identical ordered text within
+each pair. Verify text-to-vector provenance when preparing the manifest.
+Optional `evidence` indices label supporting documents. Omit
+`--counterfactuals` for independent questions.
+
+Read the four summaries together. For each reader, `fixed` and `regressed`
+compare hybrid answers to that reader's pooled answers. Paired runs
+report how often **both** answers were correct. This mode measures
+generation without a teacher-forced logit probe or evidence MSE.
+
+- `span_exact` and `mean_span_f1` score every proposed span, including
+  rejected ones. `document_hits` counts selections of labeled documents.
+- `opened` counts inserted excerpts and `opened_exact` counts those with a
+  correct proposed span. `opened_supported` counts inserted excerpts that
+  contain the literal reference as a whole phrase. `answered_supported`
+  counts how often Gemma also answered those questions correctly.
+- `latency` reports mean and nearest-rank p50 and p95 in milliseconds.
+  Each arm warms up once on the first question. The starting arm rotates
+  every question. Timing includes native encoding, any span selection,
+  memory generation and greedy decoding through the task or CLI token
+  cap, whichever is smaller. It excludes startup, scoring and JSON output.
+
 ### Initial GB10 checks
 
 A Debug CUDA smoke run used the general reader, one fixed example per
@@ -411,3 +457,59 @@ slightly reduced average binary loss while increasing repeated predictions
 relative to the control. Keep it optional. Future comparisons should hold
 out answer strings as well as question families and measure exact copying
 of novel names and identifiers.
+
+### Frozen span head on GB10
+
+We reran the pilot with the general release and the answer-only control
+checkpoint. Both used native CUDA EmbeddingGemma 2, the same Gemma 4 E4B IT
+decoder, the `triviaqa` prompt and a 32-token cap. The hybrid arms added
+the frozen `dual16.v2` head with its original bundle threshold of
+-5.67578125. The local head weights had SHA-256
+`39ea196c798da26ed349aec6840432b7225f1146fec0cc4290f8d5b697728ef6`.
+No evaluation IDs appeared in the head's 24,000 training or 638
+calibration records. These are repeated reader evaluations, so use the
+results for diagnosis. Exact ID checks cannot rule out near duplicates.
+
+| Reader | Fresh exact | Both correct | Earlier pairs exact | SQuAD exact | SQuAD F1 |
+|---|---:|---:|---:|---:|---:|
+| Released pooled | 4/48 | 0/24 | 2/24 | 7/48 | 0.3094 |
+| Released hybrid | 37/48 | 13/24 | 19/24 | 20/48 | 0.5511 |
+| Answer-tuned pooled | 7/48 | 1/24 | 3/24 | 8/48 | 0.3552 |
+| Answer-tuned hybrid | 38/48 | 14/24 | 19/24 | 21/48 | 0.5615 |
+
+Both hybrids recovered 9/16 unfamiliar names and 14/16 catalog numbers.
+Both pooled readers missed all 32. Tuning added one city to the released
+hybrid's 14/16. On SQuAD the excerpt fixed 15 answers and lost two for
+each reader. These small differences between readers give little reason
+to prefer the tuned checkpoint.
+
+| Set | Selected supporting document | Exact proposed span | Gate opened | Inserted excerpt contained reference | Tuned hybrid correct given that excerpt |
+|---|---:|---:|---:|---:|---:|
+| Fresh | 33/48 | 32/48 | 47/48 | 33/48 | 33/33 |
+| Earlier pairs | 18/24 | 18/24 | 24/24 | 18/24 | 18/18 |
+| SQuAD | 44/48 | 10/48 | 48/48 | 29/48 | 19/29 |
+
+We also replaced each fresh question's supporting document in place
+with a different example from the same category, leaving two distractors.
+We verified that the queried entity and answer were absent. With no
+support, the gate still inserted an excerpt 47/48 times. Even the raw
+span score beat the null score 41/48 times. A closed copy gate falls
+back to pooled generation. This experiment measures excerpt admission.
+Evaluate abstention with an evidence verifier on matched missing and
+conflicting facts before relying on this policy for grounded answers.
+
+The table gives end-to-end p50 / p95 in milliseconds for one warm
+ReleaseFast pass using pinned Nix Zig 0.17.0 on GB10. Each question ran
+once per configuration after warm-up.
+
+| Reader | Fresh | Earlier pairs | SQuAD |
+|---|---:|---:|---:|
+| Released pooled | 316 / 496 | 253 / 414 | 272 / 731 |
+| Released hybrid | 283 / 462 | 261 / 374 | 324 / 715 |
+| Answer-tuned pooled | 300 / 532 | 247 / 356 | 273 / 828 |
+| Answer-tuned hybrid | 302 / 454 | 263 / 374 | 297 / 804 |
+
+Output lengths varied. For example, on the fresh set the released
+reader averaged 4.44 generated tokens pooled and 3.94 with excerpts.
+Shorter answers can offset span selection costs. The small samples
+make tail latency particularly noisy.
