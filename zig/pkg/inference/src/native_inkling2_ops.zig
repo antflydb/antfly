@@ -239,6 +239,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     const messages = [_]generation.Message{.{ .role = "user", .content = file_text orelse prompt_text, .image_bytes = if (image_data.items.len == 0) null else image_data.items }};
     const prompt = try chat.Prompt.init(allocator, tokenizer, &messages, .{}, false);
+    if (prompt.media.len == 0) {
+        // The text prompt's token ids, for feeding a reference runtime the
+        // same prompt.
+        std.debug.print("prompt-ids:", .{});
+        for (prompt.suffix) |id| std.debug.print(" {d}", .{id});
+        std.debug.print("\n", .{});
+    }
     defer prompt.deinit(allocator);
     if (prompt.media.len != 0 and (check_rows != 0 or use_dspark)) return error.InvalidArguments;
     if (gguf_dir != null and (prompt.media.len != 0 or use_dspark)) return error.InvalidArguments;
