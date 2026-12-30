@@ -168,6 +168,11 @@ func bindTranscript(snapshot ocrSnapshot, first, page int, fragment reviewEvent,
 	default:
 		return nil, errors.New("unexpected fragment decision")
 	}
+	// Bind the same reason in qualification and in Admin when the only
+	// outstanding question is the earlier decision itself.
+	if reason == "" && snapshot.Name == correctedUnits {
+		reason = "review_state"
+	}
 	return &pageVerification{
 		Artifact: snapshot.Name, Generation: strconv.FormatUint(snapshot.Generation, 10),
 		Manifest: reviewHash([]byte(snapshot.Raw)), Text: reviewHash([]byte(text)),
@@ -175,9 +180,15 @@ func bindTranscript(snapshot ocrSnapshot, first, page int, fragment reviewEvent,
 	}, nil
 }
 
+type transcriptInspection struct {
+	readOnly      bool
+	priorDecision bool
+}
+
 // Reuse the publication traversal so the reviewer sees exactly what will be
 // checked at cutover, including the mapping from original page to PDF window.
-func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison, readOnly bool) (*pageVerification, string, error) {
+func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison, inspection transcriptInspection) (*pageVerification, string, error) {
+	readOnly := inspection.readOnly
 	first, valid := doc.window(page)
 	if !valid || doc.Metadata.First != first || doc.Metadata.Last-first >= 100 {
 		return nil, "", errors.New("invalid candidate window")
@@ -233,6 +244,11 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report, false)
 		if err != nil {
 			return nil, "", err
+		}
+		// A newer generation can clear the machine warning while the
+		// authenticated decision still needs to be reconciled.
+		if inspection.priorDecision || fragment.Action == "publish" {
+			refs.revisitPage = page - first + 1
 		}
 		// A rejected refresh leaves its predecessor searchable. Show it
 		// read-only even when the selected page itself succeeded. Never

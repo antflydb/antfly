@@ -202,6 +202,7 @@ type comparisonSet struct {
 	report             *failureReport
 	primary, secondary *literalBaseline
 	previewPage        int
+	revisitPage        int
 }
 
 func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport, availableV1 bool) (comparisonSet, error) {

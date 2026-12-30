@@ -301,7 +301,16 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		var transcript, fragmentKey, fragmentVersion string
 		if artifact != "" {
 			fragmentKey, fragmentVersion = headKey, headVersion
-			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head, &comparison, r.Method == http.MethodGet)
+			headKey = verificationKey(scope, key, artifact)
+			head = reviewEvent{}
+			headVersion, err = lookup(ledger, headKey, &head)
+			if err != nil || headVersion != "0" && (!valid(head) || !head.verificationFor(artifact)) {
+				fail()
+				return
+			}
+			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, fragments, &comparison, transcriptInspection{
+				readOnly: r.Method == http.MethodGet, priorDecision: headVersion != "0",
+			})
 			if err != nil {
 				var upstream *corpusHTTPError
 				if errors.As(err, &upstream) && upstream.StatusCode != http.StatusNotFound {
@@ -317,13 +326,6 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 					return
 				}
 				json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "repair_required": comparison.Repair, "comparison": comparison})
-				return
-			}
-			headKey = verificationKey(scope, key, artifact)
-			head = reviewEvent{}
-			headVersion, err = lookup(ledger, headKey, &head)
-			if err != nil || headVersion != "0" && (!valid(head) || !head.verificationFor(artifact)) {
-				fail()
 				return
 			}
 		}

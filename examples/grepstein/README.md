@@ -1978,7 +1978,10 @@ runner. Its existing CLI credential needs read access to that table. Freeze
 review edits and reprocessing during final validation and alias promotion.
 `verified_literal_pages` counts explicit decisions applied to quality flags
 or partial OCR. Machine quality counts remain visible. A missing journal,
-stale or revoked decision cannot clear a flag. The decision never waives
+stale or revoked decision cannot clear a flag. When a refreshed transcript
+no longer has a machine warning, Admin can reopen the page for a fresh
+decision if an earlier verification or published fragment exists. A
+`review_state` entry requires checking the current generation. The decision never waives
 failed extraction, a broken source binding or invalid structural evidence.
 
 For a failed page, open **Review full v3_preserved transcript** on the
