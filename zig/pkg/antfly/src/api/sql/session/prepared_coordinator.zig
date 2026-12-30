@@ -1551,7 +1551,7 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         const id = if (identified) request.operationId() else Probe.id;
         const plan: constraints.Plan = .{ .dag = .{
             .participants = &participants,
-            .reservation = if (identified) .{ .request = request, .name = "docs", .table_id = 3 } else null,
+            .reservation = if (identified) .{ .request = request, .incarnation = Probe.realm, .name = "docs", .table_id = 3 } else null,
         } };
         var probe: Probe = .{
             .retained = false,

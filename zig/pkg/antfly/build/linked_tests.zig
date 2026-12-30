@@ -82,6 +82,18 @@ pub fn addPair(b: *std.Build, options: std.Build.TestOptions, implementation: *s
 /// both through Zig's run steps (including its foreign-execution support),
 /// then validate the union before allowing either partition to execute.
 pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Step.Compile) *std.Build.Step.Run {
+    return runPairWithConsumerOwners(b, consumer, implementation, &.{});
+}
+
+/// A source imported by both roots may declare ordinary tests alongside
+/// owner-specific suites. Partition only those shared declarations, before
+/// inventory and execution, so a passing audit describes the actual run.
+pub fn runPairWithConsumerOwners(
+    b: *std.Build,
+    consumer: Artifact,
+    implementation: *std.Build.Step.Compile,
+    consumer_owned: []const []const u8,
+) *std.Build.Step.Run {
     // One physical executable serves several public selections. Derive its
     // compile selection from those callers, including their storage regression
     // patterns; no second inventory of individual test names is maintained.
@@ -108,6 +120,7 @@ pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Ste
     for ([_]*std.Build.Step.Compile{ consumer.executable, implementation }) |artifact| {
         const inventory = b.addRunArtifact(artifact);
         inventory.addArgs(&.{ "--list-tests", "--allow-empty-test-filter" });
+        if (artifact == implementation) excludeConsumerTests(inventory, consumer_owned);
         audit.addArg("--inventory");
         audit.addFileArg2(inventory.captureStdErr(.{}), .{ .make_absolute = true });
     }
@@ -115,11 +128,16 @@ pub fn runPair(b: *std.Build, consumer: Artifact, implementation: *std.Build.Ste
     audit.addPassthruArgs();
     const implementation_run = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifactWithRuntimeFilters(b, implementation, consumer.object.filters);
     implementation_run.addArgs(&.{ "--allow-empty-test-filter", "--allow-empty-owner" });
+    excludeConsumerTests(implementation_run, consumer_owned);
     implementation_run.step.dependOn(&audit.step);
     const consumer_run = consumer.run(b);
     consumer_run.addArgs(&.{ "--allow-empty-test-filter", "--allow-empty-owner" });
     consumer_run.step.dependOn(&implementation_run.step);
     return consumer_run;
+}
+
+fn excludeConsumerTests(run: *std.Build.Step.Run, owned: []const []const u8) void {
+    for (owned) |pattern| run.addArgs(&.{ "--skip-test-filter", pattern });
 }
 
 /// Keep C compilation at the link boundary too. Combining C and Zig into a
