@@ -76,7 +76,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers]: ops path against the hand-built session", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
         },
         .gpt => &.{
-            .{ .name = "train-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <output-dir> --encoder DIR [--epochs N] [--lr F]: CUDA span tuning and verifier fitting (--model HEAD)", .run = @import("gemmarilla_span.zig").tune },
+            .{ .name = "train-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <output-dir> --encoder DIR [--full-head] [--epochs N] [--lr F]: CUDA span tuning and verifier fitting (--model HEAD)", .run = @import("gemmarilla_span.zig").tune },
             .{ .name = "eval-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <heldout.jsonl> --encoder DIR [--verified]: CUDA extraction and abstention (--model HEAD)", .run = @import("gemmarilla_span.zig").evaluate },
             .{ .name = "eval-gemmarilla", .summary = "<train.jsonl> <heldout.jsonl> [--projection FILE] [--full-reader FILE] [--control-reader FILE] [--decoder DIR] [--max-tokens N] [--counterfactuals] [--span-head DIR --encoder DIR --prompts FILE --task NAME]: paired CUDA reader evaluation (--model reader.safetensors)", .run = @import("gemmarilla_eval.zig").evaluate },
             .{ .name = "train-gemmarilla", .summary = "<examples.jsonl> <output> [--epochs N] [--lr F] [--decoder DIR] [--resume FILE] [--full-reader] [--counterfactual-weight F]: CUDA reader tuning (--model reader.safetensors)", .run = @import("gemmarilla.zig").train },

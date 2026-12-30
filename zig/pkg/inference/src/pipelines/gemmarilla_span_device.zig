@@ -115,19 +115,32 @@ pub const DeviceHead = struct {
         }
         const f = try cb.fromFloat32Shape(features, &.{ @intCast(rows), @intCast(head.width) });
         defer cb.free(f);
+        const offsets = try cb.fromFloat32Shape(positions, &.{ @intCast(n), @intCast(h) });
+        defer cb.free(offsets);
+        return self.contextualize(a, head, f, offsets, rows);
+    }
+
+    /// The trainer differentiates this same forward with trainable offsets.
+    pub fn contextualize(self: *const DeviceHead, a: A, head: *const span.Head, f: CT, offsets: CT, rows: usize) !CT {
+        const cb = self.cb;
+        const h = head.hidden;
+        const n = rows + 1;
         const projection = try self.project.linear(cb, f, rows, head.width, h);
         defer cb.free(projection);
         const normalized = try self.projected_norm.norm(cb, projection, h);
         defer cb.free(normalized);
-        const concat = try cb.concatRows2D(a, self.null_row, normalized, 1, rows, h);
+        const concat = if (cb.kind() == .graph)
+            try cb.primConcatPrim(self.null_row, normalized, 0, &.{ 1, @intCast(h) }, &.{ @intCast(rows), @intCast(h) })
+        else
+            try cb.concatRows2D(a, self.null_row, normalized, 1, rows, h);
         defer cb.free(concat);
-        const offsets = try cb.fromFloat32Shape(positions, &.{ @intCast(n), @intCast(h) });
-        defer cb.free(offsets);
         var x = try cb.add(concat, offsets);
         defer cb.free(x);
-        const mask = try a.alloc(i64, n);
-        defer a.free(mask);
-        @memset(mask, 1);
+        // All rows are visible, including null. The unpadded training graph
+        // needs no integer mask operand. Keep the serving kernel unchanged.
+        const mask = if (cb.kind() == .graph) null else try a.alloc(i64, n);
+        defer if (mask) |m| a.free(m);
+        if (mask) |m| @memset(m, 1);
         for (self.layers) |l| {
             const z = try l.norm1.norm(cb, x, h);
             defer cb.free(z);
@@ -158,13 +171,17 @@ pub const DeviceHead = struct {
         return self.norm.norm(cb, x, h);
     }
 
+    pub fn classify(self: *const DeviceHead, norm: CT, rows: usize, hidden: usize) !CT {
+        return self.logits.linear(self.cb, norm, rows, hidden, 2);
+    }
+
     pub fn forward(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
         const cb = self.cb;
         const norm = try self.states(a, head, features, counts);
         const h = head.hidden;
         const n = features.len / head.width + 1;
         defer cb.free(norm);
-        const logits = try self.logits.linear(cb, norm, n, h, 2);
+        const logits = try self.classify(norm, n, h);
         defer cb.free(logits);
         const data = try cb.toFloat32(logits, a);
         defer a.free(data);

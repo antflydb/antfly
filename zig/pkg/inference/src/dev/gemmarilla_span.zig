@@ -18,6 +18,7 @@ const std = @import("std");
 const direct = @import("direct.zig");
 const service = @import("../server/gemmarilla_service.zig");
 const train = @import("../finetune/gemmarilla_span.zig");
+const Full = @import("../finetune/gemmarilla_span_full.zig").Full;
 const span = @import("../pipelines/memorilla_span.zig");
 const copy = @import("../pipelines/gemmarilla_span.zig");
 const file = @import("../util/c_file.zig");
@@ -27,14 +28,20 @@ const A = std.mem.Allocator;
 const Options = struct {
     encoder: []const u8 = "",
     lr: f32 = 0.0005,
+    full: bool = false,
     epochs: usize = 1,
     verified: bool = false,
 
     fn parse(args: []const []const u8, training: bool) !Options {
         var opts = Options{};
+        var explicit_lr = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const key = args[i];
+            if (training and std.mem.eql(u8, key, "--full-head")) {
+                opts.full = true;
+                continue;
+            }
             if (!training and std.mem.eql(u8, key, "--verified")) {
                 opts.verified = true;
                 continue;
@@ -44,11 +51,13 @@ const Options = struct {
             if (std.mem.eql(u8, key, "--encoder")) {
                 opts.encoder = args[i];
             } else if (training and std.mem.eql(u8, key, "--lr")) {
+                explicit_lr = true;
                 opts.lr = try std.fmt.parseFloat(f32, args[i]);
             } else if (training and std.mem.eql(u8, key, "--epochs")) {
                 opts.epochs = try std.fmt.parseInt(usize, args[i], 10);
             } else return error.InvalidArguments;
         }
+        if (opts.full and !explicit_lr) opts.lr = 0.00001;
         if (opts.encoder.len == 0) return error.MissingEncoder;
         if (!std.math.isFinite(opts.lr) or opts.lr <= 0) return error.InvalidLearningRate;
         return opts;
@@ -77,7 +86,13 @@ fn read(a: A, questions: *Questions, path: []const u8, split: Split) ![]const tr
     return examples.items;
 }
 
-fn pass(a: A, svc: *service.Service, model: *train.Readout, examples: []const train.Example, lr: f32, samples: ?*std.ArrayList(train.Sample)) !f64 {
+const Mode = union(enum) {
+    readout: *train.Readout,
+    full: *Full,
+    calibrate: *std.ArrayList(train.Sample),
+};
+
+fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example, lr: f32) !f64 {
     const loaded = &svc.loaded.?;
     const cfg = @import("../architectures/session_factory.zig").getEmbeddingGemma2Config(svc.enc.session).?;
     var loss: f64 = 0;
@@ -90,19 +105,28 @@ fn pass(a: A, svc: *service.Service, model: *train.Readout, examples: []const tr
         const vectors = try svc.trainingVectors(tmp, texts);
         const input = try copy.prepareInputs(tmp, loaded, &svc.sp, &svc.enc.cb, cfg, texts, vectors);
         const bounds = try span.docBounds(tmp, input.counts);
-        const states = try loaded.device.?.states(tmp, &loaded.head, input.features, input.counts);
-        defer svc.enc.cb.free(states);
-        var scores = try model.predict(tmp, states, input.ids.len + 1);
-        defer scores.deinit();
-        if (samples) |set| {
-            for (0..bounds.len) |i| {
-                const c = try copy.candidate(tmp, &svc.sp, texts, vectors, input.ranking, input.ids, bounds, scores.start, scores.end, i);
-                if (!c.valid) continue;
-                try set.append(a, .{ .x = c.features, .positive = example.matches(input.ranking[i], c.offset, c.answer) });
-            }
-        } else {
-            const target = try train.targets(tmp, &svc.sp, example, input, bounds);
-            loss += try model.update(tmp, states, scores, target, lr);
+        switch (mode) {
+            .calibrate => |set| {
+                var scores = try loaded.device.?.forward(tmp, &loaded.head, input.features, input.counts);
+                defer scores.deinit();
+                for (0..bounds.len) |i| {
+                    const c = try copy.candidate(tmp, &svc.sp, texts, vectors, input.ranking, input.ids, bounds, scores.start, scores.end, i);
+                    if (!c.valid) continue;
+                    try set.append(a, .{ .x = c.features, .positive = example.matches(input.ranking[i], c.offset, c.answer) });
+                }
+            },
+            .full => |model| {
+                const target = try train.targets(tmp, &svc.sp, example, input, bounds);
+                loss += try model.update(input.features, input.counts, target, lr);
+            },
+            .readout => |model| {
+                const target = try train.targets(tmp, &svc.sp, example, input, bounds);
+                const states = try loaded.device.?.states(tmp, &loaded.head, input.features, input.counts);
+                defer svc.enc.cb.free(states);
+                var scores = try model.predict(tmp, states, input.ids.len + 1);
+                defer scores.deinit();
+                loss += try model.update(tmp, states, scores, target, lr);
+            },
         }
     }
     return loss / @as(f64, @floatFromInt(examples.len));
@@ -114,19 +138,31 @@ fn write(io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void
     try out.writeStreamingAll(io, bytes);
 }
 
-fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, model: train.Readout, samples: []const train.Sample) !void {
+fn pack(a: A, loaded: *const copy.Loaded, mode: Mode) ![]u8 {
     const path = try std.fs.path.join(a, &.{ loaded.path, "span-head.safetensors" });
     const bytes = try file.readFileMax(a, path, 40 * 1024 * 1024);
     if (!std.mem.eql(u8, &digest(bytes), loaded.config.weights_sha256)) return error.BadGemmarillaSpanDigest;
     // Preserve the original validated SafeTensors header and all frozen tensors.
     var reader = try @import("../models/safetensors.zig").MMapReader.fromBorrowedBytesLimited(a, bytes, 1024 * 1024);
     defer reader.deinit();
+    const model = switch (mode) {
+        .full => |model| {
+            try model.pack(&reader);
+            return bytes;
+        },
+        .readout => |model| model,
+        .calibrate => unreachable,
+    };
     var tensor = try reader.readTensor("out.weight");
     defer tensor.deinit();
     const weight = try model.cb.toFloat32(model.weight.value, a);
     if (tensor.owns_data or tensor.data.len != weight.len * 4) return error.InvalidSpanHeadTensor;
     for (weight) |w| if (!std.math.isFinite(w)) return error.NonfiniteGradient;
     @memcpy(tensor.data, std.mem.sliceAsBytes(weight));
+    return bytes;
+}
+
+fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample) !void {
     var config = loaded.config;
     const hash = digest(bytes);
     config.weights_sha256 = &hash;
@@ -141,7 +177,7 @@ fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, model:
     try write(io, dir, "span.json", try std.json.Stringify.valueAlloc(a, config, .{}));
     var checked = try copy.Loaded.load(a, output, .verified);
     defer checked.deinit();
-    if (!std.mem.eql(f32, checked.head.out_w, weight)) return error.InvalidSpanHeadTensor;
+    if (!std.mem.eql(u8, &checked.head.sha256, &loaded.head.sha256)) return error.InvalidSpanHeadTensor;
 }
 
 pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
@@ -157,16 +193,31 @@ pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
     const calibration = try read(tmp, &questions, args.rest[1], .calibration);
     const svc = try service.Service.createSpanTrainer(io, opts.encoder, args.model);
     defer svc.destroy();
-    var model = try train.Readout.init(&svc.enc.cb, &svc.loaded.?.head);
-    defer model.deinit();
-    for (0..opts.epochs) |epoch| {
-        const loss = try pass(a, svc, &model, training, opts.lr, null);
-        std.debug.print("epoch={d} steps={d} mean_loss={d:.6}\n", .{ epoch + 1, model.step, loss });
-    }
+    const loaded = &svc.loaded.?;
+    const bytes = blk: {
+        var full = if (opts.full) try Full.init(a, &svc.enc.cb, &loaded.head) else null;
+        defer if (full) |*m| m.deinit();
+        var readout = if (!opts.full) try train.Readout.init(&svc.enc.cb, &loaded.head) else null;
+        defer if (readout) |m| m.deinit();
+        const mode = if (full) |*m| Mode{ .full = m } else Mode{ .readout = &readout.? };
+        for (0..opts.epochs) |epoch| {
+            const loss = try pass(a, svc, mode, training, opts.lr);
+            std.debug.print("epoch={d} steps={d} mean_loss={d:.6}\n", .{ epoch + 1, if (full) |m| m.step else readout.?.step, loss });
+        }
+        break :blk try pack(tmp, loaded, mode);
+    };
+    // Rebuild the serving forward from the actual serialized tensors before
+    // fitting the verifier. No stale projections or training graph are used.
+    const trained = try span.Head.fromBytes(tmp, bytes, loaded.spec);
+    loaded.device.?.deinit();
+    loaded.device = null;
+    loaded.head.deinit();
+    loaded.head = trained;
+    try loaded.prepare(a, &svc.enc.cb);
     var samples: std.ArrayList(train.Sample) = .empty;
     defer samples.deinit(a);
-    _ = try pass(a, svc, &model, calibration, opts.lr, &samples);
-    try save(tmp, io, args.rest[2], &svc.loaded.?, model, samples.items);
+    _ = try pass(a, svc, .{ .calibrate = &samples }, calibration, opts.lr);
+    try save(tmp, io, args.rest[2], loaded, bytes, samples.items);
     std.debug.print("verifier_candidates={d} output={s}\n", .{ samples.items.len, args.rest[2] });
 }
 

@@ -89,11 +89,11 @@ const Plan = struct {
     }
 };
 
-fn upload(cb: *const CB, values: []const f32, shape: []const i32) !CT {
+pub fn upload(cb: *const CB, values: []const f32, shape: []const i32) !CT {
     return cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = values, .shape = shape } }, .{});
 }
 
-fn parameterState(a: A, cb: *const CB, data: []const f32, shape: []const i32) !train.Param {
+pub fn parameterState(a: A, cb: *const CB, data: []const f32, shape: []const i32) !train.Param {
     const value = try upload(cb, data, shape);
     errdefer cb.free(value);
     const zeros = try a.alloc(f32, data.len);

@@ -88,7 +88,10 @@ separately to catch paraphrases and related examples.
 "$DEV" gpt train-gemmarilla-span --model "$HEAD" train.jsonl cal.jsonl frozen-head \
   --encoder "$ENCODER" --epochs 0
 
-for head in frozen-head tuned-head; do
+"$DEV" gpt train-gemmarilla-span --model "$HEAD" train.jsonl cal.jsonl full-head \
+  --encoder "$ENCODER" --full-head --epochs 1 --lr 0.00001
+
+for head in frozen-head tuned-head full-head; do
   "$DEV" gpt eval-gemmarilla-span --model "$head" train.jsonl cal.jsonl test.jsonl \
     --encoder "$ENCODER" > "$head-copy.jsonl"
   "$DEV" gpt eval-gemmarilla-span --model "$head" train.jsonl cal.jsonl test.jsonl \
@@ -100,9 +103,21 @@ One epoch visits rows in file order. Each step minimizes mean start and
 end cross-entropy over document tokens plus the learned null position.
 CUDA computes contextual features, readout logits, weight gradients
 and clipped Adam updates. Zig computes the softmax loss and its logit
-gradient on the host. Only `out.weight` changes. Each boundary's bias
-cancels in its softmax. The encoder, span transformer, null embedding
-and copy threshold stay frozen. Zero epochs fits just the verifier.
+gradient on the host. The default mode trains only `out.weight` at
+0.0005. Zero epochs fits just the verifier.
+
+Use `--full-head` to backpropagate through the input projection, both
+bidirectional transformer blocks, layer norms, position and document
+embeddings, learned null row and boundary readout. The default learning
+rate in this mode is 0.00001. Both modes freeze EmbeddingGemma 2, the
+copy threshold and the final two biases, which cancel in the boundary
+softmaxes. The training forward uses the serving operations with
+dropout disabled. Only the most recent token count's differentiation
+plan stays resident. The plan accepts document boundaries at runtime.
+
+The trainer serializes the updated tensors and loads them back through
+the serving forward before fitting the verifier. A fitted bundle can
+serve as the input `HEAD` for another run. Adam moments start fresh.
 
 After tuning, each of the top two documents supplies a candidate using
 the serving span search. Valid whole phrases are positive only at the
@@ -633,3 +648,55 @@ rejected all synthetic negatives and conflicts. Keep the original
 serving defaults. Before deploying a fitted verifier, check exact
 proposal recall, coverage and false acceptances on the target corpus.
 A verifier cannot recover a fact absent from its candidates.
+
+### Full span transformer on GB10
+
+We compared the same dual-layer checkpoint frozen, with readout tuning
+and with `--full-head`. Each tuned head trained for one pass in the same
+seed-51 shuffled order. Readout tuning used 0.0005 and full tuning used
+0.00001. These are the two default recipes, so this comparison does
+not isolate learning rate from training scope. The CUDA quality run
+used pinned Nix Zig 0.17.0 in Debug mode.
+
+The training manifest contained 64 answerable examples each from
+SQuAD v2, TriviaQA and DROP, 48 controls with the supporting passage
+removed and 96 synthetic examples from groups 12–23. Each head got
+a separate verifier fitted on the same 248 calibration rows, including
+120 natural-language examples and controls and 128 synthetic cases
+from groups 60–75. No exact questions or passages crossed splits.
+
+We reserved 32 more questions per natural-language source from the
+local semantic study's training cache and tested each with and without
+the supporting passage. The positive examples all had two passages,
+one unique token-aligned answer of at most six words and no ID overlap
+with the original head's training or calibration index. Removing that
+passage leaves a single distractor. The numbers apply to this filtered sample only.
+
+| Head and policy | Correct document / 96 | Exact proposal / 96 | Accepted exact / 96 | Accepted wrong / 96 | Missing opened / 96 |
+|---|---:|---:|---:|---:|---:|
+| Frozen copy | 78 | 20 | 19 | 71 | 65 |
+| Readout copy | 80 | 19 | 19 | 74 | 76 |
+| Full copy | 79 | 18 | 18 | 75 | 69 |
+| Frozen verified | 73 | 17 | 5 | 1 | 0 |
+| Readout verified | 74 | 17 | 4 | 2 | 0 |
+| Full verified | 75 | 17 | 3 | 3 | 0 |
+
+The copy policy scores the proposed span here. Gemma can still recover
+an answer from a larger excerpt. The table does not measure generation.
+With the full head and verifier, 75 proposals came from the supporting
+passage but only 17 selected the labeled text. The verifier rejected
+14 of those 17. Both candidate selection and verification limit recall.
+
+On the earlier synthetic test, verified extraction accepted 79, 81
+and 80 correct answers out of 96 for frozen, readout and full tuning
+respectively. All three rejected all 96 missing cases and 24 conflicts.
+On the earlier 92 SQuAD questions, all three proposed 18 exact
+occurrences under verification. Frozen and readout each accepted two
+correctly, full tuning accepted three and all accepted six incorrect
+spans. Keep the released head as the default.
+
+For the CUDA training regression test, set
+`ANTFLY_TEST_GEMMARILLA_SPAN` to the input head directory. The focused
+Gemmarilla tests compare training and serving logits before and after
+a checkpoint round trip, vary document boundaries at constant sequence
+length, exercise both attention blocks and check the null target.

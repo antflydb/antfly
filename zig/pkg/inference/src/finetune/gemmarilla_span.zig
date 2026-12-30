@@ -84,7 +84,7 @@ pub fn targets(a: A, sp: anytype, example: Example, inputs: copy.Prepared, bound
 
 // Independent start/end cross-entropy over all document positions plus null.
 // The per-column bias cancels from softmax and therefore stays frozen.
-fn lossGradient(scores: span.Logits, target: [2]usize, dy: []f32) !f64 {
+pub fn lossGradient(scores: span.Logits, target: [2]usize, dy: []f32) !f64 {
     if (scores.start.len != scores.end.len or dy.len != scores.start.len * 2) return error.InvalidMemorillaStates;
     var loss: f64 = 0;
     for ([_][]const f32{ scores.start, scores.end }, target, 0..) |column, expected, j| {
