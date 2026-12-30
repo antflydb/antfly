@@ -180,6 +180,8 @@ pub const Draft = struct {
     /// Load `mtp.safetensors` from the checkpoint directory, sharing the
     /// target's embedding, embedding norm and vocabulary head.
     pub fn load(cb: *const ComputeBackend, allocator: std.mem.Allocator, dir: []const u8, config: checkpoint.DraftConfig, model: *const target.Model) !Draft {
+        // The drafter folds the BF16 vocabulary head into its own projections.
+        if (model.unembed_format != .bf16) return error.UnsupportedInkling2Checkpoint;
         const text = model.text;
         if (config.hidden_size != width or config.num_hidden_layers != num_layers or config.num_attention_heads != q_heads or
             config.num_key_value_heads != kv_heads or config.head_dim != dim or config.intermediate_size != inner or

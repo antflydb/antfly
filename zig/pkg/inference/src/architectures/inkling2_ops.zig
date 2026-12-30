@@ -197,6 +197,9 @@ pub const Model = struct {
     /// How the attention projections (`Layer.projections` and `Layer.out`)
     /// are stored on the device (`LoadOptions.attention_format`).
     attention_format: ops.DenseWeightFormat = .bf16,
+    /// How `unembed` is stored: BF16, or the GGUF's Q8_0 (no greedy head
+    /// and no DSpark drafter then).
+    unembed_format: ops.DenseWeightFormat = .bf16,
     final_norm: CT,
     output_query: CT,
     /// `[2 * core layers, hidden]` F32 controller queries: attention and
@@ -226,57 +229,86 @@ pub const Model = struct {
     };
 
     pub fn loadWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, options: LoadOptions) !Model {
-        const adapter = options.adapter;
-        const text = source.config.value.text_config;
-        const hidden: usize = text.hidden_size;
-        const reader = &source.reader;
         // This walks almost the entire shard in file order; the reader's
         // default policy past its header is random-access (tuned for serving
         // lookups), which forces one kernel page-in per fault instead of
         // readahead. Restore sequential advice for this bulk pass, the same
         // way the resident CUDA decoder does for the same checkpoint format.
+        const reader = &source.reader;
         const mapping = if (reader.mmap_region) |region| region.data else null;
         var upload_read = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(mapping, reader.file_bytes);
         defer upload_read.deinit();
+        return loadSource(cb, allocator, .{ .safetensors = source }, options);
+    }
+
+    /// The released GGUF (`inkling2_gguf.Model`): its Q8_0 attention
+    /// projections and vocabulary head stay Q8_0 (`DenseWeightFormat.q8_0`),
+    /// its NVFP4 and Q8_0 experts keep their encodings, and the token table
+    /// is widened to BF16 on the host. No adapters.
+    pub fn loadGguf(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const gguf_model.Model) !Model {
+        return loadSource(cb, allocator, .{ .gguf = source }, .{ .attention_format = .q8_0 });
+    }
+
+    fn loadSource(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: Source, options: LoadOptions) !Model {
+        const adapter = options.adapter;
+        if (adapter != null and source == .gguf) return error.InvalidAdapterConfig;
+        if (source == .gguf and options.attention_format != .q8_0) return error.UnsupportedInkling2Checkpoint;
+        const text = source.textConfig();
+        const hidden: usize = text.hidden_size;
         const previous_site = memory_site.enterSite(.weights);
         defer _ = memory_site.enterSite(previous_site);
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
         var self: Model = undefined;
         self.allocator = allocator;
         self.text = text;
-        self.schedule = source.schedule;
+        self.schedule = try source.schedule();
         self.loaded = 0;
         self.attention_format = options.attention_format;
-        const embed_bytes = try reader.rawTensorBytes("model.llm.embed.weight");
+        self.greedy_head = false;
+        const embed_bytes = try source.embedBf16(arena);
         if (embed_bytes.len != @as(usize, text.vocab_size) * hidden * 2) return error.InvalidInkling2Weight;
         self.embed_host = try allocator.alignedAlloc(u8, .@"16", embed_bytes.len);
         errdefer allocator.free(self.embed_host);
         @memcpy(self.embed_host, embed_bytes);
+        _ = scratch.reset(.retain_capacity);
         var merged = adapter_merge.init(adapter);
-        {
-            const head_bytes = try reader.rawTensorBytes("model.llm.unembed.weight");
-            const head_copy = try merged.copy(allocator, head_bytes);
-            defer if (head_copy) |bytes| allocator.free(bytes);
-            if (head_copy) |bytes| {
-                if (try adapter.?.mergeHead(text, bytes)) merged.count += 1;
-            }
-            self.unembed = try uploadBf16(cb, head_copy orelse head_bytes, text.vocab_size, hidden);
+        switch (try source.head()) {
+            .bf16 => |head_bytes| {
+                const head_copy = try merged.copy(allocator, head_bytes);
+                defer if (head_copy) |bytes| allocator.free(bytes);
+                if (head_copy) |bytes| {
+                    if (try adapter.?.mergeHead(text, bytes)) merged.count += 1;
+                }
+                self.unembed = try uploadBf16(cb, head_copy orelse head_bytes, text.vocab_size, hidden);
+                self.unembed_format = .bf16;
+            },
+            .q8_blocks => |blocks| {
+                self.unembed = try uploadQ8Blocks(cb, blocks, text.vocab_size, hidden);
+                self.unembed_format = .q8_0;
+            },
         }
         errdefer cb.free(self.unembed);
-        self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
-        self.embed_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed_norm.weight"), 1, hidden);
+        if (self.unembed_format == .bf16)
+            self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
+        self.embed_norm = try uploadBf16(cb, try source.endpointBf16(arena, .embed_norm), 1, hidden);
         errdefer cb.free(self.embed_norm);
-        self.final_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.norm.weight"), 1, hidden);
+        self.final_norm = try uploadBf16(cb, try source.endpointBf16(arena, .final_norm), 1, hidden);
         errdefer cb.free(self.final_norm);
-        self.output_query = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.attn_res.output_query"), 1, hidden);
+        self.output_query = try uploadF32(cb, allocator, try source.outputQuery(), 1, hidden);
         errdefer cb.free(self.output_query);
         const core = text.loop_config.core_end - text.loop_config.core_start;
-        self.cross_queries = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_queries"), 2 * core, hidden);
+        self.cross_queries = try uploadF32(cb, allocator, try source.queryBank(arena, false), 2 * core, hidden);
         errdefer cb.free(self.cross_queries);
-        self.cross_kv_queries = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_kv_queries"), 2 * core, hidden);
+        self.cross_kv_queries = try uploadF32(cb, allocator, try source.queryBank(arena, true), 2 * core, hidden);
         errdefer cb.free(self.cross_kv_queries);
+        _ = scratch.reset(.retain_capacity);
         errdefer for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, allocator);
-        while (self.loaded < layer_count) : (self.loaded += 1)
-            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded, &merged, options.attention_format);
+        while (self.loaded < layer_count) : (self.loaded += 1) {
+            self.layers[self.loaded] = try loadLayer(cb, allocator, arena, source, self.loaded, &merged, options.attention_format);
+            _ = scratch.reset(.retain_capacity);
+        }
         if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
         return self;
     }
@@ -305,6 +337,130 @@ pub const Model = struct {
 };
 
 const lora = @import("inkling2_lora_merge.zig");
+const gguf_model = @import("inkling2_gguf.zig");
+
+/// Where `Model` reads its weights: the released safetensors checkpoint or
+/// the GGUF. Accessors return borrowed bytes or bytes in `scratch`.
+const Source = union(enum) {
+    safetensors: *const checkpoint.Checkpoint,
+    gguf: *const gguf_model.Model,
+
+    const Endpoint = enum { embed_norm, final_norm };
+    const Dense = union(enum) { bf16: []const u8, q8_blocks: []const u8 };
+
+    fn textConfig(self: Source) checkpoint.TextConfig {
+        return switch (self) {
+            .safetensors => |s| s.config.value.text_config,
+            .gguf => |g| g.text,
+        };
+    }
+
+    fn schedule(self: Source) ![visit_count]checkpoint.Visit {
+        return switch (self) {
+            .safetensors => |s| s.schedule,
+            .gguf => |g| try checkpoint.compileVisits(g.text),
+        };
+    }
+
+    fn embedBf16(self: Source, scratch: std.mem.Allocator) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes("model.llm.embed.weight"),
+            .gguf => |g| g.endpoint(scratch, 0),
+        };
+    }
+
+    fn head(self: Source) !Dense {
+        switch (self) {
+            .safetensors => |s| return .{ .bf16 = try s.reader.rawTensorBytes("model.llm.unembed.weight") },
+            .gguf => |g| {
+                const view = try g.endpointView(4);
+                return if (view.conversion == .q8_to_bf16) .{ .q8_blocks = view.raw } else error.UnsupportedInkling2Checkpoint;
+            },
+        }
+    }
+
+    fn endpointBf16(self: Source, scratch: std.mem.Allocator, which: Endpoint) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes(if (which == .embed_norm) "model.llm.embed_norm.weight" else "model.llm.norm.weight"),
+            .gguf => |g| g.endpoint(scratch, if (which == .embed_norm) 1 else 3),
+        };
+    }
+
+    fn outputQuery(self: Source) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes("model.llm.attn_res.output_query"),
+            .gguf => |g| (try g.endpointView(2)).raw,
+        };
+    }
+
+    fn queryBank(self: Source, scratch: std.mem.Allocator, kv_bank: bool) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes(if (kv_bank) "model.llm.middle_cycle_cross_pass_kv_queries" else "model.llm.middle_cycle_cross_pass_queries"),
+            .gguf => |g| g.queryBank(scratch, kv_bank),
+        };
+    }
+
+    /// An attention projection `[width, hidden]` (or the output projection).
+    fn projection(self: Source, layer: usize, key: weights.Weight, local: bool) !Dense {
+        switch (self) {
+            .safetensors => |s| return .{ .bf16 = try s.layerTensor(layer, weights.tensorName(key, local)) },
+            .gguf => |g| {
+                const view = try g.attentionView(layer, key);
+                return if (view.conversion == .q8_to_bf16) .{ .q8_blocks = view.raw } else error.UnsupportedInkling2Checkpoint;
+            },
+        }
+    }
+
+    /// A BF16 attention weight in the checkpoint's layout (scales, taps).
+    fn attentionBf16(self: Source, scratch: std.mem.Allocator, layer: usize, key: weights.Weight, local: bool) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.layerTensor(layer, weights.tensorName(key, local)),
+            .gguf => |g| g.attentionWeight(scratch, layer, key, local),
+        };
+    }
+
+    /// The relative basis output-major, `[rel_extent, d_rel]` BF16.
+    fn relativeBasis(self: Source, scratch: std.mem.Allocator, layer: usize, local: bool) ![]const u8 {
+        const text = self.textConfig();
+        return switch (self) {
+            .safetensors => |s| weights.transposeRelative(scratch, try s.layerTensor(layer, weights.tensorName(.relative_basis, local)), text.d_rel, text.rel_extent),
+            .gguf => |g| g.attentionWeight(scratch, layer, .relative_basis, local),
+        };
+    }
+
+    fn residualWeight(self: Source, scratch: std.mem.Allocator, layer: usize, local: bool, key: checkpoint.ResidualWeight) !?[]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.residualWeight(layer, local, key),
+            .gguf => |g| g.residualWeight(scratch, layer, local, key),
+        };
+    }
+
+    fn controller(self: Source, scratch: std.mem.Allocator, layer: usize, stream: checkpoint.ControllerStream) !checkpoint.ControllerWeights {
+        return switch (self) {
+            .safetensors => |s| s.controller(layer, stream),
+            .gguf => |g| g.controller(scratch, layer, stream),
+        };
+    }
+
+    fn router(self: Source, scratch: std.mem.Allocator, layer: usize) !checkpoint.RouterWeights {
+        return switch (self) {
+            .safetensors => |s| s.router(layer),
+            .gguf => |g| g.router(scratch, layer),
+        };
+    }
+
+    /// One expert bank; `held` keeps a GGUF bank's split planes until the
+    /// caller has uploaded them.
+    fn experts(self: Source, layer: usize, kind: checkpoint.Projection, held: *?gguf_model.Projection) !checkpoint.ExpertWeights {
+        switch (self) {
+            .safetensors => |s| return s.experts(layer, kind),
+            .gguf => |g| {
+                held.* = try g.reader.projection(layer, kind, g.text);
+                return held.*.?.weights();
+            },
+        }
+    }
+};
 
 /// The adapter a load merges and how many of its projections it merged.
 const adapter_merge = struct {
@@ -351,8 +507,8 @@ fn uploadQ8Blocks(cb: *const ComputeBackend, blocks: []const u8, rows: usize, co
     return (try cb.denseQ8FromBlocks(&.{ .blocks = blocks, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse error.UnsupportedOperation;
 }
 
-fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize, merged: *adapter_merge, format: ops.DenseWeightFormat) !Layer {
-    const text = source.config.value.text_config;
+fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, arena: std.mem.Allocator, source: Source, index: usize, merged: *adapter_merge, format: ops.DenseWeightFormat) !Layer {
+    const text = source.textConfig();
     const hidden: usize = text.hidden_size;
     const local = try weights.isLocal(text, index);
     var owned: std.ArrayList(CT) = .empty;
@@ -362,11 +518,6 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
         fn keep(list: *std.ArrayList(CT), a: std.mem.Allocator, tensor: CT) !CT {
             try list.append(a, tensor);
             return tensor;
-        }
-    };
-    const attn = struct {
-        fn bytes(src: *const checkpoint.Checkpoint, layer: usize, weight: weights.Weight, is_local: bool) ![]const u8 {
-            return src.layerTensor(layer, weights.tensorName(weight, is_local));
         }
     };
     const width = struct {
@@ -381,12 +532,19 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
         const keys: []const weights.Weight = if (local) &weights.projection_weights else &global;
         var rows: usize = 0;
         for (keys) |key| rows += width(text, key);
-        const stacked = try allocator.alloc(u8, rows * hidden * 2);
+        // Safetensors projections are BF16 (quantized after any merge);
+        // GGUF ones are Q8_0 blocks already, stacked as they are.
+        const blocks_source = source == .gguf;
+        const row_bytes = if (blocks_source) hidden / weights.q8_block_values * weights.q8_block_bytes else hidden * 2;
+        const stacked = try allocator.alloc(u8, rows * row_bytes);
         defer allocator.free(stacked);
         var offset: usize = 0;
         for (keys) |key| {
-            const bytes = try attn.bytes(source, index, key, local);
-            if (bytes.len != width(text, key) * hidden * 2) return error.InvalidInkling2Layer;
+            const bytes = switch (try source.projection(index, key, local)) {
+                .bf16 => |b| if (blocks_source) return error.UnsupportedInkling2Checkpoint else b,
+                .q8_blocks => |b| if (!blocks_source) return error.UnsupportedInkling2Checkpoint else b,
+            };
+            if (bytes.len != width(text, key) * row_bytes) return error.InvalidInkling2Layer;
             @memcpy(stacked[offset..][0..bytes.len], bytes);
             if (merged.adapter) |a| switch (key) {
                 .q, .k, .v => if (try a.mergeLayer(text, index, key, stacked[offset..][0..bytes.len])) {
@@ -396,7 +554,10 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
             };
             offset += bytes.len;
         }
-        layer.projections = try S.keep(&owned, allocator, try uploadDense(cb, allocator, stacked, rows, hidden, format));
+        layer.projections = try S.keep(&owned, allocator, if (blocks_source)
+            try uploadQ8Blocks(cb, stacked, rows, hidden)
+        else
+            try uploadDense(cb, allocator, stacked, rows, hidden, format));
         var query_rows: usize = 0;
         for (weights.query_weights) |key| query_rows += width(text, key);
         const group_rows = (rows - query_rows) / 2;
@@ -410,48 +571,51 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     const q_width = width(text, .q);
     const kv_width = width(text, .k);
     {
-        const out_bytes = try attn.bytes(source, index, .out, local);
-        const out_copy = try merged.copy(allocator, out_bytes);
-        defer if (out_copy) |bytes| allocator.free(bytes);
-        if (out_copy) |bytes| {
-            if (try merged.adapter.?.mergeLayer(text, index, .out, bytes)) merged.count += 1;
+        switch (try source.projection(index, .out, local)) {
+            .q8_blocks => |blocks| layer.out = try S.keep(&owned, allocator, try uploadQ8Blocks(cb, blocks, hidden, q_width)),
+            .bf16 => |out_bytes| {
+                const out_copy = try merged.copy(allocator, out_bytes);
+                defer if (out_copy) |bytes| allocator.free(bytes);
+                if (out_copy) |bytes| {
+                    if (try merged.adapter.?.mergeLayer(text, index, .out, bytes)) merged.count += 1;
+                }
+                layer.out = try S.keep(&owned, allocator, try uploadDense(cb, allocator, out_copy orelse out_bytes, hidden, q_width, format));
+            },
         }
-        layer.out = try S.keep(&owned, allocator, try uploadDense(cb, allocator, out_copy orelse out_bytes, hidden, q_width, format));
     }
-    layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .q_scale, local), 1, q_width));
-    layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .r_scale, local), 1, width(text, .r)));
+    layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .q_scale, local), 1, q_width));
+    layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .r_scale, local), 1, width(text, .r)));
     // Local taps are channel-major `[channel][4]`, global static taps
     // tap-major `[4][channel]`; both are the same element count.
-    layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_taps, local), kv_width, 4));
-    layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_taps, local), kv_width, 4));
-    const basis = try weights.transposeRelative(allocator, try attn.bytes(source, index, .relative_basis, local), text.d_rel, text.rel_extent);
-    defer allocator.free(basis);
+    layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .k_taps, local), kv_width, 4));
+    layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .v_taps, local), kv_width, 4));
+    const basis = try source.relativeBasis(arena, index, local);
     layer.relative_basis = try S.keep(&owned, allocator, try uploadBf16(cb, basis, text.rel_extent, text.d_rel));
 
     const residual = struct {
-        fn bf16(c: *const ComputeBackend, a: std.mem.Allocator, list: *std.ArrayList(CT), src: *const checkpoint.Checkpoint, l: usize, is_local: bool, w: checkpoint.ResidualWeight, rows: usize, cols: usize) !?CT {
-            const bytes = (try src.residualWeight(l, is_local, w)) orelse return null;
+        fn bf16(c: *const ComputeBackend, a: std.mem.Allocator, list: *std.ArrayList(CT), src: Source, scratch: std.mem.Allocator, l: usize, is_local: bool, w: checkpoint.ResidualWeight, rows: usize, cols: usize) !?CT {
+            const bytes = (try src.residualWeight(scratch, l, is_local, w)) orelse return null;
             return try S.keep(list, a, try uploadBf16(c, bytes, rows, cols));
         }
     };
-    const q_norm = (try residual.bf16(cb, allocator, &owned, source, index, local, .q_norm, 1, hidden)).?;
+    const q_norm = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .q_norm, 1, hidden)).?;
     layer.norms = if (local) .{ q_norm, q_norm, q_norm } else .{
         q_norm,
-        try residual.bf16(cb, allocator, &owned, source, index, local, .k_norm, 1, hidden),
-        try residual.bf16(cb, allocator, &owned, source, index, local, .v_norm, 1, hidden),
+        try residual.bf16(cb, allocator, &owned, source, arena, index, local, .k_norm, 1, hidden),
+        try residual.bf16(cb, allocator, &owned, source, arena, index, local, .v_norm, 1, hidden),
     };
-    layer.mlp_norm = (try residual.bf16(cb, allocator, &owned, source, index, local, .mlp_norm, 1, hidden)).?;
-    layer.attn_taps = (try residual.bf16(cb, allocator, &owned, source, index, local, .attn_taps, hidden, 4)).?;
-    layer.mlp_taps = (try residual.bf16(cb, allocator, &owned, source, index, local, .mlp_taps, hidden, 4)).?;
+    layer.mlp_norm = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .mlp_norm, 1, hidden)).?;
+    layer.attn_taps = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .attn_taps, hidden, 4)).?;
+    layer.mlp_taps = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .mlp_taps, hidden, 4)).?;
     layer.attn_query = .{ null, null, null };
-    if (try source.residualWeight(index, local, .attn_query)) |bytes| {
+    if (try source.residualWeight(arena, index, local, .attn_query)) |bytes| {
         const channels = bytes.len / (hidden * 4);
         const table = try S.keep(&owned, allocator, try uploadF32(cb, allocator, bytes, channels, hidden));
         // One query per channel: rows of a `[3, hidden]` table on global
         // layers (views retain the table), the whole table on local ones.
         for (0..channels) |channel| layer.attn_query[channel] = if (channels == 1) table else try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = table, .first = channel * hidden, .rows = 1, .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
     }
-    const mlp_query = (try source.residualWeight(index, local, .mlp_query)).?;
+    const mlp_query = (try source.residualWeight(arena, index, local, .mlp_query)).?;
     layer.mlp_query = try S.keep(&owned, allocator, try uploadF32(cb, allocator, mlp_query, 1, hidden));
 
     const loop = text.loop_config;
@@ -459,7 +623,7 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     if (index >= loop.core_start and index < loop.core_end) {
         const rank: usize = loop.gate_rank;
         for (std.enums.values(checkpoint.ControllerStream), &layer.controllers) |stream, *slot| {
-            const parts = try source.controller(index, stream);
+            const parts = try source.controller(arena, index, stream);
             const gates = try allocator.alloc(u8, parts.gain.len + parts.forget.len);
             defer allocator.free(gates);
             @memcpy(gates[0..parts.gain.len], parts.gain);
@@ -470,10 +634,12 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
             };
         }
     }
-    const router = try source.router(index);
+    const router = try source.router(arena, index);
     layer.router = try S.keep(&owned, allocator, try uploadBf16(cb, router.weight, text.n_routed_experts, hidden));
     layer.router_bias = try S.keep(&owned, allocator, try uploadF32(cb, allocator, router.bias, 1, text.n_routed_experts));
-    const gate_up = try source.experts(index, .w13);
+    var gate_up_held: ?gguf_model.Projection = null;
+    defer if (gate_up_held) |*held| held.deinit();
+    const gate_up = try source.experts(index, .w13, &gate_up_held);
     layer.format = switch (gate_up.format) {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
@@ -481,7 +647,9 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     };
     layer.gate_up = try Experts.load(cb, allocator, gate_up, text.n_routed_experts);
     errdefer layer.gate_up.deinit(cb);
-    layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2), text.n_routed_experts);
+    var down_held: ?gguf_model.Projection = null;
+    defer if (down_held) |*held| held.deinit();
+    layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2, &down_held), text.n_routed_experts);
     errdefer layer.down.deinit(cb);
     // The backend's tile order for routed projections of many rows (a
     // prompt's), as the resident decoder packs them at load
@@ -1752,6 +1920,7 @@ pub fn stepRowsHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, mod
     } else result.logits = (try cb.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -1847,6 +2016,7 @@ pub fn stepBatch(cb: *const ComputeBackend, allocator: std.mem.Allocator, model:
     result.logits = (try cb.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -1888,6 +2058,7 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
     const logits = if (head == .hidden) try state.release(normalized) else (try forward.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -2119,6 +2290,7 @@ fn appendRows(state: *Step, forward: *const ComputeBackend, input: Input, framed
     return (try forward.bf16Linear(&.{
         .input = last,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = 1,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -2260,7 +2432,7 @@ pub fn greedyRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model
     const text = model.text;
     if (rows.hidden) |hidden| {
         if (try cb.greedyHead(&.{ .input = hidden, .weight = model.unembed, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .softcap = text.final_logit_softcapping }, allocator)) |ids| return ids;
-        const logits = (try cb.bf16Linear(&.{ .input = hidden, .weight = model.unembed, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .f32_output = true, .softcap = text.final_logit_softcapping })) orelse return error.UnsupportedOperation;
+        const logits = (try cb.bf16Linear(&.{ .input = hidden, .weight = model.unembed, .weight_format = model.unembed_format, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .f32_output = true, .softcap = text.final_logit_softcapping })) orelse return error.UnsupportedOperation;
         defer cb.free(logits);
         return (try cb.argmaxRows(logits, 0, rows.rows, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
     }

@@ -143,6 +143,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--gguf")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            gguf_dir = args[i + 1];
+            i += 2;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--attention-format")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             attention_format = std.meta.stringToEnum(ops.DenseWeightFormat, args[i + 1]) orelse return error.InvalidArguments;
@@ -235,6 +241,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const prompt = try chat.Prompt.init(allocator, tokenizer, &messages, .{}, false);
     defer prompt.deinit(allocator);
     if (prompt.media.len != 0 and (check_rows != 0 or use_dspark)) return error.InvalidArguments;
+    if (gguf_dir != null and (prompt.media.len != 0 or use_dspark)) return error.InvalidArguments;
     const turn_end = try chat.turnEndToken(allocator, tokenizer);
 
     const load_clock = @import("antfly_platform").time.monotonicNs;
@@ -246,7 +253,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer opened.close(allocator);
     const backend_opened = load_clock();
     const cb = &opened.cb;
-    var model = inkling2.Model.loadWith(cb, allocator, &source, .{ .attention_format = attention_format }) catch |err| {
+    var model = loadModel(cb, allocator, &source) catch |err| {
         std.log.err("inkling2 ops: loading weights failed: {s}", .{@errorName(err)});
         return err;
     };
@@ -537,6 +544,20 @@ var logits_head = false;
 /// `--attention-format <bf16|q8_0>`: how the attention projections are
 /// stored (`inkling2.Model.LoadOptions.attention_format`).
 var attention_format: ops.DenseWeightFormat = .bf16;
+
+/// `--gguf <dir>`: the decoder's weights come from the GGUF in `<dir>`
+/// (`inkling2.Model.loadGguf`); `--model` still supplies the tokenizer and
+/// chat template. Text prompts without DSpark only.
+var gguf_dir: ?[]const u8 = null;
+
+fn loadModel(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !inkling2.Model {
+    const dir = gguf_dir orelse return inkling2.Model.loadWith(cb, allocator, source, .{ .attention_format = attention_format });
+    var manifest = try @import("models/manifest.zig").loadListingFromDir(allocator, dir);
+    defer manifest.deinit();
+    var gguf = try @import("architectures/inkling2_gguf.zig").Model.open(allocator, manifest.gguf_path orelse return error.NoModelFileFound);
+    defer gguf.deinit();
+    return inkling2.Model.loadGguf(cb, allocator, &gguf);
+}
 
 /// The greedy tokens of a decode step's rows, from its hidden rows on the
 /// backend's greedy head or from its logits.
