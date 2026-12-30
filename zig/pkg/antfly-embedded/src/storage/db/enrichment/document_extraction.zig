@@ -1850,7 +1850,7 @@ pub fn hasNumberedPhotoLabels(text: []const u8) bool {
 /// printed name. Check ordered coverage, including multiplicity. A gap
 /// only records a disagreement and never authorizes text substitution.
 pub fn contactLabelsLost(before: []const u8, after: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, before, '.') == null) return false;
+    if (std.mem.indexOfAny(u8, before, ".!") == null) return false;
     const source = visibleGrid(before);
     const candidate = visibleGrid(after);
     if (missingSequence(.{ .rest = source }, .{ .rest = candidate })) return true;
@@ -1898,6 +1898,8 @@ pub fn conflictingLabelBoxes(text: []const u8, regions: []const TextRegion, rota
     var right: f64 = 0;
     var top: f64 = 0;
     var bottom: f64 = 0;
+    var row_end = -std.math.inf(f64);
+    var previous_end = -std.math.inf(f64);
     for (regions) |region| {
         const start, const stop = region.span;
         if (start >= stop or stop > text.len) return hasNumberedPhotoLabels(body);
@@ -1919,7 +1921,10 @@ pub fn conflictingLabelBoxes(text: []const u8, regions: []const TextRegion, rota
             conflict = true;
         };
         if (x0 >= x1 or y0 >= y1) conflict = true;
+        // The shared band determines row membership. Every cell must
+        // also clear the full extent of the preceding row.
         if (count == 0 or box[1] >= bottom) {
+            previous_end = row_end;
             top = box[1];
             bottom = box[3];
         } else {
@@ -1929,6 +1934,8 @@ pub fn conflictingLabelBoxes(text: []const u8, regions: []const TextRegion, rota
             top = @max(top, box[1]);
             bottom = @min(bottom, box[3]);
         }
+        if (box[1] < previous_end) conflict = true;
+        row_end = @max(row_end, box[3]);
         right = box[2];
         count += 1;
     }
@@ -1943,6 +1950,8 @@ test "content aware OCR checks ordered visible sheet labels and citations" {
     const images = marker ++ marker ++ marker ++ marker;
     const numbers = "<td>010</td><td>012</td><td>011</td><td>011</td>";
     try check(!contactLabelsLost(numbers, "010"));
+    const opaque_image = "<td>![image](attachment)</td>";
+    try check(contactLabelsLost(opaque_image ++ opaque_image ++ opaque_image ++ opaque_image ++ numbers, "010 012 011"));
     try check(contactLabelsLost(images ++ numbers, "010 012 011\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n011"));
     try check(!contactLabelsLost(images ++ numbers, "010 012 011 011"));
     try check(contactLabelsLost(images ++ numbers, "010 012 011 011.JPG"));
@@ -1957,6 +1966,17 @@ test "content aware OCR checks ordered visible sheet labels and citations" {
         .{ .span = .{ 18, 23 }, .bbox = .{ 20, 0, 30, 10 } },
     };
     try check(!conflictingLabelBoxes(text, &spans, 0));
+    var crossed = spans;
+    crossed[2].bbox[3] = 20.5;
+    try check(conflictingLabelBoxes(text, &crossed, 0));
+    crossed = spans;
+    crossed[3].bbox[3] = 20.5;
+    try check(conflictingLabelBoxes(text, &crossed, 0));
+    for (&crossed) |*cell| {
+        const x0, const y0, const x1, const y1 = cell.bbox;
+        cell.bbox = .{ 40 - y1, x0, 40 - y0, x1 };
+    }
+    try check(conflictingLabelBoxes(text, &crossed, 90));
     spans[3].bbox = spans[2].bbox;
     try check(conflictingLabelBoxes(text, &spans, 0));
     spans[3].bbox = spans[0].bbox;

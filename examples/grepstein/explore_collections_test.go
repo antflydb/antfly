@@ -58,6 +58,9 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		{2, "; region_recovery=arbitrary; region_calls=2", false},
 	} {
 		interrupted.Recovery.Calls, interrupted.Warning = tc.calls, tc.warning
+		if (interrupted.observedCrops() > 0) != tc.want {
+			t.Fatalf("wrong preview projection for %q", tc.warning)
+		}
 		got := interrupted.reviewCandidates()
 		if (got != nil) != tc.want || got != nil && (!got.Incomplete || got.WholePage || got.Draftable || !interrupted.alternateDisagrees("OPEN")) {
 			t.Fatalf("invalid interrupted review for %q", tc.warning)
