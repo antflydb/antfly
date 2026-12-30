@@ -1517,7 +1517,7 @@ The 547 left:
 | A4B resident and text-prefill chunks | 7 | Not decided yet: A4B resident against plan default |
 | Whole-model decode replay (`DECODE_GRAPH_REPLAY`, `CAPTURE_FORCE_KV_CAPACITY`, `CAPTURE_MIN_ALLOC_SEQ`, `GEMMA4_ADAPTIVE_REPLAY_CAPACITY`) | 4 | Configure a non-plan route; the non-plan audit decides |
 | Plan opt-ins whose default is still non-plan (`PLAN_ARCHITECTURES`, `PLAN_SAFE_ARCHITECTURES`, `PLANNED_BATCH_CUDA`) | 3 | The non-plan audit |
-| Attention-matching research probes (`ATTENTION_MATCH_*`) | 30 | Drive the native-checkpoint research probes that `scripts/gemma4/qualify_attention_match_queries.py` and the scripts importing it set; serving takes the native checkpoint request instead. Moving them to a tool needs those scripts reworked |
+| Attention-matching research probes (`ATTENTION_MATCH_*`) | 30 | Drive the native-checkpoint research probes that `scripts/gemma4/qualify_attention_match_queries.py` and the scripts importing it set; serving takes the native checkpoint request instead. A follow-up moves them to tool flags with those scripts |
 | Qwen 3.5 recurrent core, gated-delta tile, LightOn K2560 head | 3 | LightOnOCR-3's recurrent path |
 | Real configuration | 21 | Library paths, backends, worker and supervisor, server URL, memory budget, CPU threads, BLAS, JIT mode, read batching, PJRT/XLA plugins, the native INT8 prefill option from the guides, JSON token-id output |
 | Test and bench harness | 22 | Test filters, fixture paths, bench switches |
