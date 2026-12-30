@@ -1057,6 +1057,8 @@ def main():
                 ]
             )
         elif fixture_arm(arm) == "fresh":
+            if args.native_main:
+                cmd.append("-Dlocal-inference=false")
             cmd.append("-Dstatement-terminal-trace=false")
         binary = dest / "antfly"
         # A prior three-arm run can supply the identical candidate and

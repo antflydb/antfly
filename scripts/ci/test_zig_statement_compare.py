@@ -337,9 +337,26 @@ class ComparisonTests(unittest.TestCase):
                 "-Dstrip=true",
                 "-j1",
                 "--release=fast",
+                "-Dlocal-inference=false",
                 "-Dstatement-terminal-trace=false",
             ):
                 self.assertIn(flag, command)
+
+    def test_native_reuse_rejects_a_server_built_with_local_inference(self):
+        self.report = release_report
+        args = ("--native-main", "--size", "release")
+        prior = self.root / "previous"
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            result = self.invoke("previous", *args, disabled=None, expected=0)
+            for arm in ("main", "fresh"):
+                flags = result["binaries"][arm]["build"]
+                index = flags.index("-Dlocal-inference=false")
+                flags.pop(index)
+                (prior / "manifest.json").write_text(json.dumps(result))
+                with self.subTest(arm=arm), self.assertRaises(SystemExit):
+                    self.invoke(arm, *args, "--reuse", str(prior), disabled=None)
+                flags.insert(index, "-Dlocal-inference=false")
+        self.assertEqual(len(self.launches), 4)
 
     def test_native_trials_ignore_unrequested_test_runners_and_data_paths(self):
         self.report = release_report
@@ -509,6 +526,7 @@ class ComparisonTests(unittest.TestCase):
         for arm, artifact in result["binaries"].items():
             self.assertEqual(artifact["commit"], self.heads[self.sources[arm]])
             command = artifact["build"]
+            self.assertNotIn("-Dlocal-inference=false", command)
             for flag in ("-Dstrip=true", "-j1", "--release=fast"):
                 self.assertIn(flag, command)
             self.assertEqual(

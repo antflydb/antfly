@@ -320,8 +320,9 @@ uv run --frozen --project zig/e2e/antfly python \
 ```
 
 The comparison builds each revision serially with `--release=fast`,
-`-Dstatement-terminal-trace=false -Dstrip=true -j1`. Each trial uses
-a new data directory and the candidate's fixture. The release order
+`-Dlocal-inference=false -Dstatement-terminal-trace=false -Dstrip=true -j1`.
+Both servers omit the unused local model runtime. Each trial uses a
+new data directory and the candidate's fixture. The release order
 is main, candidate, candidate, main. Both arms must prove native
 coverage, revision progress, correct buckets and complete admission
 clocks. A control above a latency target still measures the baseline.
