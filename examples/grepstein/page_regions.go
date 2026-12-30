@@ -137,7 +137,7 @@ func containsBarcode(text, code string) bool {
 // document check intentionally allows references to other pages in prose.
 // A one-click draft has a stricter identity and markup requirement.
 func draftEvidence(id string, page int, text string) bool {
-	if !stampedWindow.MatchString(id) || candidateEvidence(id, page, text) != nil || !utf8.ValidString(text) {
+	if !stampedWindow.MatchString(id) || !editableLiteral(text) || candidateEvidence(id, page, text) != nil {
 		return false
 	}
 	stamps := pageStamp.FindAllString(text, -1)
@@ -151,7 +151,7 @@ func draftEvidence(id string, page int, text string) bool {
 
 // Only the private comparison has the original grid. Detail reads may
 // match its cells but can never supply a complete transcript draft.
-func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBaseline) {
+func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBaseline, current string) {
 	if c == nil {
 		return
 	}
@@ -164,7 +164,7 @@ func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBase
 	text := c.Items[0].Text
 	old := ref.pages[page-1]
 	if c.WholePage && text == old && draftEvidence(id, page, text) {
-		c.Match, c.Draftable = "exact", true
+		c.Match, c.Draftable = "exact", preservesRepairStamp(current, text)
 		return
 	}
 	if !ref.sheets[page] || len(old) > maxSheetBytes {
@@ -178,20 +178,22 @@ func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBase
 	grid, footer, end := strings.Cut(tail, "</table>")
 	heading, rest, found := strings.Cut(text, "<table>")
 	cells, stamp, closed := strings.Cut(rest, "</table>")
-	if !ok || !end || !found || !closed || cells != grid || !literalStamp.MatchString(strings.TrimSpace(footer)) || strings.TrimSpace(footer) != strings.TrimSpace(stamp) {
+	if !ok || !end || !found || !closed || !literalStamp.MatchString(strings.TrimSpace(footer)) || strings.TrimSpace(footer) != strings.TrimSpace(stamp) {
 		return
 	}
-	// Match all cell bytes including blanks and rating marks. Never
-	// project an arbitrary link, prose outside the grid, or a skipped ID.
+	// The whole-page reader may already have left the synthetic image
+	// slots empty. Derive that exact representation from the frozen grid
+	// alone. Never strip arbitrary links or mixed placeholders from the
+	// proposed text. Every other byte, including rating marks, must match.
 	ix := 0
-	projected := attachmentCell.ReplaceAllStringFunc(cells, func(token string) string {
+	projected := attachmentCell.ReplaceAllStringFunc(grid, func(token string) string {
 		ix++
 		if token != "<td>![image](image_"+strconv.Itoa(ix)+".png)</td>" {
 			return token
 		}
 		return "<td></td>"
 	})
-	if ix < 4 || strings.Contains(projected, "![") || len(numberedPhoto.FindAllStringIndex(projected, ix+1)) != ix {
+	if ix < 4 || (cells != grid && cells != projected) || strings.Contains(projected, "![") || len(numberedPhoto.FindAllStringIndex(projected, ix+1)) != ix {
 		return
 	}
 	value := heading + "<table>" + projected + "</table>" + stamp
@@ -203,7 +205,7 @@ func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBase
 		return
 	}
 	c.Match = "grid_and_heading"
-	if c.WholePage {
+	if c.WholePage && preservesRepairStamp(current, value) {
 		c.Draftable = true
 		c.Draft = value
 	}

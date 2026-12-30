@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Verification attests to the published literal unit. It never inserts text,
@@ -572,19 +573,69 @@ func validTranscriptDisposition(reason, disposition string, unchanged bool) bool
 	return false
 }
 
+// Apply the native PDF transcript seed constraints to proposed edits and
+// one-click drafts only. Historical OCR can contain marks that the native
+// editor cannot publish. Keep those readings available for comparison.
+func editableLiteral(text string) bool {
+	if len(text) == 0 || len(text) > 65536 || !utf8.ValidString(text) || strings.Contains(text, "![") {
+		return false
+	}
+	// Match pdf_transcript.Edit.decode and hasMeaningfulOcrContent. A
+	// punctuation-only value cannot be an entire replacement transcript.
+	meaningful := false
+	for i, r := range text {
+		if r == utf8.RuneError || r < 32 && r != '\n' && r != '\r' && r != '\t' || r == 127 {
+			return false
+		}
+		if r == '<' {
+			tag := strings.TrimPrefix(text[i+1:], "/")
+			if len(tag) >= 3 && strings.EqualFold(tag[:3], "img") {
+				return false
+			}
+		}
+		if !meaningful {
+			meaningful = '0' <= r && r <= '9' || 'A' <= r && r <= 'Z' || 'a' <= r && r <= 'z' ||
+				0x00c0 <= r && r <= 0x02af || 0x0370 <= r && r <= 0x052f || 0x0590 <= r && r <= 0x0e7f ||
+				0x3040 <= r && r <= 0x30ff || 0x3400 <= r && r <= 0x4dbf || 0x4e00 <= r && r <= 0x9fff ||
+				0xac00 <= r && r <= 0xd7af || 0xf900 <= r && r <= 0xfaff
+		}
+	}
+	return meaningful
+}
+
+// Mirror pdf_evidence.nativeStamp. Only one stand-alone, bounded ASCII
+// identifier binds the repair. Other mentions in prose remain ordinary text.
+func repairStamp(text string) string {
+	found := ""
+	for len(text) > 0 {
+		line := text
+		text = ""
+		if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+			line, text = line[:i], line[i+1:]
+		}
+		line = strings.Trim(line, " \t\v\f")
+		if len(line) <= 32 && literalStamp.MatchString(line) {
+			if found != "" {
+				return ""
+			}
+			found = line
+		}
+	}
+	return found
+}
+
+func preservesRepairStamp(original, edited string) bool {
+	stamp := repairStamp(original)
+	return stamp == "" || repairStamp(edited) == stamp
+}
+
 func (e reviewEvent) replacement(original string, fragments reviewEvent) (*transcriptSeed, error) {
 	b := e.Verification
 	if b == nil || b.Artifact != correctedUnits || !reviewDigest.MatchString(b.Comparison) ||
 		!reviewDigest.MatchString(b.PDF) || !reviewDigest.MatchString(e.Event) ||
 		b.Text != reviewHash([]byte(original)) || b.Page != e.Page || b.First < 1 || b.Page < b.First ||
-		b.Fragment != fragments.Event || !e.validEdit(original) || len(e.Transcript) > 65536 ||
-		strings.TrimSpace(e.Transcript) == "" || strings.ContainsRune(e.Transcript, '\uFFFD') {
+		b.Fragment != fragments.Event || !e.validEdit(original) || !editableLiteral(e.Transcript) {
 		return nil, errors.New("invalid replacement")
-	}
-	for _, r := range e.Transcript {
-		if (r < 32 && r != '\n' && r != '\r' && r != '\t') || r == 127 {
-			return nil, errors.New("invalid control character")
-		}
 	}
 	n := b.Page - b.First + 1
 	if err := candidateEvidence(e.ID, n, e.Transcript); err != nil {
@@ -593,21 +644,7 @@ func (e reviewEvent) replacement(original string, fragments reviewEvent) (*trans
 	if _, err := bindTranscript(ocrSnapshot{}, b.First, b.Page, fragments, e.Transcript, b.Reason); err != nil {
 		return nil, err
 	}
-	// Preserve an unambiguous stand-alone stamp just like the native gate.
-	stamp := func(s string) string {
-		found := ""
-		for _, line := range strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' }) {
-			line = strings.TrimSpace(line)
-			if literalStamp.MatchString(line) {
-				if found != "" {
-					return ""
-				}
-				found = line
-			}
-		}
-		return found
-	}
-	if id := stamp(original); id != "" && stamp(e.Transcript) != id {
+	if !preservesRepairStamp(original, e.Transcript) {
 		return nil, errors.New("stamp mismatch")
 	}
 	gen, err := strconv.ParseUint(b.Generation, 10, 64)

@@ -76,13 +76,41 @@ func TestReviewDraftGridAndCrops(t *testing.T) {
 	const text = "Title\n" + grid + "\nEFTA00000027"
 	ref := &literalBaseline{sheets: map[int]bool{1: true}, hybrids: map[int]bool{1: true}, pages: []string{text + embeddedRows + "A2.JPG"}}
 	c := &reviewCandidates{WholePage: true, Items: []reviewCandidate{{Text: text}}}
-	c.compareOriginal(id, 1, ref)
+	c.compareOriginal(id, 1, ref, "prior EFTA00000027")
 	if !c.Draftable || c.Match != "grid_and_heading" || strings.Contains(c.Draft, "![") || !strings.Contains(c.Draft, "□ +<br>A1.JPG") || c.Items[0].Text != text {
 		t.Fatal("incomplete projection")
 	}
+	// A second reader can return empty photo cells directly. The
+	// projection still requires a validated sequential legacy grid.
+	clean := c.Draft
+	for _, full := range []bool{true, false} {
+		ready := &reviewCandidates{WholePage: full, Items: []reviewCandidate{{Text: clean}}}
+		ready.compareOriginal(id, 1, ref, "prior EFTA00000027")
+		if ready.Match != "grid_and_heading" || ready.Draftable != full || (full && ready.Draft != clean) || (!full && ready.Draft != "") {
+			t.Fatalf("wrong preprojected grid evidence: %+v", ready)
+		}
+	}
+	for _, tc := range []struct{ prior, next string }{
+		{text, strings.Replace(clean, "<td></td>", "<td>![image](image_1.png)</td>", 1)},
+		{text, strings.Replace(clean, "<td></td>", "", 1)},
+		{text, strings.Replace(clean, "□", "O", 1)},
+		{text, strings.Replace(clean, "A2.JPG", "A3.JPG", 1)},
+		{text, strings.Replace(clean, "EFTA00000027", "EFTA00000028", 1)},
+		{text, clean + " invented note"},
+		{strings.Replace(text, "image_3.png", "image_2.png", 1), clean},
+		{strings.Replace(text, "image_3.png", "image_7.png", 1), clean},
+		{strings.Replace(text, "image_3.png", "other.png", 1), clean},
+	} {
+		base := &literalBaseline{sheets: map[int]bool{1: true}, pages: []string{tc.prior}}
+		ready := &reviewCandidates{WholePage: true, Items: []reviewCandidate{{Text: tc.next}}}
+		ready.compareOriginal(id, 1, base, "prior EFTA00000027")
+		if ready.Match != "" || ready.Draftable || ready.Draft != "" {
+			t.Fatalf("accepted mismatched projection: %+v", tc)
+		}
+	}
 	for _, bad := range []string{strings.Replace(text, "Title", "", 1), strings.Replace(text, "□", "", 1), strings.Replace(text, "A2", "A4", 1), strings.Replace(text, "027", "028", 1)} {
 		x := &reviewCandidates{WholePage: true, Items: []reviewCandidate{{Text: bad}}}
-		x.compareOriginal(id, 1, ref)
+		x.compareOriginal(id, 1, ref, "prior EFTA00000027")
 		if x.Draftable || x.Draft != "" {
 			t.Fatal("partial grid became a draft")
 		}
@@ -134,7 +162,7 @@ func TestReviewDraftRequiresIndependentReading(t *testing.T) {
 	const original = "Invoice 754 EFTA00000027"
 	c := &reviewCandidates{WholePage: true, Items: []reviewCandidate{{Text: original}}}
 	ref := &literalBaseline{pages: []string{original}}
-	c.compareOriginal(id, 1, ref)
+	c.compareOriginal(id, 1, ref, "prior EFTA00000027")
 	if !c.Draftable || c.Match != "exact" {
 		t.Fatal("missing matching transcript")
 	}
@@ -143,9 +171,42 @@ func TestReviewDraftRequiresIndependentReading(t *testing.T) {
 		ref  *literalBaseline
 	}{{original + " (estimate)", ref}, {"Invoice 755 EFTA00000027", ref}, {original, nil}} {
 		c.Items[0].Text = test.text
-		c.compareOriginal(id, 1, test.ref)
+		c.compareOriginal(id, 1, test.ref, "prior EFTA00000027")
 		if c.Draftable || c.Match != "" || c.Draft != "" || c.Items[0].Text != test.text {
 			t.Fatal("uncorroborated transcript became a draft or disappeared")
 		}
+	}
+}
+
+func TestReviewDraftMatchesNativeEditRules(t *testing.T) {
+	const id = "doj-01:EFTA00000027.pdf:p0000001"
+	const original = "prior\nEFTA00000027"
+	binding := &pageVerification{Artifact: correctedUnits, Page: 1, First: 1, Generation: "2", Comparison: strings.Repeat("a", 64), PDF: strings.Repeat("b", 64), Text: reviewHash([]byte(original)), Fingerprint: "fp"}
+	event := reviewEvent{ID: id, Page: 1, Event: strings.Repeat("c", 64), reviewCommand: reviewCommand{Action: "correct", Verification: binding}}
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{"Check\r\nEFTA00000027", true},
+		{"見出し\nEFTA00000027", true},
+		{"Visible ![caption] here\nEFTA00000027", false},
+		{"<Img12>\nEFTA00000027", false},
+		{"</iMG1>\nEFTA00000027", false},
+		{"Damaged\ufffd\nEFTA00000027", false},
+		{"Damaged\x00\nEFTA00000027", false},
+		{"Anything EFTA00000027", false},
+		{"Anything\n\u00a0EFTA00000027", false},
+		{"Anything\nEFTA00000027\nEFTA00000027", false},
+	} {
+		alt := &reviewCandidates{WholePage: true, Items: []reviewCandidate{{Text: tc.value}}}
+		alt.compareOriginal(id, 1, &literalBaseline{pages: []string{tc.value}}, original)
+		event.Transcript = tc.value
+		_, err := event.replacement(original, reviewEvent{})
+		if alt.Draftable != tc.ok || (err == nil) != tc.ok || alt.Items[0].Text != tc.value {
+			t.Errorf("draft %v, edit %v for %q", alt.Draftable, err, tc.value)
+		}
+	}
+	if editableLiteral(" -- \n") || editableLiteral(strings.Repeat("a", 65537)) || repairStamp("ABC"+strings.Repeat("0", 30)) != "" {
+		t.Fatal("unpublishable edit or oversized stamp")
 	}
 }
