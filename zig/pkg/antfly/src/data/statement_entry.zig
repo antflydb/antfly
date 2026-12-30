@@ -1561,6 +1561,10 @@ fn checkOwner(fence: *const Fence, rows: ?Request) !void {
     const req = rows orelse return;
     try excludeMergeInputs(req);
     if (req.group_source) |command| return checkGroupedOwner(fence, command);
+    if (req.row_policy_publication) |policy| {
+        if (policy.table_id != fence.table_id or policy.owner_group_id != fence.route.group_id)
+            return error.IdentityNamespaceMismatch;
+    }
     const ns = visibility.ArtifactEffect.namespace(req) orelse return;
     // Pruning covers the whole physical range. Its canonical payload
     // requires the reserved zero namespace, and the stamp binds the range.
@@ -3937,6 +3941,30 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         notice.group_source.?.namespace[23] ^= 1;
         notice.group_source.?.action = .acknowledge;
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, notice));
+    }
+    {
+        var policy: Request = .{
+            .row_policy_publication = .{
+                .table_id = target.fence.table_id,
+                .expected_generation = 7,
+                .expected_catalog_epoch = 3,
+                .expected_phase = .pending_install,
+                .owner_group_id = target.fence.route.group_id,
+                .expected_descriptor_digest = @splat(9),
+            },
+            .row_policy_install_bundle = "snapshot",
+        };
+        const command = try encode(a, target, payload, policy);
+        defer a.free(command);
+        var recovered = try decode(a, target, command);
+        defer recovered.deinit(a);
+        try std.testing.expectEqualDeep(policy.row_policy_publication, recovered.rows.?.req.row_policy_publication);
+        try std.testing.expectEqualStrings("snapshot", recovered.rows.?.req.row_policy_install_bundle);
+        policy.row_policy_publication.?.owner_group_id += 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, policy));
+        policy.row_policy_publication.?.owner_group_id -= 1;
+        policy.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, policy));
     }
     {
         var activation: Request = .{ .sync_level = .write, .activate_range_tracking = true };

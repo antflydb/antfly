@@ -32723,7 +32723,7 @@ pub const DataServer = struct {
         // After this proposal starts, a disconnect is an unknown outcome. Do
         // not cancel the visibility wait or issue a different generation;
         // retries read the durable receipt before proposing again.
-        if (quepaxa) |mount| {
+        if (quepaxa != null or leader != null) {
             const source = self.write_source.catalog;
             var budget = source.budget(context.deadline_ns);
             budget.io = context.deadline_io;
@@ -32732,12 +32732,22 @@ pub const DataServer = struct {
             fence.admission_deadline_ns = context.deadline_ns;
             fence.admission_deadline_io = context.deadline_io;
             fence.admission_cancellation = context.cancellation;
-            try mount.installPolicy(alloc, fence, table_name, .{
+            try fence.requireStatementReady();
+            if (fence.table_id != request.table_id or fence.route.group_id != request.owner_group_id)
+                return error.TopologyChanged;
+            const batch: antfly.db.types.BatchRequest = .{
                 .row_policy_publication = request,
                 .row_policy_install_bundle = snapshot,
-            }, context.cancellation);
-        } else if (leader) |work| {
-            try self.proposeRaftBatchGroup(alloc, group_id, table_name, .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot }, try self.raftMaintenanceRoute(work, context));
+            };
+            if (quepaxa) |mount| {
+                if (fence.statement_timeline != null) {
+                    try self.submitMountedStatementBatch(mount, alloc, fence, table_name, batch, context.cancellation, null, .ordinary);
+                } else try mount.installPolicy(alloc, fence, table_name, batch, context.cancellation);
+            } else {
+                var route = try self.raftMaintenanceRoute(leader.?, context);
+                if (fence.statement_timeline != null) route.write_route_fence = fence;
+                try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, route);
+            }
         } else {
             // Standalone's metadata phase journal and owner LSM are separate
             // durable stores. The same exact metadata-read-index bytes must

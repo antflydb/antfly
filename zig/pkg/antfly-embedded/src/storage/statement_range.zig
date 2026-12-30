@@ -426,7 +426,8 @@ pub const ArtifactEffect = struct {
     /// Context dependencies and LEANN records belong to the stamped range.
     /// They have no artifact namespace and cannot carry a document effect.
     pub fn isControl(req: Request) bool {
-        return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or req.activate_range_tracking or namespace(req) != null;
+        return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or
+            req.activate_range_tracking or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0 or namespace(req) != null;
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
@@ -489,6 +490,8 @@ pub const ArtifactEffect = struct {
         }
         if (req.graph_endpoint_cleanup) return requireGraphCleanup(req);
         if (req.activate_range_tracking) return @import("range_protection.zig").validateRequest(req);
+        if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0)
+            return @import("../api/batch_internal.zig").validateRowPolicyPublicationRequest(req);
         if (req.resolver_review != null) return @import("db/types.zig").validateResolverReviewCommand(req);
         if (req.leann_record != null) return @import("db/types.zig").validateLeannRecordCommand(req);
         try @import("db/types.zig").validateContextArtifactOutputBinding(req);
@@ -939,7 +942,7 @@ pub const MetadataReceipt = struct {
         // lineage of a copy or cleanup without assigning it a new row time.
         pub fn mutation(batch: *const @import("db/types.zig").BatchRequest, clock: ?RowClock) Effect {
             if (clock) |stamp| {
-                if (batch.merge_replication != null or batch.graph_endpoint_cleanup or batch.activate_range_tracking)
+                if (batch.merge_replication != null or batch.graph_endpoint_cleanup or batch.activate_range_tracking or batch.row_policy_publication != null)
                     return .{ .control = stamp.lineage };
             }
             return .{ .rows = .{ .batch = batch, .clock = clock } };
