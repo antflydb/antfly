@@ -20712,7 +20712,11 @@ The pruned sweep (`check_pruned_builds.sh --jobs 2`) passed 68 of 68.
   place. A4B's gating and its 36-image qualification belong to agent
   aacfe1cd82b125181.
 - Qwen3-VL:
-  - CUDA keeps its old routes.
+  - It does not load on CUDA at all. CUDA generation admission is
+    qualified per model, and Qwen3-VL fails with
+    `UnsupportedCudaArchitecture` at load, before and after this branch.
+    Planned steps on CUDA come with qualifying the model there: admission,
+    M-RoPE and the tower.
   - Its warm-server time to first token against llama.cpp is not measured
     (the CLI prefill above is cold).
   - Video prompts are not measured.
