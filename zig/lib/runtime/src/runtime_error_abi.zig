@@ -1537,6 +1537,7 @@ pub const Detail = enum(c_int) {
     identified_receipt_absent = 1396,
     sync_policy_unsatisfied = 1397,
     primary_fenced = 1398,
+    statement_store_root_enrollment_required = 1399,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2996,6 +2997,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.PublishedOwnerDisplaced => status(.retryable, .published_owner_displaced),
         error.InvalidTableTransitionFence => status(.conflict, .invalid_table_transition_fence),
         error.StatementPlacementChanged => status(.conflict, .statement_placement_changed),
+        error.StatementStoreRootEnrollmentRequired => status(.unavailable, .statement_store_root_enrollment_required),
         error.NativeSnapshotRequired => status(.unavailable, .native_snapshot_required),
         error.MissingStatementPreparation => status(.not_found, .missing_statement_preparation),
         error.MissingMetadataApi => status(.unavailable, .missing_metadata_api),
@@ -3526,6 +3528,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .published_owner_displaced => "PublishedOwnerDisplaced",
         .invalid_table_transition_fence => "InvalidTableTransitionFence",
         .statement_placement_changed => "StatementPlacementChanged",
+        .statement_store_root_enrollment_required => "StatementStoreRootEnrollmentRequired",
         .native_snapshot_required => "NativeSnapshotRequired",
         .missing_statement_preparation => "MissingStatementPreparation",
         .missing_metadata_api => "MissingMetadataApi",
@@ -5596,6 +5599,19 @@ test "storage capacity and resolver namespace errors survive compiled callbacks"
     inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }
+}
+
+test "statement owner inspection preserves the missing store root enrollment prerequisite" {
+    const err = error.StatementStoreRootEnrollmentRequired;
+    const wire = statusFromError(err);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1399), wire.detail);
+    try std.testing.expectEqual(err, errorFromStatus(wire));
+    try std.testing.expectEqual(err, errorFromStableName("StatementStoreRootEnrollmentRequired").?);
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.retryable),
+        .detail = wire.detail,
+    }));
 }
 
 test "ranked and timeline callbacks retain typed owner failures" {

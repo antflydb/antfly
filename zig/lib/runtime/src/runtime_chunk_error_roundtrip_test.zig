@@ -58,6 +58,7 @@ const statement_failures = [_]anyerror{
     error.TimelineDagBusy,
     error.TimelineDagAttemptConflict,
     error.TimelineDagInvalidMutation,
+    error.StatementStoreRootEnrollmentRequired,
 };
 
 fn fail(index: u8) anyerror!u64 {
