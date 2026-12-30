@@ -138,6 +138,43 @@ path rebuilds the graph per example and transfers embeddings and input
 gradients through host memory. Budget for the decoder and its activation
 gradients. Check held-out answers before using an adapter in production.
 
+### Train on counterfactual question pairs
+
+Give the reader the same ordered passages twice. Change the question
+so the other passage supplies the answer. For example, use one passage
+about a symposium in Rome and a second about a workshop in Riga.
+Ask where each event took place. Keep both rows together when shuffling
+and hold out whole passage collections before training.
+
+Use two consecutive answer-supervision records per pair. Each file must
+contain its own question vector followed by at least two document vectors.
+The two files must have identical document rows in the same order. The
+prompt IDs, question vectors and answer token sequences must differ.
+Keep the prompt template fixed and verify that each label is supported by
+its intended passage. The trainer can check only the structure of the pair.
+Use the same tokenizer and include the final stop token, especially when
+one answer is a prefix of the other. Omit `evidence` during training.
+
+```sh
+"$DEV" gpt train-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  train-pairs.jsonl paired.safetensors --decoder "$DECODER" --full-reader \
+  --counterfactual-weight 1 --epochs 1 --lr 0.00001
+```
+
+Each row gets the usual mean answer cross-entropy and one Adam update.
+The added term is a two-class cross-entropy at the first token where the
+answers differ. The decoder has seen the same answer prefix up to that
+point. With correct logit `z`, alternative logit `r` and weight `w`, the
+additional loss is `w * log(1 + exp(r - z))`. It uses the existing logits
+from that row's decoder pass. Later tokens still receive ordinary answer
+supervision. The second row reverses the roles of the answers.
+
+Set `--counterfactual-weight 0` to check the pair structure and run an
+ordinary answer-supervised control on the same rows in the same order.
+Omitting the flag keeps independent examples. Both projection and full
+tuning accept finite nonnegative weights. Compare held-out answers across
+weights because the logged training losses include different terms.
+
 ### Train the whole reader
 
 Add `--full-reader` to either objective. This trains all 18,523,648 F32
@@ -192,7 +229,7 @@ warm-started or the readers saw different training examples.
   > comparison.jsonl
 ```
 
-Both checkpoint flags are optional. Use the released file that matches
+The checkpoint flags are optional. Use the released file that matches
 the checkpoints. Supply one or both types of label on each held-out line.
 
 - `vectors` and `evidence` measure memory MSE against the **released**
@@ -200,8 +237,8 @@ the checkpoints. Supply one or both types of label on each held-out line.
   `--decoder` when evaluating evidence alone.
 - `vectors`, `prompt_ids` and `answer_ids` measure generated answer quality.
   Use the same format as answer supervision. Generation is greedy, with
-  fresh KV state and a fixed cap of 64 tokens by default. Reference IDs
-  never enter the decoder. The scorer strips terminal stop IDs, folds
+  fresh KV state and a fixed cap of 64 tokens by default. References
+  never condition the greedy answer. The scorer strips terminal stop IDs, folds
   ASCII case, removes ASCII punctuation and English articles, and
   collapses whitespace. It preserves article-only labels such as "A".
   Exact match compares normalized strings. F1 counts overlapping words,
@@ -226,6 +263,40 @@ Missing means are null. `fixed` and `regressed` count exact-match gains
 and losses relative to the release. `lower_mse` and `higher_mse` count
 memory improvements and regressions. Inspect both directions before
 promoting a checkpoint.
+
+### Evaluate counterfactual pairs
+
+```sh
+"$DEV" gpt eval-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  train-pairs.jsonl test-pairs.jsonl --decoder "$DECODER" --max-tokens 32 \
+  --control-reader control.safetensors --full-reader paired.safetensors \
+  --counterfactuals > pairs-scores.jsonl
+```
+
+The optional `--control-reader` loads a second full checkpoint. The labels
+`released`, `control` and `full` identify the three readers in the JSONL
+output. Individual gains and regressions always use the release as the
+baseline. Omit `--counterfactuals` to evaluate independent examples with
+the same three readers.
+
+Pair evaluation expects adjacent records as in training and rejects
+references that normalize to the same text. The summary's
+`counterfactuals` object counts pairs with both, one or neither answer
+correct. Two additional diagnostics overlap those counts.
+`same_prediction` counts identical normalized outputs, including two
+empty responses. `swapped` counts pairs where each output exactly matches
+the opposite reference.
+
+The paired run also measures preference at the first differing answer
+token. Each example's `logit_margin` is the correct token's logit minus
+the alternative's logit. A positive margin counts toward
+`preferred_answers`. Ties are separate. `both_preferred` requires a
+positive margin in both directions and `mean_ranking_loss` averages the
+unweighted two-class loss across individual answers. When the answers
+share leading tokens, a separate prefill supplies only their common
+prefix. Greedy generation always starts from the unmodified prompt.
+A positive margin can still lead to an incorrect answer if a third
+token has a higher score or the completion goes wrong later.
 
 ### Initial GB10 checks
 
@@ -299,3 +370,44 @@ The projection improved MSE on all 48 questions while mean F1 fell.
 The paired test gives no evidence that either checkpoint improves
 selection between competing facts. Keep the released reader as the
 default until a larger independent answer evaluation supports a change.
+
+### Answer-supervised counterfactual pilot on GB10
+
+We started two full readers from the general release and trained both
+on the same 24 synthetic question pairs, one pass in identical order.
+Each used Adam at 1e-5 with a frozen Gemma 4 E4B IT decoder. The control
+used ordinary answer cross-entropy. The other reader added the ranking
+term with weight 1. Setting the weight to zero reproduced the original
+control checkpoint byte for byte after 48 updates.
+
+The local semantic evidence study's seed 9417 supplied the entity and
+swap examples. We used groups 12–35 for training and 36–59 for a fresh
+evaluation. Both questions used the first member's passage order.
+Groups 0–11 and the SQuAD sample from the earlier pilot served as
+regression checks. There were no repeated question vectors, passage
+vectors or prompts across training and evaluation. We used the same
+offline vector preparation, short-answer prompt and generation settings
+as the earlier pilot.
+
+| Reader | Fresh exact | Both correct | Same prediction | Earlier pairs exact | SQuAD exact | SQuAD F1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Released | 4/48 | 0/24 | 12/24 | 2/24 | 7/48 | 0.3344 |
+| Answer supervision | 7/48 | 1/24 | 8/24 | 3/24 | 8/48 | 0.3385 |
+| Answer supervision + ranking | 7/48 | 1/24 | 11/24 | 3/24 | 8/48 | 0.3552 |
+
+The two tuned readers got exactly the same questions right on all three
+splits. All seven correct answers on the fresh set were city names that
+occurred as training labels. Fifteen of 16 city labels repeated. No
+producer names or catalog numbers repeated, and all three readers missed
+all 32 of those questions. These results leave open how much the readers
+learned about selecting evidence versus reusing familiar answers.
+
+On the 48 fresh questions, the released reader preferred the correct
+token over the alternative 21 times, ordinary answer supervision 27
+times and ranking 25 times. The corresponding counts for preferring the
+correct token in both directions were 0, 3 and 2 of 24 pairs. Mean binary
+loss was 1.9862, 1.6737 and 1.6457 respectively. Ranking at weight 1
+slightly reduced average binary loss while increasing repeated predictions
+relative to the control. Keep it optional. Future comparisons should hold
+out answer strings as well as question families and measure exact copying
+of novel names and identifiers.

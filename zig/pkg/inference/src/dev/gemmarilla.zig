@@ -16,6 +16,7 @@
 const std = @import("std");
 const direct = @import("direct.zig");
 const trainer = @import("../finetune/gemmarilla.zig");
+const supervision = @import("../finetune/gemmarilla_answer.zig");
 const service = @import("../server/gemmarilla_service.zig");
 const file = @import("../util/c_file.zig");
 const A = std.mem.Allocator;
@@ -36,12 +37,39 @@ pub const Example = struct {
     }
 };
 
+pub const Sample = struct {
+    line: []const u8,
+    item: Example,
+    rows: []const f32,
+    rival: ?supervision.Rival = null,
+};
+
+/// Pairs are consecutive records in the ordinary answer JSONL format.
+/// Validate both records before either contributes a training update.
+pub fn readGroup(tmp: A, lines: *std.mem.TokenIterator(u8, .scalar), weight: ?f32) !?[]const Sample {
+    const first = lines.next() orelse return null;
+    const samples = try tmp.alloc(Sample, if (weight != null) 2 else 1);
+    for (samples, 0..) |*sample, i| {
+        const line = if (i == 0) first else lines.next() orelse return error.IncompleteCounterfactualPair;
+        const item = try std.json.parseFromSliceLeaky(Example, tmp, line, .{});
+        sample.* = .{ .line = line, .item = item, .rows = try item.readVectors(tmp) };
+    }
+    if (weight) |w| {
+        var members: [2]supervision.Member = undefined;
+        for (samples, &members) |s, *m| m.* = .{ .rows = s.rows, .prompt = s.item.prompt_ids, .answer = s.item.answer_ids };
+        const pair = try supervision.validatePair(tmp, members, w);
+        for (samples, pair) |*s, r| s.rival = r;
+    }
+    return samples;
+}
+
 pub fn train(a: A, io: std.Io, args: direct.Args) !void {
     if (comptime !@import("build_options").enable_cuda) return error.CudaNotEnabled;
     var full_reader = false;
     if (args.rest.len < 2) return error.MissingDatasetOrOutput;
     var lr: f32 = 1e-5;
     var epochs: usize = 1;
+    var weight: ?f32 = null;
     var decoder: ?[]const u8 = null;
     var resume_path: ?[]const u8 = null;
     var i: usize = 2;
@@ -58,6 +86,9 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
             epochs = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--lr")) {
             lr = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, key, "--counterfactual-weight")) {
+            weight = try std.fmt.parseFloat(f32, val);
+            if (!std.math.isFinite(weight.?) or weight.? < 0) return error.InvalidCounterfactualWeight;
         } else if (std.mem.eql(u8, key, "--decoder")) {
             decoder = val;
         } else if (std.mem.eql(u8, key, "--resume")) {
@@ -65,6 +96,7 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
         } else return error.InvalidArguments;
     }
     if (epochs == 0 or !std.math.isFinite(lr) or lr <= 0) return error.InvalidArguments;
+    if (weight != null and decoder == null) return error.MissingDecoder;
     const data = try file.readFileMax(a, args.rest[0], 128 * 1024 * 1024);
     defer a.free(data);
     const base = try service.Weights.create(io, args.model, true);
@@ -91,31 +123,38 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
         var lines = std.mem.tokenizeScalar(u8, data, '\n');
         var loss: f64 = 0;
         var examples: usize = 0;
-        while (lines.next()) |line| {
+        while (true) {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const temp = arena.allocator();
-            const item = try std.json.parseFromSliceLeaky(Example, temp, line, .{});
-            const rows = try item.readVectors(temp);
-            var tape = if (full) |*m| try m.forward(rows) else null;
-            defer if (tape) |*t| t.deinit();
-            const x = if (head != null) try trainer.features(temp, cb, base.reader, rows) else null;
-            defer if (x) |v| cb.free(v);
-            const y = if (tape) |*t| try t.logits(0) else try head.?.project(x.?);
-            defer if (tape == null) cb.free(y);
-            const g = if (backend) |*d| blk: {
-                if (item.evidence.len != 0 or d.kind() != .cuda) return error.InvalidTrainingExample;
-                break :blk try @import("../finetune/gemmarilla_answer.zig").gradient(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma, cb, y, item.prompt_ids, item.answer_ids);
-            } else blk: {
-                if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) return error.UnexpectedAnswer;
-                break :blk try trainer.distill(temp, cb, base.reader, rows, item.evidence, y);
+            const group = try readGroup(temp, &lines, weight) orelse break;
+            if (weight != null) for (group) |sample| {
+                if (sample.item.evidence.len != 0) return error.InvalidTrainingExample;
             };
-            defer cb.free(g.dy);
-            if (!std.math.isFinite(g.loss)) return error.NonfiniteLoss;
-            const norm = if (full) |*m| try m.update(&tape.?, line, g, lr) else try head.?.update(x.?, g.dy, g.scale, lr);
-            loss += g.loss;
-            examples += 1;
-            std.debug.print("step={d} loss={d:.8} grad_norm={d:.8}\n", .{ if (full) |*m| m.step else head.?.step, g.loss, norm });
+            for (group) |sample| {
+                const line = sample.line;
+                const item = sample.item;
+                const rows = sample.rows;
+                var tape = if (full) |*m| try m.forward(rows) else null;
+                defer if (tape) |*t| t.deinit();
+                const x = if (head != null) try trainer.features(temp, cb, base.reader, rows) else null;
+                defer if (x) |v| cb.free(v);
+                const y = if (tape) |*t| try t.logits(0) else try head.?.project(x.?);
+                defer if (tape == null) cb.free(y);
+                const g = if (backend) |*d| blk: {
+                    if (item.evidence.len != 0 or d.kind() != .cuda) return error.InvalidTrainingExample;
+                    break :blk try supervision.gradient(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma, cb, y, item.prompt_ids, item.answer_ids, sample.rival);
+                } else blk: {
+                    if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) return error.UnexpectedAnswer;
+                    break :blk try trainer.distill(temp, cb, base.reader, rows, item.evidence, y);
+                };
+                defer cb.free(g.dy);
+                if (!std.math.isFinite(g.loss)) return error.NonfiniteLoss;
+                const norm = if (full) |*m| try m.update(&tape.?, line, g, lr) else try head.?.update(x.?, g.dy, g.scale, lr);
+                loss += g.loss;
+                examples += 1;
+                std.debug.print("step={d} loss={d:.8} grad_norm={d:.8}\n", .{ if (full) |*m| m.step else head.?.step, g.loss, norm });
+            }
         }
         if (examples == 0) return error.EmptyTrainingSet;
         std.debug.print("epoch={d} examples={d} mean_loss={d:.8}\n", .{ epoch + 1, examples, loss / @as(f64, @floatFromInt(examples)) });

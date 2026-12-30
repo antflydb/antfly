@@ -128,7 +128,7 @@ pub fn score(a: A, generated: []const u8, reference: []const u8) !Answer {
     return .{ .exact = std.mem.eql(u8, gold, guess), .f1 = @as(f64, @floatFromInt(2 * matches)) / @as(f64, @floatFromInt(count)) };
 }
 
-pub const Result = struct { evidence_mse: ?f64 = null, answer: ?Answer = null };
+pub const Result = struct { evidence_mse: ?f64 = null, answer: ?Answer = null, logit_margin: ?f32 = null };
 
 pub const Summary = struct {
     evidence_examples: usize = 0,
@@ -202,4 +202,62 @@ test "Gemmarilla evaluation separates metric denominators and counts paired regr
     try std.testing.expectEqual(0.5, summary.exact_match.?);
     try std.testing.expectEqual(2, summary.mean_mse.?);
     try std.testing.expectEqual(1, summary.lower_mse);
+}
+
+/// Both questions refer to the same ordered passage collection. Use the
+/// same normalization as individual EM, including for identical outputs.
+pub const PairSummary = struct {
+    pairs: usize = 0,
+    both_correct: usize = 0,
+    one_correct: usize = 0,
+    neither_correct: usize = 0,
+    same_prediction: usize = 0,
+    swapped: usize = 0,
+    preferred_answers: usize = 0,
+    tied_answers: usize = 0,
+    both_preferred: usize = 0,
+    mean_ranking_loss: f64 = 0,
+
+    pub fn add(self: *PairSummary, a: A, gold: [2][]const u8, generated: [2][]const u8, margins: [2]f32) !void {
+        const first = try normalize(a, gold[0]);
+        defer a.free(first);
+        const second = try normalize(a, gold[1]);
+        defer a.free(second);
+        if (std.mem.eql(u8, first, second)) return error.IdenticalCounterfactualAnswers;
+        const x = try normalize(a, generated[0]);
+        defer a.free(x);
+        const y = try normalize(a, generated[1]);
+        defer a.free(y);
+        const left = std.mem.eql(u8, x, first);
+        const right = std.mem.eql(u8, y, second);
+        // softplus(-margin), evaluated stably even at extreme logits.
+        for (margins, 0..) |gap, i| {
+            const m: f64 = gap;
+            const loss = @max(-m, 0) + std.math.log1p(@exp(-@abs(m)));
+            self.mean_ranking_loss += (loss - self.mean_ranking_loss) / @as(f64, @floatFromInt(self.pairs * 2 + i + 1));
+            self.preferred_answers += @intFromBool(m > 0);
+            self.tied_answers += @intFromBool(m == 0);
+        }
+        self.both_preferred += @intFromBool(margins[0] > 0 and margins[1] > 0);
+        self.pairs += 1;
+        self.both_correct += @intFromBool(left and right);
+        self.one_correct += @intFromBool(left != right);
+        self.neither_correct += @intFromBool(!left and !right);
+        self.same_prediction += @intFromBool(std.mem.eql(u8, x, y));
+        self.swapped += @intFromBool(std.mem.eql(u8, x, second) and std.mem.eql(u8, y, first));
+    }
+};
+
+test "Gemmarilla counterfactual scoring separates correct pairs, repeated guesses and swaps" {
+    try @import("../architectures/built.zig").skipUnless(.gpt);
+    const a = std.testing.allocator;
+    var stats = PairSummary{};
+    const gold = [2][]const u8{ "Rome", "Riga" };
+    try stats.add(a, gold, .{ "Rome!", "RIGA" }, .{ 1000, 1000 });
+    try stats.add(a, gold, .{ "Rome", "rome" }, .{ -1000, -1000 });
+    try stats.add(a, gold, .{ "Riga", "Rome" }, .{ 0, 0 });
+    try stats.add(a, gold, .{ "", "" }, .{ 0, 0 });
+    try std.testing.expectError(error.IdenticalCounterfactualAnswers, stats.add(a, .{ "Rome", "rome!" }, gold, .{ 0, 0 }));
+    try std.testing.expectApproxEqAbs(250 + 0.5 * @log(@as(f64, 2)), stats.mean_ranking_loss, 1e-10);
+    try std.testing.expectEqualDeep(PairSummary{ .pairs = 4, .both_correct = 1, .one_correct = 1, .neither_correct = 2, .same_prediction = 2, .swapped = 1, .preferred_answers = 2, .tied_answers = 4, .both_preferred = 1, .mean_ranking_loss = stats.mean_ranking_loss }, stats);
 }

@@ -29,26 +29,37 @@ const max_manifest = 128 * 1024 * 1024;
 const Options = struct {
     projection: ?[]const u8 = null,
     full: ?[]const u8 = null,
+    control: ?[]const u8 = null,
+    paired: bool = false,
     decoder: ?[]const u8 = null,
     limit: usize = 64,
 
     fn parse(args: []const []const u8) !Options {
         var out = Options{};
-        if (args.len % 2 != 0) return error.MissingArgument;
+
         var i: usize = 0;
-        while (i < args.len) : (i += 2) {
+        while (i < args.len) : (i += 1) {
             const key = args[i];
-            const value = args[i + 1];
+            if (std.mem.eql(u8, key, "--counterfactuals")) {
+                out.paired = true;
+                continue;
+            }
+            i += 1;
+            if (i == args.len) return error.MissingArgument;
+            const value = args[i];
             if (std.mem.eql(u8, key, "--projection")) {
                 out.projection = value;
             } else if (std.mem.eql(u8, key, "--full-reader")) {
                 out.full = value;
+            } else if (std.mem.eql(u8, key, "--control-reader")) {
+                out.control = value;
             } else if (std.mem.eql(u8, key, "--decoder")) {
                 out.decoder = value;
             } else if (std.mem.eql(u8, key, "--max-tokens")) {
                 out.limit = try std.fmt.parseInt(usize, value, 10);
             } else return error.InvalidArguments;
         }
+        if (out.paired and out.decoder == null) return error.MissingDecoder;
         if (out.limit == 0 or out.limit > 512) return error.InvalidMaxTokens;
         return out;
     }
@@ -84,9 +95,10 @@ fn reference(tmp: A, decoder: *service.PooledDecoder, item: Example) ![]const u8
 }
 
 const Model = struct {
-    label: enum { released, projection, full },
+    label: enum { released, projection, control, full },
     weights: *service.Weights,
     summary: metrics.Summary = .{},
+    pairs: metrics.PairSummary = .{},
 };
 
 fn emit(a: A, io: std.Io, value: anytype) !void {
@@ -106,7 +118,7 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
     const data = try file.readFileMax(a, args.rest[1], max_manifest);
     defer a.free(data);
 
-    var models: [3]Model = undefined;
+    var models: [4]Model = undefined;
     const base = try service.Weights.create(io, args.model, true);
     models[0] = .{ .label = .released, .weights = base };
     var count: usize = 1;
@@ -114,6 +126,10 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
     if (base.reader == .qwen) return error.ExpectedGemmarilla;
     if (opts.projection) |path| {
         models[count] = .{ .label = .projection, .weights = try service.Weights.createWithAdapter(io, args.model, true, path, null) };
+        count += 1;
+    }
+    if (opts.control) |path| {
+        models[count] = .{ .label = .control, .weights = try service.Weights.createWithAdapter(io, args.model, true, null, path) };
         count += 1;
     }
     if (opts.full) |path| {
@@ -125,40 +141,58 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
     defer if (decoder) |*d| d.deinit();
     var lines = std.mem.tokenizeScalar(u8, data, '\n');
     var examples: usize = 0;
-    while (lines.next()) |line| {
-        examples += 1;
-        errdefer std.debug.print("held-out example {d} failed\n", .{examples});
+    while (true) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
-        const item = try std.json.parseFromSliceLeaky(Example, tmp, line, .{});
-        const rows = try item.readVectors(tmp);
-        try trainer.validateRows(base.reader, rows);
-        try split.check(a, rows, item.prompt_ids);
-        const q = rows[0..width];
-        const target = if (item.evidence.len != 0) try base.reader.read(&base.cb, tmp, try trainer.evidenceRows(tmp, rows, item.evidence), q) else null;
-        const gold = if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) blk: {
-            if (decoder == null) decoder = try service.PooledDecoder.init(opts.decoder orelse return error.MissingDecoder, true);
-            break :blk try reference(tmp, &decoder.?, item);
-        } else null;
-        if (target == null and gold == null) return error.UnlabeledEvaluationExample;
-        var baseline: metrics.Result = undefined;
-        for (models[0..count], 0..) |*model, i| {
-            const w = model.weights;
-            const predicted = try w.reader.read(&w.cb, tmp, rows[width..], q);
-            var result = metrics.Result{};
-            if (target) |memory| result.evidence_mse = metrics.mse(predicted, memory);
-            if (gold) |text| {
-                const generated = try decoder.?.generate(tmp, item.prompt_ids, predicted, opts.limit);
-                result.answer = try metrics.score(tmp, generated, text);
+        const group = try @import("gemmarilla.zig").readGroup(tmp, &lines, if (opts.paired) 0 else null) orelse break;
+        var references: [2][]const u8 = undefined;
+        var guesses: [models.len][2][]const u8 = undefined;
+        var margins: [models.len][2]f32 = undefined;
+        for (group, 0..) |sample, index| {
+            examples += 1;
+            errdefer std.debug.print("held-out example {d} failed\n", .{examples});
+            const item = sample.item;
+            const rows = sample.rows;
+            try trainer.validateRows(base.reader, rows);
+            try split.check(a, rows, item.prompt_ids);
+            const q = rows[0..width];
+            const target = if (item.evidence.len != 0) try base.reader.read(&base.cb, tmp, try trainer.evidenceRows(tmp, rows, item.evidence), q) else null;
+            const gold = if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) blk: {
+                if (decoder == null) decoder = try service.PooledDecoder.init(opts.decoder orelse return error.MissingDecoder, true);
+                break :blk try reference(tmp, &decoder.?, item);
+            } else null;
+            if (target == null and gold == null) return error.UnlabeledEvaluationExample;
+            var baseline: metrics.Result = undefined;
+            for (models[0..count], 0..) |*model, i| {
+                const w = model.weights;
+                const predicted = try w.reader.read(&w.cb, tmp, rows[width..], q);
+                var result = metrics.Result{};
+                if (target) |memory| result.evidence_mse = metrics.mse(predicted, memory);
+                if (gold) |text| {
+                    var comparison = if (sample.rival) |r| service.PooledDecoder.Comparison{
+                        .prefix = item.answer_ids[0..r.position],
+                        .expected = item.answer_ids[r.position],
+                        .alternative = r.token,
+                    } else null;
+                    const generated = try decoder.?.generate(tmp, item.prompt_ids, predicted, opts.limit, if (comparison) |*probe| probe else null);
+                    if (comparison) |probe| {
+                        margins[i][index] = probe.margin;
+                        result.logit_margin = probe.margin;
+                    }
+                    references[index] = text;
+                    guesses[i][index] = generated;
+                    result.answer = try metrics.score(tmp, generated, text);
+                }
+                if (i == 0) baseline = result;
+                model.summary.add(result, baseline);
+                try emit(tmp, io, .{ .kind = "example", .index = examples, .model = model.label, .scores = result });
             }
-            if (i == 0) baseline = result;
-            model.summary.add(result, baseline);
-            try emit(tmp, io, .{ .kind = "example", .index = examples, .model = model.label, .scores = result });
         }
+        if (opts.paired) for (models[0..count], 0..) |*model, i| try model.pairs.add(tmp, references, guesses[i], margins[i]);
     }
     if (examples == 0) return error.EmptyEvaluationSet;
     for (models[0..count]) |model| {
-        try emit(a, io, .{ .kind = "summary", .model = model.label, .reader = base.reader, .training_examples = training_examples, .examples = examples, .shared_passage_examples = split.shared_passage_examples, .max_tokens = opts.limit, .metrics = model.summary });
+        try emit(a, io, .{ .kind = "summary", .model = model.label, .reader = base.reader, .training_examples = training_examples, .examples = examples, .shared_passage_examples = split.shared_passage_examples, .max_tokens = opts.limit, .metrics = model.summary, .counterfactuals = if (opts.paired) model.pairs else null });
     }
 }

@@ -93,7 +93,7 @@ pub const Weights = struct {
     pub fn decodeRows(self: *Weights, decoder: []const u8, ids: []const i64, memory: []const f32, limit: usize) ![]i64 {
         var dec = try Backend.init(decoder, self.cuda);
         defer dec.deinit();
-        return decode(&dec, ids, memory, limit, .{ .native_call_policy = .in_process });
+        return decode(&dec, ids, memory, limit, .{ .native_call_policy = .in_process }, null);
     }
 };
 
@@ -115,9 +115,29 @@ pub const PooledDecoder = struct {
         self.tok.deinitTokenizer();
     }
 
-    pub fn generate(self: *PooledDecoder, tmp: std.mem.Allocator, ids: []const i64, memory: []const f32, limit: usize) ![]const u8 {
+    /// Measure two logits without constraining the generated answer. With a
+    /// nonempty shared prefix, use a separate prefill with independent KV.
+    pub const Comparison = struct {
+        prefix: []const i64,
+        expected: i64,
+        alternative: i64,
+        margin: f32 = 0,
+    };
+
+    pub fn generate(self: *PooledDecoder, tmp: std.mem.Allocator, ids: []const i64, memory: []const f32, limit: usize, comparison: ?*Comparison) ![]const u8 {
         if (limit == 0 or limit > 512) return error.InvalidMaxTokens;
-        const generated = try decode(&self.backend, ids, memory, limit, .{ .native_call_policy = .in_process });
+        const control = Control{ .native_call_policy = .in_process };
+        var first = comparison;
+        if (comparison) |probe| {
+            if (probe.prefix.len != 0) {
+                const prefixed = try std.mem.concat(tmp, i64, &.{ ids, probe.prefix });
+                defer tmp.free(prefixed);
+                const ignored = try decode(&self.backend, prefixed, memory, 1, control, probe);
+                a.free(ignored);
+                first = null;
+            }
+        }
+        const generated = try decode(&self.backend, ids, memory, limit, control, first);
         defer a.free(generated);
         return decodeAnswer(tmp, self.tok, generated);
     }
@@ -156,7 +176,7 @@ const Backend = struct {
     }
 };
 
-fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, control: Control) ![]i64 {
+fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, control: Control, first: ?*PooledDecoder.Comparison) ![]i64 {
     const gen = @import("../pipelines/generation.zig");
     const kv = @import("../runtime/root.zig").kv;
     const gpt = @import("../architectures/gpt.zig");
@@ -179,6 +199,11 @@ fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize, co
     const ctx = state.gptDecodeContext(ids.len, ids.len);
     var logits = try module.prefill(&cb, a, cfg, ids, memory, &ctx);
     defer a.free(logits);
+    if (first) |probe| {
+        if (probe.expected < 0 or probe.expected >= logits.len or probe.alternative < 0 or probe.alternative >= logits.len) return error.InvalidAnswerToken;
+        probe.margin = logits[@intCast(probe.expected)] - logits[@intCast(probe.alternative)];
+        if (!std.math.isFinite(probe.margin)) return error.InvalidLogits;
+    }
     var tokens = std.ArrayList(i64).empty;
     errdefer tokens.deinit(a);
     while (true) {
@@ -460,7 +485,7 @@ pub const Service = struct {
         defer a.free(memory);
         var lease = if (admission) |owner| try owner.acquire(&qa.dec, encoded.len, limit) else null;
         defer if (lease) |*held| held.release();
-        const generated = try decode(&qa.dec, ids, memory, limit, control);
+        const generated = try decode(&qa.dec, ids, memory, limit, control, null);
         defer a.free(generated);
         const trimmed = try decodeAnswer(tmp, tok, generated);
         const reject = policy == .required and !copy.supported(evidence.?.window_text, trimmed);
