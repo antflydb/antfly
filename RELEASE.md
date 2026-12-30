@@ -136,8 +136,9 @@ servers, model weights, or the repository-wide Latest release. See
 The archive workflow retains a separate `release-symbols-<platform artifact name>`
 Actions artifact for each server build. Current releases compile both server
 and embedded library with `-Dstrip=true`. The server's final link produces
-a private `antfly.map` containing live function ranges. Historical sources
-without map support retain the original unstripped server instead.
+a private `antfly.map` containing live function ranges. The archive builder rejects
+`--strip false`. Only controller replays of historical sources without map
+support retain the original unstripped server and strip the shipping copy.
 
 Verify the extracted server against `antfly.sha256` before resolving addresses.
 On macOS also match `uuid.txt` to the image UUID in the crash report.

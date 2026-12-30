@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--source-root DIR] [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N] [--memory-overrides NAME=SIZE,...]
+usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--source-root DIR] [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true] [--jobs N] [--memory-overrides NAME=SIZE,...]
 
 Builds the native Antfly Zig runtime and writes a release archive whose root
 contains:
@@ -141,14 +141,10 @@ case "$optimize" in
     ;;
 esac
 
-case "$strip" in
-  true|false) ;;
-  *)
-    usage
-    echo "--strip must be true or false, got: $strip" >&2
-    exit 2
-    ;;
-esac
+if [ "$strip" != true ]; then
+  echo "Release archives require --strip true. Use zig build directly for debug binaries." >&2
+  exit 2
+fi
 
 if [ "$apple_providers" = auto ]; then
   case "$target" in *macos*) apple_providers=true ;; *) apple_providers=false ;; esac
@@ -335,11 +331,15 @@ run_zig_build_steps_with_retry() {
   return "$status"
 }
 
-# The release controller can also rebuild historical source checkouts.
+# Always use the shipping link for private maps. Only an explicitly selected
+# historical source checkout may predate the map option. If just one of the
+# option or helper is missing, fail instead of silently changing build profiles.
 server_map=
-if [ "$product" = server ] && [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ] && [ "$strip" = true ] &&
-   grep -Fq '"server-link-map"' "$repo_root/zig/build.zig"; then
-  server_map="$prefix/antfly.map"
+if [ "$product" = server ] && [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
+  if [ -z "$source_root" ] || [ -f "$repo_root/zig/tools/server_link_map.py" ] ||
+     grep -Fq '"server-link-map"' "$repo_root/zig/build.zig"; then
+    server_map="$prefix/antfly.map"
+  fi
 fi
 
 (
@@ -349,7 +349,7 @@ fi
   elif [ -n "$server_map" ]; then
     run_zig_build_steps_with_retry archive -Dserver-link-map=true antfly libantfly
   elif [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
-    # Legacy sources and explicitly unstripped builds retain the full binary.
+    # Historical tag replay only. Preserve the exact binary before stripping.
     strip=false run_zig_build_steps_with_retry symbols antfly
     run_zig_build_steps_with_retry archive libantfly
   else

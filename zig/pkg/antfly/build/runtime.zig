@@ -231,7 +231,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .linux_cpu_debug_archives = production_antfly_imports.linux_cpu_debug_archives,
             .macos_metal_blas_release = production_antfly_imports.darwin_release_memory,
             .macos_shared_storage_sdk27 = production_antfly_imports.darwin_shared_storage_sdk27,
-            .linux_macos_sdk26_release = production_antfly_imports.darwin_cross_release_memory == .stripped,
+            .linux_macos_sdk26_release = production_antfly_imports.darwin_cross_release_memory,
         };
         const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core)
             4 * 1024 * 1024 * 1024

@@ -58,7 +58,7 @@ pub const AntflyRootImports = struct {
     darwin_release_memory: bool = false,
     linux_cpu_debug_archives: bool = false,
     darwin_shared_storage_sdk27: bool = false,
-    darwin_cross_release_memory: @import("../embedded/shared_library.zig").DarwinCrossProfile = .unmeasured,
+    darwin_cross_release_memory: bool = false,
     sanitize_thread: bool = false,
     boundary_profile: @import("../embedded/storage_boundary.zig").Profile = .all,
     build_info: @import("../../lib/build_info/build_support.zig").BuildInfo,

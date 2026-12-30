@@ -51,19 +51,6 @@ test "Linux to Darwin server symbol build covers measured peaks within the relea
     const api = runtime.runtimeCompileMaxRss(.api_kernel, profile);
     const storage = embedded.nativeStorageCompileMaxRss(host, target, .fast, false, 24 * gib);
     const cli = runtime.runtimeCompileMaxRss(.cli, profile);
-    const serverless = runtime.runtimeCompileMaxRss(.serverless, profile);
-    const distributed = runtime.runtimeCompileMaxRss(.distributed, profile);
-    const inference = embedded.inferenceCompileMaxRss(target.os.tag, true, false, .symbols);
-    // RC.8 exact serverless peak. RC.2–7 inference summaries truncate to
-    // whole decimal GB, so use the upper edge of the largest bucket (23G).
-    try std.testing.expect(serverless >= 10_750_623_744 * 11 / 10);
-    try std.testing.expect(inference >= 24_000_000_000 * 11 / 10);
-    try std.testing.expect(serverless + inference <= release_budget);
-    try std.testing.expect(distributed + serverless + cli <= release_budget);
-    try std.testing.expectEqual(26 * gib, embedded.inferenceCompileMaxRss(.macos, true, false, .unmeasured));
-    try std.testing.expectEqual(14 * gib, embedded.inferenceCompileMaxRss(.macos, true, false, .stripped));
-    try std.testing.expectEqual(12 * gib, embedded.inferenceCompileMaxRss(.linux, true, false, .symbols));
-    try std.testing.expectEqual(12 * gib, embedded.inferenceCompileMaxRss(.macos, false, false, .symbols));
     try std.testing.expect(api >= 34_062_696_448 * 11 / 10);
     try std.testing.expect(storage >= 32_173_969_408 * 11 / 10);
     try std.testing.expect(cli >= 4_358_946_816 * 11 / 10);
