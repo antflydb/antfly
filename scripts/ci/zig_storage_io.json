@@ -1564,7 +1564,7 @@
     ["replaceControl", "createFileAtomic", "writeStreamingAll"]
   ],
   "antfly/src/storage/vector_migration_offline.zig": [
-    ["copyChunk", "openFile", "createFile", "writePositionalAll", "setLength"],
+    ["copyChunk", "openFile", "writePositionalAll", "setLength", "snapshot_files.create"],
     ["save", "writeAtomic"],
     ["exerciseCopyCrash", "createFile", "writeStreamingAll"]
   ],

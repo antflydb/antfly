@@ -2235,6 +2235,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         stream_owner.attach(stream_mod);
         stream_owner.registerStorageIndependent(stream_mod);
         stream_mod.addImport("antfly_platform", platform_mod);
+        stream_mod.addImport("antfly-json", json_mod);
         stream_mod.addImport("antfly_credentials", antfly_imports.credentials);
         stream_mod.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
         stream_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
@@ -2245,6 +2246,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
                 "encrypted backup stream",
                 "inspection retains small authenticated frames and leaves larger bodies sparse",
                 "encrypted backup rewrap with AES local recovery key",
+                "secret record local keyring",
+                "secret record keyring erases",
             },
             .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         });
@@ -2479,6 +2482,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureRuntimeContracts(secret_store_abi_provider_mod);
     antfly_imports.storage_boundary.configureSources(secret_store_abi_provider_mod, false, false);
     secret_store_abi_provider_mod.addImport("antfly_platform", platform_mod);
+    secret_store_abi_provider_mod.addImport("antfly-json", json_mod);
     const secret_store_abi_provider = b.addLibrary(.{
         .name = "secret-store-abi-test-provider",
         .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
@@ -2494,6 +2498,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureRuntimeContracts(secret_store_abi_test_mod);
     antfly_imports.storage_boundary.configureSources(secret_store_abi_test_mod, false, false);
     secret_store_abi_test_mod.addImport("antfly_platform", platform_mod);
+    secret_store_abi_test_mod.addImport("antfly-json", json_mod);
     secret_store_abi_test_mod.linkLibrary(secret_store_abi_provider);
     const secret_store_abi_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -9334,6 +9339,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db ordered timeline merge ",
             "ordered artifact inventory authored ",
             "db ordered timeline grouped ",
+            "db ordered timeline SQL range activation",
             "db ordered timeline client receipts",
             "db standalone client receipt",
             "storage.hot_standby client receipt",
