@@ -7204,6 +7204,18 @@ def test_hourly_comparison(stateful_api):
     ]
     report["control_commits"] = slow_commit_breakdown(controls)
     report["control_delivery"] = delivery_breakdown(controls)
+    # Keep the sanitized commit timings of controls too. A slow-only sample
+    # cannot explain drift at the median. The pairing check strips request
+    # identities and ignores uncorrelated log entries before this point.
+    if diagnostic:
+        report["control_write_windows"] = [
+            dict(batch=window["batch"], overlap={"transaction_commit": commit})
+            for window in controls
+            if (commit := window["overlap"].get("transaction_commit", {})).get(
+                "matched_write"
+            )
+            is True
+        ]
     if trace and diagnostic:
         # Preserve control observations too. Join to the public receipt by
         # fixture batch number and discard private trace identifiers.

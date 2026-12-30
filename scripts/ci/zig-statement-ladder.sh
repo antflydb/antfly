@@ -46,6 +46,8 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
+        graph-runtime-test antfly-common-test antfly-system-catalog-standalone-test
+        antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
@@ -58,8 +60,19 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
         "-Dstorage-owner-source-test-filter=source owner graph replay"
-        "-Dstorage-owner-source-test-filter=committed owner apply")
+        "-Dstorage-owner-source-test-filter=committed owner apply"
+        "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
     release_checks+=(
+        "selected owner readiness compiled catalog reads hand off before polling cancellation"
+        "health server metrics waits are interruptible and restart with a fresh deadline"
+        "resolver curation namespace propagation owns Lite query descriptors across cursor movement"
+        "system catalog relation namespace transaction bulk resolution requires a live root and follows schema ownership"
+        "retained graph adjacency owns immutable stores across index close and mutation"
+        "retained graph metric columns survive publication and owner retirement"
+        "retained graph policy producers use actual paired member rows across mutation index close and allocation failure"
+        "db storage kernel graph edges retain typed filters and physical scan budgets"
+        "graph edge reads distinguish direct and contributor indexes when the producer changes between named queries"
+        "provisioned batch lookup scan and query share one opaque live storage owner"
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
         "db dense stored symbolic filter candidate window covers offset pagination"
         "db dense algebraic doc facts feed native dense and sparse symbolic filters"

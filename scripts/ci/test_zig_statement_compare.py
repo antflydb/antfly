@@ -33,11 +33,14 @@ compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
 
 
-def release_report(arm, rounds=100, *, paced=False):
+def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
     def samples(n):
         clocks = dict(client=[20] * n, admission=[10] * n)
         if paced:
             clocks["dispatch_delay"] = [0] * n
+        if read_clocks:
+            clocks["start"] = [i % 100 * 100_000_000 for i in range(n)]
+            clocks["delivery"] = list(clocks["client"])
         return clocks
 
     counts = {"normal/materialized_temporal": 300, "forced/scan": 100}
@@ -401,9 +404,13 @@ class ComparisonTests(unittest.TestCase):
 
     def test_release_series_never_pools_repeats_or_skips_a_contaminated_candidate(self):
         def report(profile):
-            result = release_report(profile, paced=True)
+            result = release_report(profile, paced=True, read_clocks=True)
             normal = result["read_samples_ns"]["normal/materialized_temporal"]
-            normal.update(client=[80_000_000] * 300, admission=[60_000_000] * 300)
+            normal.update(
+                client=[80_000_000] * 300,
+                delivery=[70_000_000] * 300,
+                admission=[60_000_000] * 300,
+            )
             result["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 60
             result["pacing_by_intent"]["normal"].update(
                 on_time=0, offered_target_met=False
@@ -415,12 +422,18 @@ class ComparisonTests(unittest.TestCase):
                     normal["client"][:4] = [101_000_000] * 4
                 if failure == "timeout":
                     result["admission"]["counts"]["read_index_timeout"] = 1
+                if failure == "start":
+                    for route in result["read_samples_ns"].values():
+                        del route["start"]
+            if len(self.launches) == 4 and failure == "delivery":
+                for route in result["read_samples_ns"].values():
+                    del route["delivery"]
             result["p99_observations"] = compare.p99_observations(result)
             return result
 
         self.report = report
         with patch.dict(compare.SIZES, release=(120000, 16, 100)):
-            for failure in ("clean", "overlap", "tail", "timeout"):
+            for failure in ("clean", "overlap", "tail", "timeout", "start", "delivery"):
                 self.launches.clear()
                 result = self.invoke(
                     failure,
@@ -448,6 +461,51 @@ class ComparisonTests(unittest.TestCase):
                     ],
                     300,
                 )
+
+    def test_release_read_clocks_preserve_dispatch_and_drain_boundaries(self):
+        report = release_report("fresh", paced=True, read_clocks=True)
+        period = report["reader_period_ns"]
+        forced = report["read_samples_ns"]["forced/scan"]
+
+        def valid():
+            return compare.release_window_ok(report, period, require_read_clocks=True)
+
+        self.assertTrue(valid())
+        for field, bad in (
+            ("start", (-1, True, 0, 99 * period + 1)),
+            ("admission", (True, 0, 21)),
+            ("delivery", (None, 9, 21)),
+        ):
+            original = forced[field].pop()
+            self.assertFalse(valid())
+            for value in bad:
+                with self.subTest(field=field, value=value):
+                    forced[field].append(value)
+                    self.assertFalse(valid())
+                    forced[field].pop()
+            forced[field].append(original)
+
+        # Finishing exactly on the boundary needs no extra drain time.
+        forced["client"][-1] = period
+        self.assertTrue(valid())
+        forced["client"][-1] += 1
+        self.assertFalse(valid())
+        report.update(host_samples=12, seconds=10.000000001, reader_drain_seconds=1e-9)
+        self.assertTrue(valid())
+        report.update(seconds=10.000000002, reader_drain_seconds=2e-9)
+        self.assertFalse(valid())
+
+        # A request can start one nanosecond before the receipt, but not
+        # exactly at the receipt, even when both finishes fit the drain.
+        report.update(seconds=10.000000020, reader_drain_seconds=20e-9)
+        forced["start"][-1] = 100 * period - 1
+        forced["dispatch_delay"][-1] = period - 1
+        forced["client"][-1] = 21
+        self.assertTrue(valid())
+        forced["start"][-1] = 100 * period
+        forced["dispatch_delay"][-1] = 0
+        forced["client"][-1] = 20
+        self.assertFalse(valid())
 
     def test_release_series_rejects_an_incompatible_control(self):
         args = ("--release-series", "--size", "release", "--reader-period-ms", "100")

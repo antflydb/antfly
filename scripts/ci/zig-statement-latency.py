@@ -19,28 +19,30 @@
 The write p99 identifies an actual receipt, including its acknowledgement.
 Read windows require dispatch timestamps. Earlier fixtures still support paired
 whole-run ranks, including local validation. Only the runner qualifies timing.
-Output is one diagnostic JSON object per run. Times are in milliseconds.
+Output is one diagnostic JSON object per run, or one per native comparison
+manifest with --compare. Times are in milliseconds.
 """
 
 import argparse
 import json
+import math
 import runpy
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
 
-assessment = runpy.run_path(str(Path(__file__).with_name("zig-statement-compare.py")))[
-    "release_assessment"
-]
+runner = runpy.run_path(str(Path(__file__).with_name("zig-statement-compare.py")))
+assessment = runner["release_assessment"]
 
 
 def matched_commits(report):
     windows = defaultdict(list)
-    for window in report.get("slow_write_windows", []):
-        batch = window.get("batch")
-        if type(batch) is int:
-            windows[batch].append(window["overlap"].get("transaction_commit", {}))
+    for stream in ("slow_write_windows", "control_write_windows"):
+        for window in report.get(stream, []):
+            batch = window.get("batch")
+            if type(batch) is int:
+                windows[batch].append(window["overlap"].get("transaction_commit", {}))
     return {
         batch: events[0]
         for batch, events in windows.items()
@@ -63,14 +65,30 @@ def write_sample(receipt, commits):
         # terminal confirmation to the containing statement admission.
         tail = commit.get("delivery_tail") or {}
         clocks = dict(
+            route=commit.get("commit_route_ns"),
+            begin_coordinator=commit.get("commit_begin_coordinator_ns"),
+            begin_followers=commit.get("commit_begin_followers_ns"),
             prepare=commit.get("commit_prepare_ns"),
+            revalidate=commit.get("commit_revalidate_ns"),
             decision=commit.get("commit_decision_ns"),
             delivery=commit.get("commit_delivery_ns"),
             delivery_ack=commit.get("commit_delivery_ack_ns"),
+            delivery_projection=commit.get("commit_delivery_projection_ns"),
+            delivery_rediscovery=commit.get("commit_delivery_rediscovery_ns"),
+            delivery_window=commit.get("commit_delivery_window_ns"),
+            delivery_tail=tail.get("wall_ns"),
+            delivery_queued=tail.get("queued_ns"),
+            local_apply=tail.get("local_apply_ns"),
             statement_admission=tail.get("statement_admission_ns"),
+            admission_probe=tail.get("admission_probe_ns"),
+            decision_collect=tail.get("decision_collect_ns"),
+            admission_refresh=tail.get("admission_refresh_ns"),
             terminal_confirmation=tail.get("terminal_confirmation_ns"),
             index_wait=tail.get("index_wait_ns"),
         )
+        projection = commit.get("commit_delivery_tail_is_projection")
+        if type(projection) is bool:
+            sample["delivery_tail_is_projection"] = projection
         sample["matched_clocks_ms"] = {
             name: ns / 1e6 for name, ns in clocks.items() if type(ns) is int and ns >= 0
         }
@@ -121,6 +139,7 @@ def write_windows(report, width):
                 initial_p99[rows] = p99["confirmed_ns"]
             cell.update(
                 p50_ms=confirmed[(count - 1) // 2]["confirmed_ns"] / 1e6,
+                p50=write_sample(confirmed[(count - 1) // 2], commits),
                 p99=write_sample(p99, commits),
                 p99_change_from_first_window_ms=(
                     (p99["confirmed_ns"] - initial_p99[rows]) / 1e6
@@ -137,7 +156,7 @@ def write_windows(report, width):
         yield cell
 
 
-def read_windows(report, width):
+def read_windows(report, width, *, by_operation=False):
     """Group at dispatch by preceding confirmed replacements, regardless of drain."""
     if report.get("workload") != "concurrent" or not report.get("receipts"):
         return None
@@ -176,19 +195,37 @@ def read_windows(report, width):
             ):
                 return None
             cell = groups[bisect_right(ends, start) // width]
-            cell[route].append(wall)
+            if by_operation:
+                # Normal includes fallbacks. Only the forced client supplies
+                # the exact latency distribution, even on a shared scan path.
+                cell["normal" if route.startswith("normal/") else "exact"].append(wall)
+                if route == "normal/materialized_temporal":
+                    cell["materialized"].append(wall)
+            else:
+                cell[route].append(wall)
             if type(admission) is int and 0 < admission <= wall:
                 cell["acquisition"].append(admission)
+
+    if by_operation:
+        # Use the same rank, minimum sample count and tail definition as the
+        # reads. A window covers 200 replacements, normally 100 of each size.
+        for i, receipt in enumerate(report["receipts"]):
+            groups[i // width][f"commit_{receipt['rows']}"].append(
+                receipt["confirmed_ns"]
+            )
 
     def summary(samples):
         n = len(samples)
         samples.sort()
-        return dict(
+        result = dict(
             n=n,
             p50_ms=samples[(n - 1) // 2] / 1e6,
             p99_ms=samples[(n * 99 + 99) // 100 - 1] / 1e6 if n >= 100 else None,
             max_ms=samples[-1] / 1e6,
         )
+        if by_operation:
+            result["at_least_1s"] = sum(ns >= 1_000_000_000 for ns in samples)
+        return result
 
     return [
         dict(
@@ -307,14 +344,180 @@ def diagnose(data, width=200):
         yield result
 
 
+def trends(report, width):
+    """Keep writes split by size and assign reads to the window at dispatch."""
+    windows = read_windows(report, width, by_operation=True)
+    if not windows:
+        raise ValueError("missing dispatch chronology")
+    early, late = windows[0]["clocks"], windows[-1]["clocks"]
+    change = {}
+    if len(windows) > 1:
+        for key in sorted(early.keys() | late.keys()):
+            change[key] = {}
+            for clock in ("p50_ms", "p99_ms", "max_ms"):
+                a, b = early.get(key, {}).get(clock), late.get(key, {}).get(clock)
+                change[key][clock] = None if a is None or b is None else b - a
+    return windows, change
+
+
+def trial(manifest, run, width):
+    """Replay runner evidence independently of the candidate's target verdict."""
+    arm, metrics = run["arm"], run.get("metrics")
+    issues = list(run.get("timing_exclusions") or [])
+    result = dict(index=run["index"], arm=arm, commit=run.get("commit"), issues=issues)
+    if not result["commit"] or result["commit"] != manifest.get(
+        "base_commit" if arm == "main" else "candidate"
+    ):
+        issues.append("commit_mismatch")
+    if run.get("exit_code") != 0 or not metrics:
+        issues.append("failed_or_missing_run")
+        return result
+    try:
+        issues.extend(runner["workload_mismatches"](manifest, arm, metrics))
+        if runner["offered_p99_observable"](metrics) is False:
+            issues.append("missing_offered_rank")
+        if paired_reads(metrics)["fixed_3_to_1_p99"] is None:
+            issues.append("missing_read_pairs")
+        covered = runner["covered_metrics"](run)
+        expected = {
+            "acquisition",
+            "normal",
+            "materialized",
+            "exact",
+            "confirmed_commit",
+        }
+        if expected - covered:
+            issues.append("missing_coverage:" + ",".join(sorted(expected - covered)))
+            return result
+
+        windows, change = trends(metrics, width)
+        # covered_metrics replayed each p99 against the unrounded samples.
+        observations = metrics["p99_observations"]
+        result.update(
+            windows=windows,
+            last_minus_first_ms=change,
+            p99_ms={key: observations[key]["p99_ms"] for key in sorted(expected)},
+        )
+        tails = result["tails"] = {}
+        for window in windows:
+            for name, clock in window["clocks"].items():
+                if name.startswith("commit_"):
+                    name = "confirmed_commit"
+                total = tails.setdefault(name, dict(n=0, max_ms=0, at_least_1s=0))
+                total["n"] += clock["n"]
+                total["max_ms"] = max(total["max_ms"], clock["max_ms"])
+                total["at_least_1s"] += clock["at_least_1s"]
+        if any(tails[key]["n"] != observations[key]["samples"] for key in expected):
+            issues.append("window_counts")
+        if any(tails[key]["n"] < 100 for key in expected):
+            issues.append("insufficient_p99_samples")
+
+        # Compare reads completed during the same writer interval as the
+        # commits. Startup and drain replies still count toward latency.
+        writer, seconds = metrics["writer_window"], metrics["writer_seconds"]
+        receipts = metrics["receipts"]
+        end = receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
+        start = end - round(seconds * 1e9)
+        replies = sum(
+            start <= t + elapsed < end
+            for samples in metrics["read_samples_ns"].values()
+            for t, elapsed in zip(samples["start"], samples["client"], strict=True)
+        )
+        if not 0 <= start <= receipts[0]["start_ns"] or replies != writer["correct"]:
+            issues.append("writer_window")
+        rates = result["throughput"] = {}
+        for key, count, rate in (
+            ("confirmed_batches_s", metrics["batches"], metrics["confirmed_batches_s"]),
+            ("correct_reads_s", writer["correct"], writer["correct_reads_s"]),
+        ):
+            if (
+                type(rate) not in (float, int)
+                or not math.isfinite(rate)
+                or rate <= 0
+                or not math.isclose(rate * seconds, count)
+            ):
+                issues.append("invalid_" + key)
+            else:
+                rates[key] = rate
+    except (
+        AttributeError,
+        IndexError,
+        KeyError,
+        OverflowError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        issues.append(f"incomplete_evidence: {exc}")
+    return result
+
+
+def compare(data, width=200):
+    """Compare adjacent trials without pooling samples or re-pairing exclusions."""
+    if width <= 0:
+        raise ValueError("window must be positive")
+    if "runs" not in data:
+        raise ValueError("--compare requires a native comparison manifest")
+    issues = []
+    result = dict(
+        diagnostic_only=True,
+        performance_review="pending",
+        runner_complete=data.get("complete"),
+        issues=issues,
+        runs=[],
+        pairs=[],
+    )
+    order = data.get("order")
+    expected = ["main", "fresh", "fresh", "main"]
+    if data.get("release_series"):
+        expected.extend(["fresh", "main"])
+    if order != expected or [
+        (r.get("index"), r.get("arm")) for r in data["runs"]
+    ] != list(enumerate(order)):
+        issues.append("missing_or_unexpected_run_order")
+        return result
+    for key in ("build_verified", "sources_verified_after", "measured_all_arms"):
+        if data.get(key) is not True:
+            issues.append(key + "_unverified")
+    if data.get("workload") != "concurrent":
+        issues.append("different_workload")
+    runs = result["runs"] = [trial(data, run, width) for run in data["runs"]]
+    for i in range(0, len(order), 2):
+        baseline, candidate = runs[i : i + 2]
+        if baseline["arm"] != "main":
+            baseline, candidate = candidate, baseline
+        pair = dict(main=baseline["index"], candidate=candidate["index"])
+        result["pairs"].append(pair)
+        if issues or baseline["issues"] or candidate["issues"]:
+            pair["candidate_minus_main"] = None
+            continue
+        diff = pair["candidate_minus_main"] = {}
+        for group in ("p99_ms", "throughput"):
+            diff[group] = {}
+            for key, value in baseline[group].items():
+                delta = candidate[group][key] - value
+                diff[group][key] = dict(delta=delta, percent=100 * delta / value)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", nargs="+", type=Path)
     parser.add_argument("--window", type=int, default=200, help="batches per window")
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="compare native main/candidate pairs and show drift without pooling",
+    )
     args = parser.parse_args()
     for path in args.reports:
         try:
-            for run in diagnose(json.loads(path.read_text()), args.window):
+            data = json.loads(path.read_text())
+            records = (
+                [compare(data, args.window)]
+                if args.compare
+                else diagnose(data, args.window)
+            )
+            for run in records:
                 print(json.dumps(dict(file=str(path), **run), allow_nan=False))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             parser.error(f"{path}: {exc}")

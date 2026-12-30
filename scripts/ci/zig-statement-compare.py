@@ -597,7 +597,40 @@ def release_progress_ok(report, shards, rounds):
     return completed == report.get("completed")
 
 
-def release_window_ok(report, period):
+def release_read_clocks_ok(report, period, end):
+    """Replay the native fixture's dispatch slots and final response clock."""
+    readers = Counter(stream["kind"] for stream in report["reader_streams"])
+    occupied = Counter()
+    last = end
+    raw = report.get("read_samples_ns")
+    if not period or not raw:
+        return False
+    for route, samples in raw.items():
+        kind = route.partition("/")[0]
+        keys = ("start", "dispatch_delay", "admission", "delivery", "client")
+        clocks = [samples.get(key) for key in keys]
+        if any(not isinstance(t, list) or len(t) != len(clocks[0]) for t in clocks):
+            return False
+        # Routes combine multiple readers. Their starts need not be ordered.
+        for row in zip(*clocks, strict=True):
+            if not all(type(t) is int for t in row):
+                return False
+            start, delay, admission, delivery, client = row
+            if not 0 <= start < end or not 0 < admission <= delivery <= client:
+                return False
+            slot, offset = divmod(start, period)
+            occupied[kind, slot] += 1
+            if delay != offset or occupied[kind, slot] > readers[kind]:
+                return False
+            last = max(last, start + client)
+    # The final receipt closes dispatch. In-flight clients can still finish
+    # at or after that instant and the last reply determines the drain.
+    return last == round(report["seconds"] * 1e9) and last - end == round(
+        report["reader_drain_seconds"] * 1e9
+    )
+
+
+def release_window_ok(report, period, *, require_read_clocks=False):
     """Bind host coverage and offered demand to the writer's independent clock."""
     end = 0
     for receipt in report.get("receipts", ()):
@@ -624,6 +657,8 @@ def release_window_ok(report, period):
         or not 0 <= drain <= seconds <= (probes - 1) * gap + 1e-9
         or not abs(seconds - drain - end / 1e9) <= 1e-9
     ):
+        return False
+    if require_read_clocks and not release_read_clocks_ok(report, period, end):
         return False
     if not period:
         return True
@@ -784,7 +819,11 @@ def workload_mismatches(manifest, arm, metrics):
                 seed[index] = rows // 12 * weight
         if metrics.get("seed_rows_by_range") != seed:
             mismatches.append("seed_rows_by_range")
-        if not release_window_ok(metrics, period):
+        if not release_window_ok(
+            metrics,
+            period,
+            require_read_clocks=profile == "fresh" and manifest.get("release_series"),
+        ):
             mismatches.append("release_window")
     if (
         profile == "fresh"

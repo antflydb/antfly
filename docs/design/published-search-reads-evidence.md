@@ -14,6 +14,118 @@ against 977aae4178, the merge of #2312. The initial checkpoint and
 ff726aef65 have the same tree. Test counts below are per step.
 They can overlap.
 
+### Optimized paired hourly diagnostic
+
+Run `pair165a` used the native comparison command without `--release-series`
+on the 14-CPU Stinkbug host. Main was 977aae4178 and the candidate was
+a4179b8098. Both used ReleaseFast, local inference and terminal tracing
+disabled, a stripped binary and one build job. Each process started
+with 120,000 documents on 16 skewed shards, a 5 ms control tick and
+four 100 ms readers. Three requested materialized histograms and one
+forced exact execution. Each trial confirmed all 1,200 alternating 24-
+and 120-document indexed replacements. The four trial logs had no host
+exclusions, wrong buckets or rejected requests. Missed slots are separate
+from the 29,315 successful reads.
+
+| Trial | Reads | Missed slots | Acquisition | Materialized | Exact | Indexed commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Main 1 | 7,499 | 1 | 57.900 | 87.121 | 113.017 | 320.054 |
+| Candidate 1 | 7,143 | 1 | 52.480 | 64.362 | 92.057 | 263.405 |
+| Candidate 2 | 7,410 | 10 | 52.724 | 77.608 | 102.582 | 290.269 |
+| Main 2 | 7,263 | 1 | 48.477 | 58.625 | 85.633 | 279.496 |
+
+All times are p99 milliseconds. Recomputing the admission mix and
+offered-slot checks from these clocks meets the revised latency limits.
+The original supervisor failed the tighter engineering objectives. The
+two pairs reverse order, so this does not establish a speedup. The
+slowest candidate query took 351 ms, with 294 ms attributed to visibility
+alignment. The median commit for the last 200 replacements exceeded
+the first 200 by 18–28 ms in all four trials. This run predates complete
+read-start clocks and the third candidate requirement. Keep it outside
+the release series. Its manifest SHA-256 is
+`e6e57f3c335f81f0c8748dfad69d7ea2e750d529fe3fd0ee59f0ffbd06ac7237`.
+
+For separate diagnostics enable `ANTFLY_COMPARISON_DRAIN=1` and
+`ANTFLY_COMPARISON_DEBT=1` in the direct fixture. Set
+`ANTFLY_COMPARISON_PAUSE_EVERY=600` and compare
+`ANTFLY_COMPARISON_PAUSE_MS=0` with `15000`. On a4179b8098 both
+runs detected compiler overlap and must be excluded from timing.
+The uninterrupted run made 7,616 correct reads. It observed one
+immutable table at 9.1 seconds and clean samples at 19.2 and 30.6
+seconds. This failed the 30-second confirmation deadline. An initial
+pause trial stopped at the disk floor after 870 writes. After clearing
+old test objects, the paused run returned 8,170 correct reads and
+confirmed drain at 23.8 seconds. The 100 commits before and after the
+pause had medians of 155 and 153 ms. This gives no clear evidence of a
+latency reset. Investigate continued commit drift and verify both
+independent samples within the existing deadline on the final build.
+
+### Public recovery rerun and indexed delivery
+
+On a4179b8098 all 81 tests in the 37 public selectors passed with zero
+skips. This included reparenting, 16 shared conformance cases, four
+schema-change variants, membership changes, rolling restarts, lagging
+voters and minimum revision admission. The graph policy and retirement
+checks (25), participants (236), ranked cohorts (170), SQL lifecycle
+(30), availability (21), lineage (7), graph owner (12), catalog timing
+(4), public admission (38), catalog peers (1) and grepaf (51) all passed.
+These are step totals. A test may run in several steps.
+
+Using the same server, two new public cases in feb95ac3e2 passed on
+Raft and QuePaxa. Each submitted one anonymous cross-table `full_index`
+write, lost the external participant cleanup reply after dispatch and
+required a terminal 201 with unchanged document versions after cold
+restart. Blocking delivery before visibility must still yield 202.
+Reproduce with `ANTFLY_E2E_QUEPAXA=1` and
+`test_graph.py::test_hosted_dag_transactions_across_replica_sets`
+on the isolated cluster fixture. The release ladder now requires six
+cases there and 83 across the full public selection.
+
+The optimized build on a4179b8098 exceeded its memory claim. On
+native arm64 macOS, Zig 0.17.0 reported 25,020,006,400 bytes for
+`antfly-runtime-api_kernel`, above its previous 24,432,397,568-byte
+claim. The stripped fast profile in 2ea5e8b41e uses the measured peak
+with the existing 20% allowance. The resulting 30,024,007,680-byte
+reservation fits the 30,923,764,531-byte host budget. The build exited
+successfully and produced a verified binary despite the overrun. Keep
+its comparison as a diagnostic control and qualify the updated build
+separately.
+
+### Lite resolver and catalog reads
+
+Using the prebuilt server a4179b8098 and the fixture in 26cbe636e4,
+the navigation, batch and completion cases passed on local and Lite.
+The completion fixture waits for primary durability before observing the
+blocked generator. Waiting for `full_index` there depended on the same
+test releasing the generator. A retained enumeration before completion
+must return an empty lower bound and preserve it after publication.
+A new read must see the generated member. Lite checks fresh statements
+on either side without requiring retained pagination.
+
+The eleven-case Lite smoke passed. An extended run also exercised
+knowledge resolution. With data in one Lite file, prefix resolution
+returned 500 `InvalidCatalogRecord`. Ordinary, migration and private
+domain renders each returned 404 `ResolverNotFound`. The unmodified
+optimized binary from 977aae4178 reproduced all four outcomes. Inspect
+`resolverQueryDescriptorsTxn` when values from a cursor need to survive
+another step or close. The stored descriptor must own its string fields
+through sibling selection, expansion and encoding.
+
+For the synthetic graph workload set `ANTFLY_SOURCES_KNOWLEDGE_SCALE=125`
+and run `TestNativeSourceKnowledgeCardinality` on a disposable Lite
+server. Use the same two physical tables, eight readers and 5 ms control
+tick. The optimized 977aae4178 control on a busy local host completed
+all 375 measured graph reads but logged 11 routing timeouts in the
+sequence including PDF and multimodal checks. On the stripped Debug
+a4179b8098 server, one reader alone still produced 11 routing timeouts.
+With eight clients and query profiling, 379 requests including readiness
+probes averaged 46 ms for routing, 18 ms for preparation and 1,922 ms for
+execution and release. These are diagnostic runs, separate from the
+distributed hourly benchmark. Record both public failures and internal
+timeouts when rerunning. Keep the catalog durability fence until the
+native read is pinned. Subsequent expansion can then run independently
+of catalog writers.
+
 ### Recovery and graph integrity
 
 With local inference disabled on 711cd51df3, tests passed for ranked

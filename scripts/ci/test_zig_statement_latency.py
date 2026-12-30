@@ -56,7 +56,149 @@ def reads():
     )
 
 
+def native_manifest(series=False):
+    fixture = runpy.run_path(
+        str(Path(__file__).with_name("test_zig_statement_compare.py"))
+    )["release_report"]
+    order = ["main", "fresh", "fresh", "main"]
+    if series:
+        order.extend(["fresh", "main"])
+    manifest = dict(
+        base_commit="base",
+        candidate="candidate",
+        build_verified=True,
+        sources_verified_after=True,
+        measured_all_arms=True,
+        complete=True,
+        release_series=series,
+        size="release",
+        layout="skewed",
+        workload="concurrent",
+        data_control_tick_ms=5,
+        unique_documents=False,
+        reader_period_ms=100,
+        order=order,
+        runs=[],
+    )
+    for i, arm in enumerate(order):
+        report = fixture("fresh", rounds=1200, paced=True)
+        elapsed = 10_000_000_000 - i * 1_000_000
+        for samples in report["read_samples_ns"].values():
+            n = len(samples["client"])
+            samples["start"] = [j % 100 * 100_000_000 for j in range(n)]
+            samples["delivery"] = list(samples["client"])
+        # A one-second outlier falls above the whole-run p99. Add drift
+        # only to 24-row writes and vary the main baseline on each repeat.
+        for receipt in report["receipts"]:
+            j = receipt["batch"] - 1
+            end = 10**9 + j * (elapsed - 10**9) // 1199
+            ms = 1 + i + ((j // 200) / 10 if j % 2 == 0 else 0)
+            ns = round(ms * 1e6) if j else 10**9
+            receipt.update(start_ns=end - ns, confirmed_ns=ns)
+        report.update(
+            writer_seconds=elapsed / 1e9,
+            seconds=elapsed / 1e9,
+            confirmed_batches_s=1200 * 1e9 / elapsed,
+        )
+        report["writer_window"].update(correct=400, correct_reads_s=400 * 1e9 / elapsed)
+        report["p99_observations"] = script["runner"]["p99_observations"](report)
+        manifest["runs"].append(
+            dict(
+                index=i,
+                arm=arm,
+                commit="base" if arm == "main" else "candidate",
+                exit_code=0,
+                compiler_overlap=False,
+                metrics=report,
+            )
+        )
+    return manifest
+
+
 class LatencyTests(unittest.TestCase):
+    def test_cli_compares_adjacent_runs_and_separates_drift_by_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "manifest.json"
+            path.write_text(json.dumps(native_manifest(series=True)))
+            output = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["latency", "--compare", str(path)]),
+                redirect_stdout(output),
+            ):
+                script["main"]()
+            result = json.loads(output.getvalue())
+        self.assertEqual(result["performance_review"], "pending")
+        self.assertEqual(result["issues"], [])
+        self.assertTrue(
+            all(not r["issues"] for r in result["runs"]),
+            [r["issues"] for r in result["runs"]],
+        )
+        pairs = result["pairs"]
+        self.assertEqual(
+            [(p["candidate"], p["main"]) for p in pairs], [(1, 0), (2, 3), (4, 5)]
+        )
+        for pair, expected in zip(pairs, (1, -1, -1), strict=True):
+            diff = pair["candidate_minus_main"]
+            self.assertEqual(diff["p99_ms"]["confirmed_commit"]["delta"], expected)
+            self.assertEqual(diff["p99_ms"]["acquisition"]["delta"], 0)
+            for rate in ("confirmed_batches_s", "correct_reads_s"):
+                self.assertGreater(expected * diff["throughput"][rate]["percent"], 0)
+        run = result["runs"][0]
+        self.assertEqual(
+            run["tails"]["confirmed_commit"], dict(n=1200, max_ms=1000, at_least_1s=1)
+        )
+        self.assertEqual(
+            [w["first"] for w in run["windows"]], [1, 201, 401, 601, 801, 1001]
+        )
+        self.assertEqual(run["last_minus_first_ms"]["commit_24"]["p99_ms"], 0.5)
+        self.assertEqual(run["last_minus_first_ms"]["commit_120"]["p50_ms"], 0)
+        self.assertIsNone(run["windows"][0]["clocks"]["exact"]["p99_ms"])
+
+    def test_drained_outlier_counts_for_latency_only(self):
+        report = native_manifest(series=True)
+        metrics = report["runs"][0]["metrics"]
+        # The last scan starts 0.1 s before the last receipt. Its one-second
+        # response is outside the writer interval and above the p99 rank.
+        metrics["read_samples_ns"]["forced/scan"]["client"][-1] = 10**9
+        metrics["pacing_by_intent"]["forced"]["on_time"] = 99
+        metrics.update(host_samples=12, seconds=10.9, reader_drain_seconds=0.9)
+        metrics["writer_window"].update(correct=399, correct_reads_s=39.9)
+        result = script["compare"](report)
+        run = result["runs"][0]
+        self.assertEqual(run["issues"], [])
+        self.assertEqual(run["tails"]["exact"], dict(n=100, max_ms=1000, at_least_1s=1))
+        self.assertEqual(run["throughput"]["correct_reads_s"], 39.9)
+        # A self-consistent rate and denominator that include the drain
+        # still cannot be compared to a writer-window rate.
+        metrics["writer_window"].update(correct=400, correct_reads_s=40)
+        result = script["compare"](report)
+        self.assertIn("writer_window", result["runs"][0]["issues"])
+        self.assertIsNone(result["pairs"][0]["candidate_minus_main"])
+
+    def test_comparisons_never_repair_failed_or_missing_repeats(self):
+        report = native_manifest()
+        compare = script["compare"]
+        self.assertEqual(len(compare(report)["pairs"]), 2)
+        run = report["runs"][1]
+        for key, value in (
+            ("timing_exclusions", ["zig_overlap"]),
+            ("exit_code", 124),
+            ("commit", "other"),
+        ):
+            with patch.dict(run, {key: value}):
+                result = compare(report)
+                self.assertTrue(result["runs"][1]["issues"])
+                self.assertIsNone(result["pairs"][0]["candidate_minus_main"])
+                self.assertIsNotNone(result["pairs"][1]["candidate_minus_main"])
+        with patch.dict(run["metrics"], {"layout": "balanced"}):
+            bad = compare(report)
+            self.assertIn("layout", bad["runs"][1]["issues"])
+            self.assertIsNone(bad["pairs"][0]["candidate_minus_main"])
+        del run["metrics"]["read_samples_ns"]["forced/scan"]["start"]
+        self.assertIsNone(compare(report)["pairs"][0]["candidate_minus_main"])
+        del report["runs"][1]
+        self.assertEqual(compare(report)["pairs"], [])
+
     def test_window_size_and_actual_receipt_pair(self):
         records = [receipt(i, i * 1_000_000) for i in range(1, 401)]
         records[196]["ack_ns"] = 123
@@ -144,6 +286,50 @@ class LatencyTests(unittest.TestCase):
         for cell in (a, c, d):
             self.assertNotIn("matched_clocks_ms", cell["p99"])
         self.assertEqual(result["unpaired_run_phases"], report["write_phases"])
+
+    def test_median_keeps_the_matching_phase_clocks_and_projection_boundary(self):
+        event = dict(
+            matched_write=True,
+            commit_delivery_ns=410,
+            commit_delivery_projection_ns=215,
+            commit_delivery_tail_is_projection=False,
+            commit_delivery_rediscovery_ns=0,
+            delivery_tail=dict(
+                admission_probe_ns=8,
+                decision_collect_ns=36,
+                admission_refresh_ns=-10,
+                terminal_confirmation_ns=True,
+            ),
+        )
+        first = dict(batch=1, overlap=dict(transaction_commit=event))
+        second = dict(batch=2, overlap=dict(transaction_commit=event))
+        report = dict(
+            receipts=[
+                receipt(1, 900),
+                dict(receipt(2, 600), rows=24),
+                receipt(3, 1200),
+            ],
+            control_write_windows=[first, second],
+            slow_write_windows=[second],
+        )
+        (result,) = diagnose(report, width=3)
+        (cell,) = result["writes"]
+        self.assertEqual(cell["matched_commits"], 1)
+        middle = cell["p50"]
+        self.assertEqual(middle["batch"], 1)
+        self.assertEqual(middle["confirmed_ms"], cell["p50_ms"])
+        self.assertIs(middle["delivery_tail_is_projection"], False)
+        self.assertEqual(
+            middle["matched_clocks_ms"],
+            dict(
+                delivery=410 / 1e6,
+                delivery_projection=215 / 1e6,
+                delivery_rediscovery=0,
+                admission_probe=8 / 1e6,
+                decision_collect=36 / 1e6,
+            ),
+        )
+        self.assertNotIn("matched_clocks_ms", cell["p99"])
 
     def test_fixed_mix_uses_matching_request_for_each_clock(self):
         baseline = runpy.run_path(

@@ -66,11 +66,11 @@ on the same candidate before promoting it.
 | [Recovery owner](published-search-reads-evidence.md#follow-up-recovery-on-main) | cbb802bdf1 stopped the stale worker before retirement and allowed the owner to resume. | Repeat lost replies and successor races with both quorum protocols. |
 | [Vote read](published-search-reads-evidence.md#lost-vote-observation) | A dropped reply produced HTTP 500. Both trials on fb8fee26a3 recovered the identical vote from a surviving voter under one client submission. | Verify the full suite with that fault active. |
 | [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | On 711cd51df3 both protocols recovered the forced busy read under one POST. | Require the same catalog fence and read controls on the release build. |
-| [Delivery](published-search-reads-evidence.md#recovery-and-graph-integrity) | The public suite passed 80 of 81. Reparenting passed in isolation on bc498d1a0c. All 236 participant cases passed on 7ecd40c1ed after the lost-release regressions on 371abb258b and a160edc4dc. | Repeat the suite including all 16 shared cases. Preserve exact outcomes through PREPARE, delivery, release and handoff reply loss without inventing a receipt. |
-| [Graph policy](published-search-reads-evidence.md#recovery-and-graph-integrity) | On 7ecd40c1ed all 25 graph, repair and journal tests passed, including the two previously failing rollback cases. | Repeat with the complete release ladder. Require continued replay after cleanup and eventual reclamation after successful replacement. |
-| [Provider checks](published-search-reads-evidence.md#inference-free-clients) | Native Sources and grepaf passed together on 711cd51df3 with synthetic data. | Verify live permissions and revocation independently. |
-| [Readiness](published-search-reads-evidence.md#ready-readers-and-close-delivery) | All 170 ranked cases passed on 7f23962cab. Catalog timing and admission checks passed on b025d01c83. | Bound retries after unrelated notifications and preserve ready order under load. |
-| [Measurement](published-search-reads-evidence.md#timer-control) | The clean timer control on c05aa09e80 served all 7,768 offers. Only exact scans met the latency objective. | Compare clean optimized main and candidate builds on an idle host. Reconstruct the weighted admission percentile and each slot deadline from raw times. |
+| [Delivery](published-search-reads-evidence.md#recovery-and-graph-integrity) | All 81 public checks passed on a4179b8098, including reparenting and all 16 shared cases. Two additional lost cleanup replies passed separately on the same server. | Require all 83 together on the final binary. Preserve exact outcomes through PREPARE, delivery, release and handoff reply loss without inventing a receipt. |
+| [Graph policy](published-search-reads-evidence.md#recovery-and-graph-integrity) | All 25 graph, repair and journal tests passed on a4179b8098, including both previously failing rollbacks. | Repeat with the complete release ladder. Require continued replay after cleanup and eventual reclamation after successful replacement. |
+| [Provider checks](published-search-reads-evidence.md#inference-free-clients) | Member completion and the 11-test Lite smoke passed using a4179b8098. Four Lite knowledge reads failed on both a4179b8098 and optimized main. | Recheck [resolver and catalog reads](published-search-reads-evidence.md#lite-resolver-and-catalog-reads) under load, then verify live permissions and revocation. |
+| [Readiness](published-search-reads-evidence.md#ready-readers-and-close-delivery) | All 170 ranked cases and both catalog timing and admission checks passed on a4179b8098. | Bound retries after unrelated notifications and preserve ready order under load. |
+| [Measurement](published-search-reads-evidence.md#optimized-paired-hourly-diagnostic) | Two clean a4179b8098 trials met the new latency limits. Both builds showed rising median commits. A separate diagnostic missed drain confirmation by 0.6 s. | Run the six-trial series on the final binary. Check every slot, same-size commit drift, resource recovery and two successive clean drain samples within 30 s. |
 
 See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
 for failover and topology results. The earlier [medium 504 and ambiguous metadata outcomes](published-search-reads-evidence.md#main-run-2127k4)
@@ -305,6 +305,8 @@ within-run drift and independent resource checks.
 ```sh
 python3 scripts/ci/zig-statement-latency.py \
   zig/.zig-cache/statement-paced/manifest.json --window 200
+python3 scripts/ci/zig-statement-latency.py --compare \
+  zig/.zig-cache/statement-paced/manifest.json --window 200
 ```
 
 Check write latency by batch size and read latency by route in each
@@ -312,6 +314,11 @@ Check write latency by batch size and read latency by route in each
 at dispatch. Preserve the matching admission, delivery and validation times
 of slow requests. Earlier reports without read start times support whole-run
 read analysis only. Replaying a report never changes its original verdict.
+For commit diagnosis use a separate run with `ANTFLY_COMPARISON_DEBT=1`
+and `ANTFLY_SLOW_OPERATION_MS=0`. The median and p99 samples report
+matched clocks only when one transaction can be paired with its write.
+Check whether the critical worker was applying the mutation or waiting for
+index visibility. Nested timings overlap. Missing clocks stay absent.
 
 On a shared build host, replace `--release-series` with `--build-main-only`
 to reserve one build slot for the control. Its output has no timings.
