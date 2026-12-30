@@ -21,6 +21,12 @@ Use its archive_sha256 as compare --source-sha256 to pin both sides of a
 build or allocator comparison. Use --pinned-candidate alone to measure the
 cost of checking the digest. The latter derives the pin from the fixture.
 
+The encrypted-source report identifies the SDK shared by the writer and
+exporter. Seed timings separate streaming the generated input from batch_json
+calls, and record explicit graph/vector run_until_idle work where requested.
+These are wall times. Indexing may overlap input generation. Schema setup,
+source validation and writer close fall outside the seed timers.
+
 Use --min-archive-bytes to require a measured archive size. Standalone
 restore --profile records archive and SDK digests outside the timed worker.
 The candidate limits apply independently through close (--max-peak-rss-bytes),
@@ -59,6 +65,7 @@ from vector_fixture import vector_indexes, vector_request, vector_value, verify_
 from lite_backup_encryption import (
     DEFAULT_TEXT_INDEX,
     archive_size_check,
+    generation_guard,
     index_term,
     index_probes,
     measure_index_reads,
@@ -80,7 +87,14 @@ def peak_rss_bytes():
     return peak if sys.platform == "darwin" else peak * 1024
 
 
-def measure_export(source, source_key, archive, archive_key):
+def require_loaded_library(library):
+    from antfly_embedded import _ffi
+
+    if not os.path.samefile(_ffi.get_lib()._name, library):
+        raise ValueError("source writer and exporter must use the pinned library")
+
+
+def measure_export(source, source_key, archive, archive_key, library):
     import antfly_embedded as af
 
     started = time.monotonic()
@@ -88,13 +102,14 @@ def measure_export(source, source_key, archive, archive_key):
         db.backup_to_file(archive, keyring=archive_key)
     elapsed = time.monotonic() - started
     peak = peak_rss_bytes()
+    # Keep loader checks and hashing outside the measured read and export.
+    require_loaded_library(library)
+    generation = file_generation(archive.lstat())
     return {
-        "archive_bytes": archive.stat().st_size,
-        # Capture the pin after sampling export cost, before a later
-        # remount or comparison can observe a different artifact.
-        "archive_sha256": _digest(archive),
+        "archive_bytes": generation[2],
+        "archive_sha256": pin_inventory_file(archive, generation, {})[1],
         "export_seconds": elapsed,
-        "archive_export_bytes_per_second": archive.stat().st_size / elapsed,
+        "archive_export_bytes_per_second": generation[2] / elapsed,
         "peak_rss_bytes": peak,
     }
 
@@ -132,9 +147,14 @@ def seed_table(table, entries, size, *, indexed, dimensions=0):
         encoded_size += dimensions * 5 + 256
     count = min(64 if indexed else 32, max(1, (4 << 20) // encoded_size))
     entries = iter(entries)
+    start = time.monotonic_ns()
+    submit_ns = 0
     while batch := dict(islice(entries, count)):
+        ready = time.monotonic_ns()
         table.batch_json({"inserts": batch})
+        submit_ns += time.monotonic_ns() - ready
         del batch
+    return time.monotonic_ns() - start - submit_ns, submit_ns
 
 
 def verify_term_projection(table):
@@ -169,6 +189,14 @@ def prepare(
         raise ValueError("graph verification requires index searches")
     if term_only and (without_text or not index_searches):
         raise ValueError("term-only text requires index searches and text indexing")
+    if encrypted_source:
+        from antfly_embedded._library import find_library
+
+        library = find_library()
+        if library is None:
+            raise ValueError("cannot identify the source library")
+        library = library.resolve(strict=True)
+        check_library = generation_guard([library], "source library")
     root.mkdir(mode=0o700, parents=True)
     info = {"rows": rows, "value_bytes": size, "without_text": without_text}
     if term_only:
@@ -192,7 +220,11 @@ def prepare(
             if encrypted_source
             else None
         )
+        input_ns = submit_ns = 0
+        drain_ns = None
         with af.create(source, file_keyring=source_key) as db:
+            if encrypted_source:
+                require_loaded_library(library)
             if index_searches:
                 if (without_text or term_only) and not db.delete_index(
                     DEFAULT_TEXT_INDEX
@@ -224,7 +256,7 @@ def prepare(
                     db.add_index(
                         {"name": "links", "kind": "graph", "config_json": "{}"}
                     )
-                seed_table(
+                input_ns, submit_ns = seed_table(
                     db,
                     indexed_rows(
                         rows,
@@ -239,7 +271,9 @@ def prepare(
                     dimensions=vector_dimensions,
                 )
                 if vector_dimensions or graph:
+                    start = time.monotonic_ns()
                     db.run_until_idle()
+                    drain_ns = time.monotonic_ns() - start
                 if graph:
                     verify_graph(db, rows)
                 if vector_dimensions:
@@ -269,22 +303,52 @@ def prepare(
                         entries = (
                             (str(i), document(i, size)) for i in range(parity, rows, 2)
                         )
-                        seed_table(table, entries, size, indexed=False)
+                        feed, submit = seed_table(table, entries, size, indexed=False)
+                        input_ns += feed
+                        submit_ns += submit
             if not encrypted_source:
                 db.backup_to_file(root / "backup.afe", keyring=archive_key)
         if graph and vector_dimensions:
             with af.open_readonly(source, file_keyring=source_key) as reader:
                 info["source_dense_recall"] = dense_recall(reader, info)
         if encrypted_source:
+            check_library()
+            check_source = generation_guard(
+                [source, source_key, archive_key], "export source or keyring"
+            )
             # Start fresh after closing the writer. The export high-water
             # mark excludes seeding, and restore never gets the source key.
             with ProcessPoolExecutor(
                 max_workers=1, mp_context=multiprocessing.get_context("spawn")
             ) as pool:
                 cost = pool.submit(
-                    measure_export, source, source_key, root / "backup.afe", archive_key
+                    measure_export,
+                    source,
+                    source_key,
+                    root / "backup.afe",
+                    archive_key,
+                    library,
                 ).result()
-            print(json.dumps({**info, **cost}))
+            check_source()
+            check_library()
+            digest = _digest(library)
+            check_library()
+            print(
+                json.dumps(
+                    {
+                        **info,
+                        **cost,
+                        "library_sha256": digest,
+                        "seed_input_ns": input_ns,
+                        "seed_batch_json_ns": submit_ns,
+                        "seed_run_until_idle_ns": drain_ns,
+                        "export_rows_per_second": rows / cost["export_seconds"],
+                        "raw_value_export_bytes_per_second": rows
+                        * size
+                        / cost["export_seconds"],
+                    }
+                )
+            )
     (root / "fixture.json").write_text(json.dumps(info))
 
 
