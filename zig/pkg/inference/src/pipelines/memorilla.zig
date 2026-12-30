@@ -18,6 +18,7 @@
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const model = @import("../models/memorilla.zig");
+const plans = @import("../plan/root.zig");
 const CT = ops.CT;
 const A = std.mem.Allocator;
 const CB = ops.ComputeBackend;
@@ -82,6 +83,34 @@ fn validateElements(cb: *const CB, a: A, value: CT, expected: usize) !void {
         count = std.math.mul(usize, count, @intCast(dim)) catch return error.InvalidMemorillaInput;
     }
     if (count != expected or try cb.tensorDType(value) != .f32) return error.InvalidMemorillaInput;
+}
+
+/// Keep the schedule on the resident reader. The encoder rows belong to
+/// this invocation and the decoder needs a real backend tensor after it.
+pub fn read(cache: *plans.Cache, cb: *const CB, a: A, cfg: model.Config, input: Input) !CT {
+    const Forward = struct {
+        allocator: A,
+        config: model.Config,
+        inputs: Input,
+
+        pub fn run(f: @This(), backend: *const CB) !CT {
+            const plan = plans.PlanCompute.fromBackend(backend).?;
+            var bound = f.inputs;
+            bound.documents = try plan.adoptAs(f.inputs.documents, 0);
+            defer backend.free(bound.documents);
+            bound.question = try plan.adoptAs(f.inputs.question, 1);
+            defer backend.free(bound.question);
+            return forward(backend, f.allocator, f.config, bound, null);
+        }
+    };
+    const key = plans.key("memory-reader", &.{ input.batch, input.num_documents, cfg.embedding_dim, cfg.num_memories, cfg.num_cross_attn_layers, cfg.num_heads, cfg.output_dim });
+    // The CUDA reader releases all transient allocations at the request
+    // boundary. Keep only the host schedule between admitted requests.
+    var options = plans.optionsFor(cb);
+    options.regions = .hidden;
+    options.parallel_row_kernels = false;
+    options.frames = false;
+    return try plans.runDetachedWith(cb.*, cache, key, options, Forward, Forward{ .allocator = a, .config = cfg, .inputs = input }) orelse error.PlanUnsupportedOp;
 }
 
 /// Returns owned [batch * slots, decoder_width] F32 input embedding rows.

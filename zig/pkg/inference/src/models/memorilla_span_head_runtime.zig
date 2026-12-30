@@ -129,12 +129,14 @@ fn readProtocol(a: A, directory: []const u8) !span.Protocol {
     return (try span.parseProtocol(a, protocol_bytes)) orelse error.UnsupportedMemorillaProfile;
 }
 
+const plans = @import("../plan/root.zig");
 pub const Owner = struct {
     pub const runtime = this_module;
     /// Every pinned file the head depends on; a drift in any retires it.
     pub const identity_files = [_][]const u8{ "manifest.json", "protocol.json", span.weights_file_name };
 
     allocator: A,
+    plan_cache: plans.Cache,
     compute: if (build_options.enable_cuda) ?*cuda.CudaCompute else void,
     metal_weights: ?metal.Weights = null,
     io: std.Io,
@@ -192,7 +194,7 @@ pub const Owner = struct {
             errdefer weights.deinit();
             try upload(backing, &weights, head, control);
             try control.check();
-            return .{ .allocator = backing, .compute = if (build_options.enable_cuda) null else {}, .metal_weights = weights, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
+            return .{ .allocator = backing, .plan_cache = .init(backing, .fromEnv()), .compute = if (build_options.enable_cuda) null else {}, .metal_weights = weights, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
         }
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         const compute = try backing.create(cuda.CudaCompute);
@@ -206,10 +208,11 @@ pub const Owner = struct {
         _ = compute.releaseMemorillaRequestResources() catch @panic("Memorilla span head load cleanup failed; worker restart required");
         if (compute.snapshotStats().resident_weight_bytes != geometry.deviceBytes()) return error.UnsupportedMemorillaPrecision;
         try control.check();
-        return .{ .allocator = backing, .compute = compute, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
+        return .{ .allocator = backing, .plan_cache = .init(backing, .fromEnv()), .compute = compute, .io = io, .geometry = geometry, .sha256 = head.sha256, .null_row = null_row, .position = position, .segment = segment };
     }
 
     pub fn deinit(self: *Owner) void {
+        self.plan_cache.deinit();
         if (comptime build_options.enable_cuda) {
             if (self.compute) |compute| {
                 compute.deinit();
@@ -320,6 +323,25 @@ fn shape2(rows: usize, cols: usize) ![2]i32 {
 }
 
 fn forwardDevice(owner: *Owner, cb: *const CB, a: A, features: []const f32, counts: []const usize) !span.Logits {
+    const Forward = struct {
+        owner: *Owner,
+        a: A,
+        features: []const f32,
+        counts: []const usize,
+        pub fn run(f: @This(), backend: *const CB) !span.Logits {
+            return forwardOps(f.owner, backend, f.a, f.features, f.counts);
+        }
+        pub fn discard(_: @This(), value: span.Logits) void {
+            var logits = value;
+            logits.deinit();
+        }
+    };
+    const f = Forward{ .owner = owner, .a = a, .features = features, .counts = counts };
+    const key = plans.key("span-head", &.{ features.len, counts.len });
+    return try plans.runOnceUncaptured(a, cb.*, &owner.plan_cache, key, .hidden, Forward, f) orelse error.PlanUnsupportedOp;
+}
+
+fn forwardOps(owner: *Owner, cb: *const CB, a: A, features: []const f32, counts: []const usize) !span.Logits {
     const g = owner.geometry;
     var rows: usize = 0;
     for (counts) |count| rows = try std.math.add(usize, rows, count);
@@ -384,12 +406,7 @@ fn forwardDevice(owner: *Owner, cb: *const CB, a: A, features: []const f32, coun
             defer cb.free(k);
             const v = try linear(cb, try std.fmt.bufPrint(&buf, "blocks.{d}.v", .{i}), normed, n, h, h);
             defer cb.free(v);
-            const attended = if (cb.kind() == .metal)
-                (try cb.scaledDotProductAttentionFull(q, k, v, null, 1, n, g.heads, h / g.heads)) orelse return error.UnsupportedMemorillaBackend
-            else if (comptime build_options.enable_cuda)
-                try owner.compute.?.fullAttentionD128F32(q, k, v, n, g.heads)
-            else
-                return error.CudaNotEnabled;
+            const attended = (try cb.scaledDotProductAttentionFull(q, k, v, null, 1, n, g.heads, h / g.heads)) orelse return error.UnsupportedMemorillaBackend;
             defer cb.free(attended);
             try residual(cb, &x, try linear(cb, try std.fmt.bufPrint(&buf, "blocks.{d}.out", .{i}), attended, n, h, h));
         }

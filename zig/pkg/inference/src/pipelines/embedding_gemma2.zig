@@ -4550,6 +4550,18 @@ pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
 /// `preparedTexts` through the model's plans when `cache` is set: the
 /// forward is recorded once per cohort shape and later cohorts replay it.
 pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache) ![][]f32 {
+    return preparedTextsImpl(cb, a, cfg, ids, mask, batch, sequence, dimensions, cache, false);
+}
+
+/// Single text under a required plan. Memory readers own their plan cache
+/// and cannot switch to an eager region on a plan miss.
+pub fn preparedTextOnPlan(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, dimensions: usize, cache: *plan_mod.Cache) ![]f32 {
+    const vectors = try preparedTextsImpl(cb, a, cfg, ids, mask, 1, ids.len, dimensions, cache, true);
+    defer a.free(vectors);
+    return vectors[0];
+}
+
+fn preparedTextsImpl(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache, comptime required: bool) ![][]f32 {
     if (!encoder.validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
     const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength;
     var compact_input = encoder.compactRowsEnabled(cb.kind() == .metal) or (cb.kind() == .cuda and encoder.compactRowsOn(cb));
@@ -4579,8 +4591,16 @@ pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg
         planned_cfg.layer_scalars = &scalars;
     }
     const text = PooledText{ .a = a, .cfg = planned_cfg, .ids = selected orelse ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input };
-    const planned = if (cache) |plans| try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text) else null;
-    const output = planned orelse try (PooledText{ .a = a, .cfg = cfg, .ids = text.ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input }).run(cb);
+    const output = if (required)
+        try plan_mod.runDetached(a, cb.*, cache.?, text.planKey(), .hidden, PooledText, text) orelse return error.PlanUnsupportedOp
+    else blk: {
+        if (cache) |plans| {
+            if (try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text)) |output| break :blk output;
+        }
+        var eager = text;
+        eager.cfg = cfg;
+        break :blk try eager.run(cb);
+    };
     defer cb.free(output);
     return readPooledBatch(a, a, cb, output, batch, dimensions);
 }

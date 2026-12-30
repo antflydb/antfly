@@ -9319,6 +9319,10 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
         return result;
     }
 
+    if (self.memorilla_profile) |profile| {
+        if (memorilla_qualification.role(profile) == .encoder)
+            return try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session) orelse error.PlanUnsupportedOp;
+    }
     if (planEnabledForDispatch(self)) {
         if (try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session)) |result| return result;
     }
@@ -9444,6 +9448,10 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
         }
     };
     const forward = Forward{ .session = self, .allocator = allocator, .inputs = inputs, .control = control, .debug = debug_cuda_session };
+    // Both pooled and tapped Qwen forwards run under a per-request
+    // physical allocation fence. No CUDA recording may pin that scratch.
+    if (self.memorilla_profile != null)
+        return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
     if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;

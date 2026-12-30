@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     var start: usize = 0;
     for (counts.items) |count| {
         const end = start + (count + 1) * d;
-        const memory = try reader.read(&pooled.cb, a, rows[start + d .. end], rows[start..][0..d]);
+        const memory = try reader.read(&pooled.plan_cache, &pooled.cb, a, rows[start + d .. end], rows[start..][0..d]);
         defer a.free(memory);
         start = end;
         if (generate) {

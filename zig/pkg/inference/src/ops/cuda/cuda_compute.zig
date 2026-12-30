@@ -8256,10 +8256,10 @@ pub const CudaCompute = struct {
         return .{ .compute = self, .previous_limit = before.limit, .baseline = baseline };
     }
 
-    /// Memorilla span head: full (non-causal) F32 self-attention over
+    /// Full (non-causal) F32 self-attention over
     /// token-major `[seq, heads * 128]` q/k/v (one sequence), on the tiled
     /// prefill kernel (`KernelModule.launchFullAttentionD128F32`).
-    pub fn fullAttentionD128F32(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, seq_len: usize, num_heads: usize) !CT {
+    fn fullAttentionD128F32(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, seq_len: usize, num_heads: usize) !CT {
         const width = try checkedMul(num_heads, @import("../../tile/families/dense_gqa_d128.zig").head_dim);
         const count = try checkedMul(seq_len, width);
         for ([_]CT{ q_ct, k_ct, v_ct }) |value| {
@@ -9946,7 +9946,6 @@ pub const CudaCompute = struct {
     pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
     pub const evictEmbeddingGemma2Caches = embedding_gemma2_family.evictEmbeddingGemma2Caches;
     pub const runEmbeddingGemma2 = embedding_gemma2_family.runEmbeddingGemma2;
-    pub const runEmbeddingGemma2WithStates = embedding_gemma2_family.runEmbeddingGemma2WithStates;
     pub const florenceBartFfn = florence_family.florenceBartFfn;
     pub const florenceMlp = florence_family.florenceMlp;
     pub const florenceAppendSelfCachePair = florence_family.florenceAppendSelfCachePair;
@@ -15047,7 +15046,6 @@ test "bounded CUDA vendor workspace consumes only the admitted session span" {
 }
 
 pub const EncoderOperations = struct {
-    pub const readTokenRows = embedding_gemma2_family.readTokenRows;
     pub const matmul = embeddingGemma2Matmul;
     pub const projection = embeddingGemma2Projection;
     pub const attention = embeddingGemma2Attention;
@@ -33977,6 +33975,12 @@ pub fn sdpaLaunch(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const 
         const batched = try checkedMul(batch, shared);
         break :blk if (bt.elem_count == batched) 2 else if (bt.elem_count == shared) 1 else return error.InvalidShape;
     } else 0;
+
+    // The strict F32 single-sequence schedule consumes token-major rows.
+    if (self.strict_f32_weights and self.capability_profile == null and batch == 1 and
+        head_dim == 128 and mask == null and bias_mode == 0 and !head_major and
+        q_tensor.shape.len == 2 and q_tensor.shape[0] == seq_len and q_tensor.shape[1] == hidden)
+        return self.fullAttentionD128F32(q_ct, k_ct, v_ct, seq_len, num_heads);
 
     if (!head_major and self.capability_profile == .florence2 and self.florence.f16_weights_enabled and
         platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CUDNN") and

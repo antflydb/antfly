@@ -305,6 +305,28 @@ describe("InferenceClient with mock fetch", () => {
       messages: [{ role: "user" as const, content: "hello" }],
     };
 
+    it("preserves question and passage order for text-only Memorilla generation", async () => {
+      const messages = [
+        {
+          role: "user" as const,
+          content: [
+            { type: "text" as const, text: "Who holds the key?" },
+            { type: "text" as const, text: "The key holder is Jo." },
+          ],
+        },
+      ];
+      vi.mocked(fetch).mockResolvedValueOnce(
+        new Response(JSON.stringify({ choices: [] }), {
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      const client = new InferenceClient({ baseUrl: "http://localhost:8080" });
+      await client.generate({ model: "memory:notes", messages });
+      const wire = await lastFetchJSONBody();
+      expect(wire).toMatchObject({ model: "memory:notes", messages, stream: false });
+      expect(wire).not.toHaveProperty("document_embeddings");
+    });
+
     it("forwards developer instructions during context preparation and returns diagnostics", async () => {
       const messages = [
         { role: "developer" as const, content: "Preserve these instructions." },
