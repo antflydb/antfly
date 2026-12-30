@@ -63358,6 +63358,14 @@ pub const DB = struct {
         return try self.searchLockedWithExecutionContextImpl(alloc, identity_prefix_filter.req, exec_ctx, true, null);
     }
 
+    fn isPrimaryLookup(req: types.SearchRequest) bool {
+        return req.document_authority_mode == .lookup and req.include_stored and req.query == .match_all and req.filter_doc_ids_positive and req.filter_doc_ids.len <= 64 and
+            req.index_name == null and req.fields.len == 0 and req.include_all_fields and req.offset == 0 and req.limit >= req.filter_doc_ids.len and
+            req.full_text == null and req.full_text_queries.len == 0 and req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
+            req.graph_queries.len == 0 and req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
+            req.resolved_doc_filter == null and req.exclude_doc_ids.len == 0 and req.filter_prefix.len == 0 and req.order_by.len == 0 and !req.count_only;
+    }
+
     fn hydratePrimaryDocuments(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
         var keys: std.ArrayList([]const u8) = .empty;
         defer keys.deinit(alloc);
@@ -63391,10 +63399,10 @@ pub const DB = struct {
         // relation. Memory/control/support rows must agree with point lookup
         // even when their ordinary search visibility differs. The outer read
         // lease and routed read barrier still own admission and consistency.
-        if (req.document_authority_mode == .lookup and req.include_stored and req.query == .match_all and req.filter_doc_ids_positive and req.filter_doc_ids.len <= 64 and req.index_name == null and req.fields.len == 0 and req.include_all_fields and req.offset == 0 and req.limit >= req.filter_doc_ids.len and req.full_text == null and req.full_text_queries.len == 0 and req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and req.graph_queries.len == 0 and req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and req.resolved_doc_filter == null and req.exclude_doc_ids.len == 0 and req.filter_prefix.len == 0 and req.order_by.len == 0 and !req.count_only) {
+        if (req.document_authority_mode == .lookup) {
+            if (!isPrimaryLookup(req)) return error.InvalidQueryRequest;
             return self.hydratePrimaryDocuments(alloc, req);
         }
-        if (req.document_authority_mode == .lookup) return error.InvalidQueryRequest;
         var request = req;
         // A caller cannot promote a mutable DB into an immutable cache scope.
         request.value_search_scope = self.retained_value_scope;
@@ -71334,7 +71342,14 @@ pub const DB = struct {
         // pages. A raw write lease would only drain and never report it.
         var lease = try self.local_execution.row_policy_gate.enterUnsupportedSearch();
         errdefer lease.release();
-        var statement = self.captureRankedStatement(a, req, fence) catch |err| {
+        // Explicit statement captures retain only an exact ID predicate.
+        var input = req;
+        if (req.document_authority_mode == .lookup) {
+            if (!isPrimaryLookup(req)) return error.InvalidQueryRequest;
+            input.document_authority_mode = .none;
+            input.document_authority_group = 0;
+        }
+        var statement = self.captureRankedStatement(a, input, fence) catch |err| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked phase=capture error={s} text_lists={d} dense_lists={d} explicit_index={} aggregate={}", .{
                 @errorName(err), req.full_text_queries.len, req.dense_queries.len, req.index_name != null, req.aggregations_json.len != 0,
             });
@@ -72982,10 +72997,33 @@ pub const DB = struct {
     /// Owned by the statement, including fusion, hydration and authority
     /// checks. Use a detached bundle when all input lifetimes are proven.
     /// Other shapes keep native admission and provider retry accounting.
+    // Only point hydration and standalone graph metric snapshots can
+    // execute entirely inside a short local statement capture. Ranked,
+    // historical and multi-input searches require their own pinned plans.
+    fn directProjection(req: types.SearchRequest) bool {
+        if (req.read_mode != null or req.remote_snapshot != null or req.native_query_cut != null or
+            req.minimum_revision != null or req.hasDistributedFloor() or req.lake_read != null or
+            req.aggregations_json.len != 0 or req.doc_value_aggregations_json.len != 0 or
+            req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or req.graph_metric_rerank != null or
+            req.captured_relations.len != 0 or req.hierarchy_children != null or req.count_only or
+            req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
+            req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.doc_filter_bindings.len != 0 or
+            req.filter_text != null or req.exclusion_text != null or req.list_filters.len != 0) return false;
+        if (req.graph_metric_queries.len == 0) return isPrimaryLookup(req);
+        // A metric-only query has no primary population. Gate on the
+        // inputs even when shard fan-out expands the fetch window.
+        return req.document_authority_mode == .none and req.offset == 0 and
+            db_query_search.isDefaultMatchAll(req.query) and req.full_text == null and req.full_text_queries.len == 0 and
+            req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
+            req.resolved_doc_filter == null and req.filter_doc_ids.len == 0 and !req.filter_doc_ids_positive and
+            req.exclude_doc_ids.len == 0 and req.filter_prefix.len == 0;
+    }
+
     const SearchReadTransaction = union(enum) {
         pinned: DetachedSearchRead,
         guarded: struct {
             work: DenseExternalWork,
+            projection: ?StatementReadFence,
             request: types.SearchRequest,
             wait_ns: u64,
             generation_ns: u64,
@@ -73000,12 +73038,26 @@ pub const DB = struct {
             errdefer db.endDenseSearchAccess(access);
             const wait = if (profile) platform_time.monotonicNs() -| start else 0;
             try db.enforcePortableRuntimeGate();
-            if (!db.hasLeasedNativeQueryCut()) try db.requireLegacyExecutor();
+            var projection: ?StatementReadFence = null;
+            errdefer if (projection) |*fence| fence.release();
+            if (!db.hasLeasedNativeQueryCut()) {
+                if (directProjection(req)) {
+                    if (try db.hasStatementTimeline()) {
+                        // Admission fences primary mutations and unresolved
+                        // replay until the last lookup or metric is copied.
+                        projection = (try db.tryRankedStatementReadFence()) orelse return error.Backpressured;
+                        var txn = try db.core.store.beginReadTxn();
+                        defer txn.abort();
+                        try db.requireDirectInstant(&txn);
+                    }
+                } else try db.requireLegacyExecutor();
+            }
             if (force_shared) _ = try @import("privacy_read.zig").requirePublished(db, alloc, req);
             const before_generation = if (profile) platform_time.monotonicNs() else 0;
             const request = try db.searchRequestAtCurrentIdentityGeneration(req);
             return .{ .guarded = .{
                 .work = DenseExternalWork.init(db, access, accounting, req.recorded_context_audience),
+                .projection = projection,
                 .request = request,
                 .wait_ns = wait,
                 .generation_ns = if (profile) platform_time.monotonicNs() -| before_generation else 0,
@@ -73028,6 +73080,7 @@ pub const DB = struct {
                 },
                 .guarded => |*guard| {
                     guard.work.deinit();
+                    if (guard.projection) |*fence| fence.release();
                     guard.work.endGuardedSearchAccess();
                 },
             }
@@ -158617,6 +158670,102 @@ test "statement repair projects protected primary rows from the pin and rechecks
     try current.validateDelivery(T.a);
     try std.testing.expect(try db.deleteEnrichment(.asset, policy.artifact_name));
     try std.testing.expectError(error.IndexRebuilding, current.validateDelivery(T.a));
+}
+
+test "statement repair local provider pins bounded hydration and metric publications without a ranked plan" {
+    const a = std.testing.allocator;
+    const vis = apply_receipts.visibility;
+    var tmp = try TestDirectory.init("local-provider-pinned-hydration");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    });
+    defer db.close();
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds);
+    try db.applyOrderedTimelineMutation(.{
+        .writes = &.{.{ .key = "one", .value = StatementTemporalCoverageTest.early }},
+        .timestamp_ns = 42,
+    }, .{ .term = 1, .index = 2 }, .{ .lineage = owner.lineage, .physical = 42 }, true);
+    try std.testing.expectError(error.UnsupportedQueryRequest, db.requireLegacyExecutor());
+    var req = types.SearchRequest{
+        .document_authority_mode = .lookup,
+        .document_authority_group = 2,
+        .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{ "one", "missing" },
+        .query = .match_all,
+        .include_stored = true,
+        .limit = 2,
+    };
+    var page = try db.searchWithCapturedRequest(a, req);
+    defer page.result.deinit();
+    try std.testing.expectEqual(1, page.result.hits.len);
+    try std.testing.expectEqualStrings("one", page.result.hits[0].id);
+    try std.testing.expectEqualStrings(StatementTemporalCoverageTest.early, page.result.hits[0].stored_data.?);
+    req.filter_doc_ids_positive = false;
+    try std.testing.expect(!DB.directProjection(req));
+    const metric = types.SearchRequest{
+        .graph_metric_queries = &.{.{ .name = "rank", .query = .{ .index_name = "missing", .metric_name = "rank" } }},
+        .query = .match_all,
+        .limit = 0,
+    };
+    try std.testing.expectError(error.IndexNotFound, db.searchWithCapturedRequest(a, metric));
+    var mixed = metric;
+    mixed.full_text = .{ .match_all = {} };
+    try std.testing.expect(!DB.directProjection(mixed));
+    mixed = metric;
+    mixed.minimum_revision = 1;
+    try std.testing.expect(!DB.directProjection(mixed));
+}
+
+test "statement repair hydrates only requested primary IDs from the original fence" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-pinned-lookup");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "one", .value = T.early },
+        .{ .key = "two", .value = T.late },
+    }, .sync_level = .write });
+    const req = types.SearchRequest{
+        .document_authority_mode = .lookup,
+        .document_authority_group = 3,
+        .query = .match_all,
+        .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{ "one", "missing" },
+        .include_stored = true,
+        .limit = 2,
+    };
+    {
+        var first = try db.searchWithCapturedRequest(T.a, req);
+        defer first.result.deinit();
+        try std.testing.expectEqual(1, first.result.hits.len);
+        try std.testing.expectEqualStrings("one", first.result.hits[0].id);
+    }
+    var invalid = req;
+    invalid.filter_doc_ids_positive = false;
+    try std.testing.expectError(error.InvalidQueryRequest, T.capture(&db, invalid));
+    invalid = req;
+    invalid.exclude_doc_ids = &.{"one"};
+    try std.testing.expectError(error.InvalidQueryRequest, T.capture(&db, invalid));
+    var pin = try T.capture(&db, req);
+    defer pin.deinit();
+    try db.batch(.{ .writes = &.{.{ .key = "one", .value = T.late }}, .sync_level = .write });
+    var page = try pin.searchShard(T.a, &.{});
+    defer page.result.deinit();
+    try pin.validateDelivery(T.a);
+    try std.testing.expectEqual(1, page.result.hits.len);
+    try std.testing.expectEqualStrings("one", page.result.hits[0].id);
+    try std.testing.expectEqualStrings(T.early, page.result.hits[0].stored_data.?);
 }
 
 test "statement repair rechecks privacy before delivering exact and materialized histograms" {

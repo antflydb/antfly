@@ -3742,6 +3742,12 @@ fn encodeOwnerQuery(
         // Exact-ID primary hydration has no scoring relation. Encoding its
         // implicit match-all as full_text_search would normalize into an
         // explicit text query, which the primary-only lookup gate rejects.
+    } else if (req.graph_metric_queries.len != 0 and req.graph_queries.len == 0 and
+        req.graph_retrievers.len == 0 and req.query == .match_all)
+    {
+        // Metric-only requests read the published graph. Synthesizing a
+        // scoring relation here makes the owner request a ranked text cut.
+        // Explicit text (including match_all) is encoded by the cases above.
     } else if ((dense_queries.len > 0 or sparse_queries.len > 0) and req.query == .match_all) {
         // The storage request defaults to match-all, but a vector-only query
         // has no text retrieval component. Serializing that default would make
@@ -3753,6 +3759,24 @@ fn encodeOwnerQuery(
 
     try out.append(alloc, '}');
     return try out.toOwnedSlice(alloc);
+}
+
+test "owner wire preserves the absence of text for a graph metric" {
+    const a = std.testing.allocator;
+    var req = db_mod.types.SearchRequest{
+        .graph_metric_queries = &.{.{ .name = "rank", .query = .{ .index_name = "edges", .metric_name = "rank" } }},
+        .query = .match_all,
+        .limit = 0,
+    };
+    for ([_]bool{ false, true }) |explicit| {
+        if (explicit) req.full_text = .{ .match_all = {} };
+        const wire = try encodeStorageKernelQueryRequest(a, req);
+        defer a.free(wire);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(explicit, parsed.value.object.contains("full_text_search"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "\"rank\"") != null);
+    }
 }
 
 pub fn encodeStorageKernelQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
