@@ -52,6 +52,36 @@ SIZES = {
 }
 
 
+def verified_read_probes(metrics, rounds):
+    """Recheck the raw pre-write, post-write and changed-row evidence on replay."""
+    receipts = metrics.get("sentinel_receipts")
+    if (
+        metrics.get("initial") != "ok"
+        or metrics.get("final") != ["ok", "ok"]
+        or metrics.get("sentinel") != ["ok", "ok"]
+        or type(rounds) is not int
+        or rounds <= 0
+        or not isinstance(receipts, list)
+        or len(receipts) != 1
+        or not isinstance(receipts[0], dict)
+    ):
+        return False
+    # A 202 is only acceptable after confirm_batch has checked visibility.
+    # This unmeasured receipt never counts toward full_index commit latency.
+    receipt = receipts[0]
+    ack, end = receipt.get("ack_ns"), receipt.get("confirmed_ns")
+    return (
+        type(receipt.get("batch")) is int
+        and receipt["batch"] == rounds + 1
+        and type(receipt.get("rows")) is int
+        and receipt["rows"] == 1
+        and receipt.get("status") in ("committed", "committed_pending")
+        and type(ack) is int
+        and type(end) is int
+        and 0 < ack <= end
+    )
+
+
 def fixture_arm(arm):
     # Artifact identity is independent of the database contract. Native main
     # and the candidate must both prove activation, progress and admission.
@@ -659,6 +689,8 @@ def workload_mismatches(manifest, arm, metrics):
         and not release_progress_ok(metrics, shards, rounds)
     ):
         mismatches.append("revision_progress")
+    if manifest["size"] == "release" and not verified_read_probes(metrics, rounds):
+        mismatches.append("read_probes")
     return mismatches
 
 
@@ -679,6 +711,10 @@ def covered_metrics(run):
         or metrics.get("outcomes") != {"ok": reads}
         or not writes
         or metrics.get("batches") != writes
+        or (
+            metrics.get("size") == "release"
+            and not verified_read_probes(metrics, writes)
+        )
     ):
         return set()
 
@@ -1326,8 +1362,10 @@ def main():
     # A control can finish the workload and still return a torn result.
     # Never count that as a passing comparison or use it to claim a speedup.
     manifest["measured_all_arms"] = len(manifest["runs"]) == len(order) and all(
-        not r.get("workload_mismatches")
-        and "outcomes" in r.get("metrics", {})
+        r.get("exit_code") == 0
+        and not r.get("workload_mismatches")
+        and r.get("metrics", {}).get("workload_verified") is True
+        and "outcomes" in r["metrics"]
         and r["metrics"]["batches"] == r["metrics"]["requested"]
         for r in manifest["runs"]
     )
