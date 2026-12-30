@@ -8996,8 +8996,12 @@ pub const NativeGenerationPipeline = struct {
     /// in every new process (about 9 ms on E2B), so it runs only when asked
     /// for (`ANTFLY_GPT_PLAIN_KV=1`).
     fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
+        // Gemma 4 E2B and E4B (the dense shared-KV layouts) take planned
+        // prefill and decode on Metal by default; other Gemma models ask with
+        // ANTFLY_GPT_PLAIN_KV=1.
         const gemma_requested = self.gpt_config.family != .gemma or
-            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1") or
+            (self.cb.kind() == .metal and (self.gpt_config.metalE2bSharedKvPrefillDonorLayers() != null or self.gpt_config.sharedKvPrefillDonorLayers() != null));
         // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
         // decodes 155 tok/s against the eager decode's 144 with the same
         // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is
