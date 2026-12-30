@@ -1172,6 +1172,15 @@ def inventory_walk_conflicts(bindings, conflicts):
                 if walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
+        elif key[0] == "raft_snapshot_member":
+            _, root, path = key
+            walk = ("raft_transfer_tree", root)
+            if walk in bindings and (
+                key in conflicts
+                or (digest is not None and (path, digest) not in bindings[walk])
+            ):
+                yield walk
+                yield key
         elif key[0] == "repository_member":
             path = key[1]
             walk = ("repository_walk", path.parent)
@@ -1200,6 +1209,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
                     "quepaxa_walk",
                     "managed_walk",
                     "repository_walk",
+                    "raft_transfer_tree",
                 ):
                     # Independent pins must appear in every complete walk,
                     # regardless of the order of three or more scopes.
@@ -2134,6 +2144,10 @@ def match_local_inventory(
                 by_wal=packages_by_wal,
                 receipts=copies,
             )
+            # Voter recovery enforces a stricter one-audit-per-WAL rule
+            # through RaftSnapshotIndex.validate, including retained disks.
+            if raft_packages is None:
+                bindings.extend(raft_transfer.voter_bindings(voters, payloads))
             if snapshot_paths is not None:
                 snapshot_paths.register_raft_snapshots(voters, payloads)
             # Older directory-only audits cannot attest even an empty

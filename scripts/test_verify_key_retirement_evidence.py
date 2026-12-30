@@ -2710,16 +2710,23 @@ def test_raft_rotation_retention_requires_exact_identity(fmt, fields, change):
 
 @pytest.fixture
 def destroyed_fleet_copies(inventories, tmp_path, capsys):
-    import verify_retained_backup_keys as local
-
     plan, reports, write, _ = inventories
     scope = next(item for item in plan["scopes"] if item["id"] == "local")
-    scope["scope"]["directory_envelope_roots"] = []
-    inventory = tmp_path / scope["inventory"]
     copies = [
         dict(ref=fmt, format=fmt, path=fmt, disposition="destroyed", sha256=token * 32)
         for fmt, token in (("afe", "ab"), ("aflite", "cd"))
     ]
+    reports["local"], registry, receipt = _audit_cleanup(
+        scope, copies, tmp_path, capsys
+    )
+    return scope, reports["local"], write, registry, receipt
+
+
+def _audit_cleanup(scope, copies, tmp_path, capsys):
+    import verify_retained_backup_keys as local
+
+    scope["scope"]["directory_envelope_roots"] = []
+    inventory = tmp_path / scope["inventory"]
     inventory.write_text(json.dumps(dict(version=1, copies=copies)))
     registry = tmp_path / "records" / "destruction.json"
     registry.parent.mkdir()
@@ -2753,8 +2760,7 @@ def destroyed_fleet_copies(inventories, tmp_path, capsys):
         )
         == 0
     )
-    reports["local"] = json.loads(capsys.readouterr().out)
-    return scope, reports["local"], write, registry, receipt
+    return json.loads(capsys.readouterr().out), registry, receipt
 
 
 def test_receipt_generation_selected_before_scope_reads(
@@ -3394,6 +3400,134 @@ def test_fleet_reconciles_interrupted_restore_copies(inventories, tmp_path, chan
         ]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "empty",
+        "missing_active",
+        "missing_link",
+        "renamed_link",
+        "rewrapped",
+        "retiring",
+        "other_disk",
+        "single_link",
+        "extra_link",
+        "cleaned",
+        "still_present",
+        "pin_first",
+        "pin_last",
+    ],
+)
+def test_inventory_only_reconciles_raft_snapshot_walks(
+    directory_walk_plan, tmp_path, capsys, change
+):
+    plan, reports, write, _ = directory_walk_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    original = json.loads((tmp_path / local["inventory"]).read_bytes())
+    template = deepcopy(reports["local"])
+    owner = f"antfly/data-raft/wal/v1/{'ef' * 16}/17/1"
+    active = "state-27-2.snap"
+    held = "retained/" + "ee" * 32 + ".snap"
+    other = "retained/" + "ab" * 32 + ".snap"
+    node = "replica/group-17/node-1"
+
+    def audit(entry, paths, *, walk=True, voter=node):
+        inventory = deepcopy(original)
+        report = reports[entry["id"]] = deepcopy(template)
+        if walk:
+            inventory["copies"][1].update(
+                path=f"{voter}/raft-log/state-wal/directory.key", owner=owner
+            )
+            root = report["directory_envelope_coverage"][0]
+            root["raft_snapshot_refs"] = []
+            if entry is not local:
+                root.update(path=str(tmp_path / voter), envelope_count=1)
+                entry["scope"]["directory_envelope_roots"] = [root["path"]]
+        else:
+            report["directory_envelope_coverage"] = []
+            entry["scope"]["directory_envelope_roots"] = []
+            inventory["copies"] = []
+            report["copies"] = []
+        for i, name in enumerate(paths):
+            changed = (
+                entry is not local
+                and name == held
+                and change in ("rewrapped", "retiring")
+            )
+            digest = ("bc" if changed else "ba") * 32
+            ref = f"{entry['id']}-{i}"
+            _add_transfer(inventory, report, voter, name, owner, digest, ref=ref)
+            if changed:
+                row = report["copies"][-1]
+                row["wrapping_key_id"] = "next"
+                if change == "retiring":
+                    row.update(wrapping_key_id="old", status="requires_key")
+                    report["status"] = evidence.DEPENDENCY
+        raw = json.dumps(inventory).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+
+    mirror = deepcopy(local)
+    mirror.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    plan["scopes"].append(mirror)
+    audit(local, [active, held])
+    if change in ("cleaned", "still_present"):
+        # An approved cleanup pins absence at exactly one physical location.
+        filename = held if change == "still_present" else other
+        copies = [
+            dict(
+                ref="old",
+                format="raft_snapshot",
+                path=f"{node}/snapshots/{filename}",
+                disposition="destroyed",
+                sha256="ba" * 32,
+            )
+        ]
+        reports["mirror"], _, _ = _audit_cleanup(mirror, copies, tmp_path, capsys)
+    elif change in ("pin_first", "pin_last"):
+        # The file must appear in every complete roster, whatever the scan order.
+        pin = deepcopy(local)
+        pin.update(id="pin", inventory="pin.inventory", report="pin.json")
+        plan["scopes"].append(pin)
+        audit(mirror, [active])
+        audit(pin, [held], walk=False)
+        if change == "pin_first":
+            plan["scopes"].reverse()
+    elif change in ("single_link", "extra_link"):
+        audit(mirror, [held if change == "single_link" else other], walk=False)
+    elif change == "other_disk":
+        audit(mirror, [active, held], voter="restored/group-17/node-1")
+    else:
+        paths = {
+            "empty": [],
+            "missing_active": [held],
+            "missing_link": [active],
+            "renamed_link": [active, other],
+        }.get(change, [held, active])
+        audit(mirror, paths)
+    result = evidence.reconcile(
+        write(), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    if change in ("same", "other_disk", "single_link", "cleaned"):
+        assert result["status"] == evidence.CLEAR, result["scopes"]
+        assert "dependency_manifest" in result
+        return
+    assert result["status"] == evidence.UNVERIFIED, result["scopes"]
+    expected = {"local", "mirror"}
+    if change in ("pin_first", "pin_last"):
+        expected.add("pin")
+    assert set(result["fleet"]["unverified_scopes"]) == expected
+    assert "dependency_manifest" not in result
+    if change == "retiring":
+        key = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert key["dependencies"] == [
+            dict(scope_id="mirror", ref="mirror-0", format="raft_snapshot")
+        ]
+
+
 @pytest.mark.parametrize("count", [None, True, 0, 2, 4, 3])
 def test_inventory_only_replays_reported_directory_count(directory_walk_plan, count):
     _, reports, write, now = directory_walk_plan
@@ -3811,9 +3945,9 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
     )
 
 
-def _add_transfer(items, local, node, name, owner, digest):
+def _add_transfer(items, local, node, name, owner, digest, *, ref="cut"):
     identity = dict(
-        ref="cut",
+        ref=ref,
         format="raft_snapshot",
         owner=owner,
         index=27,
@@ -3823,7 +3957,8 @@ def _add_transfer(items, local, node, name, owner, digest):
     items["copies"].append(
         dict(**identity, path=f"{node}/snapshots/{name}", sha256=digest)
     )
-    local["directory_envelope_coverage"][0]["raft_snapshot_refs"] = ["cut"]
+    if coverage := local["directory_envelope_coverage"]:
+        coverage[0].setdefault("raft_snapshot_refs", []).append(ref)
     local["copies"].append(
         dict(
             **identity,

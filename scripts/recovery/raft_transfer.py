@@ -149,6 +149,17 @@ def coverage(trees, observations, failed):
     return rows
 
 
+def voter_bindings(voters, payloads):
+    """A complete WAL walk owns the active and retained names, even if empty."""
+    trees = {root: set() for root in voters}
+    for path, item in payloads.items():
+        root = _root(path)
+        if root in trees:
+            trees[root].add((path, item["sha256"]))
+    for root, files in trees.items():
+        yield ("raft_transfer_tree", root), frozenset(files)
+
+
 def match(copies, base, report, mounted):
     """Reconcile pinned rosters offline and enforce them again at mount time."""
     roots = trees(copies, base)
@@ -162,3 +173,12 @@ def match(copies, base, report, mounted):
         if mounted is not None:
             mounted.register_raft_snapshots([root], files)
         yield ("raft_transfer_tree", root), frozenset(files.items())
+    # A narrower inventory can pin a single nested snapshot without
+    # claiming its siblings. A destruction receipt pins absence at that path.
+    for item in copies:
+        if item["format"] not in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        if (root := _root(path)) is not None:
+            digest = None if "disposition" in item else item["sha256"]
+            yield ("raft_snapshot_member", root, path), digest
