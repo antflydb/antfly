@@ -2776,6 +2776,8 @@ pub const Store = struct {
         }
         const bind_start = time.monotonicNs();
         const shared_bytes = if (capture) |c| c.attach(validated, &input, base_build != null) catch 0 else 0;
+        if (shared_bytes == 0 and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES"))
+            try native.attachStagedPrefixes(validated, if (base_build == null) input.blocks else &.{}, cancellation);
         const staged_at = time.monotonicNs();
         self.lock();
         locked = true;

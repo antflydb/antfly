@@ -39099,6 +39099,11 @@ pub const IndexManager = struct {
         profile: ?*hbc_mod.SearchProfile,
     ) !void {
         const loader: *DenseVectorLoadContext = @ptrCast(@alignCast(ctx));
+        const SearchIo = @import("../../benchmark_device_io.zig").SearchIo;
+        const previous_phase = SearchIo.enter(.rerank);
+        defer if (previous_phase) |phase| {
+            _ = SearchIo.enter(phase);
+        };
         const pooled = if (active_dense_vector_load_session) |session|
             if (session.context == loader and session.working_slice == .dense_search_working_set)
                 try loader.manager.native_read_scratch.acquire()

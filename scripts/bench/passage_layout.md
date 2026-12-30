@@ -2685,3 +2685,110 @@ Use one switch at a time against the unmodified policy.
   mapped native vector admission. It hints contiguous key runs and row index
   windows under the shared checksum budget, without spanning vector arenas.
   Index, key, manifest and on-demand payload checks still apply.
+* `ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES=1` builds a sorted array of the
+  upper 16 hash bits for each eligible native vector block. This is a
+  negative lookup accelerator. A matching prefix narrows the range for the
+  normal hash, key, sequence and revision checks. No format change is
+  required. The table uses two bytes per row, packed into shared allocations
+  of at least 64 KiB per active lane. Pinned blocks retain the allocation and
+  its metadata charge. The per-catalog and process ceilings also cover old
+  leases. Blocks with fewer than 256 rows, existing lookup images, or no
+  remaining budget keep their normal lookup. The experiment applies during
+  parallel cold open and private source checkpoint preparation. A refresh
+  can reuse an old reader without backfilling it.
+
+### Locating cold reads
+
+Set `ANTFLY_BENCH_RETAINED_STAGE_IO=1` for both arms of a single-caller
+Linux measurement. Sample the same cgroup and device at synchronous call
+boundaries. The three disjoint intervals are
+
+* `payload` inside exact batch reads, including calls outside reranking
+* `rerank` during external batch scoring, excluding those nested reads
+* `other` for the rest of the request
+
+The reporter checks that reads and bytes balance with each request total.
+These counters indicate when I/O was charged. Read-ahead, helper threads
+and background activity can cross a boundary. Do not infer filenames from
+these counters. Tracing adds sampling overhead. Keep it constant across arms.
+For a quick screen use 68 evenly spaced queries, two passes, stride six and
+eight seconds idle. Repeat the control with the same executable. Confirm
+the result over all 408 queries, including the warm pass and cold open.
+
+### Relating a late ingestion slowdown to full checkpoints
+
+Run `python3 scripts/bench/passage_checkpoint_windows.py "$TRIAL"` locally
+on the host holding the private HTTP trial. Keep source logs and request
+records there. The aggregate report uses the largest published full build
+and its unique matching installation. It requires a sealed final publication
+and a complete arrival schedule. It assumes one source increment per
+acknowledged batch and tests placing all other increments at either end.
+It also reports the intersection of the possible covered intervals. Client
+batches can precede worker execution, so this is a sequence alignment,
+not an elapsed-time trace of client blocking.
+
+Use `ANTFLY_BENCH_FLATTEN_OVERLAY=1 ANTFLY_BENCH_SYNTHETIC_DIMS=1536`
+with `scripts/bench/run_hbc_flatten.sh` for the independent 300-IOPS
+checkpoint fixture. Each of two reversed passes compares the baseline,
+`ANTFLY_EXPERIMENT_FLATTEN_OVERLAY_PLAN=1`, deferred patches with topology,
+scan and directory plans, and all four plans together. Overlay advice
+operates on the winning delta records in file order. It skips single pages,
+gaps of a full page and spans over 1 MiB. The normal verified reads still
+supply every value. Require identical input, output hash, WAL and output
+sizes, rankings and recall. Check `inactive` before interpreting timings.
+This 4,096-row fixture can test read grouping. It cannot predict the wall
+time of a multi-gigabyte rewrite under concurrent ingestion.
+
+### Full checkpoint and cold lookup observations
+
+Two completed HTTP loads each reached eight deltas and selected a
+WAL-triggered full checkpoint with broad rewriting off. The earlier run
+staged 2.30 GB in 221 seconds and the later run staged 2.52 GB in 254
+seconds. The later rewrite moved into the last 250K insert window. Across
+the two source-sequence alignments, throughput near the later rewrite went
+from 933 rows/s before to 492–496 rows/s during and 951–987 rows/s after.
+The earlier run showed the same shape. These observations cannot establish
+which client calls waited on which server operations.
+
+On the separate 4,096-row Linux checkpoint fixture at 300 read IOPS,
+the two orders both gave the following counts with identical output hashes,
+ordered hits and recall. All arms read 1,478,656 bytes and emitted 5,305,622
+bytes for 832,957 bytes of WAL.
+
+| Strategy | Device reads | Overlay reads | Rewrite wall ms |
+|---|---:|---:|---:|
+| Baseline | 149 | 25 | 469–472 |
+| Overlay | 146 | 22 | 401–407 |
+| Deferred patches plus topology, scan and directory plans | 91 | 25 | 278–287 |
+| All plans | 88 | 22 | 200–202 |
+
+Both enabled arms issued three overlay hints covering 96 KiB per run.
+The small operation-count difference is more informative than the elapsed
+time change on a throttled device. No output amplification was removed.
+
+On an archived 3.9M-row four-bit tree with 2 GiB for the worker and 6,000
+read IOPS, the first 68 queries incurred 267,890 reads in the control.
+115,885 were charged in external reranking outside exact batch reads,
+and 11,056 inside exact batch reads. Enabling exact locality or caching
+alone gave 269,314 and 267,999 reads. Two trials with separate prefix
+allocations gave 192,557 and 192,498 but raised anonymous memory at open
+by 74 MiB. Packing into shared pages brought that increase down to 16 MiB.
+
+On all 408 queries with the same two-pass, 2 GiB protocol, switching
+packed tables on in the same executable gave the following results.
+
+| Pass | p95 off / on, ms | p99 off / on, ms | Reads off / on |
+|---|---:|---:|---:|
+| First | 787 / 485 | 3,918 / 4,309 | 1,048,949 / 735,958 |
+| Repeat | 288 / 302 | 776 / 3,993 | 368,501 / 458,686 |
+
+Order was identical. Aggregate request reads during repeat reranking
+outside exact batches were only 79 / 64. Most extra reads were outside
+both bins. Sampled peak anonymous memory was 788 / 988 MiB and repeat-pass
+cgroup file refaults were 1.19M / 1.44M. A snapshot of residency every 12
+queries can miss page churn between samples. These measurements do not
+identify the owner of that additional memory.
+
+This is one paired comparison on an archived tree. The repeat tail rules
+out promoting the experiment on this evidence. The cold-open probe excludes
+live checkpoint publication and does not establish post-ingestion latency.

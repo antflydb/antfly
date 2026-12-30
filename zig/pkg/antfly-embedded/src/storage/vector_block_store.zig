@@ -4877,6 +4877,11 @@ pub const Opened = struct {
         io: ?std.Io,
         requests: []ExactReadRequest,
     ) !ReadBatchStats {
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const previous_phase = if (requests.len != 0) SearchIo.enter(.payload) else null;
+        defer if (previous_phase) |phase| {
+            _ = SearchIo.enter(phase);
+        };
         if (self.resource_manager) |manager| if (manager.dense_projection_trace_enabled)
             @import("projection_read_trace.zig").record(self, requests);
         var stats: ReadBatchStats = .{};
@@ -7037,7 +7042,7 @@ fn reserveMetadata(counter: *std.atomic.Value(usize), bytes: usize) bool {
 
 fn reserveWithin(counter: *std.atomic.Value(usize), bytes: usize, cap: usize) bool {
     var used = counter.load(.acquire);
-    while (bytes <= cap - used) {
+    while (used <= cap and bytes <= cap - used) {
         used = counter.cmpxchgWeak(used, used + bytes, .acq_rel, .acquire) orelse return true;
     }
     return false;
@@ -7272,14 +7277,7 @@ pub const CheckpointSharing = struct {
             bytes +|= b.reader.count *| 8;
         }
         if (bytes == 0 or bytes > image_limit) return 0;
-        var remaining: usize = catalog_limit;
-        if (!replacing) {
-            var last: ?*RetainedBlock.Shared = null;
-            for (previous.blocks) |b| if (b.shared.directory) |dir| {
-                if (last != dir.shared) remaining -|= dir.shared.metadata_charge;
-                last = dir.shared;
-            };
-        }
+        const remaining = if (replacing) catalog_limit else catalog_limit -| retainedMetadata(previous.blocks);
         if (bytes > remaining or !reserveMetadata(&metadata_used, bytes)) return 0;
         var owner = create: {
             errdefer _ = metadata_used.fetchSub(bytes, .acq_rel);
@@ -7506,27 +7504,86 @@ fn validateCompact(bytes: []const u8, image: []const u8, d: vector_manifest.Segm
     return r;
 }
 
-// The validation lanes cannot share the store allocator. Each optional
-// image has a private page allocation and the same lifetime as its native
-// block. Charge both the image and the page holding its lease.
-fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used: *std.atomic.Value(usize)) !void {
-    if (block.shared.directory != null or reader.compact.len != 0) return;
-    const size = reader.digestMetadataSize() orelse return;
-    if (size > image_limit) return;
+// Validation lanes do not share the store allocator. Account for complete
+// pages, including the page holding the final lease.
+fn allocateLookupImage(used: *std.atomic.Value(usize), size: usize) !?RetainedBlock {
+    if (size == 0 or size > image_limit) return null;
     const page = std.heap.pageSize();
     const charge = std.mem.alignForward(usize, size, page) + std.mem.alignForward(usize, @sizeOf(RetainedBlock.Shared), page);
-    if (!reserveWithin(used, charge, catalog_limit)) return;
+    if (!reserveWithin(used, charge, catalog_limit)) return null;
     errdefer _ = used.fetchSub(charge, .acq_rel);
     if (!reserveMetadata(&metadata_used, charge)) return error.MetadataBudgetExhausted;
     errdefer _ = metadata_used.fetchSub(charge, .acq_rel);
     const allocator = std.heap.page_allocator;
     const bytes = try allocator.alloc(u8, size);
     errdefer allocator.free(bytes);
-    const compact = try reader.withDigestMetadata(bytes);
     const owner = try RetainedBlock.init(allocator, .{ .heap = bytes });
     owner.shared.metadata_charge = charge;
+    return owner;
+}
+
+fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used: *std.atomic.Value(usize)) !void {
+    if (block.shared.directory != null or reader.compact.len != 0) return;
+    const size = reader.digestMetadataSize() orelse return;
+    var owner = try allocateLookupImage(used, size) orelse return;
+    errdefer {
+        _ = used.fetchSub(owner.shared.metadata_charge, .acq_rel);
+        owner.deinit(std.heap.page_allocator);
+    }
+    reader.* = try reader.withDigestMetadata(owner.shared.payload.heap);
     block.shared.directory = owner;
-    reader.* = compact;
+}
+
+// One private append cursor per lane. Only immutable, disjoint slices escape.
+// Sharing pages across small blocks bounds rounding loss without making
+// retirement of one block depend on the lifetime of the whole catalog.
+const PrefixPages = struct {
+    owner: ?RetainedBlock = null,
+    offset: usize = 0,
+
+    fn release(self: *@This()) void {
+        if (self.owner) |*owner| owner.deinit(std.heap.page_allocator);
+        self.* = .{};
+    }
+
+    fn attach(self: *@This(), block: RetainedBlock, reader: *vector_block.Reader, used: *std.atomic.Value(usize)) !void {
+        if (block.shared.directory != null or reader.compact.len != 0 or reader.count < 256) return;
+        const size = reader.count * @sizeOf(u16);
+        if (self.owner == null or self.owner.?.shared.payload.heap.len - self.offset < size) {
+            self.release();
+            self.owner = try allocateLookupImage(used, @max(64 * 1024, size)) orelse return;
+        }
+        const owner = self.owner.?;
+        const bytes = owner.shared.payload.heap[self.offset..][0..size];
+        reader.* = try reader.withHashPrefixes(bytes);
+        block.shared.directory = owner.retain();
+        self.offset += size;
+    }
+};
+
+// Adjacent blocks can share a lease. Counting a fragmented lease twice is
+// conservative. The process budget is charged exactly once at allocation.
+fn retainedMetadata(blocks: []const RetainedBlock) usize {
+    var last: ?*RetainedBlock.Shared = null;
+    var charge: usize = 0;
+    for (blocks) |block| if (block.shared.directory) |dir| {
+        if (last != dir.shared) charge +|= dir.shared.metadata_charge;
+        last = dir.shared;
+    };
+    return charge;
+}
+
+/// Only private, validated blocks may receive new directories. This runs
+/// outside publication locks. Already-published leases are never mutated.
+pub fn attachStagedPrefixes(validated: []ValidatedBlock, retained: []const RetainedBlock, cancellation: CancellationToken) !void {
+    var pages: PrefixPages = .{};
+    defer pages.release();
+    var used = std.atomic.Value(usize).init(retainedMetadata(retained));
+    for (validated) |*item| {
+        try cancellation.check();
+        if (item.block.shared.refs.load(.acquire) != 1) continue;
+        pages.attach(item.block, &item.reader, &used) catch continue;
+    }
 }
 
 /// Map on the owning thread so storage and allocator lifetimes are unchanged.
@@ -7554,8 +7611,10 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     }
     if (use_metadata) attachMetadata(store, blocks);
     const resident = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA");
+    const prefixes = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES");
     const Validation = struct {
         resident: bool,
+        prefixes: bool,
         plan_reads: bool,
         used: std.atomic.Value(usize) = .init(0),
         descriptors: []const vector_manifest.Segment,
@@ -7566,6 +7625,8 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
             const from = self.blocks.len * lane / lanes;
             const to = self.blocks.len * (lane + 1) / lanes;
+            var pages: PrefixPages = .{};
+            defer pages.release();
             for (from..to) |i| {
                 const shared = self.blocks[i].shared;
                 if (shared.directory != null) {
@@ -7580,6 +7641,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
                     return;
                 };
                 if (self.resident) retainDigestMetadata(self.blocks[i], &self.readers[i], &self.used) catch {};
+                if (self.prefixes) pages.attach(self.blocks[i], &self.readers[i], &self.used) catch {};
             }
         }
     };
@@ -7588,21 +7650,16 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         .blocks = blocks,
         .readers = readers,
         .resident = resident,
+        .prefixes = prefixes,
         .plan_reads = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN"),
     };
-    if (resident and use_metadata) {
-        var last: ?*RetainedBlock.Shared = null;
-        for (blocks) |block| if (block.shared.directory) |dir| {
-            if (last != dir.shared) _ = validation.used.fetchAdd(dir.shared.metadata_charge, .monotonic);
-            last = dir.shared;
-        };
-    }
+    if ((resident or prefixes) and use_metadata) validation.used.store(retainedMetadata(blocks), .monotonic);
     @import("cold_recovery.zig").run(&validation);
     admitted = !validation.failed.load(.monotonic);
     // Workers never free mappings through a caller-owned allocator.
     if (admitted and use_metadata) for (blocks, readers) |block, reader| {
         const shared = block.shared;
-        if (reader.compact.len == 0 and reader.residentDigestBytes() == 0) if (shared.directory) |*dir| {
+        if (reader.compact.len == 0 and reader.residentDigestBytes() == 0 and reader.hash_prefixes.len == 0) if (shared.directory) |*dir| {
             dir.deinit(shared.alloc);
             shared.directory = null;
             shared.image = &.{};
@@ -7802,6 +7859,129 @@ test "cold mapped vector blocks retain digest metadata through an old lease and 
         const offset = (try native.locationAt(0)).vector.vector_offset;
         bytes[offset] ^= 1;
         try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, native.get(&key, 42, 3));
+    }
+    try std.testing.expectEqual(before, metadata_used.load(.acquire));
+}
+
+test "cold mapped vector blocks narrow by prefix but verify keys, revisions, tombstones and bytes" {
+    const a = std.testing.allocator;
+    const before = metadata_used.load(.acquire);
+    {
+        var writer = try vector_block.Writer.init(a, 1, 0, 1, 5);
+        defer writer.deinit();
+        var keys: [512]u32 = undefined;
+        for (&keys, 0..) |*key, i| key.* = @intCast(i);
+        std.mem.sort(u32, &keys, {}, struct {
+            fn less(_: void, lhs: u32, rhs: u32) bool {
+                return vector_block.keyHash(std.mem.asBytes(&lhs)) < vector_block.keyHash(std.mem.asBytes(&rhs));
+            }
+        }.less);
+        for (&keys) |*number| {
+            const key = std.mem.asBytes(number);
+            try writer.appendVector(key, 1, 2, &.{ 1, 2 });
+            try writer.appendTombstone(key, 3, 4);
+            if (number.* % 2 == 0) try writer.appendVector(key, 5, 6, &.{ 2, 3 });
+        }
+        const bytes = try writer.build();
+        var block = try RetainedBlock.init(a, .{ .heap = bytes });
+        var lease = block.retain();
+        defer lease.deinit(a);
+        var released = false;
+        defer if (!released) block.deinit(a);
+        const native = try vector_block.Reader.init(bytes);
+        var indexed = native;
+        var pages: PrefixPages = .{};
+        defer pages.release();
+        var budget = std.atomic.Value(usize).init(catalog_limit);
+        try pages.attach(block, &indexed, &budget);
+        try std.testing.expectEqual(0, indexed.hash_prefixes.len);
+        budget.store(0, .monotonic);
+        try pages.attach(block, &indexed, &budget);
+        const charge = budget.load(.acquire);
+        {
+            var next = try RetainedBlock.init(a, .{ .heap = try a.dupe(u8, bytes) });
+            defer next.deinit(a);
+            var second = try vector_block.Reader.init(next.bytes());
+            try pages.attach(next, &second, &budget);
+            try std.testing.expectEqual(charge, budget.load(.acquire));
+            try std.testing.expectEqual(block.shared.directory.?.shared, next.shared.directory.?.shared);
+            try std.testing.expect(indexed.hash_prefixes.ptr != second.hash_prefixes.ptr);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(indexed.hash_prefixes), std.mem.sliceAsBytes(second.hash_prefixes));
+        }
+        pages.release();
+        block.deinit(a);
+        released = true;
+        try std.testing.expectEqual(indexed.count, indexed.hash_prefixes.len);
+        try std.testing.expectEqual(before + budget.load(.acquire), metadata_used.load(.acquire));
+        for (&keys) |*number| {
+            const key = std.mem.asBytes(number);
+            const hash = vector_block.keyHash(key);
+            for (0..6) |cut| try std.testing.expectEqualDeep(try native.locateHashed(key, hash, cut, null), try indexed.locateHashed(key, hash, cut, null));
+            try std.testing.expectEqual(native.sourceIndex(key, hash), indexed.sourceIndex(key, hash));
+            try std.testing.expectError(error.VectorBlockRevisionMismatch, indexed.get(key, 1, 4));
+            try std.testing.expect((try indexed.locateHashed("different key", hash, 5, null)) == .missing);
+            try std.testing.expect(indexed.sourceIndex("different key", hash) == null);
+        }
+        const key = std.mem.asBytes(&keys[0]);
+        const first = (try indexed.locateHashed(key, vector_block.keyHash(key), 1, 2)).vector;
+        bytes[first.vector_offset] ^= 1;
+        try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, indexed.get(key, 1, 2));
+    }
+    try std.testing.expectEqual(before, metadata_used.load(.acquire));
+}
+
+test "cold mapped vector blocks narrow by prefix after publication without hiding the live WAL suffix" {
+    const a = std.testing.allocator;
+    const before = metadata_used.load(.acquire);
+    {
+        var memory = lsm_backend.MemoryStorage.init(a);
+        defer memory.deinit();
+        var store = try Store.open(a, memory.storage(), "/prefix-publication");
+        defer store.deinit();
+        try store.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
+        var keys: [256]u32 = undefined;
+        var rows: [keys.len]BatchRecord = undefined;
+        for (&rows, &keys, 0..) |*row, *key, i| {
+            key.* = @intCast(i);
+            row.* = .{ .kind = .upsert, .key = std.mem.asBytes(key), .source_sequence = 1, .revision = 1, .vector = &.{1} };
+        }
+        try store.appendBatch(1, &rows, 1, .{});
+        var old = try Store.openWithBlocks(a, memory.storage(), "/prefix-publication");
+        defer old.deinit();
+        var staged = (try old.stageWalToDeltaWithPolicy(true, false)).?;
+        defer staged.deinit();
+        try std.testing.expectEqual(1, staged.build.staged.len);
+        const updated = rows[0].key;
+        const removed = rows[1].key;
+        try store.appendBatch(2, &.{
+            .{ .kind = .upsert, .key = updated, .source_sequence = 2, .revision = 2, .vector = &.{2} },
+            .{ .kind = .tombstone, .key = removed, .source_sequence = 2, .revision = 2 },
+        }, 2, .{});
+        var prepared = try store.prepareStagedWalCheckpoint(&staged);
+        defer prepared.deinit();
+        var latest = try Store.openWithBlocks(a, memory.storage(), "/prefix-publication");
+        defer latest.deinit();
+        var next = blk: {
+            var inputs = [_]ValidatedBlock{try validateStagedBlock(&old.store, staged.build.staged[0])};
+            defer inputs[0].deinit(a);
+            {
+                var pinned = inputs[0].block.retain();
+                defer pinned.deinit(a);
+                try attachStagedPrefixes(&inputs, old.blocks, .none);
+                try std.testing.expectEqual(0, inputs[0].reader.hash_prefixes.len);
+            }
+            try attachStagedPrefixes(&inputs, old.blocks, .none);
+            try std.testing.expectEqual(keys.len, inputs[0].reader.hash_prefixes.len);
+            break :blk try prepared.openReadersValidated(a, &latest, &inputs);
+        };
+        defer next.deinit();
+        try store.commitPrepared(&prepared);
+        staged.build.disarmCleanup();
+        try std.testing.expectEqual(keys.len, next.readers[next.readers.len - 1].hash_prefixes.len);
+        try std.testing.expectEqualSlices(f32, &.{1}, (try old.get(removed, 1, 1)).vector.vectorView().?);
+        try std.testing.expectEqualSlices(f32, &.{2}, (try next.get(updated, 2, 2)).vector.vectorView().?);
+        try std.testing.expect((try next.get(removed, 2, 2)) == .tombstone);
+        try std.testing.expectEqualSlices(f32, &.{1}, (try next.get(rows[2].key, 2, 1)).vector.vectorView().?);
     }
     try std.testing.expectEqual(before, metadata_used.load(.acquire));
 }

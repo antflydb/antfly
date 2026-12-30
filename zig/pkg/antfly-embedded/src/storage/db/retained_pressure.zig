@@ -19,6 +19,7 @@ const std = @import("std");
 const platform = @import("antfly_platform");
 const types = @import("types.zig");
 const Device = @import("../benchmark_device_io.zig").Device;
+const SearchIo = @import("../benchmark_device_io.zig").SearchIo;
 const now = platform.time.monotonicNs;
 const Allocator = std.mem.Allocator;
 
@@ -47,6 +48,7 @@ const Pages = struct {
 };
 
 pub fn checkPages() !void {
+    try SearchIo.checkAccounting();
     const a = std.testing.allocator;
     var pages: Pages = .{};
     defer pages.seen.deinit(a);
@@ -87,6 +89,10 @@ fn probe(db: anytype, text: []const u8, q: Query) !bool {
         .profile = true,
     };
     const before = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+    var meter: SearchIo = .{ .last = before };
+    const trace = platform.env.getenvBool("ANTFLY_BENCH_RETAINED_STAGE_IO");
+    if (trace) try meter.attach();
+    defer if (trace) meter.detach();
     const start = now();
     var result = try db.searchWithDenseProfile(db.alloc, request);
     const duration = now() -| start;
@@ -119,6 +125,7 @@ fn probe(db: anytype, text: []const u8, q: Query) !bool {
         .matched = matched,
         .elapsed_ns = duration,
         .io = try after.difference(before),
+        .stage_io = if (trace) try meter.finish(after) else null,
         .leaves = profile.hbc_leaves_explored,
         .reranked = profile.hbc_rerank_candidate_count,
         .leaf_ns = profile.hbc_leaf_score_ns,

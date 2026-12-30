@@ -1216,6 +1216,9 @@ pub const Reader = struct {
     distinct_digest_vector_bytes: ?u64 = null,
     // Private to the lifetime of the admitted mapping. Never serialized.
     digest_rows: []align(1) const DigestRow = &.{},
+    // Optional, immutable, generation-owned. Equal prefixes only narrow
+    // the search. Key bytes and version history remain authoritative.
+    hash_prefixes: []align(1) const u16 = &.{},
 
     const DigestRow = extern struct {
         hash: u64,
@@ -1543,6 +1546,37 @@ pub const Reader = struct {
         };
     }
 
+    pub fn withHashPrefixes(self: Reader, bytes: []u8) !Reader {
+        if (bytes.len != self.count * @sizeOf(u16)) return error.InvalidMetadataSize;
+        const prefixes = std.mem.bytesAsSlice(u16, bytes);
+        for (prefixes, 0..) |*p, i| p.* = @truncate(self.indexHashAt(i) >> 48);
+        var indexed = self;
+        indexed.hash_prefixes = prefixes;
+        return indexed;
+    }
+
+    fn prefixRange(self: Reader, hash: u64) struct { start: usize, end: usize } {
+        const prefixes = self.hash_prefixes;
+        if (prefixes.len == 0) return .{ .start = 0, .end = self.count };
+        const target: u16 = @truncate(hash >> 48);
+        var lo: usize = 0;
+        var hi = prefixes.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (prefixes[mid] < target) lo = mid + 1 else hi = mid;
+        }
+        const start = lo;
+        if (start == prefixes.len or prefixes[start] != target) return .{ .start = start, .end = start };
+        lo += 1;
+        if (lo == prefixes.len or prefixes[lo] != target) return .{ .start = start, .end = lo };
+        hi = prefixes.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (prefixes[mid] <= target) lo = mid + 1 else hi = mid;
+        }
+        return .{ .start = start, .end = lo };
+    }
+
     /// Performs the complete checked key/revision lookup without touching the
     /// vector arena. Storage layers can use the returned offsets with pread.
     pub fn locateHashed(self: Reader, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64) !LocatedLookup {
@@ -1554,8 +1588,9 @@ pub const Reader = struct {
             if (expected_revision) |rev| if (row.revision != rev) return error.VectorBlockRevisionMismatch;
             return self.locationAt(index);
         }
-        var lo: usize = 0;
-        var hi = self.count;
+        const range = self.prefixRange(hash);
+        var lo = range.start;
+        var hi = range.end;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             const found = self.entryAssumeValidated(mid);
@@ -1564,7 +1599,7 @@ pub const Reader = struct {
 
         var selected: ?usize = null;
         var pos = lo;
-        while (pos < self.count) : (pos += 1) {
+        while (pos < range.end) : (pos += 1) {
             const candidate = self.entryAssumeValidated(pos);
             if (self.compareEntryKeyAssumeValidated(candidate, hash, key) != .eq) break;
             if (candidate.source_sequence > max_source_sequence) break;
@@ -1647,13 +1682,14 @@ pub const Reader = struct {
     pub fn sourceIndex(self: Reader, key: []const u8, hash: u64) ?usize {
         if ((hash & (@as(u64, self.shard_count) - 1)) != self.shard_id) return null;
         if (self.digest_rows.len != 0) return self.digestIndex(key, hash);
-        var lo: usize = 0;
-        var hi: usize = self.count;
+        const range = self.prefixRange(hash);
+        var lo = range.start;
+        var hi = range.end;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (self.compareEntryKeyAssumeValidated(self.entryAssumeValidated(mid), hash, key) == .gt) hi = mid else lo = mid + 1;
         }
-        if (lo == 0) return null;
+        if (lo == range.start) return null;
         const index = lo - 1;
         const found = self.entryAssumeValidated(index);
         if (self.compareEntryKeyAssumeValidated(found, hash, key) != .eq or (found.flags & tombstone_flag) != 0) return null;

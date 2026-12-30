@@ -96,6 +96,13 @@ if [[ -n "$mixed" ]]; then
     echo "$prefix" >"$out/prefix"
     arms=(1-separate 1-mixed 2-mixed 2-separate)
 fi
+overlay_test=${ANTFLY_BENCH_FLATTEN_OVERLAY:-0}
+[[ "$overlay_test" == 0 || "$overlay_test" == 1 ]] || exit 2
+if [[ "$overlay_test" == 1 ]]; then
+    [[ ! -f "$out/profile" ]] || exit 2
+    echo overlay >"$out/profile"
+    arms=(1-shipping 1-overlay 1-combined 1-all 2-all 2-combined 2-overlay 2-shipping)
+fi
 for spec in "${arms[@]}"; do
     log="$out/$spec.log"
     arm=${spec#*-}
@@ -108,7 +115,11 @@ for spec in "${arms[@]}"; do
     inputs=0
     batch=0
     hash=$refault
+    overlay=0
+    if [[ "$overlay_test" == 1 ]]; then hash=1; fi
     case "$arm" in
+        overlay) deferred=0; overlay=1 ;;
+        all) plan=1; combined=1; overlay=1 ;;
         separate|mixed)
             window=1
             combined=1
@@ -170,6 +181,7 @@ for spec in "${arms[@]}"; do
         -e ANTFLY_BENCH_COLD_FLATTEN=1 -e ANTFLY_BENCH_SYNTHETIC_ROWS=4096 \
         -e "ANTFLY_CHECKPOINT_PREFIX=$prefix" -e "ANTFLY_BENCH_SYNTHETIC_DIMS=$dims" \
         -e "ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES=$deferred" \
+        -e "ANTFLY_EXPERIMENT_FLATTEN_OVERLAY_PLAN=$overlay" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN=$combined" \
         -e "ANTFLY_EXPERIMENT_FLATTEN_SCAN_PLAN=$plan" \

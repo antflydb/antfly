@@ -99,12 +99,41 @@ def percentile(times, p):
     return sorted(times)[math.ceil(len(times) * p / 100) - 1]
 
 
+def stage_totals(rows):
+    """Require non-overlapping, complete intervals for every traced request."""
+    if all(r.get("stage_io") is None for r in rows):
+        return None
+    keys = ("spans", "reads", "bytes")
+    totals = {k: dict.fromkeys(keys, 0) for k in ("other", "rerank", "payload")}
+    for row in rows:
+        stages = row.get("stage_io")
+        if not isinstance(stages, dict) or stages.keys() != totals.keys():
+            raise ValueError("incomplete stage counters")
+        for name, counts in stages.items():
+            if not isinstance(counts, dict) or counts.keys() != totals[name].keys():
+                raise ValueError("invalid stage counters")
+            for key in keys:
+                value = counts[key]
+                if (
+                    type(value) is not int
+                    or value < 0
+                    or (value and not counts["spans"])
+                ):
+                    raise ValueError("invalid stage measurement")
+                totals[name][key] += value
+        for key in ("reads", "bytes"):
+            if sum(stage[key] for stage in stages.values()) != row["io"][key]:
+                raise ValueError("stage and request counters disagree")
+    return totals
+
+
 def summarize(rows):
     samples = [r["elapsed_ns"] / 1e6 for r in rows]
     if any(not math.isfinite(v) or v <= 0 for v in samples):
         raise ValueError("invalid duration")
     return dict(
         requests=len(rows),
+        stage_io=stage_totals(rows),
         ordered_mismatches=sum(r["matched"] is not True for r in rows),
         latency_ms={str(p): percentile(samples, p) for p in [50, 95, 99, 100]},
         mean={
