@@ -57,8 +57,12 @@ const RetrievalStrategy = metadata_openapi.RetrievalStrategy;
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
 
 fn resolveTestTable(svc: *metadata_service.MetadataService, name: []const u8) !system_catalog.ResolvedTable {
+    return resolveTableFromSource(http_server.StatusSource.fromMetadataService(svc), name);
+}
+
+fn resolveTableFromSource(source: http_server.StatusSource, name: []const u8) !system_catalog.ResolvedTable {
     const alloc = std.testing.allocator;
-    const bytes = try http_server.StatusSource.fromMetadataService(svc).systemCatalog(alloc, .{}, .{ .resolve = try system_catalog.Target.parse(name) });
+    const bytes = try source.systemCatalog(alloc, .{}, .{ .resolve = try system_catalog.Target.parse(name) });
     defer alloc.free(bytes);
     var parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{});
     defer parsed.deinit();
@@ -2917,6 +2921,9 @@ test "public api standalone-like integration backs up drops and restores a table
     defer data_server.deinit();
     try data_server.start();
     try registerDataServerUntilVisible(&data_server, io_impl.io());
+    try std.testing.expect(data_server.http_server.?.cfg.statement_install != null);
+    try std.testing.expect(data_server.http_server.?.cfg.statement_participant != null);
+    try @import("linked_owner_test_fixture.zig").enrollOwnedTestRoot(std.testing.allocator, io_impl.io(), &metadata_server, &data_server, data_replica_root);
 
     // Match production's scheduling invariant: metadata/storage control I/O
     // must never stall the latency-sensitive data-Raft ticker.
@@ -3031,13 +3038,12 @@ test "public api standalone-like integration backs up drops and restores a table
     var created_status = try std.json.parseFromSlice(metadata_openapi.TableStatus, std.testing.allocator, created.body, .{ .ignore_unknown_fields = true });
     defer created_status.deinit();
     const created_id = try std.fmt.parseInt(u64, created_status.value.table_id.?, 10);
-    var found_manifest_identity = false;
-    for (catalog_snapshot.tables) |table| {
+    const original = for (catalog_snapshot.tables) |table| {
         if (table.table_id != created_id) continue;
         try std.testing.expectEqualStrings(table.name, backup_manifest.table_name);
-        found_manifest_identity = true;
-    }
-    try std.testing.expect(found_manifest_identity);
+        try std.testing.expect(table.requires_statement_timeline);
+        break table.statement_timeline orelse return error.MissingStatementTimeline;
+    } else return error.TableNotFound;
 
     const lifecycle_reads_before_drop = data_server.remoteMetadataLifecycleLinearizableReadsForTest();
     _ = try client.dropTable(base_uri, "docs");
@@ -3149,13 +3155,10 @@ test "public api standalone-like integration backs up drops and restores a table
                     range.completed_restore_fingerprint,
                 },
             );
-            const group_path = try metadata_mod.groupDbPathFromReplicaRoot(
-                std.testing.allocator,
-                data_replica_root,
-                range.group_id,
-            );
-            defer std.testing.allocator.free(group_path);
-            if (try db_mod.DB.readRestoreStateForPathWithIo(std.testing.allocator, io_impl.io(), group_path)) |state_value| {
+            const owner_name = for (snapshot.tables) |table| {
+                if (table.table_id == range.table_id) break table.name;
+            } else continue;
+            if (try data_server.localShardDbAdapter().restoreState(std.testing.allocator, owner_name, range.group_id)) |state_value| {
                 var state = state_value;
                 defer state.deinit(std.testing.allocator);
                 std.debug.print(
@@ -3181,6 +3184,31 @@ test "public api standalone-like integration backs up drops and restores a table
         return error.RestoreJobTimeout;
     }
     if (!restore_succeeded) return error.RestoreJobTimeout;
+
+    // Restore publishes a new identity. Allow its activation to complete under
+    // the same deadline, and verify the read cannot reuse the dropped timeline.
+    const restored = try resolveTableFromSource(http_server.StatusSource.fromMetadataHttpService(metadata_server.server.svc), "docs");
+    defer std.testing.allocator.free(restored.name);
+    try std.testing.expect(restored.table_id != created_id);
+    while (platform.time.monotonicNs() < restore_deadline_ns) {
+        try metadata_raft_progress.check();
+        try metadata_control_progress.check();
+        try data_raft_progress.check();
+        try data_control_progress.check();
+        {
+            var snapshot = try metadata_server.server.svc.adminSnapshot();
+            defer metadata_server.server.svc.freeAdminSnapshot(&snapshot);
+            const table = @import("tables.zig").findTableByName(&snapshot, restored.name) orelse return error.TableNotFound;
+            try std.testing.expectEqual(restored.table_id, table.table_id);
+            try std.testing.expect(table.requires_statement_timeline);
+            if (table.statement_timeline) |timeline| {
+                try timeline.requireAuthority(try metadata_server.server.svc.metadataIncarnation(), table.table_id);
+                try std.testing.expect(!std.meta.eql(original.lineage, timeline.lineage));
+                break;
+            }
+        }
+        try io_impl.io().sleep(.fromMilliseconds(10), .awake);
+    } else return error.StatementActivationTimeout;
 
     var lookup = try client.fetchLookup(base_uri, "docs", "doc:a", null);
     defer lookup.deinit(std.testing.allocator);

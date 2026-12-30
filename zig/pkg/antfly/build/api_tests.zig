@@ -22,6 +22,7 @@ const addFilteredTestRunArtifact = @import("../../../build_support/antfly/test_s
 const addCuratedTestRunArtifact = @import("../../../build_support/antfly/test_support.zig").addCuratedTestRunArtifact;
 
 pub const AddTestsOptions = struct {
+    production_cluster_mod: *std.Build.Module,
     api_http_runtime_test_mod: *std.Build.Module,
     vopr: *std.Build.Module,
     optimize: std.lang.Optimize,
@@ -34,7 +35,7 @@ pub const AddTestsResult = struct {
     linked_consumer_tests: []const *std.Build.Step.Compile,
     hosted_recovery_tests: [3]*std.Build.Step.Compile,
     hosted_recovery_step: *std.Build.Step,
-    run_lib_api_standalone_backup_restore_tests: *std.Build.Step.Run,
+    standalone_backup_restore_step: *std.Build.Step,
     distributed_query_availability_step: *std.Build.Step,
     public_api_parity_step: *std.Build.Step,
     run_sql_owner_lifecycle_tests: [46]*std.Build.Step.Run,
@@ -3846,7 +3847,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_api_standalone_backup_restore_tests = b.addTest(.{
         .root_module = api_backup_restore_test_mod,
         .filters = &.{
-            "public api standalone-like integration backs up drops and restores a table",
             "api http server cluster restore rehydrates extension metadata",
             "public table backup handler exposes non-retryable fenced outcomes",
             "api restore rollback preserves a concurrently replaced table definition",
@@ -3901,7 +3901,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             .mode = .simple,
         },
     });
-    const run_lib_api_standalone_backup_restore_tests = addFilteredTestRunArtifact(b, lib_api_standalone_backup_restore_tests);
+    // The split metadata/data fixture requires the server's linked statement
+    // installer. The other restore drivers use the in-process physical owner.
+    const linked_backup_restore = b.addTest(.{
+        .name = "api-linked-backup-restore",
+        .root_module = options.production_cluster_mod,
+        .filters = &.{"public api standalone-like integration backs up drops and restores a table"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const test_support = @import("../../../build_support/antfly/test_support.zig");
+    b.step("antfly-api-linked-backup-restore-test", "Run public backup, drop and restore with linked Raft owners")
+        .dependOn(&test_support.addRequiredTestRunArtifact(b, linked_backup_restore, 180_000).step);
     const sql_population_recovery_tests = b.addTest(.{
         .root_module = api_backup_restore_test_mod,
         .filters = &.{ "staged restore worker query population", "restore jobs compound staging persistence", "restore owner SQL population" },
@@ -3910,7 +3920,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-sql-population-recovery-test", "Run query-produced relation job admission, recovery and native publication regressions").dependOn(&addFilteredTestRunArtifact(b, sql_population_recovery_tests).step);
     const staged_restore_driver_tests = b.addTest(.{
         .root_module = api_backup_restore_test_mod,
-        .filters = &.{ "busy staged restore owner retains its pinned attempt", "restore cutover lost begin reply waits for the same fence to drain", "staged restore published metadata wins cancellation only after every owner opens", "staged restore native target progress bypasses unrelated catalog reconciliation across cold retry", "staged restore worker publishes a dependency complete mixed native cohort", "staged restore worker query population", "staged restore worker rebuilds a dependency complete mixed portable cohort", "staged restore worker recovers lost acknowledgements across owner restart matrix", "staged restore worker preserves generated mixed cohorts across HTTP owner faults", "staged table restore worker uses shared dependency complete cohort", "staged restore worker preserves migration mappings and indexes after restart", "staged restore worker measures bounded LSM native and portable work" },
+        .filters = &.{ "busy staged restore owner retains its pinned attempt", "restore cutover lost begin reply waits for the same fence to drain", "staged restore published metadata wins cancellation only after every owner opens", "staged restore native target progress bypasses unrelated catalog reconciliation across cold retry", "staged restore worker publishes a dependency complete mixed native cohort", "staged restore worker query population", "staged restore worker rebuilds a dependency complete mixed portable cohort", "staged restore worker recovers lost acknowledgements across owner restart matrix", "staged restore worker preserves generated mixed cohorts across HTTP owner faults", "staged table restore worker uses shared dependency complete cohort", "staged restore worker rejects distributed document migration before reservation", "staged restore worker measures bounded LSM native and portable work" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-staged-restore-driver-test", "Run bounded staged restore publication and cancellation driver regressions").dependOn(&addFilteredTestRunArtifact(b, staged_restore_driver_tests).step);
@@ -3957,10 +3967,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-api-generated-restore-test", "Run generated mixed-table restore through HTTP owner faults").dependOn(&addFilteredTestRunArtifact(b, generated_restore_tests).step);
     const lib_api_standalone_backup_restore_test_step = b.step("antfly-api-standalone-backup-restore-test", "Run the focused standalone-like backup/restore e2e test");
-    lib_api_standalone_backup_restore_test_step.dependOn(&run_lib_api_standalone_backup_restore_tests.step);
+    test_support.addOwnerTestRuns(b, lib_api_standalone_backup_restore_test_step, &.{
+        .{ .artifact = linked_backup_restore, .filters = linked_backup_restore.filters },
+        .{ .artifact = lib_api_standalone_backup_restore_tests, .filters = lib_api_standalone_backup_restore_tests.filters },
+    }, &.{});
 
     return .{
-        .run_lib_api_standalone_backup_restore_tests = run_lib_api_standalone_backup_restore_tests,
+        .standalone_backup_restore_step = lib_api_standalone_backup_restore_test_step,
         .distributed_query_availability_step = lib_api_distributed_query_availability_test_step,
         .public_api_parity_step = public_api_parity_test_step,
         .run_sql_owner_lifecycle_tests = .{ schema_retirement_run, trigger_native_run, lifetime_contract_run, lifetime_original_run, case_cohort_run, database_retirement_run, sql_gin_run, sql_prepared_transaction_run, sql_domain_rows_run, sql_domain_handoff_run, sql_maintenance_run, sql_enum_catalog_run, sql_cast_run, sql_procedure_run, sql_aggregate_run, sql_operator_run, sql_routine_run, sql_primary_key_rewrite_run, sql_index_lifecycle_run, sql_nullability_run, sql_covering_constraint_run, sql_role_defaults_run, fk_validation_run, sql_resource_comment_run, sql_temporal_arithmetic_run, sql_range_run, sql_temporal_key_run, sql_fk_validation_run, document_alias_run, document_generated_run, temporal_bin_run, temporal_domain_run, view_domain_run, collection_run, explain_run, text_predicate_run, sql_document_integrity_run, cursor_lifecycle_run, copy_input_run, characteristics_run, tablespace_run, drop_retirement_run, sql_writable_cte_run, sql_join_read_run, sql_notification_run, partition_run },

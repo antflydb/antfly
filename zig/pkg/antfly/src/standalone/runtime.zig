@@ -15407,6 +15407,16 @@ test "standalone shared catalog resumes private restore and publishes atomically
 }
 
 test "standalone shared restore worker imports a mixed dependency cohort without Raft" {
+    try runStandaloneMixedRestore(.{});
+}
+
+test "standalone shared staged restore worker preserves migration mappings and indexes after restart" {
+    for ([_]bool{ false, true }) |portable| {
+        try runStandaloneMixedRestore(.{ .portable = portable, .migration = true, .restart_after_commit = true });
+    }
+}
+
+fn runStandaloneMixedRestore(policy: @import("../api/restore_worker_fixture.zig").Policy) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15418,7 +15428,7 @@ test "standalone shared restore worker imports a mixed dependency cohort without
     defer runtime.deinit();
     var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, path, runtime.ptr(), null, .local);
     defer metadata.deinit();
-    try @import("../api/restore_worker_fixture.zig").runWithPersistence(antfly.public_api.http_server.RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence());
+    try @import("../api/restore_worker_fixture.zig").runWithPolicy(antfly.public_api.http_server.RestoreWorkerTestDriver, false, metadata.statusSource(), metadata.restorePersistence(), policy);
 }
 
 test "standalone native startup activates actual root and fresh reporter after interrupted predecessor without adopting it" {

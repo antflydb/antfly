@@ -35358,7 +35358,7 @@ test "staged table restore worker uses shared dependency complete cohort" {
     }
 }
 
-test "staged restore worker preserves migration mappings and indexes after restart" {
+test "staged restore worker rejects distributed document migration before reservation" {
     for ([_]bool{ false, true }) |portable| {
         try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .portable = portable, .migration = true, .restart_after_commit = true });
     }

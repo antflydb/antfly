@@ -15341,7 +15341,13 @@ pub const DB = struct {
                 const primary_only = page.artifact_page or page.artifact_lineage_page or page.source_generation_proof_page;
                 apply_req.sync_level = if (primary_only) .write else .full_index;
                 var apply_opts = opts;
-                apply_opts.wait_for_sync_level = !primary_only;
+                // An ordered import can commit the row, cursor and receipt
+                // before a subsequent page supplies its vector artifacts.
+                // Respect the enclosing replay policy. Blocking on that
+                // projection here can stop the very log that supplies it.
+                // Validation and publication still require local coverage
+                // through prepareRestoreStagingIndexesStepLocal.
+                apply_opts.wait_for_sync_level = opts.wait_for_sync_level and !primary_only;
                 apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .artifact_lineage_page = page.artifact_lineage_page, .restore_query_lineage = page.restore_query_lineage, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
                 apply_opts.restore_timestamps = &timestamps;
                 apply_opts.restore_ttl_sources = if (page.document_timestamps != null) &ttl_sources else null;
