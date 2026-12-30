@@ -129367,6 +129367,10 @@ test "dense search route flags reach external batches and filtered exact scoring
 }
 
 test "fixed-size post-ingest memory cycles" {
+    const retained = @import("retained_pressure.zig");
+    try retained.checkPages();
+    if (platform.env.getenv("ANTFLY_BENCH_RETAINED_SHARD")) |path|
+        return retained.run(DB, path);
     var dir = try TestDirectory.init("memory-cycles");
     defer dir.cleanup();
     try @import("memory_cycles.zig").run(DB, dir.path());
