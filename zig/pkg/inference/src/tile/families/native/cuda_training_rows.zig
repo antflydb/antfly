@@ -24,25 +24,29 @@ fn contract(comptime layout: Layout, comptime name: []const u8) []const u8 {
         \\    float *out, const float *x, const float *y,
         \\    unsigned n, unsigned h, unsigned kv, unsigned d, unsigned causal) {
         \\    constexpr bool scores={{scores}}, trans={{trans}};
-        \\    const unsigned width = scores ? n : d, inner = scores ? d : n;
+        \\    const unsigned width = scores ? n : d;
         \\    const unsigned xtiles=(width+15)/16, ytiles=(n+15)/16;
         \\    const unsigned head=blockIdx.x/(xtiles*ytiles), group=h/kv;
         \\    const unsigned tx=threadIdx.x%16, ty=threadIdx.x/16;
         \\    const unsigned i=blockIdx.x/xtiles%ytiles*16+ty, j=blockIdx.x%xtiles*16+tx;
         \\    __shared__ float a[16][17], b[16][17];
         \\    float sum=0;
-        \\    for(unsigned r=0;r<(trans ? group : 1);++r) {
-        \\        const unsigned qh=trans ? head*group+r : head;
-        \\        for(unsigned t=0;t<inner;t+=16) {
-        \\            const unsigned u=t+tx, v=t+ty;
-        \\            a[ty][tx]=(i<n && u<inner) ? x[trans ? (u*h+qh)*n+i : (i*h+qh)*inner+u] : 0;
-        \\            b[ty][tx]=(j<width && v<inner) ? y[scores ? (j*kv+head/group)*d+v :
-        \\                (trans ? (v*h+qh)*d+j : (v*kv+head/group)*d+j)] : 0;
-        \\            __syncthreads();
-        \\            #pragma unroll
-        \\            for(unsigned k=0;k<16;++k) sum=fmaf(a[ty][k],b[k][tx],sum);
-        \\            __syncthreads();
+        \\    // Dot products use a single FMA chain. Value contractions round the
+        \\    // product before the add, in token then query-head order for dK/dV.
+        \\    const unsigned inner=scores ? d : (trans ? n*group : n);
+        \\    for(unsigned t=0;t<inner;t+=16) {
+        \\        const unsigned u=t+tx, v=t+ty;
+        \\        const unsigned q=trans ? (u/group*h+head*group+u%group) : i*h+head;
+        \\        const unsigned z=trans ? (v/group*h+head*group+v%group) : v*kv+head/group;
+        \\        a[ty][tx]=(i<n && u<inner) ? x[trans ? q*n+i : q*inner+u] : 0;
+        \\        b[ty][tx]=(j<width && v<inner) ? y[scores ? (j*kv+head/group)*d+v : z*d+j] : 0;
+        \\        __syncthreads();
+        \\        #pragma unroll
+        \\        for(unsigned k=0;k<16;++k) {
+        \\            if constexpr(scores) sum=__fmaf_rn(a[ty][k],b[k][tx],sum);
+        \\            else sum=__fadd_rn(sum,__fmul_rn(a[ty][k],b[k][tx]));
         \\        }
+        \\        __syncthreads();
         \\    }
         \\    if(i>=n || j>=width) return;
         \\    const unsigned index=(i*(trans ? kv : h)+head)*width+j;
@@ -113,6 +117,31 @@ pub const source_6 =
     \\
 ;
 pub const source_7 =
+    \\// Reduced-angle polynomials from Zig compiler_rt/trig.zig and
+    \\// rem_pio2f.zig (musl, MIT license reproduced with ordered_exp_f32).
+    \\// Evaluate both components once per pair, then round before rotation.
+    \\static __device__ float2 ordered_sincos_f32(float angle) {
+    \\    const unsigned mag=__float_as_uint(angle)&0x7fffffff;
+    \\    if(mag<0x39800000) return make_float2(angle,1.f);
+    \\    if(mag>=0x4dc90fdb) {
+    \\        float2 sc;
+    \\        sincosf(angle,&sc.x,&sc.y);
+    \\        return sc;
+    \\    }
+    \\    const int q=__double2int_rn(double(angle)*6.36619772367581382433e-01);
+    \\    const double x=mag<=0x40e231d5
+    \\        ? double(angle)-q*1.57079632679489661923
+    \\        : double(angle)-q*1.57079631090164184570-q*1.58932547735281966916e-08;
+    \\    const double z=x*x, w=z*z, cube=x*z;
+    \\    const double s0=-0x15555554cbac77.0p-55, s1=0x111110896efbb2.0p-59;
+    \\    const double s2=-0x1a00f9e2cae774.0p-65, s3=0x16cd878c3b46a7.0p-71;
+    \\    const double c0=-0x1ffffffd0c5e81.0p-54, c1=0x155553e1053a42.0p-57;
+    \\    const double c2=-0x16c087e80f1e27.0p-62, c3=0x199342e0ee5069.0p-68;
+    \\    const float sn=float((x+cube*(s0+z*s1))+cube*w*(s2+z*s3));
+    \\    const float cs=float(((1.+z*c0)+w*c1)+w*z*(c2+z*c3));
+    \\    const float s=(q&1) ? cs : sn, c=(q&1) ? sn : cs;
+    \\    return make_float2((q&2) ? -s : s, ((q+1)&2) ? -c : c);
+    \\}
     \\extern "C" __global__ void antfly_rotary_angles_thd_f32_vjp(
     \\    float *dst,const float *src,const float *angles,unsigned n,unsigned heads,unsigned dim,unsigned half_width,unsigned reverse) {
     \\    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -120,10 +149,14 @@ pub const source_7 =
     \\    unsigned d=i%dim;
     \\    float z=src[i];
     \\    if(d<2*half_width) {
-    \\        float s,c;
-    \\        sincosf(angles[i/dim/heads*half_width+d%half_width],&s,&c);
-    \\        if(reverse) s=-s;
-    \\        z=z*c+(d<half_width ? -src[i+half_width] : src[i-half_width])*s;
+    \\        if(d>=half_width) return;
+    \\        const float2 sc=ordered_sincos_f32(angles[i/dim/heads*half_width+d]);
+    \\        const float s=reverse ? -sc.x : sc.x, c=sc.y;
+    \\        const float partner=src[i+half_width];
+    \\        const float other=partner*c+z*s;
+    \\        z=z*c-partner*s;
+    \\        if(reverse) dst[i+half_width]+=other;
+    \\        else dst[i+half_width]=other;
     \\    }
     \\    if(reverse) dst[i]+=z;
     \\    else dst[i]=z;
@@ -219,3 +252,98 @@ pub const source_11 =
     \\}
     \\
 ;
+pub const source_12 =
+    \\// Scale before subtracting the maximum. Sum rounded exponentials in
+    \\// token order. The adjoint contracts the saved context with its seed.
+    \\extern "C" __global__ void antfly_thd_softmax_f32_ordered_vjp(
+    \\    float *x,const float *p,const float *out,const float *dy,
+    \\    unsigned n,unsigned width,float scale) {
+    \\    const unsigned lane=threadIdx.x, row=blockIdx.x;
+    \\    x+=row*n;
+    \\    __shared__ float tmp[256];
+    \\    if(p) {
+    \\        if(!lane) {
+    \\            float center=0;
+    \\            for(unsigned i=0;i<width;++i)
+    \\                center=__fmaf_rn(out[row*width+i],dy[row*width+i],center);
+    \\            tmp[0]=center;
+    \\        }
+    \\        __syncthreads();
+    \\        for(unsigned i=lane;i<n;i+=256) x[i]=scale*p[row*n+i]*(x[i]-tmp[0]);
+    \\        return;
+    \\    }
+    \\    float m=-INFINITY;
+    \\    for(unsigned i=lane;i<n;i+=256) m=fmaxf(m,x[i]*scale);
+    \\    tmp[lane]=m;
+    \\    for(unsigned k=128;k;k>>=1) {
+    \\        __syncthreads();
+    \\        if(lane<k) tmp[lane]=fmaxf(tmp[lane],tmp[lane+k]);
+    \\    }
+    \\    __syncthreads();
+    \\    for(unsigned i=lane;i<n;i+=256) x[i]=ordered_exp_f32(x[i]*scale-tmp[0]);
+    \\    __syncthreads();
+    \\    if(!lane) {
+    \\        float sum=0;
+    \\        for(unsigned i=0;i<n;++i) sum=__fadd_rn(sum,x[i]);
+    \\        tmp[0]=sum;
+    \\    }
+    \\    __syncthreads();
+    \\    for(unsigned i=lane;i<n;i+=256) x[i]=__fdiv_rn(x[i],tmp[0]);
+    \\}
+    \\
+;
+
+pub const exponent = struct {
+    pub const source_0 =
+        \\// Arithmetic profile for ordered FP32 exponentiation before BF16 publication.
+        \\// Adapted from Zig 0.17 compiler_rt/exp.zig (exp_f32), derived from musl.
+        \\// Copyright (c) Zig contributors. Copyright (c) 2005-2020 Rich Felker et al.
+        \\// The MIT License (Expat)
+        \\//
+        \\// Copyright (c) Zig contributors
+        \\//
+        \\// Permission is hereby granted, free of charge, to any person obtaining a copy
+        \\// of this software and associated documentation files (the "Software"), to deal
+        \\// in the Software without restriction, including without limitation the rights
+        \\// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        \\// copies of the Software, and to permit persons to whom the Software is
+        \\// furnished to do so, subject to the following conditions:
+        \\//
+        \\// The above copyright notice and this permission notice shall be included in
+        \\// all copies or substantial portions of the Software.
+        \\//
+        \\// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        \\// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        \\// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        \\// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        \\// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        \\// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+        \\// THE SOFTWARE.
+        \\// Keep each range reduction and polynomial operation separately rounded.
+        \\// Even one BF16 midpoint crossing can redirect subsequent top-k selections.
+        \\static __device__ float ordered_exp_f32(float x) {
+        \\    const unsigned magnitude = __float_as_uint(x) & 0x7fffffffU;
+        \\    if (magnitude <= 0x39000000U) return 1.0f + x;
+        \\    if (magnitude >= 0x42aeac50U) {
+        \\        if (isnan(x)) return x;
+        \\        if (x > 0 && magnitude >= 0x42b17218U) return INFINITY;
+        \\        if (x < 0 && magnitude >= 0x42cff1b5U) return 0;
+        \\    }
+        \\    int k = 0;
+        \\    float hi = x, lo = 0;
+        \\    if (magnitude > 0x3eb17218U) {
+        \\        k = magnitude > 0x3f851592U
+        \\            ? __float2int_rz(x * 1.4426950216f + copysignf(0.5f, x))
+        \\            : (x < 0 ? -1 : 1);
+        \\        hi -= k * 6.9314575195e-1f;
+        \\        lo = k * 1.4286067653e-6f;
+        \\        x = hi - lo;
+        \\    }
+        \\    const float square = x * x;
+        \\    const float c = x - square * (1.6666625440e-1f - square * 2.7667332906e-3f);
+        \\    const float y = 1.0f + (x * c / (2.0f - c) - lo + hi);
+        \\    return ldexpf(y, k);
+        \\}
+        \\
+    ;
+};

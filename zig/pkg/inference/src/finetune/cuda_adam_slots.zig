@@ -81,6 +81,15 @@ pub const Update = struct {
         self.module.deinit(ctx);
     }
 
+    /// Fuse the planner's scale into AdamW only for a single contiguous
+    /// slot whose gradient has no remaining readers.
+    pub fn runGuarded(self: *Update, ctx: *Context, p: Parameter, step: u32, rate: f32, report: Buffer) !void {
+        if (!validLearningRate(rate)) return error.InvalidOptimizerState;
+        const ops = self.clipped.steps();
+        if (ops.len != 2 or ops[0].op != .gradient_scale or ops[1].op != .adamw_f32 or !ops[1].retire[1]) return error.InvalidTrainingGraph;
+        try self.module.updateScaled(ctx, p.operands(), step, rate, .{ .weight_decay = 0 }, report);
+    }
+
     /// Validate the whole group before the first in-place operation. The
     /// norm and reduction are already complete. Clipping must update all
     /// gradients before the first weight or moment can change.

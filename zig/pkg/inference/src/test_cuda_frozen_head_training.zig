@@ -1128,3 +1128,179 @@ test "CUDA frozen vocabulary LoRA checkpoint spans stop at shard, gap, overlap a
     parts[1].end += 1;
     try std.testing.expectEqual(1, Upload.endOfSpan(&parts));
 }
+
+test "CUDA frozen vocabulary LoRA segmented clipping preserves chunk order and rejects invalid updates" {
+    const adam = @import("ops/cuda/adamw_f32.zig");
+    const slots = @import("finetune/cuda_adam_slots.zig");
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    const a = std.testing.allocator;
+    var opt = try slots.Update.init(a);
+    defer opt.deinit(&ctx);
+    var reference = try @import("ops/cuda/training_math.zig").Module.init(&ctx);
+    defer reference.deinit(&ctx);
+    const ends = [_]u32{ 0, 65540, 65543, 131087, 131088 };
+    const n = ends[4];
+    try std.testing.expectError(error.InvalidShape, adam.Segments.init(&ctx, &.{ 0, 5, 5 }));
+    var segments = try adam.Segments.init(&ctx, &ends);
+    defer segments.deinit(&ctx);
+    var parameter = try slots.Parameter.init(a, &ctx, n, null);
+    defer parameter.deinit(&ctx);
+    var scratch = try cuda.DeviceBuffer.alloc(&ctx, 4096);
+    defer scratch.free(&ctx);
+    var losses = try cuda.DeviceBuffer.alloc(&ctx, 8);
+    defer losses.free(&ctx);
+    const g = try a.alloc(f32, n);
+    defer a.free(g);
+    for (g, 0..) |*v, i| v.* = direction(i, 8);
+    @memset(g[ends[1]..ends[2]], 0);
+    const probe = try a.alloc(f32, n);
+    defer a.free(probe);
+    defer ctx.synchronize() catch unreachable;
+    try parameter.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(g));
+    var norms: [4]f32 = undefined;
+    const partial = try scratch.borrowRange(256, 256);
+    for (ends[1..], 0..) |end, i| {
+        const len = end - ends[i];
+        try reference.launchNorm(&ctx, .chunks, partial, try parameter.gradient.borrowRange(ends[i] * 4, len * 4), len);
+        try reference.launchNorm(&ctx, .finish, try scratch.borrowRange(i * 4, 4), partial, (len - 1) / 65536 + 1);
+    }
+    try (try scratch.borrowRange(0, 16)).copyToHost(&ctx, std.mem.asBytes(&norms));
+    try ctx.synchronize();
+    var ss: f64 = 0;
+    for (norms) |v| ss += @as(f64, v) * v;
+    for (0..3) |i| {
+        const labels = [_]f32{ 1, if (i == 0) std.math.nan(f32) else 3 };
+        g[n - 1] = if (i == 1) std.math.inf(f32) else direction(n - 1, 8);
+        try parameter.gradient.copyFromHost(&ctx, std.mem.sliceAsBytes(g));
+        try losses.copyFromHost(&ctx, std.mem.asBytes(&labels));
+        const token = try opt.module.reduceAndClip(&ctx, segments, parameter.gradient, losses, scratch, 1, 1e-6);
+        try opt.runGuarded(&ctx, parameter, 1, 0.001, token);
+        var result: adam.Report = undefined;
+        try token.copyToHost(&ctx, std.mem.asBytes(&result));
+        try ctx.synchronize();
+        if (i < 2) {
+            try std.testing.expect(result.scale < 0);
+            for ([_]cuda.DeviceBuffer{ parameter.values, parameter.first_moment, parameter.second_moment }) |buf| {
+                try buf.copyToHost(&ctx, std.mem.sliceAsBytes(probe));
+                try ctx.synchronize();
+                for (probe) |v| try std.testing.expectEqual(0, v);
+            }
+        } else {
+            try std.testing.expectEqual(@sqrt(ss), result.norm);
+            try std.testing.expectEqual(@as(f32, @floatCast(1 / (@sqrt(ss) + 1e-6))), result.scale);
+            try std.testing.expectEqual(2, result.loss);
+            try std.testing.expectEqual(2, result.active_a);
+            try std.testing.expectEqual(1, result.active_b);
+            try parameter.first_moment.copyToHost(&ctx, std.mem.sliceAsBytes(probe));
+            try ctx.synchronize();
+            for (g, probe) |v, m| {
+                const scaled = v * result.scale;
+                try std.testing.expectEqual(@mulAdd(f32, -0.9, scaled, scaled), m);
+            }
+        }
+    }
+}
+
+test "CUDA frozen vocabulary LoRA checkpoint replay preserves mixed residual gradients across rewinds" {
+    const Region = struct {
+        pub fn forward(_: @This(), t: *native.Tape, x: native.Row) !native.Row {
+            const h = try t.act(x, .sigmoid, 1);
+            return t.sum(x, try t.product(h, x, 16, 1));
+        }
+    };
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const n = 1024;
+    var input: [n]f32 = undefined;
+    var seed: [n]f32 = undefined;
+    for (&input, &seed, 0..) |*x, *v, i| {
+        x.* = direction(i, 6);
+        v.* = direction(i, 2);
+    }
+    var ref: [2][]const f32 = undefined;
+    var previous: usize = 0;
+    for (0..3) |pass| {
+        defer e.finishInvocation();
+        e.activations = if (pass == 0) .retained else .checkpointed;
+        var t = native.Tape{ .a = arena.allocator(), .e = &e, .record = pass != 2 };
+        const x = try t.input(&input);
+        const y = try t.region(x, Region{});
+        const z = try t.region(y, Region{});
+        const out = try t.sum(x, z);
+        if (pass == 0) previous = e.cursor else try std.testing.expect(e.cursor < previous);
+        const values = try t.read(out.v);
+        if (pass == 0) ref[0] = values else try std.testing.expectEqualSlices(f32, ref[0], values);
+        if (pass == 2) break;
+        try (try out.grad()).copyFromHost(&ctx, std.mem.asBytes(&seed));
+        try t.backward();
+        const dx = try t.read(try x.grad());
+        if (pass == 0) ref[1] = dx else try std.testing.expectEqualSlices(f32, ref[1], dx);
+    }
+    try std.testing.expectEqual(2, e.metrics.replayed_regions);
+}
+
+test "CUDA frozen vocabulary LoRA ordered token attention preserves projection midpoints" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer e.finishInvocation();
+    var t = native.Tape{ .e = &e, .a = arena.allocator() };
+    const n = 129;
+    const width = 72;
+    const a = try t.zeros(n * width / 2);
+    const input = try t.zeros(n * width);
+    const values = try t.zeros(n * width);
+    var rng = std.Random.DefaultPrng.init(54);
+    for (input, values) |*x, *v| {
+        x.* = rng.random().float(f32) * 3 - 1.5;
+        v.* = rng.random().float(f32) * 3 - 1.5;
+    }
+    for (a, 0..) |*angle, i| angle.* = @as(f32, @floatFromInt(i % 128)) / 32;
+    const rotated = try t.rotate(try t.input(input), a, n, width);
+    const out = try t.attention(rotated, rotated, try t.input(values), n, width, false);
+    const q = try t.read(rotated.v);
+    const y = try t.read(out.v);
+    const scale = 1 / @sqrt(@as(f32, width));
+    for (0..n) |i| {
+        const base = i * width;
+        for (0..width / 2) |j| {
+            const x = input[base + j];
+            const v = input[base + j + width / 2];
+            const angle = a[i * width / 2 + j];
+            try std.testing.expectEqual(native.bf(x * @cos(angle) - v * @sin(angle)), native.bf(q[base + j]));
+            try std.testing.expectEqual(native.bf(v * @cos(angle) + x * @sin(angle)), native.bf(q[base + j + width / 2]));
+        }
+        var prob: [n]f32 = undefined;
+        var max: f32 = -std.math.inf(f32);
+        for (&prob, 0..) |*p, j| {
+            var sum: f32 = 0;
+            for (0..width) |d| sum = @mulAdd(f32, q[base + d], q[j * width + d], sum);
+            p.* = sum * scale;
+            max = @max(max, p.*);
+        }
+        var total: f32 = 0;
+        for (&prob) |*p| {
+            p.* = @exp(p.* - max);
+            total += p.*;
+        }
+        var expected: [width]f32 = @splat(0);
+        for (prob, 0..) |p, j| for (&expected, values[j * width ..][0..width]) |*v, w| {
+            v.* += w * (p / total);
+        };
+        try std.testing.expectEqualSlices(f32, &expected, y[base..][0..width]);
+    }
+}

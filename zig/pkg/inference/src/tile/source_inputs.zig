@@ -127,6 +127,7 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/cuda_layer_norm.zig",
     "src/tile/families/native/cuda_local_relative_source.zig",
     "src/tile/families/native/cuda_normalization_epilogue.zig",
+    "src/tile/families/native/cuda_optimizer.zig",
     "src/tile/families/native/cuda_phases.zig",
     "src/tile/families/native/cuda_projection_epilogue.zig",
     "src/tile/families/native/cuda_projection_quant_matmul.zig",

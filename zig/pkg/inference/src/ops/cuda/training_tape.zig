@@ -82,6 +82,7 @@ pub const Engine = struct {
     scan: graph.regions.DeltaCore = undefined,
     readout: graph.regions.Program(graph.regions.Readout) = .{},
 
+    activations: graph.ActivationPolicy = .retained,
     slab: Buffer = .{},
     next: usize = 0,
     cursor: usize = 0,
@@ -93,6 +94,8 @@ pub const Engine = struct {
         bank_products: usize = 0,
         bank_uploads: usize = 0,
         label_readbacks: usize = 0,
+        update_reports: usize = 0,
+        replayed_regions: usize = 0,
         gradient_reuses: usize = 0,
         projection_calls: usize = 0,
         retained_scan_vjps: usize = 0,
@@ -176,6 +179,18 @@ pub const Engine = struct {
     // host staging data or rewinding device storage.
     pub fn finishInvocation(e: *Engine) void {
         e.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        e.rewind();
+    }
+
+    // A synchronous final report already drains all borrowed uploads.
+    pub fn finishWithReport(e: *Engine, result: Buffer, host: []u8) !void {
+        if (result.len != host.len) return error.InvalidShape;
+        try e.download(result, host);
+        e.metrics.update_reports += 1;
+        e.rewind();
+    }
+
+    fn rewind(e: *Engine) void {
         e.free_gradients.clearRetainingCapacity();
         e.used = 0;
         e.cursor = 0;
@@ -329,6 +344,58 @@ pub const Tape = struct {
     fn save(t: *Tape, result: Row, data: anytype) !void {
         if (t.record) try t.reverse_plan.saveResult(t.a, result, data);
     }
+    /// A region is pure with one differentiable input. Weights and
+    /// metadata outlive the pass. The last operation must own its output.
+    /// Stream order makes rewinding the device stack safe without a fence.
+    pub fn region(t: *Tape, x: Row, op: anytype) !Row {
+        const schedule = t.e.activations.schedule(t.record);
+        if (schedule == .capture) return op.forward(t, x);
+        const Op = @TypeOf(op);
+        const Replay = struct {
+            a: Allocator,
+            e: *Engine,
+            x: Row,
+            y: Row,
+            op: Op,
+            pub fn reverse(d: @This()) !void {
+                const e = d.e;
+                // Only boundary gradients may escape the rewind. Allocate
+                // both before the mark and isolate the local free list.
+                const dy = try d.y.grad();
+                _ = try d.x.grad();
+                const saved = e.free_gradients;
+                e.free_gradients = .empty;
+                const page = e.used;
+                const offset = e.cursor;
+                defer {
+                    e.free_gradients.deinit(e.a);
+                    e.free_gradients = saved;
+                    e.used = page;
+                    e.cursor = offset;
+                }
+                var local = Tape{ .a = d.a, .e = e };
+                const y = try d.op.forward(&local, d.x);
+                if (y.n != d.y.n or y.slot == d.x.slot or y.offset != 0) return error.InvalidCheckpointRegion;
+                try (try y.grad()).copyFromDevice(e.ctx, dy, dy.len);
+                try local.backward();
+                e.metrics.replayed_regions += 1;
+            }
+        };
+        const out = try t.row(x.n);
+        const page = t.e.used;
+        const offset = t.e.cursor;
+        defer {
+            t.e.used = page;
+            t.e.cursor = offset;
+        }
+        var forward = Tape{ .a = t.a, .e = t.e, .record = false };
+        const result = try op.forward(&forward, x);
+        if (result.n != x.n or result.v.ptr == x.v.ptr or result.offset != 0) return error.InvalidCheckpointRegion;
+        try out.v.copyFromDevice(t.e.ctx, result.v, out.v.len);
+        if (schedule == .checkpoint) try t.save(out, Replay{ .a = t.a, .e = t.e, .x = x, .y = out, .op = op });
+        return out;
+    }
+
     pub fn backward(t: *Tape) !void {
         try t.reverse_plan.backward();
     }
@@ -666,7 +733,8 @@ pub const Tape = struct {
         }
         fn normalize(d: @This(), x: Buffer, p: Buffer) !void {
             const scale = 1 / @sqrt(@as(f32, @floatFromInt(d.plan.shape.width)));
-            try d.e.launch(.softmax_rows_scaled_f32_vjp, d.plan.shape.rows * d.plan.heads, 256, .{ x.ptr, p.ptr, d.plan.shape.rows, bits(scale) });
+            const seed = if (p.len != 0) (try d.out.grad()).ptr else 0;
+            try d.e.launch(.thd_softmax_f32_ordered_vjp, d.plan.shape.rows * d.plan.heads, 256, .{ x.ptr, p.ptr, d.out.v.ptr, seed, d.plan.shape.rows, d.plan.shape.width, bits(scale) });
         }
         pub fn reverse(d: @This()) !void {
             const layout = try @import("buffer.zig").WorkspaceLayout(2).init(.{ d.p.len, d.q.v.len });
@@ -688,6 +756,15 @@ pub const Tape = struct {
     /// Vocabulary logits and their adjoint never leave the device. Return
     /// summed loss for reporting and seed the supervised rows with mean dX.
     pub fn seedReadout(t: *Tape, x: Row, m: Matrix, labels: []const i32) !f64 {
+        const losses = try t.seedReadoutDevice(x, m, labels);
+        const host = try t.read(losses);
+        t.e.metrics.label_readbacks += 1;
+        var total_loss: f64 = 0;
+        for (host) |v| total_loss += v;
+        if (!std.math.isFinite(total_loss)) return error.NonfiniteLoss;
+        return total_loss;
+    }
+    pub fn seedReadoutDevice(t: *Tape, x: Row, m: Matrix, labels: []const i32) !Buffer {
         const e = t.e;
         const ctx = e.ctx;
         const rows = labels.len;
@@ -695,9 +772,9 @@ pub const Tape = struct {
         for (labels) |id| if (id < 0 or id >= m.n) return error.InvalidTrainingLabel;
         const count = try std.math.mul(usize, rows, m.n);
         if (count > e.output.len / 4 or count > e.input.len / 2 or x.n > e.output.len / 4 or x.n > e.input.len / 2) return error.InvalidShape;
-        const layout = try @import("buffer.zig").WorkspaceLayout(3).init(.{ count * 4, rows * 4, rows * 4 });
-        const seed, const targets, const losses = try layout.bind(try e.reserve(layout.bytes, false));
-        const host = try t.a.alloc(f32, rows);
+        const layout = try @import("buffer.zig").WorkspaceLayout(2).init(.{ count * 4, rows * 4 });
+        const seed, const targets = try layout.bind(try e.reserve(layout.bytes, false));
+        const losses = try e.reserve(rows * 4, true);
         try targets.copyFromHost(ctx, std.mem.sliceAsBytes(labels));
         const features = x.v;
         for (e.readout.steps()) |step| switch (step.op) {
@@ -716,13 +793,7 @@ pub const Tape = struct {
             else => return error.InvalidTrainingGraph,
         };
         try e.accumulate(try x.grad(), try e.output.borrowRange(0, x.v.len));
-        try e.download(losses, std.mem.sliceAsBytes(host));
-        e.metrics.label_readbacks += 1;
-        var total_loss: f64 = 0;
-        for (host) |v| total_loss += v;
-        if (!std.math.isFinite(total_loss)) return error.NonfiniteLoss;
-
-        return total_loss;
+        return losses;
     }
     pub fn routed(t: *Tape, x: Row, weights: Row, plan: graph.RoutedFeedForward, experts: []const Expert) !Row {
         if (plan.groups.len == 0 or experts.len != plan.groups.len or weights.n != plan.order.len or plan.order.len > 65535) return error.InvalidShape;

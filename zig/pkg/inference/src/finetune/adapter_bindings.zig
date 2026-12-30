@@ -20,8 +20,7 @@ const native = @import("../ops/cuda/training_tape.zig");
 const st = @import("../models/safetensors.zig");
 const Buffer = @import("../ops/cuda/buffer.zig").DeviceBuffer;
 const slots = @import("cuda_adam_slots.zig");
-const Window = @import("cuda_gradient_window.zig").Window(1);
-const Norm = @import("../ops/cuda/training_math.zig");
+const adam = @import("../ops/cuda/adamw_f32.zig");
 const Projection = @import("ml").graph.training.adapters.Projection;
 const writer = @import("safetensors_checkpoint.zig");
 pub const Bank = struct {
@@ -35,18 +34,23 @@ pub const Bank = struct {
     values: []f32,
     parameter: slots.Parameter = .{},
     optimizer: slots.Update,
-    window: Window = .{},
-    reduction: Norm.Module,
-    norms: []f32,
-    gradients: []Buffer,
+    segments: ?adam.Segments = null,
+    active_a: u32 = 0,
+    active_b: u32 = 0,
     tensors: []writer.NamedTensor,
     pub fn init(a: A, reader: *st.ShardedReader, engine: *native.Engine, list: []const Projection, rank: usize, seed: u64) !Bank {
         var count: usize = 0;
-        for (list) |p| count += (@as(usize, p.inputs) + p.outputs) * rank;
-        var bank = Bank{ .a = a, .reader = reader, .engine = engine, .values = try a.alloc(f32, count), .tensors = try a.alloc(writer.NamedTensor, list.len * 2), .norms = try a.alloc(f32, list.len * 2), .gradients = try a.alloc(Buffer, list.len * 2), .optimizer = try slots.Update.init(a), .reduction = try Norm.Module.init(engine.ctx) };
+        for (list) |p| {
+            const size = try std.math.mul(usize, @as(usize, p.inputs) + p.outputs, rank);
+            count = try std.math.add(usize, count, size);
+        }
+        if (count == 0 or count > std.math.maxInt(u32)) return error.InvalidShape;
+        var bank = Bank{ .a = a, .reader = reader, .engine = engine, .values = try a.alloc(f32, count), .tensors = try a.alloc(writer.NamedTensor, list.len * 2), .optimizer = try slots.Update.init(a) };
         errdefer bank.deinit();
         @memset(bank.values, 0);
-        @memset(bank.norms, 0);
+        const offsets = try a.alloc(u32, list.len * 2 + 1);
+        defer a.free(offsets);
+        offsets[0] = 0;
         var rng = std.Random.DefaultPrng.init(seed);
         var start: usize = 0;
         for (list, 0..) |p, i| {
@@ -62,30 +66,31 @@ pub const Bank = struct {
                 }
                 bank.tensors[2 * i + j] = .{ .name = try std.fmt.allocPrint(a, "base_model.model.{s}.lora_" ++ letter ++ ".weight", .{p.module}), .data = data, .shape = shape };
                 start += size;
+                offsets[2 * i + j + 1] = @intCast(start);
             }
         }
         bank.parameter = try slots.Parameter.init(engine.a, engine.ctx, count, bank.values);
-        bank.window = try Window.init(a, engine.ctx, .{bank.parameter.gradient}, false, true);
+        bank.segments = try adam.Segments.init(engine.ctx, offsets);
         var offset: usize = 0;
         for (list, 0..) |p, i| {
             var pair: [2]Buffer = undefined;
+            var grads: [2]Buffer = undefined;
             for (0..2) |j| {
                 const n = bank.tensors[2 * i + j].data.len * 4;
                 pair[j] = try bank.parameter.values.borrowRange(offset, n);
-                bank.gradients[2 * i + j] = try bank.parameter.gradient.borrowRange(offset, n);
+                grads[j] = try bank.parameter.gradient.borrowRange(offset, n);
                 offset += n;
             }
-            try bank.params.put(a, p.module, .{ .values = .{ .a = pair[0], .b = pair[1] }, .gradients = .{ .a = bank.gradients[2 * i], .b = bank.gradients[2 * i + 1] }, .rank = @intCast(rank) });
+            try bank.params.put(a, p.module, .{ .values = .{ .a = pair[0], .b = pair[1] }, .gradients = .{ .a = grads[0], .b = grads[1] }, .rank = @intCast(rank) });
         }
         return bank;
     }
     pub fn deinit(b: *Bank) void {
         const ctx = b.engine.ctx;
         ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        b.window.deinit(ctx);
+        if (b.segments) |*s| s.deinit(ctx);
         b.optimizer.deinit(ctx);
         b.parameter.deinit(ctx);
-        b.reduction.deinit(ctx);
     }
     pub fn raw(b: *Bank, name: []const u8, size: usize) ![]const u8 {
         const found = try b.reader.findTensorMeta(name);
@@ -181,35 +186,18 @@ pub const Bank = struct {
         try b.engine.math.zeroF32(b.engine.ctx, b.parameter.gradient, @intCast(b.values.len));
     }
 
-    // Retain the individual norm scalars for coverage reporting. This readback
-    // is independent of rank. Gradients and moments stay device-resident.
-    pub fn norm(b: *Bank) !f64 {
-        const e = b.engine;
-        const bytes = b.norms.len * 4;
-        const offset = std.mem.alignForward(usize, bytes, 256);
-        if (offset >= e.workspace.len) return error.InvalidShape;
-        const results = try e.workspace.borrowRange(0, bytes);
-        const partial = try e.workspace.borrowRange(offset, e.workspace.len - offset);
-        for (b.gradients, 0..) |g, i| {
-            const n = g.len / 4;
-            try b.reduction.launchNorm(e.ctx, .chunks, partial, g, n);
-            try b.reduction.launchNorm(e.ctx, .finish, try results.borrowRange(i * 4, 4), partial, (n - 1) / 65536 + 1);
-        }
-        try results.copyToHost(e.ctx, std.mem.sliceAsBytes(b.norms));
-        try e.ctx.synchronize();
-        var ss: f64 = 0;
-        for (b.norms) |v| ss += @as(f64, v) * v;
-        return @sqrt(ss);
+    pub fn reduceAndClip(b: *Bank, losses: Buffer) !Buffer {
+        return b.optimizer.module.reduceAndClip(b.engine.ctx, b.segments.?, b.parameter.gradient, losses, b.engine.workspace, 1, 1e-6);
     }
-    pub fn update(b: *Bank, step: usize, lr: f32, clip: f32) !void {
-        try b.optimizer.run(b.engine.ctx, 1, .{b.parameter}, @intCast(step), lr, &b.window, clip);
+    pub fn update(b: *Bank, step: usize, lr: f32, report: Buffer) !void {
+        try b.optimizer.runGuarded(b.engine.ctx, b.parameter, @intCast(step), lr, report);
     }
-    pub fn active(b: *Bank, comptime factor: enum { a, b }) usize {
-        var n: usize = 0;
-        for (0..b.norms.len / 2) |i| if (b.norms[2 * i + @intFromBool(factor == .b)] > 0) {
-            n += 1;
-        };
-        return n;
+    pub fn reportUpdate(b: *Bank, result: Buffer) !@import("ml").graph.training.Update.Result {
+        var metrics: adam.Report = undefined;
+        try b.engine.finishWithReport(result, std.mem.asBytes(&metrics));
+        b.active_a = metrics.active_a;
+        b.active_b = metrics.active_b;
+        return .{ .loss = metrics.loss, .gradient_norm = metrics.norm, .scale = metrics.scale };
     }
     pub fn download(b: *Bank) !void {
         try b.parameter.values.copyToHost(b.engine.ctx, std.mem.sliceAsBytes(b.values));

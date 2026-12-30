@@ -57,6 +57,19 @@ test "layer VJP crosses frozen layers, replays the uncached prefix and stops at 
     try std.testing.expectError(error.InvalidLayerSchedule, LayerVjp.compile(3, 0, 3, 4));
 }
 
+/// A checkpoint carries one boundary value through a pure, shape-preserving
+/// region. Its original forward does not record intermediates. Reverse
+/// materializes them on a private tape after downstream adjoints arrive.
+pub const ActivationPolicy = enum {
+    retained,
+    checkpointed,
+
+    pub fn schedule(policy: ActivationPolicy, training: bool) enum { capture, checkpoint, discard } {
+        if (!training) return .discard;
+        return if (policy == .retained) .capture else .checkpoint;
+    }
+};
+
 /// Per-invocation adjoints for dynamic operations inside a planned region.
 /// Records and their captured views borrow the invocation arena. Consume each
 /// tape once, after all downstream regions have supplied their cotangents.
@@ -325,6 +338,21 @@ pub const Update = struct {
     }
 
     pub const Result = struct { loss: f64, gradient_norm: f64, scale: f32 };
+
+    /// Single-batch device lowering. The validation token includes the
+    /// decision to skip publication on nonfinite loss or gradient. No host
+    /// result may be required by applyGuarded. Read metrics only afterwards.
+    pub fn executeResident(plan: Update, executor: anytype) !Result {
+        if (plan.microbatches != 1) return error.UnsupportedAccumulation;
+        const losses = try executor.lossAndVjp(0);
+        const token = try executor.reduceAndClip(.mean, losses);
+        try executor.applyGuarded(token);
+        const result = try executor.report(token);
+        if (!std.math.isFinite(result.loss)) return error.NonFiniteTrainingLoss;
+        if (!std.math.isFinite(result.gradient_norm) or result.gradient_norm < 0) return error.NonFiniteTrainingGradient;
+        if (!(result.scale >= 0 and result.scale <= 1)) return error.InvalidOptimizerState;
+        return result;
+    }
 
     pub fn execute(plan: Update, executor: anytype) !Result {
         return plan.run(executor, true);
@@ -1076,4 +1104,36 @@ test "routed FFN plan omits inactive experts and preserves the forward reduction
     try std.testing.expectEqual(3, p.groups.len);
     try std.testing.expectEqualDeep(RoutedFeedForward.Group{ .expert = 4, .start = 3, .count = 3 }, p.groups[2]);
     try std.testing.expectError(error.InvalidTrainingRoute, RoutedFeedForward.compile(arena.allocator(), &.{ 1, 1 }, 2, 3));
+}
+
+test "resident update reports only after guarded publication and rejects unsupported windows" {
+    const Device = struct {
+        stage: u8 = 0,
+        pub fn lossAndVjp(d: *@This(), index: usize) !u32 {
+            try std.testing.expectEqual(0, index);
+            d.stage = 1;
+            return 31;
+        }
+        pub fn reduceAndClip(d: *@This(), op: Reduction, values: u32) !u32 {
+            try std.testing.expectEqual(Reduction.mean, op);
+            try std.testing.expectEqual(31, values);
+            try std.testing.expectEqual(1, d.stage);
+            d.stage = 2;
+            return 42;
+        }
+        pub fn applyGuarded(d: *@This(), token: u32) !void {
+            try std.testing.expectEqual(42, token);
+            try std.testing.expectEqual(2, d.stage);
+            d.stage = 3;
+        }
+        pub fn report(d: *@This(), token: u32) !Update.Result {
+            try std.testing.expectEqual(42, token);
+            try std.testing.expectEqual(3, d.stage);
+            return .{ .loss = 1, .gradient_norm = std.math.inf(f64), .scale = -1 };
+        }
+    };
+    var d = Device{};
+    try std.testing.expectError(error.UnsupportedAccumulation, (Update{ .microbatches = 2 }).executeResident(&d));
+    try std.testing.expectEqual(0, d.stage);
+    try std.testing.expectError(error.NonFiniteTrainingGradient, (Update{}).executeResident(&d));
 }

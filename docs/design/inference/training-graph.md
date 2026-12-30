@@ -60,6 +60,13 @@ Several lowerings share this contract.
   `training.ReverseTape`. The native CUDA tape and the typed Metal
   sequence tape share reverse dispatch. A backend still owns the
   derivative of each operation and the lifetime of its operands.
+  For pure, shape-preserving regions, `training.ActivationPolicy`
+  selects recording, checkpoint replay or evaluation without recording.
+  The CUDA lowering retains the input and one owned output per checkpoint.
+  Reverse reuses the same layer function, binds the output cotangent and
+  runs a private tape. Boundary gradients are allocated before the local
+  workspace mark. Local gradient buffers cannot escape through the parent
+  free list when the region rewinds.
 * `training.LowRank` schedules both forward products and the four
   adjoint products. The CUDA tape shares an immutable FP32 input
   across projections on the same tape. Each projection saves its
@@ -71,6 +78,10 @@ Several lowerings share this contract.
   contractions own the complete KV group reduction. P stays live across
   both passes. The softmax VJP overwrites dP only after dV consumes P.
   The same plan handles masked decoder and unmasked vision attention.
+  In the ordered FP32 schedule, scores use a chain of fused multiply-adds.
+  The softmax scales before subtracting the maximum and sums in key order.
+  Value contractions round products before adding. The softmax adjoint
+  uses the dot product of the saved context and its incoming gradient.
 * `training.RoutedFeedForward` groups active experts and orders
   gather, expansion, activation, projection and reduction in both
   directions. The planner validates the grouping before a device
@@ -89,9 +100,14 @@ Several lowerings share this contract.
   supplies a mean loss seed without a trainable head.
 * Qwen4 binds these programs to the live decoder and vision graph.
   `training.Update` orders the loss, gradient norm, clipping and
-  optimizer step. CUDA keeps factors, gradients and AdamW moments
-  resident. The host reads per-factor norm scalars for clipping and
-  coverage. Gemma vocabulary training uses the readout lowering.
+  optimizer step. For a single resident batch, `executeResident` passes a
+  device validation result from reduction to publication. CUDA reduces
+  contiguous factor pairs in 65,536-element chunks, combines the rounded
+  factor norms in FP64 and counts active factors on device. A negative
+  scale rejects the entire update on nonfinite loss or gradient. The
+  slot lowering fuses clipping with AdamW after checking the gradient's
+  last use. The only training read is a 32-byte report after publication
+  on SM120/121. Gemma vocabulary training uses the readout lowering.
 
 The CUDA tape borrows projection outputs, saved intermediates and
 adjoints from invocation-scoped device storage. A slice aliases both

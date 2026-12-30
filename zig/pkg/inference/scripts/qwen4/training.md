@@ -246,9 +246,28 @@ There are still host boundaries. Zig prepares the input embeddings,
 image and position data. On SM120/121, CUDA selects the top eight
 experts, groups their token rows and executes both projection directions
 without reading the IDs back. Other CUDA targets retain the cuBLAS path
-with one ID read per decoder block. Training reads per-label losses and
-one norm per factor. Evaluation and generation read logits. The tape drains its stream at
-invocation end. No projection output crosses the host during training.
+with one ID read per decoder block. Evaluation and generation read logits.
+Training publishes one 32-byte report per update after the guarded CUDA
+optimizer finishes. The report contains the mean loss, gradient norm,
+scale and active A/B counts. No projection output crosses the host
+during training.
+
+The segmented reduction batches the two norm launches per factor into
+two grids across all 1,408 factors in a joint update. A third kernel
+sums squared norms in order using FP64, counts active factors and
+checks the loss and gradient. The final kernel fuses clipping with
+AdamW and skips all writes to weights and moments on rejection.
+On SM121 the report is the only device-to-host transfer during an
+update. Checkpoint writes and validation use separate transfers.
+The CUDA counters distinguish `update_reports` from the earlier
+`label_readbacks`.
+
+`--activations retained` saves layer intermediates on the CUDA tape.
+This is the default. Use `--activations checkpointed` for a smaller
+device footprint. Each checkpoint saves the layer boundary and
+recomputes the interior once on a private tape during backward. The
+joint plan replays 27 vision and 40 decoder blocks per update. Both
+modes discard the interiors of evaluation blocks.
 
 The following resource counts are for the original device implementation.
 The generated token-major attention family uses 16×16 tiles. On SM121
@@ -259,7 +278,117 @@ entries retained their register, stack and spill counts. None of the
 
 #### Joint LoRA on document scans
 
-##### SM121 device routing and ordered normalization
+##### Extended joint LoRA comparison on one GB10
+
+| Engine | 128 updates, s | Mean s/update | Peak GiB | Held-out NLL | Correct tokens | Exact pages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Zig/CUDA v5 | 177.77 | 1.389 | 31.38 | 1.0251 → 0.6762 | 124 → 140 of 156 | 32 → 48 of 64 |
+| Optimized PyTorch | 617.56 | 4.825 | 70.98 | 1.0247 → 0.6435 | 129 → 140 of 156 | 37 → 48 of 64 |
+
+The native run processed 3.47× as many updates per second and reported
+55.8% lower peak allocation. Excluding the first update, median times
+were 1.387 s and 4.754 s respectively. Both finished with the same
+exact and token counts. PyTorch had lower final loss. The earlier v4
+native run scored one more exact page and lower loss than v5.
+
+The full native process took 284.99 s. All 704 A and B factors were
+active on the last update. Across training and validation, 19,287,040
+route selections required no ID reads. The tape returned 128 update
+reports (4,096 bytes total) and 128 sets of evaluation logits.
+Reloading the adapter reproduced the final scores.
+
+Both engines used the same RadixArk Qwen4-35B-A3B-NVFP4 shards, 128
+unique training pages in file order, 64 disjoint held-out pages, 16
+balanced classes and the longer prompt. Inputs had 235 or 236 positions.
+Joint rank-four adapters covered 704 projections, with zero B factors,
+identical starting A values, learning rate 0.0001, global clipping at
+one and AdamW without weight decay. The offline reference used PyTorch
+2.13.0+cu130, SDPA, grouped expert matmuls, fused AdamW, Flash Linear
+Attention and causal-conv1d. It retained expanded active experts for
+backward, the fastest configuration in the earlier short comparison.
+Native CUDA used retained activations and the packed expert kernels.
+
+The native timer includes image preparation and the final stream
+drain. PyTorch timers cover synchronized updates on prebuilt batches,
+excluding logging and gradient-connectivity checks. Both exclude model
+load, validation and checkpoint writes. Peaks compare the native CUDA
+allocation ledger with PyTorch's peak allocated tensor memory. Neither
+counter measures whole-system RAM. The GB10 was shared. Five-second
+sampling caught a separate CUDA context up to 348 MiB during the
+PyTorch run. No other context appeared in the native samples.
+
+Exact match covers all teacher-forced label tokens including turn end.
+The starting predictions differ between engines. A single run with
+64 held-out pages cannot establish a quality ranking.
+
+##### Ordered attention and device clipping on SM121
+
+The accuracy audit used the same 320-patch invoice and first vision
+block as the v4 investigation. It compared every component of the
+rotated queries and every context output against the earlier Zig
+implementation. Attention received identical query, key and value
+tensors. The second trial used double-precision device trigonometry
+and exponentials rounded to FP32. The final version used the Zig
+runtime's reduced-angle polynomials and shared the FP32 exponential
+with the routed SiLU kernel.
+
+| Schedule | Rotary FP32 differences | Rotary BF16 differences | Attention FP32 differences | Attention BF16 differences |
+| --- | ---: | ---: | ---: | ---: |
+| v4 | 25,567 | 5 | 326,065 | 33 |
+| Ordered reductions with double-precision functions | 715 | 0 | 68,273 | 4 |
+| Ordered v5 | 0 | 0 | 0 | 0 |
+
+Each comparison covered 368,640 elements. The audit stops at the
+first block. It does not establish numerical parity for the full model.
+
+CUDA 13.0 on SM121 reported 24 registers and no stack frame for rotary,
+versus 22 registers and 32 stack bytes in v4 and 30 registers and 40
+stack bytes in the double-precision trial. The context kernel went from
+35 to 33 registers, the grouped adjoint from 35 to 36. The ordered
+softmax uses 32. The two reduction grids, clipping kernel and guarded
+AdamW use 40, 36, 36 and 21 registers respectively. None spilled. The
+shared SiLU exponential regenerated the original routed projection PTX
+byte for byte.
+
+On equal inputs the next vision GELU changed 24 BF16 values out of
+1,377,280 in the first block. Comparing each block against the earlier
+Zig tanh formula on its own CUDA input found 429 BF16 differences
+across 27 blocks. The three invoice losses were 2.07804, 2.21837 and
+2.40373. The first report took 51.94 s and the two warm updates took
+0.808 and 0.801 s. The tape transferred 96 bytes for three post-update
+reports. The earlier 24-byte figure excluded the separate factor norm
+copies, which added 5,632 bytes per update.
+
+With the v4 attention schedule unchanged, the device optimizer reproduced all 16 step
+losses and gradient norms from the earlier four-class run. The adapter
+and optimizer files were byte-identical. CUDA tests also exercised
+misaligned multi-chunk factors and checked that nonfinite loss or
+gradient leaves the weights and both moments untouched.
+
+##### Four-class activation memory
+
+The task and rank match the earlier four-class comparison below.
+Each run performed 16 updates and included evaluation before and after
+training. Both v5 runs reduced held-out token NLL from 4.374 to 0.378,
+with 14/16 tokens correct and 6/8 exact pages.
+
+| Native mode | Warm mean s/update | Synchronized s/update | Peak GiB |
+| --- | ---: | ---: | ---: |
+| Retained | 0.849 | 0.855 | 27.57 |
+| Checkpointed | 1.089 | 1.089 | 23.13 |
+
+Replaying all 67 blocks saved 4.44 GiB at a cost of 28% more warm
+update time. The replayed run used 1.97 GiB less than the earlier
+25.10 GiB host-grouped path while retaining all packed experts on the
+GPU. Both v5 paths wrote identical adapter and optimizer bytes, and
+every loss and gradient norm matched. Warm times cover updates 2–16.
+The synchronized window includes all updates. A separate process
+resumed a retained one-step v5 checkpoint in checkpointed mode.
+Steps 2–16 reproduced every loss and gradient norm and the final
+adapter and optimizer bytes. All 704 initial A matrices matched
+the initialization used for the extended PyTorch comparison.
+
+##### Earlier v4 device routing and ordered normalization
 
 We trained rank-four LoRA on all 704 decoder and vision targets of
 RadixArk Qwen4-35B-A3B-NVFP4. The longer run used eight training pages
@@ -396,7 +525,7 @@ classes, with 32 held out. Inputs had 152 or 153 positions. The synchronized upd
 (1.324 s/update) and peaked at 28.48 GiB. Held-out token NLL fell from
 0.771 to 0.365, correct tokens rose from 63/78 to 69/78 and exact
 pages rose from 17/32 to 23/32. Reloading the adapter reproduced the
-final scores. The PyTorch timings above cover only the four-class task.
+final scores. These earlier PyTorch timings cover only the four-class task.
 
 Follow the [live build instructions](#run-a-live-plan) to set `trainer`.
 In `zig/pkg/inference`, use fresh directories with the RVL-CDIP scans
@@ -415,6 +544,8 @@ ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint full/train.jsonl joint6
 python3 scripts/qwen4/training_fixture.py long --documents field-docs --long-documents
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint long/train.jsonl joint128 \
   --steps 128 --eval-dataset long/eval.jsonl
+ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl checkpointed \
+  --steps 16 --eval-dataset scans/eval.jsonl --activations checkpointed
 
 # Optional comparison with the same one-step initialization
 compare_qwen4_joint() {
@@ -424,6 +555,8 @@ compare_qwen4_joint() {
 compare_qwen4_joint --fused --retain-experts
 compare_qwen4_joint --fused
 compare_qwen4_joint
+python3 scripts/qwen4/benchmark_live.py "$MODEL_DIR" seed \
+  long/train.jsonl long/eval.jsonl --steps 128 --fused --retain-experts
 ```
 
 #### Earlier invoice comparison through v3
@@ -535,10 +668,11 @@ optimizer checkpoint. Resume uses a total step count. Keep the same
 training records, rank, scope, learning rate and base. The identity
 covers the plan, head and target projection bytes, tokenized training
 inputs, images and optimizer settings. It does not hash every frozen
-expert. The trainer uses optimizer identity v4, with separate
+expert. Ordered rotary and attention arithmetic changes the optimizer
+trajectory. The trainer uses optimizer identity v5, with separate
 identities for grouped CUDA and cuBLAS arithmetic. Start a fresh run
-when upgrading from earlier optimizer states. Adapter
-weights keep the same PEFT layout. In the earlier decoder test, resuming
+when upgrading from earlier optimizer states. Adapter weights keep
+the same PEFT layout. In the earlier decoder test, resuming
 after one step reproduced the uninterrupted two-step adapter byte for
 byte. A changed learning rate was rejected.
 

@@ -123,6 +123,43 @@ const Block = struct {
         const layer = try m.child(s);
         return m.t.norm(x, try layer.f(".weight", 1152), try layer.f(".bias", 1152), 1152, 0);
     }
+    const VisionLayer = struct {
+        base: []const u8,
+        bank: *Bank,
+        angles: []const f32,
+        pub fn forward(op: @This(), t: *Tape, input: Row) !Row {
+            const b = Block{ .t = t, .bank = op.bank, .base = op.base };
+            const count = input.n / 1152;
+            const angles = op.angles;
+            var h = input;
+            const quantized = try b.proj("attn.qkv", try b.norm("norm1", h), 1152, 3456);
+            const q = try t.rotate(try t.slice(quantized, 3456, 0, 1152), angles, count, 72);
+            const k = try t.rotate(try t.slice(quantized, 3456, 1152, 1152), angles, count, 72);
+            const att = try t.attention(q, k, try t.slice(quantized, 3456, 2304, 1152), count, 72, false);
+            h = try t.sum(h, try b.proj("attn.proj", att, 1152, 1152));
+            const up = try b.proj("mlp.linear_fc1", try b.norm("norm2", h), 1152, 4304);
+            return t.sum(h, try b.proj("mlp.linear_fc2", try t.act(up, .gelu_tanh, 1), 4304, 1152));
+        }
+    };
+    const DecoderLayer = struct {
+        base: []const u8,
+        bank: *Bank,
+        ex: Example,
+        index: usize,
+        pub fn forward(op: @This(), t: *Tape, input: Row) !Row {
+            const layer = Block{ .t = t, .bank = op.bank, .base = op.base };
+            const ex = op.ex;
+            const i = op.index;
+            var res = input;
+            const att = try layer.child("attn_hyper_connection.");
+            const h, const normed = try att.mix(res);
+            const mixed = if (@import("../architectures/qwen4_ops.zig").isAttentionLayer(i)) try (try layer.child("self_attn.")).attention(h, ex) else try (try layer.child("linear_attn.")).recurrent(h);
+            res = try att.inject(res, normed, mixed);
+            const ffn = try layer.child("mlp_hyper_connection.");
+            const ff, const nf = try ffn.mix(res);
+            return ffn.inject(res, nf, try (try layer.child("mlp.")).moe(ff));
+        }
+    };
     fn image(m: Block, bytes: []const u8) !Row {
         const t = m.t;
         const a = t.a;
@@ -150,13 +187,7 @@ const Block = struct {
         };
         for (0..27) |i| {
             const b = try m.child(try std.fmt.allocPrint(a, "blocks.{d}.", .{i}));
-            const quantized = try b.proj("attn.qkv", try b.norm("norm1", h), 1152, 3456);
-            const q = try t.rotate(try t.slice(quantized, 3456, 0, 1152), angles, count, 72);
-            const k = try t.rotate(try t.slice(quantized, 3456, 1152, 1152), angles, count, 72);
-            const att = try t.attention(q, k, try t.slice(quantized, 3456, 2304, 1152), count, 72, false);
-            h = try t.sum(h, try b.proj("attn.proj", att, 1152, 1152));
-            const up = try b.proj("mlp.linear_fc1", try b.norm("norm2", h), 1152, 4304);
-            h = try t.sum(h, try b.proj("mlp.linear_fc2", try t.act(up, .gelu_tanh, 1), 4304, 1152));
+            h = try t.region(h, VisionLayer{ .base = b.base, .bank = m.bank, .angles = angles });
         }
         const merged = try m.proj("merger.linear_fc1", try m.norm("merger.norm", h), 4608, 4608);
         return m.proj("merger.linear_fc2", try t.act(merged, .gelu, 1), 4608, 2048);
@@ -280,22 +311,18 @@ const Block = struct {
             const layer = try m.child(try std.fmt.allocPrint(a, "layers.{d}.", .{i}));
             errdefer std.log.err("decoder layer {d}", .{i});
             if (i == 1) res = try (try layer.child("ple.")).ple(res, ex.ids);
-            const att = try layer.child("attn_hyper_connection.");
-            const h, const normed = try att.mix(res);
-            const mixed = if (@import("../architectures/qwen4_ops.zig").isAttentionLayer(i)) try (try layer.child("self_attn.")).attention(h, ex) else try (try layer.child("linear_attn.")).recurrent(h);
-            res = try att.inject(res, normed, mixed);
-            const ffn = try layer.child("mlp_hyper_connection.");
-            const ff, const nf = try ffn.mix(res);
-            res = try ffn.inject(res, nf, try (try layer.child("mlp.")).moe(ff));
+            res = try t.region(res, DecoderLayer{ .base = layer.base, .bank = m.bank, .ex = ex, .index = i });
         }
         const rows = @max(1, ex.labels.len);
         const last = res.sub((ex.ids.len - rows) * 8192, rows * 8192);
         return (try (try m.child("hyper_connection_mixer.")).mix(last))[0];
     }
 };
+const Buffer = @import("../ops/cuda/buffer.zig").DeviceBuffer;
 const Metrics = struct { single_token: usize = 0, trimmed_first: usize = 0, nll: f64 = 0, correct: usize = 0, exact: usize = 0, labels: usize = 0, records: usize = 0 };
-fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, training: bool, tok: ?Tokenizer, next: ?*i32) !Metrics {
-    defer bank.engine.finishInvocation();
+fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, losses: ?*Buffer, tok: ?Tokenizer, next: ?*i32) !Metrics {
+    const training = losses != null;
+    defer if (!training) bank.engine.finishInvocation();
     var encoder = Tape{ .a = a, .e = bank.engine, .record = training };
     var trunk = encoder;
     var head = encoder;
@@ -309,7 +336,7 @@ fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, training: bool, t
             const matrix = try bank.matrix(a, "lm_head", 2048, tokens.vocab_size);
             if (training) {
                 if (bound.plan.readout != .features or next != null) return error.InvalidTrainingGraph;
-                stats.nll = try head.seedReadout(hidden.?, matrix, ex.labels);
+                losses.?.* = try head.seedReadoutDevice(hidden.?, matrix, ex.labels);
                 continue;
             }
             const logits = try head.read((try head.linear(hidden.?, matrix, null)).v);
@@ -359,25 +386,20 @@ const Step = struct {
     ex: Example,
     step: usize,
     lr: f32,
-    scale: f32 = 1,
-    pub fn lossAndVjp(d: *Step, _: usize) !f64 {
+    pub fn lossAndVjp(d: *Step, _: usize) !Buffer {
         try d.bank.zero();
-        const r = try execute(d.a, d.bank, d.bound, d.ex, true, null, null);
-        return r.nll / @as(f64, @floatFromInt(r.labels));
+        var losses: Buffer = .{};
+        _ = try execute(d.a, d.bank, d.bound, d.ex, &losses, null, null);
+        return losses;
     }
-    pub fn reduce(_: *Step, _: Graph.Reduction) !void {}
-    pub fn norm(d: *Step) !f64 {
-        return d.bank.norm();
+    pub fn reduceAndClip(d: *Step, _: Graph.Reduction, losses: Buffer) !Buffer {
+        return d.bank.reduceAndClip(losses);
     }
-    pub fn accumulate(_: *Step, _: usize, _: u32) !void {
-        return error.UnsupportedAccumulation;
+    pub fn applyGuarded(d: *Step, token: Buffer) !void {
+        try d.bank.update(d.step, d.lr, token);
     }
-    pub fn clip(d: *Step, n: f64) !f32 {
-        d.scale = @floatCast(@min(1, 1 / (n + 1e-6)));
-        return d.scale;
-    }
-    pub fn apply(d: *Step) !void {
-        try d.bank.update(d.step, d.lr, d.scale);
+    pub fn report(d: *Step, token: Buffer) !Graph.Update.Result {
+        return d.bank.reportUpdate(token);
     }
 };
 const Dir = std.Io.Dir;
@@ -418,6 +440,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const io = init.io;
     var rank: u32 = 4;
     var steps: usize = 1;
+    var activations: Graph.ActivationPolicy = .retained;
     const generating = std.mem.eql(u8, args[1], "generate-live");
     var limit: usize = 8;
     const scoring = std.mem.eql(u8, args[1], "score-live");
@@ -435,6 +458,8 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             limit = try std.fmt.parseInt(usize, val, 10);
         } else if (scoring or generating) {
             return error.InvalidArguments;
+        } else if (std.mem.eql(u8, option, "--activations")) {
+            activations = std.meta.stringToEnum(Graph.ActivationPolicy, val) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, option, "--eval-dataset")) {
             eval_path = val;
         } else if (std.mem.eql(u8, option, "--resume-state")) {
@@ -463,7 +488,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer ctx.deinit();
     var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(&ctx);
     defer blas.deinit();
-    var e = native.Engine{ .a = init.gpa, .ctx = &ctx, .blas = &blas };
+    var e = native.Engine{ .activations = activations, .a = init.gpa, .ctx = &ctx, .blas = &blas };
     defer e.deinit();
     try e.init();
     var bank = try Bank.init(a, base.shards, &e, bound.projections, rank, 7);
@@ -493,7 +518,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         if (validation.items.len == 0) return error.EmptyEvaluationBatch;
     }
     var hash = state.Hasher.init(.{});
-    hash.update(if (native.ExpertBank.deviceSupported(&ctx)) "adapter-adamw-clip-1-resident-v4" else "adapter-adamw-clip-1-cublas-v4");
+    hash.update(if (native.ExpertBank.deviceSupported(&ctx)) "adapter-adamw-clip-1-resident-v5" else "adapter-adamw-clip-1-cublas-v5");
     hash.update(&digest);
     hash.update(&projections);
     hash.update(bound.json);
@@ -516,8 +541,10 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         var arena = std.heap.ArenaAllocator.init(init.gpa);
         defer arena.deinit();
         var d = Step{ .a = arena.allocator(), .ex = examples.items[step % examples.items.len], .bank = &bank, .bound = bound, .step = step + 1, .lr = rate };
-        const r = try (Graph.Update{}).execute(&d);
-        std.debug.print("step={d} loss={d} norm={d} active={d}/{d}\n", .{ step + 1, r.loss, r.gradient_norm, bank.active(.b), bound.projections.len });
+        // Success drains the stream with the post-update metrics.
+        errdefer bank.engine.finishInvocation();
+        const r = try (Graph.Update{}).executeResident(&d);
+        std.debug.print("step={d} loss={d} norm={d} active={d}/{d}\n", .{ step + 1, r.loss, r.gradient_norm, bank.active_b, bound.projections.len });
     }
 
     try update_window.finish(&ctx, steps - completed);
@@ -531,7 +558,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     for (modules, bound.projections) |*dest, p| dest.* = p.module;
     const config = try std.json.Stringify.valueAlloc(a, .{ .base_model_name_or_path = path, .peft_type = "LORA", .task_type = "CAUSAL_LM", .r = rank, .lora_alpha = rank, .bias = "none", .lora_dropout = 0, .inference_mode = true, .target_modules = modules }, .{});
     inline for (.{ "adapter_config.json", "plan.json" }, .{ config, bound.json }) |file, bytes| try Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out, file }), .data = bytes });
-    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .steps = steps, .resumed_from = completed, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active(.b), .active_a = bank.active(.a), .cuda = e.metrics, .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak, .before = before, .after = after, .reload_exact = true });
+    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .steps = steps, .resumed_from = completed, .activations = activations, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active_b, .active_a = bank.active_a, .cuda = e.metrics, .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak, .before = before, .after = after, .reload_exact = true });
     try stage.publish(output);
 }
 const state = @import("cuda_lora_state.zig");
@@ -541,7 +568,7 @@ fn evaluate(a: A, bank: *Bank, bound: plans.Bound, examples: []const Example, to
     for (examples) |ex| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const r = try execute(arena.allocator(), bank, bound, ex, false, tok, null);
+        const r = try execute(arena.allocator(), bank, bound, ex, null, tok, null);
         inline for (@typeInfo(Metrics).@"struct".field_names) |field| @field(total, field) += @field(r, field);
     }
     total.nll /= @as(f64, @floatFromInt(total.labels));
@@ -575,7 +602,7 @@ fn generate(init: std.process.Init, bank: *Bank, bound: plans.Bound, examples: [
             const a = arena.allocator();
             const ex = try Example.withPositions(a, ids[0..n], &.{}, prompt.visual);
             var next: i32 = undefined;
-            _ = try execute(a, bank, bound, ex, false, null, &next);
+            _ = try execute(a, bank, bound, ex, null, null, &next);
             if (next == tokens.turn_end or next == tokens.end_of_text) {
                 stop = next;
                 break;

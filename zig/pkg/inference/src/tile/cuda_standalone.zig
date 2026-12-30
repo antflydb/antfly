@@ -422,7 +422,13 @@ pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decode
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };
 pub const merged_lora_q8 = nativeProfile("merged_lora_q8", "merged_lora_q8.ptx", "merged_lora_q8.cu", 80, merged_lora_q8_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const adamw_f32_entries = .{ .update = "antfly_adamw_f32_fused_moments" };
+pub const adamw_f32_entries = .{
+    .update = "antfly_adamw_f32_fused_moments",
+    .guarded = "antfly_adamw_f32_guarded_scale",
+    .chunks = "antfly_segment_norm_chunks_f32_512",
+    .finish = "antfly_segment_norm_finish_f32_512",
+    .clip = "antfly_norm_clip_pairs_f64_ordered",
+};
 pub const adamw_f32 = nativeProfile("adamw_f32", "adamw_f32.ptx", "adamw_f32.cu", 80, adamw_f32_entries, &.{ "--fmad=false", "-std=c++17" });
 
 pub const softcapped_cross_entropy_entries = .{
@@ -596,6 +602,7 @@ pub const GatedProduct = struct {
 
 pub const bidirectional_delta_training_entries = .{
     .norm_ordered_f32 = "antfly_row_norm_ordered_f32_vjp",
+    .thd_softmax_f32_ordered_vjp = "antfly_thd_softmax_f32_ordered_vjp",
     .thd_score_f32 = "antfly_thd_score_f32",
     .thd_context_f32 = "antfly_thd_context_f32",
     .thd_grouped_adjoint_f32 = "antfly_thd_grouped_adjoint_f32",
