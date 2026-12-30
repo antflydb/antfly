@@ -276,6 +276,7 @@ pub const cuda_source =
     \\__device__ __forceinline__ bool better(float v, unsigned i, float best, unsigned best_i) {
     \\  return v > best || (v == best && i < best_i);
     \\}
+    \\template <bool B> struct Checked { static constexpr bool value = B; };
     \\template <class Head, class Input>
     \\__device__ __forceinline__ void top1_partial(const Input *x, const unsigned short *w, float *partial, unsigned *indices, const unsigned *suppress, unsigned rows, unsigned suppress_count, unsigned K, unsigned N) {
     \\  extern __shared__ __align__(16) unsigned char shared[];
@@ -304,21 +305,28 @@ pub const cuda_source =
     \\    best[j] = -INFINITY;
     \\    best_i[j] = 0xffffffffu;
     \\  }
+    \\  // Only the warps owning a suppressed row test the set (a warp-uniform
+    \\  // branch): the rest admit without it.
+    \\  const auto admit = [&](auto checked) {
     \\#pragma unroll
-    \\  for (unsigned i = 0; i < Head::frag_m; ++i)
+    \\    for (unsigned i = 0; i < Head::frag_m; ++i)
     \\#pragma unroll
-    \\    for (unsigned j = 0; j < Head::frag_n; ++j)
+    \\      for (unsigned j = 0; j < Head::frag_n; ++j)
     \\#pragma unroll
-    \\      for (unsigned e = 0; e < 4; ++e) {
-    \\        const unsigned m = m0 + warp_m * (Head::frag_m * 16) + i * 16 + (lane >> 2) + (e >> 1) * 8;
-    \\        const float v = tile.acc[i][j][e];
-    \\        bool ok = m < N && v == v && v >= lowest && !((suppressed >> (i * 2 + (e >> 1))) & 1u);
-    \\        const unsigned slot = j * 2 + (e & 1u);
-    \\        if (ok && better(v, m, best[slot], best_i[slot])) {
-    \\          best[slot] = v;
-    \\          best_i[slot] = m;
+    \\        for (unsigned e = 0; e < 4; ++e) {
+    \\          const unsigned m = m0 + warp_m * (Head::frag_m * 16) + i * 16 + (lane >> 2) + (e >> 1) * 8;
+    \\          const float v = tile.acc[i][j][e];
+    \\          bool ok = m < N && v == v && v >= lowest;
+    \\          if (decltype(checked)::value) ok = ok && !((suppressed >> (i * 2 + (e >> 1))) & 1u);
+    \\          const unsigned slot = j * 2 + (e & 1u);
+    \\          if (ok && better(v, m, best[slot], best_i[slot])) {
+    \\            best[slot] = v;
+    \\            best_i[slot] = m;
+    \\          }
     \\        }
-    \\      }
+    \\  };
+    \\  if (__any_sync(0xffffffffu, suppressed != 0)) admit(Checked<true>{});
+    \\  else admit(Checked<false>{});
     \\  // Lanes sharing an input column differ in their upper three lane bits.
     \\#pragma unroll
     \\  for (unsigned j = 0; j < per_n; ++j)
