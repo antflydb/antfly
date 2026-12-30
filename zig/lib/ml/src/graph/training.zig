@@ -985,12 +985,28 @@ pub const RoutedFeedForward = struct {
         auto,
         grouped,
         packed_tiles,
+        ordered_tiles,
 
-        pub fn resolve(requested: Schedule, supports_packed: bool) !Schedule {
+        pub const Support = enum { grouped, packed_tiles, ordered_tiles };
+
+        /// Legacy resident adapters predate the ordered schedule. Keep
+        /// their serial K order when loading on a newer device.
+        pub fn forAdapter(requested: Schedule, saved: Schedule, support: Support) !Schedule {
+            if (requested != .auto) return requested.resolve(support);
+            if (support == .grouped) return .grouped;
+            return if (saved == .auto) .packed_tiles else saved.resolve(support);
+        }
+
+        pub fn resolve(requested: Schedule, support: Support) !Schedule {
             return switch (requested) {
-                .auto => if (supports_packed) .packed_tiles else .grouped,
+                .auto => switch (support) {
+                    .grouped => .grouped,
+                    .packed_tiles => .packed_tiles,
+                    .ordered_tiles => .ordered_tiles,
+                },
                 .grouped => .grouped,
-                .packed_tiles => if (supports_packed) .packed_tiles else error.UnsupportedExpertSchedule,
+                .packed_tiles => if (support != .grouped) .packed_tiles else error.UnsupportedExpertSchedule,
+                .ordered_tiles => if (support == .ordered_tiles) .ordered_tiles else error.UnsupportedExpertSchedule,
             };
         }
     };

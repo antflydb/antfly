@@ -243,7 +243,7 @@ operands round to BF16. Training keeps logits, their adjoints, LoRA
 factors, gradients and AdamW moments on device.
 
 There are still host boundaries. Zig prepares the input embeddings,
-image and position data. On SM120/121, CUDA selects the top eight
+image and position data. By default on SM120/121, CUDA selects the top eight
 experts, groups their token rows and executes both projection directions
 without reading the IDs back. Other CUDA targets retain the cuBLAS path
 with one ID read per decoder block. Evaluation and generation read logits.
@@ -253,23 +253,28 @@ scale and active A/B counts. No projection output crosses the host
 during training.
 
 The shared routed feed-forward plan accepts `--expert-schedule` on
-`live`, `score-live` and `generate-live`. With `auto`, SM120/121 use
-`packed_tiles` for new training. Other devices use `grouped`.
-An explicit request for packed tiles fails on unsupported devices.
-Use `grouped` to reproduce the earlier cuBLAS arithmetic on the same
-hardware and toolchain. This reads the selected IDs once per decoder
-block to form groups. All contractions still run on CUDA. New training
-reports record the resolved schedule. Automatic scoring and generation
-honor a recorded grouped schedule. For a resume, specify the same
-schedule that produced the checkpoint.
+`live`, `score-live` and `generate-live`.
+
+| Schedule | New training with `auto` | Arithmetic |
+| --- | --- | --- |
+| `ordered_tiles` | SM121 | Ordered BF16 products for gated experts with width 2048 and intermediate width 512. Other shapes retain serial K. |
+| `packed_tiles` | SM120 | Serial K in each packed tile, including tails. |
+| `grouped` | Other CUDA targets | Read the selected IDs per decoder block and form groups for cuBLAS. |
+
+New training reports record the resolved schedule. Automatic scoring
+and generation honor that choice on supported devices. On SM121,
+adapters without schedule metadata keep the older serial packed order.
+Use an explicit schedule for comparisons. Packed schedules require
+SM120/121 and the ordered schedule requires SM121. Resume must use
+the same arithmetic as the original run.
 
 The segmented reduction batches the two norm launches per factor into
 two grids across all 1,408 factors in a joint update. A third kernel
 sums squared norms in order using FP64, counts active factors and
 checks the loss and gradient. The final kernel fuses clipping with
 AdamW and skips all writes to weights and moments on rejection.
-On SM121 the report is the only device-to-host transfer during an
-update. Checkpoint writes and validation use separate transfers.
+With packed schedules the report is the only device-to-host transfer
+during an update. Checkpoint writes and validation use separate transfers.
 The CUDA counters distinguish `update_reports` from the earlier
 `label_readbacks`.
 
@@ -289,7 +294,88 @@ entries retained their register, stack and spill counts. None of the
 
 #### Joint LoRA on document scans
 
-##### Separate RVL-CDIP test split on one GB10
+##### Ordered packed experts on GB10
+
+The CUDA grouping kernel writes each expert's full count and local
+eight-row tile index into the unused fourth word of the run descriptor.
+The same descriptor drives all three projections and their adjoints.
+No new launch, scratch allocation or CPU route selection is required.
+The shared Zig tile family specializes the reduction for a matrix
+shape and direction. No model names or checkpoint keys enter the kernel.
+
+The profile matches the accumulation orders observed with cuBLASLt
+13.11.0 (version 131100) on SM121 with 8 MiB of workspace. A single
+route uses lane-local FP32 dot products followed by a binary reduction.
+For 2–16 routes the K=2048 product sums eight contiguous partials in
+order. Larger groups use serial or interleaved fragment chains. In
+some tiles, the sum order rotates across output columns or successive
+groups of eight rows. These are fixed arithmetic choices. Other library
+versions or devices may select different cuBLAS reductions.
+
+The initial candidate matched the first row in most groups but changed
+30,004 FP32 values on the mixed-group test. Tracking the local tile
+index fixed the remaining rotation errors. A standalone sweep with
+random packed weights, BF16 inputs and FP32 outputs compared every
+element against cuBLASLt for group sizes 1–1,024, in both directions
+for 2048→512 and 512→2048. All 2,686,976,000 elements matched.
+The tape test also compares the combined output, input gradient and
+route-weight gradient on 20 group sizes, including tails. It requires
+exact agreement on the qualified library and bounds relative L2 error
+by 0.1% on other library versions on SM121.
+
+CUDA 13.0 generated one new entry in the existing routed matvec image.
+It used 44 registers with no stack frame or spills on SM121. All 48
+prior entries kept their register, stack and spill counts.
+
+On the 320-patch invoice a diagnostic run matched all 222 vision and
+1,268 decoder projection fingerprints against the Zig host tape at
+`e47d05d38b`, both in FP32 and after BF16 rounding (564,331,808
+values). The production CLI reproduced the grouped losses of 2.802056,
+1.997733 and 1.806477 and all three gradient norms at full reported
+precision. It processed 111,360 routes on device. Only three update
+reports crossed to the host during training (96 bytes).
+
+For the short RVL-CDIP fixture, joint rank-four LoRA updated all 704
+targets, cycling twice over eight pages and evaluating eight disjoint
+pages. Ordered and grouped runs agreed on all 16 losses and gradient
+norms, both validation reports, the exported adapter bytes and both
+Adam moment tensors. Trainer metadata differs by design. Across
+training and evaluation the ordered plan processed 1,269,760 routes
+without reading IDs back to the host. Grouped cuBLAS read IDs 1,280
+times. The 16 validation readbacks are separate from the update
+reports. This small fixture checks arithmetic and replay. The longer
+v6 quality results below concern a different schedule.
+
+| Schedule | Mean s/update | Peak GiB | Held-out token NLL | Exact pages after |
+| --- | ---: | ---: | ---: | ---: |
+| Grouped cuBLAS | 1.403 | 27.57 | 4.116 → 0.396 | 6/8 |
+| Serial packed (v6) | 1.057 | 27.57 | 4.186 → 0.491 | 6/8 |
+| Ordered, scalar singleton adjoint | 1.157 | 27.57 | 4.116 → 0.396 | 6/8 |
+| Ordered, paired singleton adjoint (v7) | 0.890 | 27.57 | 4.116 → 0.396 | 6/8 |
+
+With `--activations checkpointed` the v7 run replayed 1,072 regions
+and processed 1,904,640 routes with no ID readbacks. It used 23.13 GiB
+peak (4.44 GiB less) and averaged 1.994 seconds per update. Every loss,
+gradient norm, validation score, exported adapter byte and optimizer
+checkpoint byte matched the retained v7 run.
+
+These windows include all 16 updates and the optimizer drain, excluding
+loading and validation. Other GPU jobs varied between runs. To control
+for that, a diagnostic build timed serial and ordered forward, backward,
+clipping and reporting on the same weights and page before each real
+update, alternating which ran first. The median ordered/serial time
+ratio over updates 2–16 was 1.079× with scalar singleton adjoints and
+1.014× after decoding adjacent outputs together. The diagnostic runs
+reproduced the production optimizer checkpoint byte for byte.
+
+The singleton adjoint now consumes each packed weight byte once and
+reuses the input across 8 or 16 output features. In a separate launch
+test with the first invoice layer’s 928 routes and synthetic weights,
+this reduced backward time for K=2048 from 1.42 to 0.84 ms and for
+K=512 from 2.48 to 0.97 ms (best of three 12-launch CUDA event batches).
+The serial control took 0.74 and 0.77 ms respectively.
+
+##### Earlier v6 RVL-CDIP test split on one GB10
 
 The long fixture now accepts `--test-per-class 16`. It keeps the
 128 training and 64 validation records byte-identical and adds
@@ -363,7 +449,7 @@ Exact match covers all teacher-forced label tokens including turn end.
 The starting predictions differ between engines. A single run with
 64 held-out pages cannot establish a quality ranking.
 
-##### Ordered gates and normalization adjoints on SM121
+##### Earlier v6 ordered gates and normalization adjoints on SM121
 
 The shared training tape uses the same ordered FP32 exponential for
 SiLU, sigmoid, top-k softmax and attention. The scaled gate also computes
@@ -401,7 +487,7 @@ projections differed after BF16 rounding at 413 and 524 of 475,136
 values respectively. The maximum absolute FP32 errors were 1.20e-5
 and 1.15e-5. After SiLU and down projection, 27,363 of 1,900,544
 values differed at BF16 precision. The packed first loss was 2.017385.
-The full-model parity result applies to the grouped schedule only.
+In v6 only the grouped schedule reproduced the host tape end to end.
 
 CUDA 13.0 on SM121 used 34 registers for the scaled gate (previously
 15) and 40 for normalization (previously 30). Neither kernel spilled.
@@ -625,6 +711,10 @@ python3 scripts/qwen4/training_fixture.py scans --documents field-docs
 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl seed --steps 1
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl joint16 \
   --steps 16 --eval-dataset scans/eval.jsonl
+# On the qualified GB10 and cuBLASLt version, check the grouped reference.
+ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl grouped16 \
+  --steps 16 --eval-dataset scans/eval.jsonl --expert-schedule grouped
+cmp joint16/adapter_model.safetensors grouped16/adapter_model.safetensors
 python3 scripts/qwen4/training_fixture.py full --documents field-docs --full-documents
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint full/train.jsonl joint64 \
   --steps 64 --eval-dataset full/eval.jsonl
@@ -757,10 +847,10 @@ optimizer checkpoint. Resume uses a total step count. Keep the same
 training records, rank, scope, learning rate and base. The identity
 covers the plan, head and target projection bytes, tokenized training
 inputs, images and optimizer settings. It does not hash every frozen
-expert. Ordered gates, routing probabilities and normalization adjoints change
-the optimizer trajectory. The trainer uses optimizer identity v6, with separate
-identities for packed tiles and grouped cuBLAS. Start a fresh run
-when upgrading from earlier optimizer states. Adapter weights keep
+expert. Ordered tiles use a separate v7 optimizer identity. Resume v6
+packed runs with `--expert-schedule packed_tiles` and v6 grouped runs
+with `--expert-schedule grouped`. Switching schedules requires a fresh
+optimizer state. Adapter weights keep
 the same PEFT layout. In the earlier decoder test, resuming
 after one step reproduced the uninterrupted two-step adapter byte for
 byte. A changed learning rate was rejected.

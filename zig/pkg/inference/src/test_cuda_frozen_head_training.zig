@@ -1054,10 +1054,18 @@ test "CUDA frozen vocabulary LoRA view gradients share backing and recycled stor
 
 test "CUDA frozen vocabulary LoRA expert schedule resolves before binding" {
     const Schedule = @import("ml").graph.training.RoutedFeedForward.Schedule;
-    try std.testing.expectEqual(.grouped, try Schedule.auto.resolve(false));
-    try std.testing.expectEqual(.packed_tiles, try Schedule.auto.resolve(true));
-    try std.testing.expectEqual(.grouped, try Schedule.grouped.resolve(true));
-    try std.testing.expectError(error.UnsupportedExpertSchedule, Schedule.packed_tiles.resolve(false));
+    try std.testing.expectEqual(.grouped, try Schedule.auto.resolve(.grouped));
+    try std.testing.expectEqual(.packed_tiles, try Schedule.auto.resolve(.packed_tiles));
+    try std.testing.expectEqual(.grouped, try Schedule.grouped.resolve(.ordered_tiles));
+    try std.testing.expectError(error.UnsupportedExpertSchedule, Schedule.packed_tiles.resolve(.grouped));
+    try std.testing.expectError(error.UnsupportedExpertSchedule, Schedule.ordered_tiles.resolve(.packed_tiles));
+    try std.testing.expectEqual(.ordered_tiles, try Schedule.auto.resolve(.ordered_tiles));
+    try std.testing.expectEqual(.packed_tiles, try Schedule.packed_tiles.resolve(.ordered_tiles));
+    try std.testing.expectEqual(.packed_tiles, try Schedule.auto.forAdapter(.auto, .ordered_tiles));
+    try std.testing.expectEqual(.packed_tiles, try Schedule.auto.forAdapter(.packed_tiles, .ordered_tiles));
+    try std.testing.expectEqual(.ordered_tiles, try Schedule.auto.forAdapter(.ordered_tiles, .ordered_tiles));
+    try std.testing.expectEqual(.grouped, try Schedule.auto.forAdapter(.grouped, .ordered_tiles));
+    try std.testing.expectEqual(.grouped, try Schedule.grouped.forAdapter(.ordered_tiles, .ordered_tiles));
 }
 
 test "CUDA frozen vocabulary LoRA device routes match grouped cuBLAS with tails and transposed packed weights" {
@@ -1098,10 +1106,11 @@ test "CUDA frozen vocabulary LoRA device routes match grouped cuBLAS with tails 
         logits[i * 4 + 3] = 1;
         logits[i * 4 + second] = 0.5;
     }
-    try std.testing.expectEqual(.packed_tiles, e.expert_schedule);
+    const schedule = e.expert_schedule;
+    try std.testing.expect(schedule != .grouped);
     e.expert_schedule = .grouped;
     const reference = try native.ExpertBank.init(a, &e, &experts);
-    e.expert_schedule = .packed_tiles;
+    e.expert_schedule = schedule;
     try std.testing.expect(reference.host != null);
     try std.testing.expectEqual(0, reference.table.len);
     var input: [n * k]f32 = undefined;
@@ -1140,6 +1149,94 @@ test "CUDA frozen vocabulary LoRA device routes match grouped cuBLAS with tails 
     }
     try std.testing.expectEqual(6, e.metrics.bank_products);
     try std.testing.expectEqual(n * 2, e.metrics.device_routes);
+}
+
+test "CUDA frozen vocabulary LoRA ordered expert products match grouped projections and adjoints" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    if (native.ExpertBank.support(&ctx) != .ordered_tiles) return error.SkipZigTest;
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    // Exact comparison depends on the grouped reference's selected
+    // reduction trees. A library upgrade needs a fresh qualification.
+    const exact = blas.version == 131100;
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer e.finishInvocation();
+    const a = arena.allocator();
+    // Mix singleton, split-K, striped and serial groups. A tail of one
+    // route in a longer group must keep the whole group's reduction.
+    const counts = [_]usize{ 1, 2, 9, 16, 17, 25, 33, 60, 65, 73, 81, 97, 129, 161, 188, 193, 360, 361, 400, 401 };
+    const n = comptime blk: {
+        var total: usize = 0;
+        for (counts) |count| total += count;
+        break :blk total;
+    };
+    const k = 2048;
+    const h = 512;
+    var experts: [counts.len]native.Expert = undefined;
+    var rand = std.Random.DefaultPrng.init(357);
+    const ids = try a.alloc(u32, n);
+    var start: usize = 0;
+    for (&experts, counts, 0..) |*expert, count, id| {
+        @memset(ids[start..][0..count], @intCast(id));
+        start += count;
+        inline for (.{ &expert.gate, &expert.up, &expert.down }, 0..) |m, j| {
+            const bytes = try a.alloc(u8, k * h / 2);
+            rand.random().bytes(bytes);
+            const scales = try a.alloc(u8, k * h / 16);
+            for (scales) |*v| v.* = 20 + rand.random().uintLessThan(u8, 40);
+            const factor = try a.create(f32);
+            factor.* = 0.017;
+            m.* = .{ .w = try e.store(bytes), .scales = try e.store(scales), .factor = try e.store(std.mem.asBytes(factor)), .k = if (j == 2) h else k, .n = if (j == 2) k else h };
+        }
+    }
+    const indices = try e.store(std.mem.sliceAsBytes(ids));
+    const input = try a.alloc(f32, n * k);
+    const seed = try a.alloc(f32, n * k);
+    const weights = try a.alloc(f32, n);
+    for ([_][]f32{ input, seed, weights }) |values| {
+        for (values) |*v| v.* = rand.random().float(f32) - 0.5;
+    }
+    var ref: [3][]const f32 = undefined;
+    const Schedule = @import("ml").graph.training.RoutedFeedForward.Schedule;
+    for ([_]Schedule{ .grouped, .ordered_tiles }) |schedule| {
+        e.expert_schedule = schedule;
+        const bank = try native.ExpertBank.init(a, &e, &experts);
+        var t = native.Tape{ .a = a, .e = &e };
+        const x = try t.input(input);
+        const gates = try t.input(weights);
+        const reads = e.metrics.readbacks;
+        const y = try t.routedBank(x, .{ .weights = gates, .indices = indices, .plan = try .init(n, 1, experts.len) }, bank);
+        try (try y.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(seed));
+        try t.backward();
+        try std.testing.expectEqual(reads + @as(usize, @intFromBool(schedule == .grouped)), e.metrics.readbacks);
+        for ([_]cuda.DeviceBuffer{ y.v, try x.grad(), try gates.grad() }, 0..) |b, i| {
+            const got = try t.read(b);
+            if (schedule == .grouped) {
+                ref[i] = got;
+                continue;
+            }
+            // Keep checking the complete tape across library upgrades,
+            // allowing 0.1% relative L2 error for other reduction trees.
+            var delta2: f64 = 0;
+            var norm2: f64 = 0;
+            for (ref[i], got, 0..) |expected, actual, ix| {
+                errdefer std.debug.print("field {d}, group size {d}, index {d}\n", .{ i, counts[ids[ix / (got.len / n)]], ix });
+                if (exact) try std.testing.expectEqual(expected, actual);
+                const diff = @as(f64, expected) - actual;
+                delta2 += diff * diff;
+                norm2 += @as(f64, expected) * expected;
+            }
+            try std.testing.expect(norm2 > 0 and std.math.isFinite(norm2));
+            try std.testing.expect(delta2 <= 1e-6 * norm2);
+        }
+        e.finishInvocation();
+    }
+    try std.testing.expectEqual(6, e.metrics.bank_products);
 }
 
 test "CUDA frozen vocabulary LoRA ordered vision normalization preserves BF16 midpoints" {

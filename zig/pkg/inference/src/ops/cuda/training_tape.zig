@@ -107,7 +107,7 @@ pub const Engine = struct {
         scratch_bytes: usize = 0,
     };
     pub fn init(e: *Engine) !void {
-        e.expert_schedule = try e.expert_schedule.resolve(ExpertBank.deviceSupported(e.ctx));
+        e.expert_schedule = try e.expert_schedule.resolve(ExpertBank.support(e.ctx));
         e.scan = try graph.regions.deltaCore(e.a);
         e.readout = try graph.regions.frozenReadout(e.a);
         e.workspace = try Buffer.alloc(e.ctx, 8 << 20);
@@ -896,8 +896,13 @@ pub const ExpertBank = struct {
     experts: usize,
     k: usize,
     h: usize,
-    pub fn deviceSupported(ctx: *const Context) bool {
-        return ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
+    pub fn support(ctx: *const Context) graph.RoutedFeedForward.Schedule.Support {
+        if (ctx.info.compute_major != 12) return .grouped;
+        return switch (ctx.info.compute_minor) {
+            0 => .packed_tiles,
+            1 => .ordered_tiles,
+            else => .grouped,
+        };
     }
     pub fn init(arena: Allocator, engine: *Engine, experts: []const Expert) !ExpertBank {
         if (experts.len == 0 or experts.len > 256) return error.InvalidShape;
@@ -1031,7 +1036,14 @@ const Routed = struct {
             const out = if (wide) d.k else d.h;
             const table = bank.table.ptr + plane * bank.experts * @sizeOf([3]u64);
             if (src.len != d.weights.n * in * 2 or dst.len != d.weights.n * out * 4) return error.InvalidShape;
-            try c.bankLaunch(.training_nvfp4_mma, (out + 63) / 64, d.binding.device.plan.capacity(), 128, .{ dst.ptr, src.ptr, table, d.state.get(.runs).ptr, in, out, @intFromBool(rev) });
+            const args = .{ dst.ptr, src.ptr, table, d.state.get(.runs).ptr, in, out, @intFromBool(rev) };
+            const grid = (out + 63) / 64;
+            const runs = d.binding.device.plan.capacity();
+            if (d.e.expert_schedule == .ordered_tiles and d.k == 2048 and d.h == 512) {
+                try c.bankLaunch(.training_nvfp4_ordered, grid, runs, 128, args);
+            } else {
+                try c.bankLaunch(.training_nvfp4_mma, grid, runs, 128, args);
+            }
             d.e.metrics.bank_products += 1;
         }
         pub fn projectBank(c: @This(), comptime stage: enum { expand, down }, comptime rev: bool) !void {

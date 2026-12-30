@@ -254,7 +254,7 @@ const Block = struct {
     fn expertBank(m: Block) !native.ExpertBank {
         if (m.bank.banks.get(m.base)) |bank| return bank;
         const t = m.t;
-        const descriptor_arena = if (t.e.expert_schedule == .packed_tiles) t.a else m.bank.a;
+        const descriptor_arena = if (t.e.expert_schedule != .grouped) t.a else m.bank.a;
         const experts = try descriptor_arena.alloc(native.Expert, 256);
         const pieces = try t.a.alloc(Bank.Upload, experts.len * 9);
         for (experts, 0..) |*weights, id| {
@@ -498,7 +498,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     else
         null;
     if (adapter) |meta| {
-        if (expert_schedule == .auto and meta.expert_schedule == .grouped) expert_schedule = .grouped;
+        expert_schedule = try expert_schedule.forAdapter(meta.expert_schedule, native.ExpertBank.support(&ctx));
     }
     var e = native.Engine{ .expert_schedule = expert_schedule, .activations = activations, .a = init.gpa, .ctx = &ctx, .blas = &blas };
     defer e.deinit();
@@ -531,7 +531,12 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         if (validation.items.len == 0) return error.EmptyEvaluationBatch;
     }
     var hash = state.Hasher.init(.{});
-    hash.update(if (e.expert_schedule == .packed_tiles) "adapter-adamw-clip-1-resident-v6" else "adapter-adamw-clip-1-cublas-v6");
+    hash.update(switch (e.expert_schedule) {
+        .auto => unreachable,
+        .ordered_tiles => "adapter-adamw-clip-1-ordered-v7",
+        .packed_tiles => "adapter-adamw-clip-1-resident-v6",
+        .grouped => "adapter-adamw-clip-1-cublas-v6",
+    });
     hash.update(&digest);
     hash.update(&projections);
     hash.update(bound.json);
