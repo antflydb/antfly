@@ -3213,7 +3213,7 @@ test "plan compute defers an optional entry at a new shape when the model's plan
         try plan.end();
         try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, out);
         try std.testing.expectEqual(@as(u64, 2), plan.stats.eager_calls);
-        try std.testing.expectEqual(compute.Guides.EntryOutcome.answered, guides.entryOutcome(.zeroTensor));
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.answered, guides.entryOutcome(.zeroTensor, .many));
     }
     // Three rows in a new plan: deferred on the model's record, one fewer
     // eager call, same values.
@@ -3238,7 +3238,7 @@ test "plan compute defers an optional entry at a new shape when the model's plan
         plan.begin(key("shape", &.{4}));
         try std.testing.expectError(error.PlanDiverged, Forward.run(&cb, a, 4));
         plan.abandon();
-        try std.testing.expectEqual(compute.Guides.EntryOutcome.declined, guides.entryOutcome(.zeroTensor));
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.declined, guides.entryOutcome(.zeroTensor, .many));
         plan.begin(key("shape", &.{4}));
         const out = try Forward.run(&cb, a, 4);
         defer a.free(out);
@@ -3249,7 +3249,7 @@ test "plan compute defers an optional entry at a new shape when the model's plan
     {
         var fresh = compute.Guides.init(a);
         defer fresh.deinit();
-        fresh.noteEntry(.zeroTensor, false);
+        fresh.noteEntry(.zeroTensor, .many, false);
         const plan = try PlanCompute.create(a, wrapped, .{ .guides = &fresh });
         defer plan.destroy();
         const cb = plan.backend();
@@ -3319,6 +3319,87 @@ test "plan compute releases a failed segment's tensors once, after their last re
     defer cb.free(joined);
     // Running the segment fails; every handle is released exactly once.
     try std.testing.expectError(error.TestInjectedFailure, cb.toFloat32(joined, a));
+}
+
+test "plan compute learns an optional entry's outcome per row band" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    try std.testing.expectEqual(compute.RowBand.one, compute.RowBand.of(1));
+    try std.testing.expectEqual(compute.RowBand.few, compute.RowBand.of(32));
+    try std.testing.expectEqual(compute.RowBand.many, compute.RowBand.of(33));
+    // A fused triple norm that, like Metal's, takes a decode row and
+    // declines a prompt chunk's rows: its plain operands (dim, eps) are the
+    // same for both.
+    const Triple = struct {
+        var base: ops.ComputeBackend = undefined;
+        var decline = false;
+        var asked: usize = 0;
+        fn triple(ctx: *anyopaque, input: ops.CT, _: ops.CT, _: ops.CT, _: ops.CT, _: usize, _: f32) anyerror!?ops.RmsNormTripleResult {
+            asked += 1;
+            if (decline) return null;
+            return .{ .first = try base.vtable.relu(ctx, input), .second = try base.vtable.relu(ctx, input), .third = try base.vtable.relu(ctx, input) };
+        }
+    };
+    Triple.base = native.cb;
+    Triple.asked = 0;
+    var vtable = native.cb.vtable.*;
+    vtable.rmsNormTriple = Triple.triple;
+    const wrapped: ops.ComputeBackend = .{ .ptr = native.cb.ptr, .vtable = &vtable };
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator) !bool {
+            const x = try backend.fromFloat32Shape(&.{ 1, -2, 3 }, &.{ 1, 3 });
+            defer backend.free(x);
+            const fused = (try backend.rmsNormTriple(x, x, x, x, 3, 1e-6)) orelse return false;
+            defer backend.free(fused.second);
+            defer backend.free(fused.third);
+            defer backend.free(fused.first);
+            const values = try backend.toFloat32(fused.first, allocator);
+            allocator.free(values);
+            return true;
+        }
+    };
+    const options: compute.Options = .{ .guides = &guides, .share_entry_outcomes = true };
+    // One sequence's plan: its prompt chunk (896 rows) learns the entry
+    // declines, and its decode step (one row) asks again and takes it.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        Triple.decline = true;
+        plan.beginStep(key("chunk", &.{896}), 0, 896);
+        try std.testing.expect(!try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(usize, 1), Triple.asked);
+        Triple.decline = false;
+        plan.beginStep(key("step", &.{}), 896, 897);
+        try std.testing.expect(try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(usize, 2), Triple.asked);
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.declined, guides.entryOutcome(.rmsNormTriple, .many));
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.answered, guides.entryOutcome(.rmsNormTriple, .one));
+    }
+    // Another sequence's plan, at keys no plan recorded (so no guide
+    // answers): its chunk's band recorded a decline, so the chunk asks; its
+    // decode step defers the entry on the one-row band's record and still
+    // takes it.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        Triple.decline = true;
+        plan.beginStep(key("chunk", &.{1024}), 0, 1024);
+        try std.testing.expect(!try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 0), plan.stats.shared_answers);
+        Triple.decline = false;
+        plan.beginStep(key("step", &.{1}), 1024, 1025);
+        try std.testing.expect(try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.shared_answers);
+    }
 }
 
 test "plan compute asks state-dependent optional entries every time" {
