@@ -85,6 +85,22 @@ pub fn maskedMeanSegmentsOp(ctx: *anyopaque, input: CT, offsets: []const usize, 
     return output.intoTensor();
 }
 
+/// `maskedMeanSegmentsOp` over device bounds (I32, `items + 1`, ascending
+/// from 0 to the input's rows; the caller builds them).
+pub fn maskedMeanSegmentsDeviceOp(ctx: *anyopaque, input: CT, offsets: CT, items: usize, width: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (items == 0 or width == 0) return error.InvalidTensorShape;
+    const source = tensorFromCt(input);
+    try ensureF32(source);
+    const bounds = tensorFromCt(offsets);
+    if (bounds.dtype != .i32 or bounds.quant_type != null or bounds.elem_count != items + 1) return error.InvalidTensorShape;
+    if (source.elem_count % width != 0 or source.elem_count / width > std.math.maxInt(u32)) return error.InvalidTensorShape;
+    var output = try OwnedF32Output.alloc2(self, items, width, try checkedMul(items, width));
+    defer output.deinit();
+    try self.kernels.compact_rows.segmentMean(&self.ctx, output.buffer, source.buffer, bounds.buffer, items, width);
+    return output.intoTensor();
+}
+
 pub fn maskedMeanBatchOp(ctx: *anyopaque, input: CT, mask: ?[]const i64, batch: usize, sequence: usize, width: usize, dimensions: usize, normalize: bool) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (batch == 0 or sequence == 0 or width == 0 or dimensions == 0 or dimensions > width) return error.InvalidTensorShape;

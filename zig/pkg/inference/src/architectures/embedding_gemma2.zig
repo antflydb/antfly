@@ -1567,17 +1567,30 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     return result;
 }
 
+/// Mean rows per segment. Where the backend takes device bounds they are
+/// uploaded here, outside any captured frame.
+fn segmentMeans(cb: *const ComputeBackend, input: CT, offsets: []const usize, width: usize) !CT {
+    if (cb.vtable.maskedMeanSegmentsDevice) |mean| if (offsets.len >= 2 and offsets.len <= 65) {
+        var bounds: [65]i32 = undefined;
+        for (offsets, bounds[0..offsets.len]) |value, *dest| dest.* = std.math.cast(i32, value) orelse return error.InvalidEmbeddingInputLength;
+        const device = (try cb.fromInt32Shape(bounds[0..offsets.len], &.{@intCast(offsets.len)})) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(device);
+        if (try mean(cb.ptr, input, device, offsets.len - 1, width)) |pooled| return pooled;
+    };
+    const mean = cb.vtable.maskedMeanSegments orelse return error.EmbeddingGemma2OperationUnavailable;
+    return (try mean(cb.ptr, input, offsets, width)) orelse error.EmbeddingGemma2OperationUnavailable;
+}
+
 fn poolCompactProjectNormalize(cb: *const ComputeBackend, cfg: Config, normalized: CT, projection: CT, offsets: []const usize, dimensions: usize) !CT {
     if (cb.arithmetic_publication_dtype == .bf16 or cb.arithmetic_publication_dtype == .f16) {
         const projected = try cb.linearNoBias(normalized, projection, offsets[offsets.len - 1], cfg.hidden_size, cfg.embedding_dim);
         defer cb.free(projected);
-        const mean = cb.vtable.maskedMeanSegments orelse return error.EmbeddingGemma2OperationUnavailable;
-        const pooled = (try mean(cb.ptr, projected, offsets, cfg.embedding_dim)) orelse return error.EmbeddingGemma2OperationUnavailable;
+        const pooled = try segmentMeans(cb, projected, offsets, cfg.embedding_dim);
         defer cb.free(pooled);
         const normalize = cb.vtable.maskedMeanBatch orelse return error.EmbeddingGemma2OperationUnavailable;
         return (try normalize(cb.ptr, pooled, null, offsets.len - 1, 1, cfg.embedding_dim, dimensions, true)) orelse error.EmbeddingGemma2OperationUnavailable;
     }
-    const pooled = (try cb.vtable.maskedMeanSegments.?(cb.ptr, normalized, offsets, cfg.hidden_size)) orelse return error.EmbeddingGemma2OperationUnavailable;
+    const pooled = try segmentMeans(cb, normalized, offsets, cfg.hidden_size);
     defer cb.free(pooled);
     const projected = try cb.linearNoBias(pooled, projection, offsets.len - 1, cfg.hidden_size, cfg.embedding_dim);
     defer cb.free(projected);
