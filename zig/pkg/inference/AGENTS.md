@@ -29,6 +29,8 @@ ports to the ops path and for performance work:
 - Perplexity's Decider series
 - Gemma 4, including DiffusionGemma
 - Inkling 2
+- Qwen3 rerankers: Qwen3-Reranker (the documented default reranker) and
+  Qwen3-VL-Reranker
 
 Each must be at least as fast as `main` and as the fastest of llama.cpp,
 whisper.cpp, vLLM and PyTorch that runs the model on that hardware, with
