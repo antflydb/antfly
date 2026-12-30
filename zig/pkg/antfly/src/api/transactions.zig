@@ -16177,12 +16177,22 @@ fn beginPrivateCommitFixture(registry: *SessionRegistry, alloc: std.mem.Allocato
 }
 
 test "distributed txn private COMMIT delivery retains exact cold decisions through failed adoption and ACK replay" {
+    try exercisePrivateDelivery(false);
+    try exercisePrivateDelivery(true);
+}
+
+fn exercisePrivateDelivery(mixed: bool) !void {
     const a = std.testing.allocator;
     const P = @import("../system_catalog/prepared_transactions.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tables = [_]distributed_txn.TableCommitRequest{.{ .table_name = "docs", .writes = &.{} }};
-    const encoded = try encodeExecutionPlan(a, &tables);
+    const cohort = try P.mixedParticipantsForTest(@splat('1'));
+    const manifest: []const P.Participant = if (mixed) &cohort else &.{};
+    const tables: []const distributed_txn.TableCommitRequest = if (mixed)
+        &.{ .{ .table_name = cohort[0].table_name }, .{ .table_name = cohort[1].table_name } }
+    else
+        &.{.{ .table_name = "docs" }};
+    const encoded = try encodeExecutionPlan(a, tables);
     defer a.free(encoded);
     for ([_]bool{ false, true }, 0..) |aborted, number| {
         const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/private-delivery-{d}", .{ tmp.sub_path, number }, 0);
@@ -16198,12 +16208,16 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
             var sessions = SessionRegistry.init(&durable);
             defer sessions.deinit(a);
             if (phase == 0) {
-                const session = try beginPrivateCommitFixture(&sessions, a, if (aborted) .propose else .write);
+                const sync_level: db_mod.types.SyncLevel = if (aborted) .propose else .write;
+                const session = if (mixed) try sessions.begin(a, .{
+                    .sync_level = sync_level,
+                    .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write },
+                }, 7) else try beginPrivateCommitFixture(&sessions, a, sync_level);
                 txn_id = session.txn_id;
                 _ = (try sessions.createNamedSavepoint(a, try sessions.mutation(a, txn_id, ((try sessions.readInfo(txn_id)).?).version.owner), "before_commit")).?;
-                const identity: P.Identity = .{ .kind = .session_commit, .session = .{ .owner_node_id = 7, .connection_id = @splat('a') }, .gid = "", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s, .plan_digest = try P.planDigest(encoded), .manifest_digest = try P.manifestDigest(a, &.{}, @splat('1')) };
-                const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
-                var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
+                const identity: P.Identity = .{ .kind = .session_commit, .session = .{ .owner_node_id = 7, .connection_id = if (mixed) null else @splat('a'), .mixed_statement = mixed }, .gid = "", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s, .plan_digest = try P.planDigest(encoded), .manifest_digest = try P.manifestDigest(a, manifest, @splat('1')) };
+                const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = manifest };
+                var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, tables)).?;
                 defer plan.deinit();
                 expected_seal = (try sessions.externalPreparationSeal(a, txn_id)).?;
                 var pending = (try durable.loadInto(a, txn_id)).?;
@@ -16230,6 +16244,12 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                         10 => wrong.decision.?.sync_level = .propose,
                         11 => wrong.decision.?.status = if (aborted) .committed else .aborted,
                         12 => {
+                            // A valid connection-scoped receipt must never
+                            // complete a mixed tenant session.
+                            if (mixed) {
+                                wrong.session.mixed_statement = false;
+                                wrong.session.connection_id = @splat('b');
+                            }
                             var incarnation: [16]u8 = undefined;
                             _ = try std.fmt.hexToBytes(&incarnation, &receipt.owner.metadata_incarnation);
                             wrong.lock_scope = .{ .backend = .{ .incarnation = incarnation, .id = @splat(8), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(7), .executor = @splat(6) } };

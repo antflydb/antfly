@@ -2853,10 +2853,14 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
 def _cold_tenant_read(base, auth, body):
     # Registration can precede availability of the consistent SQL read.
     # Retry only the fixture's read-only probes while the roster is pinned.
+    assert body.keys() <= {"statement", "parameters", "limit"}
     assert body["statement"] in {
         "SELECT label FROM tenant_docs",
         "SELECT count(*) FROM tenant_restore",
         "SELECT label FROM tenant_restore ORDER BY label",
+        "SELECT label FROM tenant_docs WHERE _id=$1",
+        "SELECT label FROM native_docs WHERE _id=$1",
+        "SELECT label FROM native_rows WHERE _id=$1",
     }
     deadline = time.monotonic() + 45
     while True:
@@ -2865,9 +2869,27 @@ def _cold_tenant_read(base, auth, body):
         response = requests.post(
             base + "/sql", auth=auth, json=body, timeout=min(30, remaining)
         )
-        if response.status_code != 503 or not _retryable_consistent_read(
-            response.json()
-        ):
+        if response.status_code == 503:
+            if not _retryable_consistent_read(response.json()):
+                return response
+        elif response.status_code == 409:
+            # A leadership change invalidates the retained cut. Start a
+            # fresh autocommit SELECT only when no page or receipt escaped.
+            diagnostic = response.json()
+            if not (
+                isinstance(diagnostic, dict)
+                and diagnostic.keys()
+                == {"code", "message", "retryable", "transaction_status"}
+                and diagnostic["code"] == "40001"
+                and diagnostic["transaction_status"] == "idle"
+                and diagnostic["retryable"] is True
+                and isinstance(diagnostic["message"], str)
+                and diagnostic["message"].startswith(
+                    "The retained read snapshot is no longer available."
+                )
+            ):
+                return response
+        else:
             return response
         time.sleep(0.25)
 
@@ -2905,6 +2927,48 @@ def test_cold_tenant_read_retries_only_consistency_diagnostic(monkeypatch):
     with pytest.raises(AssertionError):
         _cold_tenant_read("local", None, {"statement": "DELETE FROM tenant_docs"})
     assert post.call_count == 1
+
+
+def test_cold_tenant_read_restarts_only_an_idle_unpublished_snapshot(monkeypatch):
+    from unittest.mock import Mock, call
+
+    body = {
+        "statement": "SELECT label FROM native_rows WHERE _id=$1",
+        "parameters": ["k"],
+    }
+    expired = Mock(status_code=409)
+    expired.json.return_value = {
+        "code": "40001",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": "The retained read snapshot is no longer available.",
+    }
+    complete = Mock(status_code=200)
+    post = Mock(side_effect=[expired, complete])
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _cold_tenant_read("local", None, body) is complete
+    request = call("local/sql", auth=None, json=body, timeout=30)
+    assert post.call_args_list == [request, request]
+
+    for update in (
+        {"message": "Serialization failure"},
+        {"code": "53300"},
+        {"transaction_status": "active"},
+        {"retryable": False},
+        {"rows": []},
+        {"transaction_id": 1},
+        {"receipt": {}},
+    ):
+        refused = Mock(status_code=409)
+        refused.json.return_value = {**expired.json.return_value, **update}
+        post.reset_mock()
+        post.side_effect = [refused]
+        assert _cold_tenant_read("local", None, body) is refused
+        assert post.call_count == 1
+    for field in ("transaction_id", "cursor"):
+        with pytest.raises(AssertionError):
+            _cold_tenant_read("local", None, {**body, field: 1})
 
 
 def _tenant_worker(
@@ -3160,9 +3224,11 @@ def test_tenant_pgwire_transactions(tenant_cluster):
     grant, sql, command = _tenant_worker(c, base, tables, password=password)
     key = _native_key("t0", "block")
 
-    def committed(label):
+    def committed(label, *, cold=False):
         for table in tables:
-            rows = sql(f"SELECT label FROM {table} WHERE _id=$1", [key])["rows"]
+            rows = sql(
+                f"SELECT label FROM {table} WHERE _id=$1", [key], cold_read=cold
+            )["rows"]
             assert rows == ([] if label is None else [[label]])
 
     grant()
@@ -3253,7 +3319,30 @@ def test_tenant_pgwire_transactions(tenant_cluster):
         conn.execute("DELETE FROM native_rows WHERE _id=%s", (key,))
         conn.close()
     committed("final")
+
+    # The gateway must recover the one mixed decision and discard the
+    # disconnected transaction. No mutation is retried after process loss.
+    metadata = not c.tenant_data_gateway
+    _stop(c, metadata, 0)
+    c.restart_crashed_node(metadata=metadata, index=0)
+    c.wait_for_metadata_work_owner(timeout_s=45)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    committed("final", cold=True)
+    _assert_tenant_commit_lineage(c)
     c.assert_processes_alive()
+
+
+def _assert_tenant_commit_lineage(cluster):
+    # A visible write can still leak its durable receipt if the maintainer
+    # addresses the coordinator using the legacy table ID on restart.
+    for path in cluster.metadata_log_paths + cluster.data_log_paths:
+        with path.open(errors="replace") as lines:
+            invalid = any(
+                "stable transaction coordinator acknowledgement" in line
+                and "err=InvalidTimelineDecision" in line
+                for line in lines
+            )
+        assert not invalid, f"invalid coordinator acknowledgement in {path.name}"
 
 
 @_tenant_pgwire_backends("pgwire")
@@ -3422,6 +3511,35 @@ def test_tenant_gateway_sql_writes(tenant_cluster):
         update(
             token(c.table_ids[table], table=table), 200, table, _native_key("t0", "old")
         )
+
+    # A trusted principal has no local SQL login. The relational row and
+    # timeline grant must be prepared together under the admitted table.
+    headers = token(c.table_ids["native_rows"], table="native_rows")
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="__antfly_trusted_principal__",
+        password=headers["X-Antfly-Trusted-Principal"],
+        sslmode="disable",
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        row = _native_key("t0", "old")
+        stmt = "UPDATE native_rows SET label=%s WHERE _id=%s RETURNING label"
+        conn.execute("BEGIN READ WRITE")
+        assert conn.execute(stmt, ("accepted", row)).fetchall() == [("accepted",)]
+        conn.execute("COMMIT")
+        conn.execute("BEGIN READ WRITE")
+        assert conn.execute(stmt, ("revoked", row)).fetchall() == [("revoked",)]
+        grant(False)
+        with pytest.raises(psycopg.Error):
+            conn.execute("COMMIT")
+        conn.execute("ROLLBACK")
+        assert conn.execute(
+            "SELECT label FROM native_rows WHERE _id=%s", (row,)
+        ).fetchall() == [("accepted",)]
+    _assert_tenant_commit_lineage(c)
     c.assert_processes_alive()
 
 

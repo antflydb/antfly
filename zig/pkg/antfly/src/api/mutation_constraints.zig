@@ -184,6 +184,41 @@ pub fn commitPlannedMutation(
     return coordinator.commitStateless(source, scratch, tables, sync, id, &cohort, operation);
 }
 
+pub fn isMixedStatement(manifest: []const registry.Participant) !bool {
+    var marked: usize = 0;
+    for (manifest) |part| {
+        if (part.route.statement_timeline != null) {
+            marked += 1;
+        } else if (part.route.requires_statement_timeline) return error.IncompatibleTimeline;
+    }
+    return marked != 0 and marked != manifest.len;
+}
+
+/// Return null only before admission, when the ordinary coordinator owns
+/// the entire roster. A mixed roster needs the prepared registry to order
+/// all mutations while collecting time votes only from timeline ranges.
+pub fn commitMixedIfNeeded(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    actor: registry.Actor,
+    tables: []const distributed.TableCommitRequest,
+) !?distributed.CommitOutcome {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var id: [16]u8 = undefined;
+    try server.embedding_provider_runtime.io.randomSecure(&id);
+    var cohort = prepareParticipants(server, scratch, tables, id, &context) catch |err|
+        return distributed.preDispatchRoutingError(err, .{});
+    defer cohort.deinit(scratch);
+    if (!try isMixedStatement(cohort.manifest)) return null;
+    try context.ensureActive();
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
+    return try coordinator.commitStateless(&source, scratch, tables, .write, id, &cohort, .mixed_statement) orelse
+        error.CommitDecisionUnknown;
+}
+
 pub fn prepareParticipants(server: *http.ApiHttpServer, a: A, tables: []const distributed.TableCommitRequest, id: [16]u8, context: *const local.api_operation.RequestContext) !distributed.ExternalPreparation {
     return distributed.ExternalPreparation.initWithDagDiscovery(a, server.catalogSource(), tables, .{
         .port = if (server.cfg.dag_preparation) |preparation| preparation.discover else null,
@@ -232,11 +267,12 @@ const Reservation = struct {
 /// durability and recovery are common to every plan.
 pub const Plan = union(enum) {
     activation,
+    mixed_statement,
     dag: struct { participants: *ParticipantPlan, reservation: ?Reservation },
 
     fn claim(self: Plan) ?Reservation {
         return switch (self) {
-            .activation => null,
+            .activation, .mixed_statement => null,
             .dag => |graph| graph.reservation,
         };
     }
@@ -250,6 +286,7 @@ pub const Plan = union(enum) {
         var identity = base;
         switch (self) {
             .activation => identity.kind = .relational_activation,
+            .mixed_statement => identity.kind = .mixed_statement,
             .dag => |graph| {
                 identity.kind = .graph_commit;
                 if (graph.reservation) |held| identity.graph_request = held.request;
@@ -271,7 +308,7 @@ pub const Plan = union(enum) {
         }
         if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
         switch (self) {
-            .activation => {},
+            .activation, .mixed_statement => {},
             .dag => |graph| {
                 const owner: ?ParticipantPlan.Claim = if (graph.reservation) |held| .{ .table = held.table_id, .group = held.request.shard_group } else null;
                 graph.participants.validate(manifest, owner) catch |err| {
@@ -286,7 +323,7 @@ pub const Plan = union(enum) {
     pub fn bindsHistory(self: Plan) bool {
         return switch (self) {
             .activation => false,
-            .dag => true,
+            .dag, .mixed_statement => true,
         };
     }
 

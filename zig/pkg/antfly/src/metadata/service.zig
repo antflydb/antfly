@@ -3963,8 +3963,9 @@ fn restoreAudienceBindingsDecoderVersion(bytes: []const u8) u16 {
 /// Unsupported primary key policies and allocation failures abort admission.
 pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     const wire = @import("schema_reader_wire.zig");
-    if (encoded == .apply_sql_prepared_transaction and wire.requiresStatementTransaction(encoded.apply_sql_prepared_transaction))
-        return metadata_topology_protocol.statement_version;
+    if (encoded == .apply_sql_prepared_transaction) {
+        if (wire.statementTransactionDecoder(encoded.apply_sql_prepared_transaction)) |version| return version;
+    }
     if (encoded == .apply_fk_generation_publication and wire.requiresHistoricalReferences(encoded.apply_fk_generation_publication) and
         wire.requiresSqlRelationPersistence(encoded.apply_fk_generation_publication)) return metadata_topology_protocol.native_fk_loss_version;
     const ledger = @import("schema_validation/ledger.zig");

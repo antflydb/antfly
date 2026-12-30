@@ -206,6 +206,28 @@ pub const Commit = struct {
         return result orelse tables;
     }
 
+    /// Only a sealed transaction can authorize a catalog decision. The
+    /// service identity is limited to the gateway's signed target and its
+    /// private control participant. It never establishes a SQL role.
+    pub fn coordinatorActor(self: *const Commit, a: A, tables: []const Request) !@import("../../../system_catalog/prepared_transactions.zig").Actor {
+        const root = self.root;
+        const caller = root.identity.* orelse return error.Forbidden;
+        if (caller.tenant_session.len == 0 or !self.grant.sql_transactions or tables.len < 2)
+            return error.Forbidden;
+        const control = tables[tables.len - 1];
+        const profile = root.server.tenantProfile() orelse return error.Forbidden;
+        const name = try grants.controlTable(a, root.server, root.context, profile.grants_table_id orelse return error.Forbidden);
+        if (!std.mem.eql(u8, control.table_name, name)) return error.Forbidden;
+        try @import("tenant_set.zig").requireGrantPin(self.grant, control.predicates);
+        if (caller.gateway_policy) |policy| {
+            if (!self.grant.gateway_sql_writes or self.bound.len != 1 or tables.len != 2 or
+                policy.admitted_table != self.bound[0].table.id or tables[0].row_policy_principal_proof.len == 0 or
+                !std.mem.eql(u8, self.bound[0].table.physical_name, tables[0].table_name)) return error.Forbidden;
+            return .{ .session_user = .bootstrap, .credential = "" };
+        }
+        return @import("../recovery/authorization_recovery.zig").actor(root.server, caller);
+    }
+
     pub fn seal(self: *Commit, a: A, tables: []const Request) ![]const Request {
         const root = self.root;
         const cuts = root.tenant_policies.?;

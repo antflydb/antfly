@@ -940,6 +940,27 @@ roster's order, starting with its own vote. It records the largest vote
 as the commit timestamp with the decision. Recovery checks the original
 owner even when it routes an acknowledgment through a newer topology.
 
+A cross-table statement identifies each participant by group and statement
+lineage. The terminal session record retains that lineage until the
+coordinator acknowledges delivery. Recovery uses the original member ID
+even after a cold restart. A table name alone cannot identify that member.
+
+A [tenant SQL transaction](../../pkg/antfly/src/api/sql/execution/tenant_block.zig)
+can include a relational table without statement ordering and a grant table
+with it. The shared [prepared transaction registry](../../pkg/antfly/src/system_catalog/prepared_transactions.zig)
+binds both to one decision under one catalog revision and incarnation.
+All participants must prepare. Only ranges with statement ordering supply
+clock votes. A range that requires ordering but lacks its timeline cannot
+join as an ordinary participant. Both consensus engines check decoder
+version 401 before admission.
+
+For an explicit tenant transaction the gateway seals the original session
+and the execution plan before submitting the decision. Recovery resumes
+that decision under the original transaction ID. A gateway principal can
+only write to its authorized table. The gateway rechecks the signed target
+and pins the grant key, version and digest in the control participant.
+The service coordinates that transaction without granting a SQL login.
+
 ## Work ownership
 
 The [background publication audit](worker-fencing-audit.md) traces worker

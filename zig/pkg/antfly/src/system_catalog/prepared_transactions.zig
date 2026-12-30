@@ -26,7 +26,7 @@ pub const max_named = local.storage_transactions.max_external_prepared_transacti
 pub const max_session_commits = 128;
 pub const max_replication_transactions = 128;
 pub const max_active = max_named + max_session_commits + max_replication_transactions;
-pub const Kind = enum { named, session_commit, replication, graph_commit, relational_activation };
+pub const Kind = enum { named, session_commit, replication, graph_commit, relational_activation, mixed_statement };
 pub const ReplicationReference = local.api_replication_source_reference.Reference;
 const ReplicationPermit = local.api_replication_source_apply.Permit;
 const ReplicationAck = local.api_replication_source_apply.AckCompletion;
@@ -149,10 +149,15 @@ pub const SessionRef = struct {
     /// The local sentinel is meaningful only in the standalone catalog realm.
     /// The containing identity independently binds its catalog incarnation.
     standalone: bool = false,
+    /// A guarded session without a SQL lock owner. The durable session
+    /// seal and the catalog decision are linked by transaction and owner.
+    mixed_statement: bool = false,
     pub fn jsonStringify(self: SessionRef, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(SessionRef).@"struct".field_names) |field| {
-            if (!(comptime std.mem.eql(u8, field, "standalone")) or self.standalone) {
+            if ((!(comptime std.mem.eql(u8, field, "mixed_statement")) or self.mixed_statement) and
+                (!(comptime std.mem.eql(u8, field, "standalone")) or self.standalone))
+            {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }
@@ -161,6 +166,7 @@ pub const SessionRef = struct {
     }
     pub fn validate(self: SessionRef) !void {
         if ((self.owner_node_id == 0) != self.standalone) return error.InvalidCatalogMutation;
+        if (self.mixed_statement and (self.standalone or self.connection_id != null)) return error.InvalidCatalogMutation;
         if (self.connection_id) |id| {
             for (id) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return error.InvalidCatalogMutation;
             if (std.mem.allEqual(u8, &id, '0')) return error.InvalidCatalogMutation;
@@ -293,6 +299,7 @@ pub const Identity = struct {
 
     pub fn minimumDecoderVersion(self: Identity) u16 {
         const protocol = @import("../metadata/topology_protocol.zig");
+        if (self.mixedStatement()) return protocol.mixed_statement_version;
         if (self.kind == .relational_activation) return protocol.relational_activation_commit_version;
         if (self.kind == .graph_commit and self.history_completion != null) return protocol.graph_history_completion_version;
         if (self.graph_request != null) return protocol.graph_request_receipt_version;
@@ -326,8 +333,12 @@ pub const Identity = struct {
         return (try self.owner(a)).eql(expected);
     }
 
+    pub fn mixedStatement(self: Identity) bool {
+        return self.kind == .mixed_statement or (self.session != null and self.session.?.mixed_statement);
+    }
+
     pub fn stateless(self: Identity) bool {
-        return self.kind == .graph_commit or self.kind == .relational_activation;
+        return self.kind == .graph_commit or self.kind == .relational_activation or self.kind == .mixed_statement;
     }
 
     pub fn autoCommit(self: Identity) bool {
@@ -381,9 +392,14 @@ pub const Identity = struct {
         }
         if (self.session) |session| try session.validate();
         try validateGid(self.gid);
-        if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or self.session.?.connection_id == null)) return error.InvalidCatalogMutation;
+        if (self.session) |session| if (session.mixed_statement and (self.kind != .session_commit or self.native_service != null))
+            return error.InvalidCatalogMutation;
+        if (self.kind == .session_commit and (self.gid.len != 0 or self.session == null or
+            (self.session.?.connection_id == null and !self.session.?.mixed_statement))) return error.InvalidCatalogMutation;
         if (self.kind == .relational_activation and (self.history_completion != null or self.principal.kind != .bootstrap or self.native_service != null or
             self.commit_sync_level != .write or !std.mem.eql(u8, &self.txn_id, &self.operation_id))) return error.InvalidCatalogMutation;
+        if (self.kind == .mixed_statement and (self.native_service != null or self.commit_sync_level != .write or
+            !std.mem.eql(u8, &self.txn_id, &self.operation_id))) return error.InvalidCatalogMutation;
         if (self.stateless() and (self.gid.len != 0 or self.session != null or self.lock_scope != null or
             self.catalog_participant != null))
             return error.InvalidCatalogMutation;
@@ -420,6 +436,31 @@ pub const Identity = struct {
     // Activation pages have no SQL connection or durable session receipt.
     // The external registry owns their decision until every participant has
     // acknowledged it, including retirement of a lost native generation.
+    /// A single durable decision covers the entire cohort. Only activated
+    /// ranges supply a statement time vote. An uninstalled required timeline
+    /// can never stand in for an ordinary participant.
+    fn validateMixedCohort(self: Identity, participants: []const Participant) !void {
+        if (!self.mixedStatement()) return;
+        if (participants.len < 2 or participants.len > max_participants) return error.InvalidCatalogMutation;
+        const first = participants[0].route;
+        var marked: usize = 0;
+        for (participants, 0..) |part, index| {
+            const fence = part.route;
+            if (part.dag != null or part.sql_locks != null or part.publication_capture != null or
+                fence.route.execution != .replicated or fence.catalog_revision == 0 or
+                fence.metadata_group_id != first.metadata_group_id or fence.catalog_revision != first.catalog_revision or
+                fence.requires_statement_timeline != (fence.statement_timeline != null)) return error.InvalidCatalogMutation;
+            for (participants[0..index]) |prior| {
+                const same = prior.route.table_id == fence.table_id;
+                if (same != std.mem.eql(u8, prior.table_name, part.table_name) or
+                    (same and (prior.route.topology_epoch != fence.topology_epoch or
+                        !std.meta.eql(prior.route.statement_timeline, fence.statement_timeline)))) return error.InvalidCatalogMutation;
+            }
+            if (fence.statement_timeline != null) marked += 1;
+        }
+        if (marked == 0 or marked == participants.len) return error.InvalidCatalogMutation;
+    }
+
     fn validateActivationCohort(self: Identity, participants: []const Participant) !void {
         if (self.kind != .relational_activation) return;
         if (participants.len < 2) return error.InvalidCatalogMutation;
@@ -1064,6 +1105,7 @@ pub const Record = struct {
         if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
         try self.identity.validate();
         try self.identity.validateActivationCohort(self.participants);
+        try self.identity.validateMixedCohort(self.participants);
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
             if (self.identity.kind != .graph_commit or
@@ -2075,6 +2117,7 @@ fn validateAdmission(self: Mutation, request: AdmissionInput, actor: Actor) !voi
     if (request.participants.len > max_participants) return error.CatalogCommandTooLarge;
     for (request.participants) |participant| try participant.validate(request.identity.metadata_incarnation);
     try request.identity.validateActivationCohort(request.participants);
+    try request.identity.validateMixedCohort(request.participants);
     try request.identity.validateHistoryCohort(request.participants);
 }
 
@@ -2373,7 +2416,7 @@ fn changeCount(a: A, txn: anytype, writes: *std.ArrayListUnmanaged(Write), delet
 fn kindFamily(kind: Kind) []const u8 {
     return switch (kind) {
         .named => "named_active",
-        .session_commit, .graph_commit, .relational_activation => "session_active",
+        .session_commit, .graph_commit, .relational_activation, .mixed_statement => "session_active",
         .replication => "replication_active",
     };
 }
@@ -2381,7 +2424,7 @@ fn kindFamily(kind: Kind) []const u8 {
 fn kindMaximum(kind: Kind) u64 {
     return switch (kind) {
         .named => max_named,
-        .session_commit, .graph_commit, .relational_activation => max_session_commits,
+        .session_commit, .graph_commit, .relational_activation, .mixed_statement => max_session_commits,
         .replication => max_replication_transactions,
     };
 }
@@ -2896,6 +2939,7 @@ pub const Receipt = struct {
     decision: ?Decision = null,
     progress: CommitProgress = .ready,
     pub fn minimumDecoderVersion(self: Receipt) u16 {
+        if (self.session.mixed_statement) return @import("../metadata/topology_protocol.zig").mixed_statement_version;
         return decoderFloor(self.kind == .session_commit or self.session.standalone, self.lock_scope != null, self.lock_scope != null and self.kind == .named, false);
     }
     pub fn jsonStringify(self: Receipt, writer: anytype) !void {
@@ -2922,7 +2966,9 @@ pub const Receipt = struct {
         }
         try self.session.validate();
         try validateGid(self.gid);
-        if ((self.kind == .named and self.status == .committed) or (self.kind == .session_commit and (self.status == .prepared or self.gid.len != 0 or self.session.connection_id == null))) return error.InvalidCatalogRecord;
+        if (self.session.mixed_statement and self.kind != .session_commit) return error.InvalidCatalogRecord;
+        if ((self.kind == .named and self.status == .committed) or (self.kind == .session_commit and
+            (self.status == .prepared or self.gid.len != 0 or (self.session.connection_id == null and !self.session.mixed_statement)))) return error.InvalidCatalogRecord;
         if (self.status != .committed and self.progress != .ready) return error.InvalidCatalogRecord;
         if (self.kind == .named and self.decision != null) return error.InvalidCatalogRecord;
         if (self.kind == .session_commit) {
@@ -3062,6 +3108,100 @@ test "SQL prepared transaction receipt work uses an explicit standalone realm wi
     try std.testing.expectError(error.InvalidCatalogMutation, (Read{ .receipt_work = .{ .owner_node_id = 0 } }).validate());
     try std.testing.expectError(error.InvalidCatalogMutation, (Read{ .receipt_work = .{ .standalone = true } }).validate());
     try std.testing.expectError(error.InvalidCatalogMutation, (Read{ .receipt_work = .{ .owner_node_id = 9, .standalone = true } }).validate());
+}
+
+pub fn mixedParticipantsForTest(epoch: [32]u8) ![2]Participant {
+    const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
+    const Timeline = @typeInfo(@FieldType(Fence, "statement_timeline")).optional.child;
+    var parts: [2]Participant = undefined;
+    for (&parts, 0..) |*part, index| {
+        const id: u64 = @intCast(index + 7);
+        part.* = .{
+            .table_name = if (index == 0) "relation" else "grants",
+            .route = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = epoch,
+                .catalog_revision = 2,
+                .table_id = id,
+                .topology_epoch = 1,
+                .requires_statement_timeline = index == 1,
+                .statement_timeline = if (index == 1) try Timeline.derive(epoch, id, 1) else null,
+                .route = .{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = id, .shard_id = id, .range_id = id } },
+            },
+        };
+    }
+    return parts;
+}
+
+test "SQL prepared transaction mixed cohort binds ordinary guards and timeline votes to one decision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const epoch: [32]u8 = @splat('1');
+    const parts = try mixedParticipantsForTest(epoch);
+    const identity: Identity = .{
+        .kind = .mixed_statement,
+        .gid = "",
+        .database_id = 1,
+        .principal = .bootstrap,
+        .txn_id = @splat(2),
+        .operation_id = @splat(2),
+        .metadata_incarnation = epoch,
+        .begin_timestamp = 10,
+        .expires_at_unix_ns = 1000,
+        .plan_digest = try planDigest("[]"),
+        .manifest_digest = try manifestDigest(a, &parts, epoch),
+    };
+    const protocol = @import("../metadata/topology_protocol.zig");
+    try std.testing.expectEqual(protocol.mixed_statement_version, identity.minimumParticipantDecoderVersion(&parts));
+    const initial: Record = .{ .identity = identity, .participants = &parts };
+    try initial.validate(a);
+    var managed = initial;
+    managed.identity.kind = .session_commit;
+    managed.identity.session = .{ .owner_node_id = 4 };
+    try std.testing.expectError(error.InvalidCatalogMutation, managed.validate(a));
+    managed.identity.session.?.mixed_statement = true;
+    try managed.validate(a);
+    try std.testing.expect(!managed.identity.stateless());
+    try std.testing.expect(managed.identity.autoCommit());
+    try std.testing.expectEqual(protocol.mixed_statement_version, managed.identity.minimumDecoderVersion());
+    const stored = try std.json.Stringify.valueAlloc(a, managed, .{});
+    const reopened = try std.json.parseFromSliceLeaky(Record, a, stored, .{});
+    try reopened.validate(a);
+    try std.testing.expect(reopened.identity.mixedStatement());
+    const receipt: Receipt = .{
+        .kind = managed.identity.kind,
+        .txn_id = managed.identity.txn_id,
+        .owner = try managed.identity.owner(a),
+        .gid = "",
+        .session = managed.identity.session.?,
+        .status = .pending,
+    };
+    try receipt.validate();
+    try std.testing.expectEqual(protocol.mixed_statement_version, receipt.minimumDecoderVersion());
+    managed.identity.session.?.connection_id = @splat('a');
+    try std.testing.expectError(error.InvalidCatalogMutation, managed.validate(a));
+    try std.testing.expectEqual(@as(u64, 2), initial.statementMask());
+    const owner = try identity.owner(a);
+    try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, initial, 1, owner, .prepare));
+    const action: Action = .{ .prepare_statement = .{ .mask = 2, .votes = &.{@splat(1)} } };
+    const prepared = try advance(a, initial, 1, owner, action);
+    try std.testing.expectEqual(Phase.prepared, prepared.phase);
+    try std.testing.expectEqual(@as(u64, 3), prepared.votes);
+    try std.testing.expect(prepared.statement_time != null);
+    var invalid = parts;
+    invalid[1].route.catalog_revision += 1;
+    try std.testing.expectError(error.InvalidCatalogMutation, identity.validateMixedCohort(&invalid));
+    invalid = parts;
+    invalid[0].route.requires_statement_timeline = true;
+    try std.testing.expectError(error.InvalidCatalogMutation, identity.validateMixedCohort(&invalid));
+    invalid = parts;
+    invalid[1].route.requires_statement_timeline = false;
+    invalid[1].route.statement_timeline = null;
+    try std.testing.expectError(error.InvalidCatalogMutation, identity.validateMixedCohort(&invalid));
+    invalid = parts;
+    invalid[0].dag = .{ .role = .source };
+    try std.testing.expectError(error.InvalidCatalogMutation, identity.validateMixedCohort(&invalid));
 }
 
 test "SQL prepared transaction timeline graph votes require exact coverage and survive decision replay" {

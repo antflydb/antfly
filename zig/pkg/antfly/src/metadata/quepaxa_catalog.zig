@@ -103,7 +103,7 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
         },
         .apply_sql_prepared_transaction => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
-            if (wire.requiresStatementTransaction(bytes)) break :blk topology_protocol.statement_version;
+            if (wire.statementTransactionDecoder(bytes)) |version| break :blk version;
             if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
             if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
             const publication = wire.sqlPreparedPublicationDecoder(bytes) orelse break :blk null;
@@ -154,7 +154,7 @@ pub fn isNativeRelationDecoder(version: u16) bool {
 }
 
 pub fn topologyActivationDecoder(version: u16) ?u16 {
-    if (version == topology_protocol.statement_version or version == topology_protocol.stream_progress_version) return version;
+    if (isStatementDecoder(version) or version == topology_protocol.stream_progress_version) return version;
     if (@import("catalog_lifecycle.zig").supportsDecoder(version) or isNativeRelationDecoder(version)) return version;
     return if (version <= table_topology_version)
         0
@@ -434,12 +434,17 @@ fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
     return if (source_epoch == null) split_cutover_decoder_key else split_successor_cutover_decoder_key;
 }
 
+pub fn isStatementDecoder(version: u16) bool {
+    return version == topology_protocol.statement_version or version == topology_protocol.mixed_statement_version;
+}
+
 // An enrolled roster can reuse its proof. The conditional proposal still
 // checks live decoder support for the exact voters at the chosen cut.
-pub fn prepareStatementActivation(group: anytype, request: RequestContext) !void {
+pub fn prepareStatementActivation(group: anytype, request: RequestContext, required: u16) !void {
     try request.ensureActive();
-    if (try group.mountedSuccessorReady()) return;
-    try group.ensureMountedSuccessorActivation(request);
+    if (!isStatementDecoder(required)) return error.ApplicationDecoderUnavailable;
+    if (try group.mountedSuccessorReadyFor(required)) return;
+    try group.ensureMountedSuccessorActivationFor(request, required);
 }
 
 test "QuePaxa split planning reuses only a matching mounted activation and enrollment" {
@@ -448,25 +453,33 @@ test "QuePaxa split planning reuses only a matching mounted activation and enrol
         checks: usize = 0,
         attempts: usize = 0,
 
-        fn mountedSuccessorReady(self: *@This()) !bool {
+        requested: u16 = 0,
+
+        fn mountedSuccessorReadyFor(self: *@This(), required: u16) !bool {
             self.checks += 1;
-            return self.ready;
+            return self.ready and required <= topology_protocol.statement_version;
         }
 
-        fn ensureMountedSuccessorActivation(self: *@This(), _: RequestContext) !void {
+        fn ensureMountedSuccessorActivationFor(self: *@This(), _: RequestContext, required: u16) !void {
+            self.requested = required;
             self.attempts += 1;
             return error.ApplicationDecoderUnavailable;
         }
     };
     var group = Fixture{};
     var canceled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Canceled, prepareStatementActivation(&group, .{ .cancellation = .fromAtomic(&canceled) }));
+    try std.testing.expectError(error.Canceled, prepareStatementActivation(&group, .{ .cancellation = .fromAtomic(&canceled) }, topology_protocol.statement_version));
     try std.testing.expectEqual(0, group.checks);
-    try prepareStatementActivation(&group, .{});
+    try prepareStatementActivation(&group, .{}, topology_protocol.statement_version);
     try std.testing.expectEqual(0, group.attempts);
     group.ready = false;
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareStatementActivation(&group, .{}));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareStatementActivation(&group, .{}, topology_protocol.statement_version));
     try std.testing.expectEqual(1, group.attempts);
+    group.ready = true;
+    // Enrollment at the original floor cannot admit a new durable kind.
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareStatementActivation(&group, .{}, topology_protocol.mixed_statement_version));
+    try std.testing.expectEqual(2, group.attempts);
+    try std.testing.expectEqual(topology_protocol.mixed_statement_version, group.requested);
 }
 
 test "QuePaxa split planning and a fresh transaction require the same statement decoder" {
@@ -474,6 +487,20 @@ test "QuePaxa split planning and a fresh transaction require the same statement 
     const wire = @import("schema_reader_wire.zig");
     const service = @import("service.zig");
     const version = topology_protocol.statement_version;
+    for ([_][]const u8{
+        \\{"operation":{"admit":{"identity":{"kind":"session_commit","session":{"mixed_statement":true}},"participants":[{"route":{"statement_timeline":{}}}]}}}
+        ,
+        \\{"operation":{"admit":{"identity":{"kind":"mixed_statement"},"participants":[{"route":{"statement_timeline":{}}}]}}}
+        ,
+        \\{"operation":{"cancel_admission":{"original":{"identity":{"kind":"mixed_statement"},"participants":[{"route":{"statement_timeline":{}}}]}}}}
+        ,
+    }) |bytes| {
+        const command: storage.TransitionCommand = .{ .apply_sql_prepared_transaction = bytes };
+        const mixed = topology_protocol.mixed_statement_version;
+        try std.testing.expectEqual(@as(?u16, mixed), try preparedCatalogDecoder(a, command));
+        try std.testing.expectEqual(mixed, try service.transitionRequiredCoordinatedDecoderVersion(a, command));
+        try std.testing.expectEqual(@as(?u16, mixed), catalogDecoderVersion(mixed));
+    }
     // Exercise all three catalog operations that can introduce a marked
     // roster or commit its assigned time before the table's first split.
     for ([_][]const u8{
@@ -1639,26 +1666,36 @@ pub fn Group(comptime Peer: type) type {
         /// caller still compares its original catalog prefix at admission.
         /// A capability append invalidates that prefix like any other write.
         pub fn ensureMountedSuccessorActivation(self: *Self, request: RequestContext) !void {
+            return self.ensureMountedSuccessorActivationFor(request, topology_protocol.statement_version);
+        }
+
+        fn ensureMountedSuccessorActivationFor(self: *Self, request: RequestContext, required: u16) !void {
             try request.ensureActive();
             const cut = try self.readCut();
             const enrolled = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.statement_version);
             const prior = try self.store.topologyActivation(cut.group);
             // Re-enrollment may follow a newer numeric decoder activation.
             // Carry that floor forward without treating it as statement proof.
-            const activation = self.mountedSuccessorActivation(if (prior) |value| value.version else 0);
+            const activation = self.mountedSuccessorActivation(@max(required, if (prior) |value| value.version else 0));
             if (prior) |value| if (value.satisfies(activation)) return;
             const observed = if (enrolled) try self.readCut() else cut;
             const bytes = try std.json.Stringify.valueAlloc(self.peer.alloc, activation, .{});
             defer self.peer.alloc.free(bytes);
             try self.applyObservedAfterInContext(observed, .{ .activate_topology_protocol = bytes }, request);
             try request.ensureActive();
-            if (!try self.mountedSuccessorReady()) return error.ApplicationDecoderUnavailable;
+            if (!try self.mountedSuccessorReadyFor(required)) return error.ApplicationDecoderUnavailable;
         }
 
         pub fn mountedSuccessorReady(self: *Self) !bool {
-            const activation = self.mountedSuccessorActivation(topology_protocol.statement_version);
+            return self.mountedSuccessorReadyFor(topology_protocol.statement_version);
+        }
+
+        pub fn mountedSuccessorReadyFor(self: *Self, required: u16) !bool {
+            const activation = self.mountedSuccessorActivation(required);
             const applied = try self.store.topologyActivation(self.peer.log.config.group) orelse return false;
-            return applied.satisfies(activation) and try self.decoderCapabilityReady(statement_decoder_key, activation.version);
+            // The named voter proof has its own version. New transaction
+            // decoders raise the numeric floor on the same enrolled roster.
+            return applied.satisfies(activation) and try self.decoderCapabilityReady(statement_decoder_key, topology_protocol.statement_version);
         }
 
         pub fn planSplitReservation(self: *Self, arena: std.mem.Allocator, record: @import("transition_state.zig").SplitTransitionRecord, expected: u64, request: RequestContext) !storage.TransitionCommand {
@@ -1673,7 +1710,7 @@ pub fn Group(comptime Peer: type) type {
                 }
 
                 pub fn ensureMountedSuccessorActivation(planner: *@This(), ctx: RequestContext) !void {
-                    try prepareStatementActivation(planner.group, ctx);
+                    try prepareStatementActivation(planner.group, ctx, topology_protocol.statement_version);
                 }
             };
             if (record.attempt_epoch == 0 or record.attempt_epoch - 1 != expected) return error.InvalidSplitAdmission;

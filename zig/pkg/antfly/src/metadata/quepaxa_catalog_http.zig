@@ -719,10 +719,10 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
-                if (ready == topology_protocol.statement_version) {
+                if (Catalog.isStatementDecoder(ready)) {
                     // Numeric activation alone does not prove statement
                     // support for this incarnation and voting membership.
-                    if (!try self.group.mountedSuccessorReady()) return error.TableTopologyProtocolUpgradeRequired;
+                    if (!try self.group.mountedSuccessorReadyFor(ready)) return error.TableTopologyProtocolUpgradeRequired;
                     return;
                 }
                 if (ready <= Catalog.table_topology_version) return;
@@ -785,11 +785,11 @@ fn AdapterFor(comptime Group: type) type {
             pub const lifecycle_activation = Catalog.lifecycle_activation;
 
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
-                if (required == topology_protocol.statement_version) {
+                if (Catalog.isStatementDecoder(required)) {
                     // The first multi-group write can precede any split. An
                     // activation may append, so acquire the mutation cut only
                     // afterwards. Never refresh an already validated cut.
-                    Catalog.prepareStatementActivation(self.group, request) catch |err| switch (err) {
+                    Catalog.prepareStatementActivation(self.group, request, required) catch |err| switch (err) {
                         error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                         error.PrefixChanged => return error.MetadataMutationNotApplied,
                         else => return err,

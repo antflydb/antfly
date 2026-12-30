@@ -644,7 +644,9 @@ pub const statement_version: u16 = 399;
 /// Scoped CDC checkpoints retain the provider commit time and the
 /// observation of destination completion in the same catalog transition.
 pub const stream_progress_version: u16 = @import("source_control.zig").stream_progress_protocol_version;
-pub const current_version: u16 = stream_progress_version;
+/// Stateless prepared decisions spanning activated and ordinary ranges.
+pub const mixed_statement_version: u16 = 401;
+pub const current_version: u16 = mixed_statement_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
     return if (scoped) index_command_fence_version else index_publication_head_version;
