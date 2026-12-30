@@ -2285,26 +2285,36 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
     };
 }
 
+/// Whether a model takes planned steps without `ANTFLY_GPT_PLAIN_KV=1`
+/// asking for them: every family but Gemma, and Gemma 4 E2B and E4B (the
+/// dense shared-KV layouts) on Metal. Other Gemma models ask with it.
+pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
+    return config.family != .gemma or
+        std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1") or
+        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null));
+}
+
 /// Whether a request's draft belongs to the planned route: a Gemma 4
 /// assistant drafting plain greedy text for a target that decodes through
 /// planned steps on Metal or CUDA (the static half of
 /// `plannedSpeculationServes`). On that route speculation is planned rounds
-/// when `plannedSpeculationOptIn`, else planned greedy decode without
-/// drafts; neither reads rejected history.
+/// when the request forces it (`plannedRoundsRequested`), else planned
+/// greedy decode without drafts; neither reads rejected history.
 pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Config, draft: ?gpt_mod.Config, config: GenerationConfig) bool {
     const draft_config = draft orelse return false;
     if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
     if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
     if (draft_config.sliding_window > target.sliding_window) return false;
-    return gpt_arch.plainKvServes(&target) and std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+    return gpt_arch.plainKvServes(&target) and plannedStepsRequested(backend, &target);
 }
 
-/// Planned speculative rounds are slower than planned greedy decode at every
-/// measured context (docs/design/inference/plan-execution.md, "Planned
-/// speculative rounds on Metal"), so they run only when asked for
-/// (`ANTFLY_INFERENCE_PLANNED_SPECULATION=1`).
-pub fn plannedSpeculationOptIn() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_SPECULATION", false);
+/// Whether a request on the planned route (`plannedSpeculationRequested`)
+/// drafts as planned rounds: when it forces speculation. Auto speculation
+/// there decodes as planned greedy steps and never loads the assistant,
+/// since rounds trail greedy decode at every measured context
+/// (docs/design/inference/plan-execution.md, "Planned speculative rounds").
+pub fn plannedRoundsRequested(config: GenerationConfig) bool {
+    return config.planned_speculation and config.speculation_policy == .force;
 }
 
 const requiresCudaDecodeGraphBeforeEagerFallback = decoder_routes.requiresCudaDecodeGraphBeforeEagerFallback;
@@ -3408,7 +3418,7 @@ pub const NativeGenerationPipeline = struct {
         // plain-step times (`speculative_round.Adaptive`), down to plain
         // planned greedy steps, so the unplanned rounds' auto gates do not
         // apply to them.
-        const adaptive_planned_rounds = config.planned_speculation and plannedSpeculationOptIn();
+        const adaptive_planned_rounds = plannedRoundsRequested(config);
         const mtp_auto_uncalibrated =
             speculation_policy == .auto and
             !adaptive_planned_rounds and
@@ -3429,9 +3439,9 @@ pub const NativeGenerationPipeline = struct {
         // target decode serves.
         const target_speculative_verification_unavailable =
             !config.planned_speculation and !supportsSpeculativeTargetVerification(self.cb.kind(), self.gpt_config);
-        // On the planned route a draft runs only as opted-in planned rounds;
+        // On the planned route a draft runs only as forced planned rounds;
         // otherwise the request decodes as planned greedy steps.
-        const planned_greedy_preferred = config.planned_speculation and !plannedSpeculationOptIn();
+        const planned_greedy_preferred = config.planned_speculation and !plannedRoundsRequested(config);
         const use_speculative = speculation_policy != .off and
             !planned_greedy_preferred and
             !mtp_auto_uncalibrated and
@@ -3900,11 +3910,11 @@ pub const NativeGenerationPipeline = struct {
         // Prefill
         try setWorkloadProfileRegime(&self.cb, .prefill);
         const allow_prefill_greedy_token = !use_speculative or draft_is_gemma4_mtp;
-        // Opted-in planned rounds seed themselves, so their prefill is the
+        // Planned rounds seed themselves, so their prefill is the
         // greedy request's: capturing the hidden rows takes the prompt off
         // the last-logits and shared-KV prefill (9.6 against 5.0 s at
         // 18,291 E2B tokens).
-        const planned_rounds_seed_themselves = config.planned_speculation and plannedSpeculationOptIn();
+        const planned_rounds_seed_themselves = plannedRoundsRequested(config);
         const capture_mtp_prefill_hidden = use_speculative and draft_is_gemma4_mtp and gemma4MtpTargetHiddenSource() == .final and !planned_rounds_seed_themselves;
         if (self.usesPjrtSession()) {
             var input: ?@import("../execution/media_prefix.zig").Prefix.Prepared = null;
@@ -4154,7 +4164,7 @@ pub const NativeGenerationPipeline = struct {
             } else if (speculation_policy == .off) {
                 speculative_stats.mtp_disabled_reason = "speculation_policy_off";
             } else if (planned_greedy_preferred) {
-                speculative_stats.mtp_disabled_reason = "planned_speculation_opt_in";
+                speculative_stats.mtp_disabled_reason = "planned_greedy_route";
             } else if (mtp_auto_uncalibrated) {
                 speculative_stats.mtp_disabled_reason = "speculation_calibration_required";
             } else if (mtp_auto_too_short) {
@@ -5242,7 +5252,7 @@ pub const NativeGenerationPipeline = struct {
                 const route = prompt_plan.bindChunk(request, &cursor, attempt, prompt_ids, self.execution_lock, select_v1_gpu_oracle, &exact_prefill_calls);
                 // A planned chunk runs in this request's turn, as its planned
                 // decode steps do, rather than in the scheduler's batch.
-                const planned_prefill = self.plannedPrefillServes(decode_state, route.request);
+                const planned_prefill = self.plannedPrefillServes(decode_state, route.request, plannedRoundsRequested(config));
                 const chunk = route.request.token_ids;
                 const known_tokens = if (route.request.kv_backing_tokens > total_chunk_end and self.cb.kind() == .metal) route.request.kv_backing_tokens else 0;
                 if (known_tokens != 0) decoder_prefill.holdKnownSequenceTokens(decode_state.kv_storage, known_tokens);
@@ -6847,10 +6857,12 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a prompt chunk runs as a planned forward over the sequence's
     /// paged KV views (`plannedPrefillChunk`): where its decode steps will be
     /// planned, for chunks whose output is the KV, the last row's logits or
-    /// its greedy token, on Metal.
-    fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest) bool {
+    /// its greedy token, on Metal. A request with a draft model takes it
+    /// when its rounds are planned (`planned_rounds`): they seed themselves
+    /// and read the target's KV through the same views.
+    fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest, planned_rounds: bool) bool {
         if (self.cb.kind() != .metal) return false;
-        if (!self.plainKvEnabled() or self.compiledWholeModel() or self.draft_cb != null) return false;
+        if (!self.plainKvEnabled() or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
         // A recurrent model's slots would advance over a chunk's rerun.
         if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
         // The first chunk's append attaches the sequence.
@@ -8137,7 +8149,8 @@ pub const NativeGenerationPipeline = struct {
 
     /// Speculative rounds take planned draft and verify steps where the
     /// target decodes through planned steps (`plainKvEnabled`) and the
-    /// request is plain greedy text, when `plannedSpeculationOptIn`.
+    /// request is plain greedy text that forces speculation
+    /// (`plannedRoundsRequested`).
     fn plannedSpeculationServes(
         self: *const NativeGenerationPipeline,
         config: GenerationConfig,
@@ -8146,7 +8159,7 @@ pub const NativeGenerationPipeline = struct {
         json_grammar: *const ?grammar_mod.JsonGrammar,
         gbnf_grammar: ?*const grammar_mod.GbnfGrammar,
     ) bool {
-        if (!plannedSpeculationOptIn()) return false;
+        if (!plannedRoundsRequested(config)) return false;
         const draft_config = self.draft_gpt_config orelse return false;
         if (!draft_config.gemma4_mtp_assistant) return false;
         if (self.cb.kind() != .metal and self.cb.kind() != .cuda) return false;
@@ -8998,12 +9011,7 @@ pub const NativeGenerationPipeline = struct {
     /// in every new process (about 9 ms on E2B), so it runs only when asked
     /// for (`ANTFLY_GPT_PLAIN_KV=1`).
     fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
-        // Gemma 4 E2B and E4B (the dense shared-KV layouts) take planned
-        // prefill and decode on Metal by default; other Gemma models ask with
-        // ANTFLY_GPT_PLAIN_KV=1.
-        const gemma_requested = self.gpt_config.family != .gemma or
-            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1") or
-            (self.cb.kind() == .metal and (self.gpt_config.metalE2bSharedKvPrefillDonorLayers() != null or self.gpt_config.sharedKvPrefillDonorLayers() != null));
+        const gemma_requested = plannedStepsRequested(self.cb.kind(), &self.gpt_config);
         // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
         // decodes 155 tok/s against the eager decode's 144 with the same
         // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is

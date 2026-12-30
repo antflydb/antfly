@@ -20228,6 +20228,13 @@ pub const Node = struct {
             };
             budget_component_count = 2;
         }
+        // A forced Gemma 4 assistant draft for a target on planned steps runs
+        // as planned rounds, as the CLI's does (`generation.plannedRoundsRequested`).
+        if (draft_model_for_generation != null) config.planned_speculation = generation.plannedSpeculationRequested(switch (backend_kind) {
+            .native => .native,
+            .metal => .metal,
+            .cuda => .cuda,
+        }, gpt_config, draft_gpt_config, config);
         const isolated_generation = cooperative or (native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, draft_model_for_generation != null, config.prompt_cache_enabled, want_stream));
         var admission_prefill_ceiling = generationPrefillAdmissionCeiling(
             prompt_tokens,
