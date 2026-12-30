@@ -365,7 +365,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         defer seq.deinit(cb);
         var timing: prompt_ops.Timing = .{};
         const started = now();
-        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &seq, prompt, rows_cap, &timing);
+        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &seq, prompt, rows_cap, &timing, null);
         var next = try S.choose(cb, allocator, &model, logits);
         const first_token = now();
         // The stage profile covers the prompt only.
@@ -717,36 +717,10 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         const chosen: u32 = if (prepared != 0) prepared else @intCast(@min(adapt.choose(), remaining -| 1));
         if (draft) |d| if (remaining > 1 and chosen > 0) {
             const count: u32 = chosen;
-            if (prepared != 0) {
-                // Drafted at the end of the previous pass.
-            } else if (plan) |p| {
-                // The drafter's block through the plan: its position is the
-                // step value (rotary start, live keys, cache rows).
-                const at: usize = d.position;
-                var attempt: usize = 0;
-                while (true) : (attempt += 1) {
-                    // Extra step values: the local layers' first key and
-                    // the anchor's Markov table row.
-                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{ at -| d.window, pending_token });
-                    var forward = p.backend();
-                    const failure: anyerror = blk: {
-                        d.propose(&forward, cb, pending_token, count) catch |err| break :blk err;
-                        p.end() catch |err| break :blk err;
-                        break;
-                    };
-                    p.abandon();
-                    if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
-                    return failure;
-                }
-            } else {
-                const framed = try cb.decoderRuntimeBeginFrame();
-                errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-                try d.propose(cb, cb, pending_token, count);
-                if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
-            }
+            // A prepared block was drafted at the end of the previous pass.
             const drafted = if (prepared != 0) prepared else count;
+            const proposal = if (prepared != 0) try d.readProposal(cb, drafted) else try d.proposeOn(cb, plan, pending_token, count);
             prepared = 0;
-            const proposal = try d.readProposal(cb, drafted);
             @memcpy(tokens[1..][0..drafted], proposal[0..drafted]);
             rows += drafted;
             result.proposed += drafted;
@@ -823,30 +797,5 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
 /// The drafter's context for `count` committed rows, through the plan when
 /// there is one.
 fn stageDraft(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, d: *dspark.Draft, start: u32, count: u32) !void {
-    const p = plan orelse {
-        // One frame for the context's projections rather than one per op.
-        const framed = try cb.decoderRuntimeBeginFrame();
-        errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-        try d.stageContext(cb, start, count);
-        if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
-        return;
-    };
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        // `stageContext` advances the draft's position only on success.
-        const before = d.position;
-        p.beginStepWithExtra(plan_mod.key("inkling2-dspark-context", &.{count}), start, start + count, &.{});
-        var forward = p.backend();
-        const failure: anyerror = blk: {
-            d.stageContext(&forward, start, count) catch |err| break :blk err;
-            p.end() catch |err| {
-                d.position = before;
-                break :blk err;
-            };
-            return;
-        };
-        p.abandon();
-        if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
-        return failure;
-    }
+    return d.stageContextOn(cb, plan, start, count);
 }

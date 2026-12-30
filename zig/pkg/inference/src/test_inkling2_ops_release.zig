@@ -716,7 +716,7 @@ fn firstTokenAgainst(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator
     var seq = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, 1, @min(rows, capacity));
     defer seq.deinit(cb);
     var timing: prompt_ops.Timing = .{};
-    const values = try hostLogits(cb, allocator, try prompt_ops.prefill(cb, plan, allocator, model, tower, &seq, prompt, rows, &timing), vocab);
+    const values = try hostLogits(cb, allocator, try prompt_ops.prefill(cb, plan, allocator, model, tower, &seq, prompt, rows, &timing, null), vocab);
     defer allocator.free(values);
     logSoftmax(values[0..vocab]);
     var best: usize = 0;

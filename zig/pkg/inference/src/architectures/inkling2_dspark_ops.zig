@@ -103,6 +103,22 @@ fn zerosBf16(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: usiz
     return uploadBf16(cb, bytes, rows, cols);
 }
 
+/// Device bytes of the drafter's own BF16 weights for a target vocabulary
+/// of `padded_vocab` rows: the layers, the Markov head's recurrence and
+/// previous-token table and the folded head (the embedding and vocabulary
+/// head are the target's).
+pub fn weightBytes(padded_vocab: usize) usize {
+    var elements: usize = 0;
+    for (std.enums.values(LayerWeight)) |key| {
+        var count: usize = 1;
+        for (layer_tensors.get(key).shape) |d| count *= @intCast(d);
+        elements += num_layers * count;
+    }
+    elements += rnn_input_width * 3 * rank + 3 * rank + 2 * padded_vocab * rank + padded_vocab;
+    elements += (block_rows + 3) * width;
+    return elements * 2;
+}
+
 /// Bytes of the drafter's per-request state for a context of `capacity`
 /// tokens: three layers' contiguous BF16 keys and values (with room for one
 /// block past the context) and four feature planes of `max_rows`.
@@ -486,6 +502,66 @@ pub const Draft = struct {
             if (!try cb.softcappedSumArgmax(&.{ .base = try temps.rows(base, i, 1, padded), .bias = correction, .count = self.vocab, .cap = self.logit_cap, .destination = tokens, .destination_index = @intCast(i) }))
                 return declined(@src());
         }
+    }
+
+    /// `stageContext` in one frame of `cb`, or through `plan` (keyed by the
+    /// row count, the position as the step value).
+    pub fn stageContextOn(self: *Draft, cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, start: u32, count: u32) !void {
+        const p = plan orelse {
+            // One frame for the context's projections rather than one per op.
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try self.stageContext(cb, start, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            return;
+        };
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            // `stageContext` advances the draft's position only on success.
+            const before = self.position;
+            p.beginStepWithExtra(plan_mod.key("inkling2-dspark-context", &.{count}), start, start + count, &.{});
+            var forward = p.backend();
+            const failure: anyerror = blk: {
+                self.stageContext(&forward, start, count) catch |err| break :blk err;
+                p.end() catch |err| {
+                    self.position = before;
+                    break :blk err;
+                };
+                return;
+            };
+            p.abandon();
+            if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+            return failure;
+        }
+    }
+
+    /// `propose` then `readProposal`: in one frame of `cb`, or through
+    /// `plan`, whose step values are the draft's position (rotary start,
+    /// live keys, cache rows), the local layers' first key and the anchor's
+    /// Markov table row.
+    pub fn proposeOn(self: *Draft, cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, anchor: u32, count: u32) ![proposal_rows]u32 {
+        if (plan) |p| {
+            const at: usize = self.position;
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + block_rows, &.{ at -| self.window, anchor });
+                var forward = p.backend();
+                const failure: anyerror = blk: {
+                    self.propose(&forward, cb, anchor, count) catch |err| break :blk err;
+                    p.end() catch |err| break :blk err;
+                    break;
+                };
+                p.abandon();
+                if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+                return failure;
+            }
+        } else {
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try self.propose(cb, cb, anchor, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+        }
+        return self.readProposal(cb, count);
     }
 
     /// The tokens of the last `propose` (one read of the device indices).
