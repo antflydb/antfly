@@ -20469,13 +20469,13 @@ next is a model-lifetime device copy of the tower's weights:
 
 ## Gemma 4 E2B and E4B media on planned prefill, 2026-12-30
 
-Branch `plan-2106-mediaprefill`, on `plan-2106-gemma4-vision` b5d16127f0.
+Branch `plan-2106-mediaprefill`: plan-2106 2128962e59 with `plan-2106-gemma4-vision` (b5d16127f0) rebased under it.
 Image, audio and video requests for E2B and E4B on Metal now take planned
 prefill chunks and planned decode, like their text. The prepared media
 runtime, the decoder runtime's shared-KV prefill and the live executor no
 longer serve these two models.
 
-**The entry** (d5a118baad). It is shared with A4B (agent aacfe1cd82b125181)
+**The entry** (f5d48ddcb3). It is shared with A4B (agent aacfe1cd82b125181)
 and replaces `decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings`.
 - `gpt.plainKvPrefill` takes a `PlainKvPrefillInput`: either token ids, or
   a chunk of the prompt's assembled rows. Those rows are the text embeddings
@@ -20490,7 +20490,7 @@ and replaces `decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings`.
   (`executePrefill`) over these rows whenever `plannedMediaPrefillServes`
   holds. A chunk ends before a visible span it would split. A span longer
   than the chunk size widens the chunk that starts it to the whole span
-  (`ChunkCursor.widen_rows`, 8e45564e0f), as A4B's 1120-token images need.
+  (`ChunkCursor.widen_rows`, fb582445c1), as A4B's 1120-token images need.
 - Visible spans (image rows that see each other on sliding layers; A4B
   only) travel with the attention call, not as decoder-region state.
   `DecodeContext.visible_spans` reaches `PlainKvCache.attend`, then
@@ -20512,7 +20512,8 @@ tokens, greedy. The cases:
 - 30 s audio (752 tokens);
 - video (`clip.mp4`).
 
-After the deletions, pf-bin12 gives the same ids again.
+After the deletions (0d6bd07243), pf-bin12 and pf-bin15 give the same ids
+again.
 
 **Timing** (stinkbug M4 Max, ReleaseFast dev-cli pf-bin11, both arms in one
 binary: plan is the default, prepared is the old route forced with
@@ -20541,3 +20542,161 @@ What the table shows:
   5 s audio (14 tokens, −3%). That is planned decode's known first-step
   warm-up, which text has too. Time to first token and the end-to-end total
   are equal or better in every row.
+
+**Against llama.cpp** (stinkbug, warm servers interleaved in one session,
+two rounds, medians; ours is pf-bin14's planned route through
+`antfly-inference-dev run`, llama.cpp is `llama-server` 0da2b84 with the
+same GGUF and mmproj, `--reasoning-budget 0`, `-ngl 99`. The image is
+`invoice1440.png` pre-sized to 1440x432, so both runtimes make about 270
+image tokens: llama.cpp's prompt is 292 tokens, ours 285. TTFT is the wall
+time of a 1-token request and includes the vision tower. Decode tok/s is
+llama.cpp's `predicted_per_second` against our CLI decode rate. Memory is
+the server's process-tree RSS):
+
+| Case | ours | llama.cpp |
+|---|---|---|
+| E2B 1 image TTFT | 210 ms | 199 ms |
+| E2B 4 images TTFT | 770 ms | 748 ms |
+| E4B 1 image TTFT | 321 ms | 318.5 ms |
+| E4B 4 images TTFT | 1149 ms | 1182 ms |
+| E2B decode after 1 / 4 images | 146 / 146 tok/s | 127 / 123 tok/s |
+| E4B decode after 1 / 4 images | 87 / 85 tok/s | 79 / 78 tok/s |
+| E2B / E4B RSS | 0.8 / 0.9–1.3 GB | 4.7 / 6.7 GB |
+
+What the table shows:
+- Decode beats llama.cpp by 9–19%.
+- Memory is a fifth of llama.cpp's or less.
+- E4B time to first token is level at one image and 3% ahead at four.
+- E2B time to first token trails by 5.5% at one image and 3% at four. That
+  is the gap still open.
+
+**Prompt cache** (pre-existing bug, fixed here):
+- On Metal E2B/E4B the keyed cache stored every request's prefix but never
+  attached one (`attached=0`).
+- The `/ml/v1/metrics` counters showed why. A 4k E2B request stored 233
+  blocks of 16 tokens, and each was charged 4.6 MB, so `evictToBudget`
+  evicted 116 of them against the 512 MiB budget.
+- Block-hash eviction is LRU, and a stored chain stamped its head first,
+  with the oldest tick. Eviction therefore removed blocks 0–115, and every
+  lookup, which walks from block 0, missed.
+
+The fixes:
+- **Eviction order** (9fe1b5bf00): a chain's blocks are stamped from the
+  tail up to the head on store and on attach, so eviction trims a prefix's
+  tail. With only this fix, keyed E2B hits attach 1872 tokens and E4B hits
+  768. The text matches the miss, and the request takes 0.75 s instead of
+  0.98 s on E2B and 2.19 s instead of 2.54 s on E4B.
+- **Charge** (e162b387c3): the 4.6 MB was two 35-layer f16 host mirrors plus
+  a 35-layer f32 device estimate. Fifteen layers of E2B, and 24 of E4B,
+  store KV, and the device pages are f16. The cache now charges the device
+  page in the pool's dtype for the layers that store KV.
+- **Server host mirrors** (c1ba12d420): server generation pools take the
+  CLI's `generationPoolPlan`, so E2B and E4B pools on Metal keep no host
+  mirrors, which the planned route never reads.
+- A unit test stores and hits a 4k-token prompt in E2B's pool geometry
+  within the default budget.
+- With all three fixes (pf-bin15), a keyed 3728-token request attaches
+  3712 tokens on both models with no evictions, and the text matches the
+  miss. The repeat takes 0.51 s instead of 0.98 s on E2B and 0.85 s instead
+  of 2.54 s on E4B. Its suffix is one planned chunk.
+
+**Qwen3-VL on planned steps.** Qwen/Qwen3-VL-2B-Instruct-GGUF
+(`q4-k-m-bundle-v1`) had been reported as failing at prefill with
+`InvalidQwen3VlArchitectureContract`. That does not reproduce, not even
+with the binary that reported it. The bundle's download finished just
+then, so the failure was most likely a run against a partly downloaded
+bundle. A configuration that misses the contract now logs which part it
+misses (1906f4aa3a).
+
+Both of its Metal routes were far below the model: the live executor
+decoded at 38 tok/s, and the executor-off route ran eagerly at about 25 ms
+of GQA per step. Planned prefill declined M-RoPE, and `gpt.plainKvServes`
+left out `.qwen3_vl`. The work:
+- 38b97568e2: Qwen3-VL's M-RoPE attention writes through the plain cache
+  (`plainKvAttend`). A text row's three axes agree, so it rotates as
+  ordinary RoPE at the sequence's position delta, which the planned step
+  takes as its shift. This is on Metal only for now.
+- 40864de791: a media prompt's chunks carry their own axis-major M-RoPE
+  positions, visual mask and DeepStack rows (`PositionedChunk`). DeepStack
+  rows are cut per chunk from the prompt's `[layers][visual rows][hidden]`.
+- d67261fb41: Qwen3-VL leaves the live executor.
+
+Text, 128 tokens, `--ignore-eos`, stinkbug, ReleaseFast pf-bin16, four
+interleaved rounds:
+
+| | executor | plan | llama.cpp (`llama-bench`) |
+|---|---|---|---|
+| decode tok/s | 38.0–38.2 | 220.7–221.1 | 203.1 (tg128) |
+| prefill, CLI cold | 213–243 ms | 95–97 ms | pp32 1726 t/s (warm) |
+| peak MiB | 814 | 817–824 | |
+| token ids | 5d5fb772 | 5d5fb772 | |
+
+Native's ids match both for 32 tokens and diverge later, as backends do.
+
+Images (invoice1440, invoice), decode only. pf-bin16 still prefills the
+prompt eagerly and then decodes on planned steps (the delta shift):
+- Decode is 210 tok/s against 28 on the old eager decode.
+- On invoice1440 the ids are identical.
+- On invoice.png all three routes part early. Native and the eager route
+  part at token 5, native and the planned route at token 8, so the planned
+  route tracks native longer than the route it replaces. This is a
+  near-tie prompt, not a position error.
+
+With planned prefill too (pf-bin17 against pf-bin16, three interleaved
+rounds; prefill ms, decode tok/s, peak MiB):
+
+| Image | pf-bin16 (eager prefill) | pf-bin17 (planned prefill) |
+|---|---|---|
+| invoice1440 | 383–385 / 212–214 / 2064 | 227–228 / 210–214 / 1961 |
+| invoice | 323–325 / 211–214 / 1938–1948 | 182–183 / 213–214 / 1862–1863 |
+
+What the table shows:
+- Prefill is 41–44% faster.
+- Peak memory is 80–100 MiB lower.
+- invoice1440 keeps its ids (a7998997). The fully planned invoice prompt
+  gives the old fully eager route's ids (844b0b8c).
+- Gemma 4 E2B/E4B media ids are unchanged on pf-bin17.
+
+**Deleted on this branch.** For Gemma 4 E2B and E4B on Metal:
+- the live whole-model executor (`metal_executor.supportsSession` declines
+  them);
+- the prepared media runtime (`supportsPreparedMediaRuntime` is A4B-only),
+  with `ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME` for them;
+- the decoder runtime's shared-KV prefill: `tryMetalSharedKvPrefill`,
+  `forwardFinalHiddenRowsKvOnly`, the shared-last, donor-only and last-tile
+  frames, and `ANTFLY_INFERENCE_METAL_{E2B,E4B}_SHARED_KV_LAST_ROW` and
+  `ANTFLY_INFERENCE_METAL_SHARED_KV_FINAL_TILE`;
+- its prepared-embedding entry: `forwardFinalHiddenRowsFromEmbeddings` and
+  `tryMetalPreparedEmbeddingChunk`;
+- the Metal arms of `gpt.trySharedKvPrefill`.
+
+Qwen3-VL leaves the live executor too.
+`ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR` stays: other Gemma checkpoints
+and Qwen 3.5 still reach the executor, and A4B still reaches the prepared
+media runtime.
+
+Tests: Debug `-Dtest-architectures=gpt`, 17 filters (`planned media
+prefill`, `span prefill windows`, `GPT plain KV`, `GPT planned prefill`,
+`GPT greedy planned`, `shared KV`, `shared-kv`, `paged KV view`,
+`visible spans`, `Metal shared KV prefill`, `E2B`, `prompt cache`,
+`Gemma 4 frame visibility`, `prefill chunk`, `executePrefill`,
+`prepared media`, `prepared rows`): 92 selected, 79 passed, 13 skipped.
+The pruned sweep (`check_pruned_builds.sh --jobs 2`) passed 68 of 68.
+
+**Not done:**
+- E2B time to first token trails llama.cpp by 3–5.5% at one and four
+  images. E4B is level or ahead.
+- A4B media: the entry, the visible spans and span-widened chunks are in
+  place. A4B's gating and its 36-image qualification belong to agent
+  aacfe1cd82b125181.
+- Qwen3-VL:
+  - CUDA keeps its old routes.
+  - Its warm-server time to first token against llama.cpp is not measured
+    (the CLI prefill above is cold).
+  - Video prompts are not measured.
+  - DeepStack rows enter each planned chunk as host data (one upload per
+    layer); they could stay on the device.
+- The direct Gemma runtime (`decoder_gated_runtime`'s Gemma frames, the
+  `gemma4_gated_ple_shared_kv` contract) still serves A4B decode and other
+  dense Gemma checkpoints; its E2B/E4B-only parts can go once nothing else
+  reaches them.
