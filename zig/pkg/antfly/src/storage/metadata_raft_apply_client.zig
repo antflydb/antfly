@@ -620,7 +620,15 @@ pub const RaftApplyStore = struct {
             try budget.checkpoint();
             return raw;
         }
-        const result = try self.projectionWithAllocator(T, alloc, input);
+        // JSON may allocate temporary base64 strings even when the decoded
+        // value contains only inline arrays. Discard the decoder's scratch
+        // before returning these value projections, including on cancellation.
+        const pin = @import("../metadata/storage/statement_activation.zig").StatementPin;
+        const result = if (T == ?pin or T == ?contract.SplitBasis or T == contract.StatementProtocolObservation) blk: {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            break :blk try self.projectionWithAllocator(T, scratch.allocator(), input);
+        } else try self.projectionWithAllocator(T, alloc, input);
         try budget.checkpoint();
         return result;
     }
