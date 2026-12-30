@@ -21,13 +21,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from encryption_qualification import ARCHIVE_OPERATION
 from recovery_files import file_sha256
 from replica_operation import SCRIPTS, _WORKER
 
 
-def handoff_archive(binary, archive, current, destination, successor, mode):
+def handoff_archive(binary, archive, current, destination, successor, evidence):
     """Lose the native write response, then reconcile the original output."""
-    operation = {"document": "rewrap", "relational": "rotate"}[mode]
+    operation = ARCHIVE_OPERATION[evidence.mode]
     operation_id = secrets.token_hex(16)
     destination.parent.mkdir(mode=0o700)
     destination = destination.resolve()
@@ -113,3 +114,13 @@ def handoff_archive(binary, archive, current, destination, successor, mode):
     receipt = done["evidence"]["retire"]
     assert receipt["successor_only"] and receipt["source_retained"]
     assert not receipt["key_retirement_authorized"]
+    evidence.record(
+        "archive_handoff",
+        operation=operation,
+        data_key_rotated=proof["data_key_rotated"],
+        source_sha256=proof["source"]["sha256"],
+        destination_sha256=proof["destination"]["sha256"],
+        successor_only=receipt["successor_only"],
+        source_retained=receipt["source_retained"],
+        key_retirement_authorized=receipt["key_retirement_authorized"],
+    )

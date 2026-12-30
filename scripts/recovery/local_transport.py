@@ -387,6 +387,7 @@ VOLUME_FOCUSES = (
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
     migration.FOCUS,
+    migration.TAKEOVER_FOCUS,
     STATEMENT_FOCUS,
     SECONDARY_FOCUS,
     SESSION_FOCUS,
@@ -911,6 +912,11 @@ FOCUSED = {
     },
     migration.FOCUS: {
         "test_encryption_qualification": {migration.TEST: tuple(migration.CASES)}
+    },
+    migration.TAKEOVER_FOCUS: {
+        "test_replica_takeover": {
+            migration.TAKEOVER_TEST: tuple(migration.TAKEOVER_CASES)
+        }
     },
     STATEMENT_FOCUS: {
         "test_replication_conformance": {
@@ -1717,6 +1723,12 @@ def query_revocation_steps(test):
             "ranked-filter": ("403:200:200",),
             "graph-filter": ("403:200:200",),
             "embedding-filter": ("403:200:200",),
+            # Warm read, acknowledged same-key overwrite before the
+            # first retained page, original body and fresh replacement.
+            **{
+                f"remote-sql-same-key-{mode}": ("200:200:200:200", "200:201:200:200")
+                for mode in migration.MODES
+            },
             # Warm read, withheld owner page after regrant, fresh read,
             # withheld page after withdrawal, rejected retry and control.
             "remote-sql-document": ("200:403:200:403:401:200",),
@@ -1875,6 +1887,23 @@ def query_revocations(case, unmatched):
     return observed
 
 
+def remote_document_receipt(surface, withdrawal):
+    """One normalized outcome for the JUnit reader and release verifier."""
+    if (
+        surface not in REMOTE_DOCUMENT_STATUS
+        or type(withdrawal) is not int
+        or withdrawal not in (401, 403)
+    ):
+        raise ValueError("invalid remote document grant outcome")
+    return {
+        "owner_method": "GET" if surface in ("get_present", "get_missing") else "POST",
+        "owner_status": REMOTE_DOCUMENT_STATUS[surface],
+        "filter_replacement_status": 403,
+        "key_withdrawal_status": withdrawal,
+        "key_retry_status": 401,
+    }
+
+
 def remote_document_grants(case, backend, unmatched):
     # Keep both changes and the retry bound to the same remote read surface.
     # A deleted key may be rejected by authentication or the release check.
@@ -1884,25 +1913,23 @@ def remote_document_grants(case, backend, unmatched):
         if not key.startswith("remote_document_grant"):
             continue
         surface = key.removeprefix("remote_document_grant.")
-        owner = REMOTE_DOCUMENT_STATUS.get(surface)
-        method = "GET" if surface in ("get_present", "get_missing") else "POST"
-        valid = {
-            f"{backend}:{method}:{owner}:403:{status}:401": status
-            for status in (401, 403)
-        }
+        valid = {}
+        if surface in REMOTE_DOCUMENT_STATUS:
+            for status in (401, 403):
+                receipt = remote_document_receipt(surface, status)
+                key = (
+                    f"{backend}:{receipt['owner_method']}:{receipt['owner_status']}:"
+                    f"{receipt['filter_replacement_status']}:{status}:"
+                    f"{receipt['key_retry_status']}"
+                )
+                valid[key] = receipt
         value = prop.get("value")
-        if owner is None or surface in observations or value not in valid:
+        if surface in observations or value not in valid:
             raise ValueError(
                 f"invalid remote document grant evidence: {backend}/{surface}"
             )
         unmatched.remove(prop)
-        observations[surface] = {
-            "owner_method": method,
-            "owner_status": owner,
-            "filter_replacement_status": 403,
-            "key_withdrawal_status": valid[value],
-            "key_retry_status": 401,
-        }
+        observations[surface] = valid[value]
     if missing := REMOTE_DOCUMENT_STATUS.keys() - observations.keys():
         raise ValueError(
             f"missing remote document grant evidence: {backend}/{sorted(missing)}"
@@ -2450,6 +2477,7 @@ def managed_rotation_progress(receipts):
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
     "encryption_migration": "encryption migration",
+    "replica_takeover": "controller takeover",
     "released_roll": "released roll",
     "released_transfer": "released transfer",
     "relay_": "relay",
@@ -2632,6 +2660,13 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             )
             timings.setdefault("encryption_migrations", {})[name] = migration.validate(
                 name, observation
+            )
+        if name in migration.TAKEOVER_NODES:
+            timings.setdefault("replica_takeovers", {})[name] = release_observation(
+                case,
+                "replica_takeover",
+                pending["replica_takeover"],
+                f"missing or invalid controller takeover evidence: {name}",
             )
         if name in STATEMENT_CASES:
             facts = case.findall("./properties/property[@name='statement_recovery']")
@@ -2840,6 +2875,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
+    if takeovers := expected & migration.TAKEOVER_NODES.keys():
+        migration.validate_takeovers(
+            timings.get("replica_takeovers"), selection=takeovers
+        )
     return sorted(seen), timings
 
 
@@ -3089,6 +3128,7 @@ def qualify_focused(
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
         migration.FOCUS,
+        migration.TAKEOVER_FOCUS,
         STATEMENT_FOCUS,
         SECONDARY_FOCUS,
         RESTORE_FOCUS,

@@ -15,16 +15,22 @@
 
 """One set of rows, schemas and assertions for live replication drills."""
 
+import json
 import secrets
+import time
 from dataclasses import dataclass, field
-
 from pathlib import Path
 
 import pytest
+import requests
+
+from helpers import wait_until
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+    from recovery.evidence import remaining_seconds
     from recovery.encryption_qualification import (
+        ARCHIVE_OPERATION as ARCHIVE_OPERATION,
         CAPABILITIES,
         CASES as CASES,
         MODES,
@@ -32,6 +38,7 @@ with pytest.MonkeyPatch.context() as patch:
         STANDBY,
         VOTERS,
         Evidence,
+        VOTER_TEXT_INDEX as VOTER_TEXT_INDEX,
     )
 
 
@@ -59,6 +66,84 @@ def _row(phase):
 
 def range_rows(phase):
     return {f"{prefix}:{secrets.token_hex(24)}": _row(phase) for prefix in "08z"}
+
+
+def assert_index_rows(
+    post, url, rows, *, schema_version, text_index, absent=(), deadline=None
+):
+    """Probe exact body values through one serving endpoint within one deadline."""
+    if deadline is None:
+        deadline = time.monotonic() + 60
+    relational = schema_version is not None
+    route = "rows/query" if relational else "query"
+    probes = [(key, row["body"]) for key, row in rows.items()]
+    probes.extend((None, body) for body in absent)
+    assert rows and len({body for _, body in probes}) == len(probes)
+    last = {}
+
+    def check():
+        results = []
+        for key, body in probes:
+            if relational:
+                payload = {
+                    "schema_version": schema_version,
+                    "index": "by_body",
+                    "fields": ["body"],
+                    "lower": {"values": [body]},
+                    "upper": {"values": [body]},
+                    "limit": 2,
+                }
+            else:
+                payload = {
+                    "full_text_index": text_index,
+                    "full_text_search": {"match": {"field": "body", "text": body}},
+                    "limit": 2,
+                }
+            try:
+                response = post(
+                    f"{url}/{route}",
+                    json=payload,
+                    timeout=min(5, remaining_seconds(deadline)),
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            last.update(status=response.status_code, matched=len(results))
+            if response.status_code in (404, 409, 503):
+                if response.text.isidentifier() and len(response.text) < 80:
+                    last["error"] = response.text
+                elif response.headers.get("content-type", "").startswith(
+                    "application/json"
+                ):
+                    code = response.json().get("code")
+                    assert code != "ha_mutation_not_replicated", code
+                    if isinstance(code, str) and code.isidentifier():
+                        last["error"] = code
+                return None
+            response.raise_for_status()
+            if relational:
+                items = [json.loads(line) for line in response.text.splitlines()]
+                if any(item["row"] != {"body": body} for item in items):
+                    return None
+                found = [item["_id"] for item in items]
+            else:
+                pages = response.json()["responses"]
+                # An unresolved index or an empty response is not evidence
+                # that the stale posting disappeared.
+                if not pages or not all(
+                    text_index in page.get("resolved_indexes", ()) for page in pages
+                ):
+                    return None
+                found = [hit["_id"] for page in pages for hit in page["hits"]["hits"]]
+            if found != ([] if key is None else [key]):
+                last.update(count=len(found), retired=key is None)
+                return None
+            results.extend(found)
+        remaining_seconds(deadline)
+        return sorted(results)
+
+    matched = wait_until(check, timeout_s=remaining_seconds(deadline), interval_s=0.25)
+    assert matched == sorted(rows), last
+    return matched
 
 
 @dataclass(frozen=True)

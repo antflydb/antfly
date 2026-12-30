@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Join private engine regressions and complete current-package migration drills.
+"""Join engine checks, migration drills and packaged statement authorization.
 
 This runs under the release ladder. Historical writers have their own
 release-specific fixtures. A selected-case report cannot satisfy this gate.
@@ -60,18 +60,153 @@ def engine_checks(lines):
     return sorted(required)
 
 
-def require_matrix(report, scope, pins, cases, key):
+def require_matrix(report, scope, pins, cases, key=None):
     passed = report.get("passed")
+    expected = set(cases)
     if (
         report.get("scope") != scope
         or "selection" in report
         or not isinstance(passed, list)
-        or len(passed) != len(cases)
-        or set(passed) != cases.keys()
-        or report.get("sha256", {}).get("antfly") != pins["antfly"][1]
-        or report.get(key, {}).keys() != cases.keys()
+        or len(passed) != len(expected)
+        or not all(type(case) is str for case in passed)
+        or set(passed) != expected
+        or not isinstance(report.get("sha256"), dict)
+        or report["sha256"].get("antfly") != pins["antfly"][1]
+        or (
+            key is not None
+            and (
+                not isinstance(report.get(key), dict) or report[key].keys() != expected
+            )
+        )
     ):
         raise ValueError(f"incomplete or mismatched package evidence for {scope}")
+
+
+def _require_revocations(report, cases):
+    # A passing node name alone cannot establish that the grant was revoked
+    # after the owner finished its read. Use the same case-specific status
+    # sequences as the JUnit verifier, including the active standby SQL fence.
+    expected = {
+        case: steps
+        for case in cases
+        if (steps := local.query_revocation_steps(case.split("::", 1)[1]))
+    }
+    observed = report.get("query_revocation")
+    if not isinstance(observed, dict) or observed.keys() != expected.keys():
+        raise ValueError("incomplete packaged revocation evidence")
+    for case, steps in expected.items():
+        rows = observed[case]
+        if not isinstance(rows, dict) or rows.keys() != steps.keys():
+            raise ValueError(f"incomplete packaged revocation checks for {case}")
+        for step, allowed in steps.items():
+            codes = rows[step]
+            if (
+                not isinstance(codes, list)
+                or not all(type(code) is int for code in codes)
+                or ":".join(map(str, codes)) not in allowed
+            ):
+                raise ValueError(
+                    f"invalid packaged revocation outcome for {case}/{step}"
+                )
+    return observed
+
+
+def _controller_takeover(binary, pins):
+    focus = contract.TAKEOVER_FOCUS
+    report = local.qualify_focused(binary, focus)
+    require_matrix(
+        report,
+        f"local-loopback/{focus}",
+        pins,
+        contract.TAKEOVER_NODES,
+        "replica_takeovers",
+    )
+    volume = report.get("volume_recovery")
+    if (
+        not isinstance(volume, dict)
+        or volume.get("profile") != local.volume_profile()
+        or type(volume.get("verified_cases")) is not int
+        or volume["verified_cases"] != len(contract.TAKEOVER_NODES)
+    ):
+        raise ValueError("incomplete encrypted controller takeover volumes")
+    contract.validate_takeovers(report["replica_takeovers"])
+    return report
+
+
+def _remote_reads(binary, pins):
+    focus = local.REMOTE_DOCUMENT_FOCUS
+    report = local.qualify_focused(binary, focus)
+    voters = {
+        backend
+        for backend, capabilities in contract.CAPABILITIES.items()
+        if contract.VOTERS <= capabilities
+    }
+    cases = {
+        "test_remote_document_revocation.py::"
+        f"test_remote_document_grant_revocation[{backend}]"
+        for backend in voters
+    }
+    require_matrix(report, f"local-loopback/{focus}", pins, cases)
+    checked = _require_revocations(report, cases)
+    grants = report.get("remote_document_grants")
+    if not isinstance(grants, dict) or grants.keys() != voters:
+        raise ValueError("incomplete packaged remote voter evidence")
+    for backend, surfaces in grants.items():
+        if (
+            not isinstance(surfaces, dict)
+            or surfaces.keys() != local.REMOTE_DOCUMENT_STATUS.keys()
+        ):
+            raise ValueError(f"incomplete remote grant coverage for {backend}")
+        for surface, row in surfaces.items():
+            if not isinstance(row, dict) or row != local.remote_document_receipt(
+                surface, row.get("key_withdrawal_status")
+            ):
+                raise ValueError(
+                    f"invalid remote grant outcome for {backend}/{surface}"
+                )
+    required = {
+        prefix + mode
+        for mode in contract.MODES
+        for prefix in ("remote-sql-", "remote-sql-same-key-")
+    }
+    if not all(required <= checked.get(case, {}).keys() for case in cases):
+        raise ValueError("incomplete packaged retained SQL reads")
+    return report
+
+
+def _standby_promotion(binary, pins):
+    focus = local.STANDBY_FOCUS
+    report = local.qualify_focused(binary, focus)
+    cases = local.expected_cases(local.FOCUSED[focus])
+    require_matrix(report, f"local-loopback/{focus}", pins, cases)
+    checked = _require_revocations(report, cases)
+    volume = report.get("volume_recovery")
+    if (
+        not isinstance(volume, dict)
+        or volume.get("profile") != local.volume_profile()
+        or volume.get("verified_cases") != len(cases)
+        or volume.get("verified_remounts") != len(cases)
+    ):
+        raise ValueError("incomplete standby remount evidence")
+
+    # SQL is admitted before seeding. The active HA listener fences SQL
+    # POST. Require the authenticated projections after replay and promotion.
+    statement = "test_standby.py::test_standby_promotion_preserves_statement_grants"
+    required = {
+        name
+        for mode in contract.MODES
+        for name in (
+            f"seed-sql-{mode}",
+            f"streamed-{mode}-projection",
+            f"primary-{mode}-projection",
+            f"promoted-{mode}-projection",
+            f"primary-sql-guard-{mode}",
+            f"promoted-sql-guard-{mode}",
+        )
+    }
+    if not required <= checked.get(statement, {}).keys():
+        raise ValueError("incomplete standby projection or SQL fence evidence")
+    return report
 
 
 def qualify(binary, component_log):
@@ -96,22 +231,35 @@ def qualify(binary, component_log):
     for node, record in migration["encryption_migrations"].items():
         contract.validate(node, record)
 
+    takeover = _controller_takeover(inputs["antfly"], pins)
     enrollment = rolling.qualify(inputs["antfly"], pins["antfly"][1])
     require_matrix(enrollment, rolling.FOCUS, pins, rolling.CASES, "quepaxa_enrollment")
     if enrollment.get("complete") is not True:
         raise ValueError("incomplete rolling enrollment")
     for case, record in enrollment["quepaxa_enrollment"].items():
         rolling.validate(case, record)
+
+    remote = _remote_reads(inputs["antfly"], pins)
+    standby = _standby_promotion(inputs["antfly"], pins)
     return local.report_run(
         "local-loopback/encryption-release",
         inputs,
         pins,
         started,
-        [*migration["passed"], *enrollment["passed"]],
+        [
+            *migration["passed"],
+            *takeover["passed"],
+            *enrollment["passed"],
+            *remote["passed"],
+            *standby["passed"],
+        ],
         {
             "engine_checks": checks,
             "migration": migration,
+            "controller_takeover": takeover,
             "rolling_enrollment": enrollment,
+            "remote_reads": remote,
+            "standby_promotion": standby,
         },
     )
 

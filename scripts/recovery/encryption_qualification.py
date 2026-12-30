@@ -28,16 +28,21 @@ from .key_dependency import valid_nonempty_pin
 FOCUS = "encrypted-migration"
 TEST = "test_replication_encryption_lifecycle"
 MODES = ("document", "relational")
+VOTER_TEXT_INDEX = "full_text_index_v0"
+# Cover both archive operations on each backend. Neither operation
+# describes the later, independent rewrap of live directory envelopes.
+ARCHIVE_OPERATION = {"document": "rewrap", "relational": "rotate"}
 COMMON = frozenset(
     {
         "plaintext",
         "backup",
+        "archive_handoff",
         "interruption",
         "cancellation",
         "resume",
         "restore",
         "enrollment",
-        "rotation",
+        "rewrap",
         "retirement",
         "indexes",
         "artifacts",
@@ -89,6 +94,15 @@ NODES = {
     f"test_encryption_qualification.py::{TEST}[{name}]": pair
     for name, pair in CASES.items()
 }
+TAKEOVER_FOCUS = "encrypted-controller-takeover"
+TAKEOVER_TEST = "test_controller_migration_survives_metadata_takeover"
+TAKEOVER_CASES = {
+    name: pair for name, pair in CASES.items() if VOTERS <= CAPABILITIES[pair[0]]
+}
+TAKEOVER_NODES = {
+    f"test_replica_takeover.py::{TAKEOVER_TEST}[{name}]": pair
+    for name, pair in TAKEOVER_CASES.items()
+}
 
 
 @dataclass
@@ -117,7 +131,7 @@ class Evidence:
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 1,
+            "version": 2,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -173,6 +187,65 @@ def _expect(row, step, **fields):
             raise ValueError(f"invalid encryption observation {step}.{name}")
 
 
+def _attempt(value):
+    # [catalog voter, Raft term or QuePaxa assignment generation, attempt]
+    return (
+        type(value) is list
+        and len(value) == 3
+        and all(map(_positive, value))
+        and value[0] <= 3
+    )
+
+
+def validate_takeovers(records, *, selection=None):
+    """Each private target must account for one distinct recovered job."""
+    expected = TAKEOVER_NODES.keys() if selection is None else set(selection)
+    if (
+        not expected
+        or not expected <= TAKEOVER_NODES.keys()
+        or not isinstance(records, dict)
+        or records.keys() != expected
+    ):
+        raise ValueError("incomplete controller takeover evidence")
+    seen = set()
+    for node, receipt in records.items():
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid controller takeover receipt")
+        backend, mode = TAKEOVER_NODES[node]
+        _expect(
+            records,
+            node,
+            backend=backend,
+            mode=mode,
+            plan_sha256=valid_nonempty_pin,
+            job_id=lambda value: _job(value) and int(value) < 2**63,
+            initial=_attempt,
+            successor=_attempt,
+            published_tables=1,
+            table_manifest_sha256=valid_nonempty_pin,
+            placement_sha256=valid_nonempty_pin,
+            cold_recovery=True,
+        )
+        owner, epoch, attempt = receipt["initial"]
+        replacement, generation, resumed = receipt["successor"]
+        if replacement == owner or generation <= epoch or resumed <= attempt:
+            raise ValueError(
+                "controller takeover did not advance the worker and attempt"
+            )
+        # Every case creates a new plan, isolated destination and distinct
+        # randomized table. Their proofs cannot alias another observation.
+        for name in (
+            "job_id",
+            "plan_sha256",
+            "table_manifest_sha256",
+            "placement_sha256",
+        ):
+            if receipt[name] in seen:
+                raise ValueError(f"reused controller takeover identity: {name}")
+            seen.add(receipt[name])
+    return records
+
+
 def _validate(backend, mode, row):
     standby = CAPABILITIES[backend] == STANDBY
     expect = partial(_expect, row)
@@ -188,6 +261,19 @@ def _validate(backend, mode, row):
         cipher="aes256-gcm",
         wrapping_key_id="archive" if standby else "recovery",
     )
+    operation = ARCHIVE_OPERATION[mode]
+    expect(
+        "archive_handoff",
+        operation=operation,
+        data_key_rotated=operation == "rotate",
+        source_sha256=valid_nonempty_pin,
+        destination_sha256=row["backup"]["sha256"],
+        successor_only=True,
+        source_retained=True,
+        key_retirement_authorized=False,
+    )
+    if row["archive_handoff"]["source_sha256"] == row["backup"]["sha256"]:
+        raise ValueError("archive handoff did not change the protected archive")
     expect("cancellation", job_id=_job, published_tables=0)
     expect("interruption", job_id=_job, attempt_id=_positive)
     interrupted = row["interruption"]
@@ -203,7 +289,7 @@ def _validate(backend, mode, row):
         encrypted_volume=True,
         **({"metadata_verified": True} if standby else {"stores": _positive}),
     )
-    document_index = "recovery_text" if standby else "full_text"
+    document_index = "recovery_text" if standby else VOTER_TEXT_INDEX
     expect(
         "indexes",
         index_name="by_body" if mode == "relational" else document_index,
@@ -225,7 +311,14 @@ def _validate_voters(expect, row, mode, backend):
     expect("restart", rows=4, voters=3)
     # One session store plus a primary and change journal per shard.
     stores = 1 + 2 * row["journals"]["groups"]
-    expect("enrollment", stores=3 * stores, voters=3)
+    expect(
+        "enrollment",
+        method="fresh_restore",
+        scope="session_table_journal",
+        stores=3 * stores,
+        voters=3,
+        store_ids_sha256=valid_nonempty_pin,
+    )
     retained_stores = 0
     if "cancelled_owners" in CAPABILITIES[backend]:
         expect(
@@ -237,8 +330,10 @@ def _validate_voters(expect, row, mode, backend):
         )
         retained_stores = 2 * row["cancelled_owners"]["groups"]
     expect(
-        "rotation",
-        stores=3 * stores,
+        "rewrap",
+        scope=row["enrollment"]["scope"],
+        stores=row["enrollment"]["stores"],
+        store_ids_sha256=row["enrollment"]["store_ids_sha256"],
         cancelled_stores=3 * retained_stores,
         predecessor="migration",
         successor="successor",
@@ -266,6 +361,9 @@ def _validate_voters(expect, row, mode, backend):
         incoming=7,
         groups=3,
         stores=2 + 4 * row["journals"]["groups"],
+        index_name=row["indexes"]["index_name"],
+        indexed_rows=row["restart"]["rows"] + 1,
+        local_index_groups=row["journals"]["groups"] if mode == "document" else 0,
         sha256=valid_nonempty_pin,
     )
     expect(
@@ -273,6 +371,11 @@ def _validate_voters(expect, row, mode, backend):
         node=row["replacement"]["incoming"],
         rows=_positive,
         missed=3,
+        index_name=row["replacement"]["index_name"],
+        indexed_rows=row["replacement"]["indexed_rows"] + 3,
+        local_index_groups=row["replacement"]["local_index_groups"],
+        missed_indexed=3,
+        retired_body_absent=True,
         sha256=row["replacement"]["sha256"],
     )
     # The restored four rows, one new mutation per range while the new
@@ -300,6 +403,8 @@ def _validate_standby(expect, row, mode):
     )
     expect(
         "enrollment",
+        method="restore_and_seed",
+        scope="standby_metadata",
         stores=2,
         cluster_id=_positive,
         shard_id=_positive,
@@ -317,17 +422,19 @@ def _validate_standby(expect, row, mode):
     if keys["primary_scope_id"] == keys["standby_scope_id"]:
         raise ValueError("standby reused its primary's envelope")
     expect(
-        "rotation",
-        stores=2,
+        "rewrap",
+        scope=row["enrollment"]["scope"],
+        stores=row["enrollment"]["stores"],
         predecessor="metadata",
         primary_successor="metadata-primary",
         standby_successor="metadata-standby",
     )
-    expect("replay", rows=4, lsn=_positive)
+    expect("replay", rows=4, lsn=_positive, rewritten_rows=1)
     lsn = row["replay"]["lsn"]
     expect(
         "acknowledgement",
         lsn=lsn,
+        inserted=2,
         sync_mode="remote_apply",
         changed_policy_rejected=True,
     )
@@ -338,7 +445,14 @@ def _validate_standby(expect, row, mode):
     ):
         raise ValueError("standby promotion did not advance the activated seed")
     expect("fencing", primary_id="primary-a", fence_sha256=valid_nonempty_pin)
-    expect("restart", durable_lsn=lsn + 1, rows=4, indexed_rows=4)
+    expect(
+        "restart",
+        durable_lsn=lsn + 1,
+        rows=row["replay"]["rows"],
+        index_name=row["indexes"]["index_name"],
+        indexed_rows=row["replay"]["rows"],
+        retired_body_absent=True,
+    )
     expect(
         "archives", generation=generation, sha256=row["checkpoints"]["sha256"], copies=2
     )

@@ -143,7 +143,13 @@ def _enrollment(cluster, ring, evidence):
         assert row["sha256"] == file_sha256(store / "directory.key").hex()
         enrolled[store] = row
     assert len({row["store_id"] for row in enrolled.values()}) == 2
-    evidence.record("enrollment", stores=len(enrolled), **cluster.seed_identity())
+    evidence.record(
+        "enrollment",
+        method="restore_and_seed",
+        scope="standby_metadata",
+        stores=len(enrolled),
+        **cluster.seed_identity(),
+    )
     return enrolled
 
 
@@ -400,11 +406,24 @@ class _Acknowledged:
     lsn: int
     committed: tuple
     receipt: dict
+    rewritten_key: str
+    rewritten: tuple
+    retired_body: str
 
 
 def _replay(backend, workload, monkeypatch, evidence):
     key = "standby-recovery"
-    batch = {"sync_level": "write", "inserts": {"later": workload.later}}
+    # Keep an unchanged control on either side of the rewritten row. Both
+    # updates must share the original pending RemoteApply decision.
+    rewritten_key = sorted(workload.rows)[1]
+    before, version = backend.lookup(rewritten_key, mounting=True)
+    assert before == workload.rows[rewritten_key]
+    changed = {"body": "rewritten" + secrets.token_hex(24)}
+    assert before["body"] != changed["body"]
+    batch = {
+        "sync_level": "write",
+        "inserts": {"later": workload.later, rewritten_key: changed},
+    }
     lsn, committed, response = replication._recover_pending_standby_batch(
         backend, monkeypatch, key, batch, "later", workload.later
     )
@@ -412,19 +431,25 @@ def _replay(backend, workload, monkeypatch, evidence):
     receipt = response.json()
     assert receipt == {
         "status": "committed",
-        "inserted": 1,
+        "inserted": 2,
         "deleted": 0,
         "transformed": 0,
     }
-    _standby_rows(backend.owner, workload, include_later=True)
+    rewritten = backend.lookup(rewritten_key)
+    assert rewritten[0] == changed and rewritten[1] != version
+    updated = replace(workload, rows=workload.rows | {rewritten_key: changed})
+    _standby_rows(backend.owner, updated, include_later=True)
     evidence.record(
         "acknowledgement",
         lsn=lsn,
+        inserted=receipt["inserted"],
         sync_mode="remote_apply",
         changed_policy_rejected=True,
     )
-    evidence.record("replay", lsn=lsn, rows=len(workload.rows) + 1)
-    return _Acknowledged(key, batch, lsn, committed, receipt)
+    evidence.record("replay", lsn=lsn, rows=len(updated.rows) + 1, rewritten_rows=1)
+    return updated, _Acknowledged(
+        key, batch, lsn, committed, receipt, rewritten_key, rewritten, before["body"]
+    )
 
 
 def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidence):
@@ -433,7 +458,9 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
     committed, receipt = acknowledged.committed, acknowledged.receipt
 
     def check():
-        rows = {row: backend.lookup(row, mounting=True)[0] for row in workload.rows}
+        current = {row: backend.lookup(row, mounting=True) for row in workload.rows}
+        assert current[acknowledged.rewritten_key] == acknowledged.rewritten
+        rows = {row: value for row, (value, _) in current.items()}
         later = backend.lookup("later")
         assert later == committed
         workload.assert_rows({**rows, "later": later[0]}, include_later=True)
@@ -441,6 +468,7 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
         assert replay.status_code == 201, replay.text
         assert replay.json() == receipt
         assert backend.lookup("later") == committed
+        assert backend.lookup(acknowledged.rewritten_key) == acknowledged.rewritten
 
     # Recover the acknowledged receipt on the rewrapped original primary first.
     check()
@@ -468,7 +496,14 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
     from standby_migration import _assert_index
 
     promoted = replace(workload, rows=workload.rows | {"later": workload.later})
-    index = _assert_index(cluster.standby, promoted, hot_standby=True)
+    matched = []
+    index = _assert_index(
+        cluster.standby,
+        promoted,
+        hot_standby=True,
+        matched=matched,
+        absent=(acknowledged.retired_body,),
+    )
     assert index == evidence.observations["indexes"]["index_name"]
     assert cluster.standby.admin_get("/fence/current")["receipt"] == fence
     durable = cluster.standby.admin_get("/primary/status")["snapshot"]["current_lsn"]
@@ -482,7 +517,9 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
         "restart",
         durable_lsn=durable,
         rows=len(promoted.rows),
-        indexed_rows=len(promoted.rows),
+        index_name=index,
+        indexed_rows=len(matched),
+        retired_body_absent=True,
     )
 
 
@@ -605,7 +642,7 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
         backend = replication.ReplicationBackend(
             "hot_standby", cluster, session, url, workload.table, group
         )
-        acknowledged = _replay(backend, workload, monkeypatch, evidence)
+        workload, acknowledged = _replay(backend, workload, monkeypatch, evidence)
         with _rotate(
             cluster,
             primary,
@@ -629,7 +666,8 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
             wrong_keys_rejected=True,
         )
         evidence.record(
-            "rotation",
+            "rewrap",
+            scope="standby_metadata",
             stores=len(enrolled),
             predecessor="metadata",
             primary_successor="metadata-primary",

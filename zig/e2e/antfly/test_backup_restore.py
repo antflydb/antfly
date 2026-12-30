@@ -70,7 +70,10 @@ from conftest import (
     wait_for_server,
 )
 from e2e_scheduler import e2e_resource
-from encryption_qualification import indexed_body_schema as _indexed_body_schema
+from encryption_qualification import (
+    VOTER_TEXT_INDEX,
+    indexed_body_schema as _indexed_body_schema,
+)
 from store_root_fixture import enroll_store_root_once as _enroll_store_root_once
 from encrypted_volumes import record_volume_evidence
 from helpers import (
@@ -26499,7 +26502,12 @@ def _same_backend_table_recovery(
 
                     archive = work / "archive-handoff" / archive.name
                     handoff_archive(
-                        binary, original, writer, archive, recovery, storage_mode
+                        binary,
+                        original,
+                        writer,
+                        archive,
+                        recovery,
+                        qualification.evidence,
                     )
                 else:
                     cli(
@@ -26756,6 +26764,8 @@ def _same_backend_table_recovery(
                     "full_text_search": {"match": {"field": "body", "text": body}},
                     "limit": 1,
                 }
+                if qualification and index is None:
+                    index = VOTER_TEXT_INDEX
                 if index is not None:
                     payload["full_text_index"] = index
                 try:
@@ -26805,11 +26815,25 @@ def _same_backend_table_recovery(
             if indexes:
                 markers.extend(indexes.markers)
                 indexes.audit(target, topology[1], target.data_node_ids)
+            # Capture the original authenticated directory identities before
+            # the first cold restart, independently of the later rewrap.
+            primary_ids = set()
             if backend == "quepaxa":
                 # Verify consensus WAL and apply keys as well as the table
                 # stores before trusting the recovered cluster.
-                stores = _assert_quepaxa_table_protection(target, topology[1], markers)
+                inventory = []
+                stores = _assert_quepaxa_table_protection(
+                    target, topology[1], markers, inventory=inventory
+                )
                 assert len(stores) == 3 * (2 + 4 * shard_count)
+                primary_ring = Path(
+                    target.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"]
+                )
+                primary_ids.update(
+                    receipt["store_id"]
+                    for _, _, ring, receipt in inventory
+                    if Path(ring) == primary_ring
+                )
             store_ids = set()
             for node in range(4, 7):
                 replica = target.root / f"data-{node}-replicas"
@@ -26823,6 +26847,7 @@ def _same_backend_table_recovery(
                         "migration",
                     )
                     store_ids.add(receipt["store_id"])
+                    primary_ids.add(receipt["store_id"])
                 if protect_raft_replica:
                     for role, directories in (
                         (
@@ -26860,6 +26885,7 @@ def _same_backend_table_recovery(
                                 "migration",
                             )
                             store_ids.add(receipt["store_id"])
+                            primary_ids.add(receipt["store_id"])
                         if not protect_raft_replica:
                             _assert_markers_absent(primary, markers)
             if raft_recipient:
@@ -26983,6 +27009,7 @@ def _same_backend_table_recovery(
                     {**documents, "new": later_document},
                     markers,
                     recovery_envelopes,
+                    primary_ids,
                     indexes,
                     schema_version if storage_mode == "relational" else None,
                 )

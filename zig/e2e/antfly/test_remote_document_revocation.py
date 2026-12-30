@@ -21,6 +21,7 @@ import os
 import threading
 from concurrent.futures import Future
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -241,12 +242,19 @@ def _check_remote_statement(cluster, reads, request, case):
     control = api.post(keys, {"name": "control"})
     prefix = f"/internal/v1/groups/{group}/tables/"
 
-    def owner_page(path, body):
+    def first_page(path, _body):
+        # The participant URL contains the routed storage name. Select the
+        # first next RPC on this table's sole group, then check the exact
+        # three row identities on the fresh and intercepted reply pages.
         return (
             path.startswith(prefix)
             and path.endswith("/retained-read")
             and reads.exchange.operation == "next"
-            and sorted(_retained_row_ids(body)) == sorted(case.rows)
+        )
+
+    def owner_page(path, body):
+        return first_page(path, body) and sorted(_retained_row_ids(body)) == sorted(
+            case.rows
         )
 
     def fetch():
@@ -271,8 +279,36 @@ def _check_remote_statement(cluster, reads, request, case):
 
     initial = wait_until(ready, timeout_s=30)
     assert initial is not None, case.mode
+    # Hold the first page request after the owner issued a cursor but
+    # before it reads any rows. Overwrite an existing key while the same
+    # bearer remains authorized. A fresh statement must see the new value.
+    target = next(iter(case.rows))
+    updated = replace(case, rows=case.rows | {target: case.later})
+    writes = []
+
+    def overwrite():
+        response = api.request_raw(
+            "POST",
+            f"/tables/{case.table}/batch",
+            json={"inserts": {target: case.later}, "sync_level": "full_index"},
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert response.status_code in (200, 201), response.status_code
+        receipt = response.json()
+        assert receipt["status"] == "committed" and receipt["inserted"] == 1
+        assert not receipt.get("failure") and not receipt.get("failed")
+        writes.append(response)
+
+    held = reads.during(first_page, overwrite, fetch, 200, "POST")
+    statements.allowed(case, held)
+    assert case.later["body"] not in held.text
+    fresh = reads.during(owner_page, lambda: None, fetch, 200, "POST", at_reply=True)
+    statements.allowed(updated, fresh)
+    assert case.rows[target]["body"] not in fresh.text
+
     replaced = intercept(regrant)
-    restored = statements.allowed(case, fetch())
+    restored = statements.allowed(updated, fetch())
     revoked = intercept(withdraw)
     retry, dispatched = reads.observe_during(
         lambda path, _: path.startswith(prefix) and path.endswith("/retained-read"),
@@ -281,7 +317,11 @@ def _check_remote_statement(cluster, reads, request, case):
     )
     statements.denied(case, retry, 401)
     assert not dispatched.done(), case.mode
-    current = statements.allowed(case, statements.fetch(api, case, control))
+    current = statements.allowed(updated, statements.fetch(api, case, control))
+    (write,) = writes
+    _record_revocation(
+        request, f"remote-sql-same-key-{case.mode}", initial, write, held, fresh
+    )
     _record_revocation(
         request,
         f"remote-sql-{case.mode}",

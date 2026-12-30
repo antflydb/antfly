@@ -23,16 +23,24 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
 
 import test_backup_restore as backup
-from encryption_qualification import Evidence, Workload, range_rows
+from encryption_qualification import (
+    VOTER_TEXT_INDEX,
+    Evidence,
+    Workload,
+    assert_index_rows,
+    range_rows,
+)
 from recovery_files import file_sha256
 from replica_operation import ReplicaOperation
 from retained_root import qualify_directory_inventory
@@ -309,6 +317,74 @@ class _RollingRewrap:
             rejoin_sha256=recovered["rejoin_sha256"],
             live_groups=len(self.groups),
         )
+
+
+def _probe_voter_indexes(
+    session, endpoint, snapshot, topology, table, rows, *, schema_version, absent=()
+):
+    """Compare the public result with the incoming voter's own document index."""
+    deadline = time.monotonic() + 60
+    served = assert_index_rows(
+        session.post,
+        f"{endpoint}/tables/{table}",
+        rows,
+        schema_version=schema_version,
+        text_index=VOTER_TEXT_INDEX,
+        absent=absent,
+        deadline=deadline,
+    )
+    if schema_version is not None:
+        # The relational rows/query endpoint can route to another voter.
+        # Its receipt must never claim a local secondary-index read.
+        return served, 0
+
+    table_id, groups = topology
+    (physical,) = [t["name"] for t in snapshot["tables"] if t["table_id"] == table_id]
+    ranges = [r for r in snapshot["ranges"] if r["table_id"] == table_id]
+    assert len(ranges) == len(groups) and {r["group_id"] for r in ranges} == groups
+    by_group = {group: {} for group in groups}
+    for key, row in rows.items():
+        (owner,) = [
+            r["group_id"]
+            for r in ranges
+            if r["start_key"] <= key and (r["end_key"] is None or key < r["end_key"])
+        ]
+        by_group[owner][key] = row
+    assert all(by_group.values()), "missing incoming index probe for a restored range"
+
+    def local_post(url, **options):
+        response = session.post(
+            url,
+            headers={
+                "Authorization": None,
+                **backup.internal_service_headers(),
+                "X-Antfly-Resolved-Indexes": "1",
+            },
+            allow_redirects=False,
+            **options,
+        )
+        assert not 300 <= response.status_code < 400, (
+            "incoming voter redirected index probe"
+        )
+        return response
+
+    assert endpoint.endswith(backup.ANTFLY_PUBLIC_API_ROOT)
+    base = endpoint.removesuffix(backup.ANTFLY_PUBLIC_API_ROOT)
+    local = []
+    for group, expected in sorted(by_group.items()):
+        local.extend(
+            assert_index_rows(
+                local_post,
+                f"{base}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}",
+                expected,
+                schema_version=None,
+                text_index=VOTER_TEXT_INDEX,
+                absent=absent,
+                deadline=deadline,
+            )
+        )
+    assert sorted(local) == served
+    return served, len(by_group)
 
 
 @dataclass
@@ -647,6 +723,7 @@ class Migration:
         rows,
         markers,
         envelopes,
+        primary_ids,
         indexes,
         schema_version,
     ):
@@ -657,6 +734,17 @@ class Migration:
         )
         assert bool(indexes) == (self.workload.mode == "document")
         self.operation.confirm_restart()
+        assert len(primary_ids) == len(target.data_node_ids) * (
+            1 + 2 * len(topology[1])
+        )
+        self.evidence.record(
+            "enrollment",
+            method="fresh_restore",
+            scope="session_table_journal",
+            stores=len(primary_ids),
+            voters=len(target.data_node_ids),
+            store_ids_sha256=backup.canonical_json_sha256(sorted(primary_ids)),
+        )
         # The initial relational schema can be version zero.
         assert (schema_version is not None) == (self.workload.mode == "relational")
         self.evidence.record(
@@ -670,7 +758,9 @@ class Migration:
             "restart", rows=len(rows), voters=len(target.data_node_ids)
         )
         self.evidence.record(
-            "indexes", index_name="full_text" if indexes else "by_body", rows=len(rows)
+            "indexes",
+            index_name=VOTER_TEXT_INDEX if indexes else "by_body",
+            rows=len(rows),
         )
         # These assertions were made on all stopped voters before the cold
         # open. In particular both Raft and QuePaxa verified the apply and
@@ -688,7 +778,9 @@ class Migration:
             # rolling rewrap restarts every voter before the small learner
             # workload needs a fresh encrypted checkpoint on each range.
             target.process_env["ANTFLY_RAFT_CHECKPOINT_ENTRIES"] = "1"
-        original = self._roll(target, session, topology, rows, markers, indexes)
+        original = self._roll(
+            target, session, topology, rows, markers, indexes, primary_ids
+        )
         if target.backend == "raft":
             from raft_migration_checkpoints import prime_raft_checkpoints as prime
         else:
@@ -715,7 +807,15 @@ class Migration:
             set(target.data_node_ids) - donors, default=max(target.data_node_ids)
         )
         self._replace(
-            target, session, topology, rows, markers, departing, indexes, original
+            target,
+            session,
+            topology,
+            rows,
+            markers,
+            departing,
+            indexes,
+            original,
+            schema_version,
         )
 
     def _stop_for_rewrap(self, target, topology, rows, index, indexes, controller):
@@ -748,7 +848,7 @@ class Migration:
                 [wal.name for wal in pending],
             )
 
-    def _roll(self, target, session, topology, rows, markers, indexes):
+    def _roll(self, target, session, topology, rows, markers, indexes, primary_ids):
         import shutil
 
         setting = f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"
@@ -812,16 +912,15 @@ class Migration:
             controller.observe(rejoin=True)
             controller.finish()
 
-        assert len(identities) == len(voter_ids) * (1 + 2 * len(topology[1]))
+        assert identities == primary_ids, "rewrap changed the active store identities"
         assert len(private) == 2 * sum(map(len, self.cancelled_groups.values()))
         assert private.isdisjoint(identities)
         target.process_env[setting] = str(successor)
         self.evidence.record(
-            "enrollment", stores=len(identities), voters=len(voter_ids)
-        )
-        self.evidence.record(
-            "rotation",
+            "rewrap",
+            scope="session_table_journal",
             stores=len(identities),
+            store_ids_sha256=backup.canonical_json_sha256(sorted(identities)),
             cancelled_stores=len(private),
             predecessor="migration",
             successor="successor",
@@ -958,7 +1057,16 @@ class Migration:
         )
 
     def _replace(
-        self, target, session, topology, rows, markers, departing, indexes, original
+        self,
+        target,
+        session,
+        topology,
+        rows,
+        markers,
+        departing,
+        indexes,
+        original,
+        schema_version,
     ):
         drain = backup._VoterDrain(target, topology[1])
         incoming = target.data_node_ids.stop
@@ -979,7 +1087,15 @@ class Migration:
             stopped.kill()
             stopped.wait(timeout=10)
 
-            def verify(endpoint):
+            # Probe the same four restored rows and one checkpoint sentinel.
+            # Rewriting only the sentinel leaves the graph and vector controls
+            # unchanged, regardless of how many priming batches were required.
+            baseline = set(self.workload.rows) | {"new"}
+            sentinel = min(rows.keys() - baseline)
+            retired = rows[sentinel]["body"]
+            index_name = VOTER_TEXT_INDEX if indexes else "by_body"
+
+            def verify(endpoint, *, changed=()):
                 backup._assert_local_rows_at(
                     target,
                     target.last_metadata_snapshots[0],
@@ -999,8 +1115,20 @@ class Migration:
                         indexes.redirected,
                         receiver=(incoming, endpoint),
                     )
+                # Local primary reads do not establish index publication.
+                expected = baseline | {sentinel} | set(changed)
+                return _probe_voter_indexes(
+                    session,
+                    endpoint,
+                    target.last_metadata_snapshots[0],
+                    topology,
+                    self.workload.table,
+                    {key: rows[key] for key in sorted(expected)},
+                    schema_version=schema_version,
+                    absent=(retired,) if changed else (),
+                )
 
-            verify(url)
+            initial, initial_local_groups = verify(url)
             proc.kill()
             proc.wait(timeout=10)
 
@@ -1052,14 +1180,18 @@ class Migration:
                 incoming=incoming,
                 groups=len(topology[1]),
                 stores=len(admitted),
+                index_name=index_name,
+                indexed_rows=len(initial),
+                local_index_groups=initial_local_groups,
                 sha256=backup.canonical_json_sha256(admitted),
             )
             # Each range must advance while the new voter is down. A local
             # read of only the pre-restart rows cannot demonstrate rejoin.
             missed = range_rows("offline")
             assert missed.keys().isdisjoint(rows)
+            updates = missed | {sentinel: {"body": "rewritten" + secrets.token_hex(24)}}
             index = target.data_node_ids.index(departing)
-            for key, row in missed.items():
+            for key, row in updates.items():
                 backup._batch_cluster_docs_when_writable(
                     target,
                     session,
@@ -1070,18 +1202,18 @@ class Migration:
             backup._assert_group_local_rows(
                 target,
                 topology,
-                missed,
+                updates,
                 voters=tuple(i for i in range(3) if i != index),
                 consistency="read_index",
             )
-            rows = rows | missed
+            rows = rows | updates
             cold, _, rejoined = stack.enter_context(target.additional_data_frontend())
-            verify(cold)
+            indexed, rejoined_local_groups = verify(cold, changed=missed)
             rejoined.kill()
             rejoined.wait(timeout=10)
             probes = [
                 marker
-                for row in missed.values()
+                for row in updates.values()
                 for marker in backup._retained_row_markers(row)
             ]
             recovered = audit([*markers, *probes])
@@ -1091,5 +1223,10 @@ class Migration:
                 node=incoming,
                 rows=len(rows),
                 missed=len(missed),
+                index_name=index_name,
+                indexed_rows=len(indexed),
+                local_index_groups=rejoined_local_groups,
+                missed_indexed=len(missed.keys() & set(indexed)),
+                retired_body_absent=True,
                 sha256=backup.canonical_json_sha256(recovered),
             )

@@ -34,7 +34,7 @@ import requests
 
 import conftest as harness
 import test_standby as ha
-from encryption_qualification import Evidence, Workload
+from encryption_qualification import Evidence, Workload, assert_index_rows
 from helpers import wait_until
 from recovery_files import assert_no_cleartext, contains_marker, file_sha256
 from replica_operation import StagedOperation
@@ -117,7 +117,9 @@ def _assert_rows(node, workload, *, deadline=None):
     return actual
 
 
-def _assert_index(node, workload, *, hot_standby=False, deadline=None, matched=None):
+def _assert_index(
+    node, workload, *, hot_standby=False, deadline=None, matched=None, absent=()
+):
     """Require actual index lookups, including after a cold open without the archive."""
 
     def timeout():
@@ -154,72 +156,17 @@ def _assert_index(node, workload, *, hot_standby=False, deadline=None, matched=N
                 == 404
             )
 
-    last = {}
-
-    def check():
-        results = []
-        for key, row in workload.rows.items():
-            body = row["body"]
-            if relational:
-                payload = {
-                    "schema_version": schema,
-                    "index": "by_body",
-                    "fields": ["body"],
-                    "lower": {"values": [body]},
-                    "upper": {"values": [body]},
-                    "limit": 2,
-                }
-                path = "rows/query"
-            else:
-                payload = {
-                    "full_text_index": RECOVERY_INDEX,
-                    "full_text_search": {"match": {"field": "body", "text": body}},
-                    "limit": 2,
-                }
-                path = "query"
-            response = requests.post(f"{url}/{path}", json=payload, timeout=timeout())
-            if response.status_code in (409, 503):
-                last["status"] = response.status_code
-                if response.text.isidentifier() and len(response.text) < 80:
-                    last["error"] = response.text
-                elif response.headers.get("content-type", "").startswith(
-                    "application/json"
-                ):
-                    code = response.json().get("code")
-                    assert code != "ha_mutation_not_replicated", code
-                    if isinstance(code, str) and code.isidentifier():
-                        last["error"] = code
-                return False
-            response.raise_for_status()
-            if relational:
-                items = [json.loads(line) for line in response.text.splitlines()]
-                if [(item["_id"], item["row"]) for item in items] != [(key, row)]:
-                    last.update(
-                        count=len(items),
-                        key_match=any(item["_id"] == key for item in items),
-                        body_match=any(item["row"] == row for item in items),
-                    )
-                    return False
-                results.append(items[0]["_id"])
-            else:
-                found = [
-                    hit["_id"]
-                    for result in response.json()["responses"]
-                    if RECOVERY_INDEX in result.get("resolved_indexes", ())
-                    for hit in result.get("hits", {}).get("hits", ())
-                ]
-                if found != [key]:
-                    return False
-                results.extend(found)
-        if matched is not None:
-            matched[:] = sorted(results)
-        return True
-
-    assert wait_until(
-        check,
-        timeout_s=60 if deadline is None else remaining_seconds(deadline),
-        interval_s=0.25,
-    ), last
+    observed = assert_index_rows(
+        requests.post,
+        url,
+        workload.rows,
+        schema_version=schema if relational else None,
+        text_index=RECOVERY_INDEX,
+        absent=absent,
+        deadline=deadline,
+    )
+    if matched is not None:
+        matched[:] = observed
     return "by_body" if relational else RECOVERY_INDEX
 
 
@@ -322,7 +269,7 @@ def _export(work, binary, cli, workload, evidence, archive, key):
     from archive_operation import handoff_archive
 
     assert not repo.exists()
-    handoff_archive(binary, original, writer, archive, key, workload.mode)
+    handoff_archive(binary, original, writer, archive, key, evidence)
     verified = json.loads(
         cli(
             work,
