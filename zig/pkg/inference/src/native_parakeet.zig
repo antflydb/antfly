@@ -2272,12 +2272,13 @@ fn checkConcurrentCallers(a: std.mem.Allocator, model: *Model) !void {
     }
 }
 
-/// The host step loop's tokens (`parakeet_arch.tdtGreedy`) on `reference`.
-fn hostStepLoop(reference: *Model, a: std.mem.Allocator, encoded: Model.Encoded, timing: *parakeet_arch.Timing, options: parakeet_arch.TranscribeOptions) ![]parakeet_arch.Token {
-    const cb = &reference.compute;
-    const hidden = try cb.fromFloat32Shape(encoded.hidden, &.{ @intCast(encoded.frames), @intCast(reference.config.hidden_size) });
-    defer cb.free(hidden);
-    return parakeet_arch.tdtGreedy(cb, a, reference.config, hidden, encoded.frames, timing, options);
+/// Tokens of `reference`'s native device decoder without a plan: the
+/// reference the backends' planned decoders are compared with. It gave the
+/// former host step loop's tokens and steps, with and without dictionaries.
+fn referenceTokens(reference: *Model, a: std.mem.Allocator, encoded: Model.Encoded, timing: *parakeet_arch.Timing, options: parakeet_arch.TranscribeOptions) ![]parakeet_arch.Token {
+    const decoder = &reference.device_decoder.?;
+    if (decoder.planned) try decoder.setPlanned(false);
+    return decoder.decode(a, encoded.hidden, encoded.frames, timing, options);
 }
 
 /// A dictionary as a user would write one for a recording: the words (and
@@ -2328,7 +2329,7 @@ fn editingDictionary(a: std.mem.Allocator, model: *Model, model_dir: []const u8,
     return @constCast(compiled.sequences);
 }
 
-test "parakeet biased device TDT decoder gives the host step loop's tokens, rewinds and rejected-step limit" {
+test "parakeet biased device TDT decoder gives the eager native decoder's tokens, rewinds and rejected-step limit" {
     try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -2394,7 +2395,7 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
                 for (pieces, 0..) |piece, i| {
                     encodings[i] = try model.encodePcm(a, piece, null);
                     var plain_timing: parakeet_arch.Timing = .{};
-                    plains[i] = hostStepLoop(&reference, a, encodings[i], &plain_timing, .{}) catch |err| {
+                    plains[i] = referenceTokens(&reference, a, encodings[i], &plain_timing, .{}) catch |err| {
                         a.free(encodings[i].hidden);
                         return err;
                     };
@@ -2411,7 +2412,7 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
                     const plain = plains[i];
                     dictionaries[i] = try editingDictionary(a, &reference, model_dir, plains[if (i == 0 or i == 4) 3 else 0], plain);
                     var host_timing: parakeet_arch.Timing = .{};
-                    expectations[i] = hostStepLoop(&reference, a, encodings[i], &host_timing, .{ .dictionary_sequences = dictionaries[i] }) catch |err| {
+                    expectations[i] = referenceTokens(&reference, a, encodings[i], &host_timing, .{ .dictionary_sequences = dictionaries[i] }) catch |err| {
                         a.free(dictionaries[i]);
                         return err;
                     };
@@ -2457,13 +2458,13 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
     if (checked == 0) return error.SkipZigTest;
 }
 
-test "parakeet device TDT decoder gives the host step loop's tokens" {
+test "parakeet device TDT decoder gives the eager native decoder's tokens" {
     try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
     defer a.free(weights);
-    // The reference: the host step loop on the native backend.
+    // The reference: the native device decoder without a plan.
     var reference = try Model.load(a, null, model_dir, weights, .native, false);
     defer reference.deinit();
     var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
@@ -2501,7 +2502,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
                     const piece = pcm_list.items[range[0]..@min(pcm_list.items.len, range[1])];
                     encodings[i] = try model.encodePcm(a, piece, null);
                     var host_timing: parakeet_arch.Timing = .{};
-                    expectations[i] = hostStepLoop(&reference, a, encodings[i], &host_timing, .{}) catch |err| {
+                    expectations[i] = referenceTokens(&reference, a, encodings[i], &host_timing, .{}) catch |err| {
                         a.free(encodings[i].hidden);
                         return err;
                     };
@@ -2524,7 +2525,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
                     const encoded = try model.encodePcm(a, piece, null);
                     defer a.free(encoded.hidden);
                     var host_timing: parakeet_arch.Timing = .{};
-                    const expected = try hostStepLoop(&reference, a, encoded, &host_timing, .{});
+                    const expected = try referenceTokens(&reference, a, encoded, &host_timing, .{});
                     defer a.free(expected);
                     if (range[0] == 0) try std.testing.expect(expected.len > 0);
                     // Twice: the second relaunches the recorded forwards.

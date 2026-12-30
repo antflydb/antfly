@@ -63,7 +63,6 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const parakeet = @import("../models/parakeet.zig");
-const parakeet_dictionary = @import("parakeet_dictionary.zig");
 
 pub const Config = parakeet.Config;
 
@@ -1494,286 +1493,6 @@ fn argmax(values: []const f32) usize {
     return best;
 }
 
-/// LSTM prediction network state plus the projected output for the last
-/// emitted token.
-const Predictor = struct {
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    hidden: []f32,
-    cell: []f32,
-    output: []f32,
-    /// `bias_ih + bias_hh` per layer, `[layers, 4h]`.
-    biases: []f32,
-
-    fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !Predictor {
-        const h: usize = config.decoder_hidden_size;
-        const layers: usize = config.num_decoder_layers;
-        const hidden = try allocator.alloc(f32, layers * h);
-        errdefer allocator.free(hidden);
-        const cell = try allocator.alloc(f32, layers * h);
-        errdefer allocator.free(cell);
-        const output = try allocator.alloc(f32, h);
-        errdefer allocator.free(output);
-        const biases = try allocator.alloc(f32, layers * 4 * h);
-        errdefer allocator.free(biases);
-        var w = Weights{ .cb = cb };
-        for (0..layers) |layer| {
-            const b_ih = try w.host(allocator, "decoder.lstm.bias_ih_l{d}", .{layer});
-            defer allocator.free(b_ih);
-            const b_hh = try w.host(allocator, "decoder.lstm.bias_hh_l{d}", .{layer});
-            defer allocator.free(b_hh);
-            if (b_ih.len != 4 * h or b_hh.len != 4 * h) return error.InvalidWeightShape;
-            for (biases[layer * 4 * h ..][0 .. 4 * h], b_ih, b_hh) |*sum, x, y| sum.* = x + y;
-        }
-        @memset(hidden, 0);
-        @memset(cell, 0);
-        return .{ .cb = cb, .allocator = allocator, .config = config, .hidden = hidden, .cell = cell, .output = output, .biases = biases };
-    }
-
-    fn deinit(self: *Predictor) void {
-        self.allocator.free(self.hidden);
-        self.allocator.free(self.cell);
-        self.allocator.free(self.output);
-        self.allocator.free(self.biases);
-    }
-
-    /// Advance the LSTM by one token and refresh `output`.
-    fn step(self: *Predictor, token: u32) !void {
-        const cb = self.cb;
-        const h: usize = self.config.decoder_hidden_size;
-        var w = Weights{ .cb = cb };
-        var x: CT = embed: {
-            const table = try w.get("decoder.embedding.weight", .{});
-            defer cb.free(table);
-            break :embed try cb.embeddingLookup(table, &.{@as(i64, token)}, 1, h);
-        };
-        defer cb.free(x);
-        for (0..self.config.num_decoder_layers) |layer| {
-            const state = try cb.fromFloat32Shape(self.hidden[layer * h ..][0..h], &shapeI32(.{ 1, h }));
-            defer cb.free(state);
-            const w_ih = try w.get("decoder.lstm.weight_ih_l{d}", .{layer});
-            defer cb.free(w_ih);
-            const from_input = try cb.linearNoBias(x, w_ih, 1, h, 4 * h);
-            defer cb.free(from_input);
-            const w_hh = try w.get("decoder.lstm.weight_hh_l{d}", .{layer});
-            defer cb.free(w_hh);
-            const from_state = try cb.linearNoBias(state, w_hh, 1, h, 4 * h);
-            defer cb.free(from_state);
-            const total = try cb.add(from_input, from_state);
-            defer cb.free(total);
-            const pre = try cb.toFloat32(total, self.allocator);
-            defer self.allocator.free(pre);
-            if (pre.len != 4 * h) return error.InvalidOutputShape;
-            const b = self.biases[layer * 4 * h ..][0 .. 4 * h];
-            // PyTorch gate order: input, forget, cell, output.
-            const hidden = self.hidden[layer * h ..][0..h];
-            const cell = self.cell[layer * h ..][0..h];
-            for (0..h) |j| {
-                const i_gate = sigmoid(pre[j] + b[j]);
-                const f_gate = sigmoid(pre[h + j] + b[h + j]);
-                const g_gate = std.math.tanh(pre[2 * h + j] + b[2 * h + j]);
-                const o_gate = sigmoid(pre[3 * h + j] + b[3 * h + j]);
-                cell[j] = f_gate * cell[j] + i_gate * g_gate;
-                hidden[j] = o_gate * std.math.tanh(cell[j]);
-            }
-            const next = try cb.fromFloat32Shape(hidden, &shapeI32(.{ 1, h }));
-            cb.free(x);
-            x = next;
-        }
-        const projected = try w.linear(x, 1, h, h, true, "decoder.decoder_projector", .{});
-        defer cb.free(projected);
-        const out = try cb.toFloat32(projected, self.allocator);
-        defer self.allocator.free(out);
-        if (out.len != h) return error.InvalidOutputShape;
-        @memcpy(self.output, out);
-    }
-};
-
-fn sigmoid(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-x));
-}
-
-/// One speculative phrase, not a general beam. Save the predictor only at
-/// the first change, then rerun from the original token if no phrase ends.
-const DictionarySearch = struct {
-    const max_span_frames = 18;
-    const max_speculative_tokens = 32;
-    const max_rejected_decoder_steps = 12;
-
-    const Checkpoint = struct {
-        frame: usize,
-        symbols: u32,
-        token_count: usize,
-        plain: u32,
-        duration: u32,
-        step: usize,
-    };
-
-    state: parakeet_dictionary.State = .{},
-    saved_state: parakeet_dictionary.State = .{},
-    saved_predictor: ?[]f32 = null,
-    pending: ?Checkpoint = null,
-    rewind: bool = false,
-    rejected_steps: usize = 0,
-
-    fn deinit(self: *DictionarySearch, allocator: std.mem.Allocator) void {
-        self.state.deinit(allocator);
-        self.saved_state.deinit(allocator);
-        if (self.saved_predictor) |memory| allocator.free(memory);
-    }
-
-    fn begin(self: *DictionarySearch, allocator: std.mem.Allocator, predictor: *const Predictor, saved: Checkpoint) !void {
-        const n = predictor.hidden.len;
-        if (self.saved_predictor == null) self.saved_predictor = try allocator.alloc(f32, 2 * n + predictor.output.len);
-        const memory = self.saved_predictor.?;
-        @memcpy(memory[0..n], predictor.hidden);
-        @memcpy(memory[n..][0..n], predictor.cell);
-        @memcpy(memory[2 * n ..], predictor.output);
-        try self.saved_state.matches.resize(allocator, self.state.matches.items.len);
-        @memcpy(self.saved_state.matches.items, self.state.matches.items);
-        self.pending = saved;
-    }
-
-    fn rollback(self: *DictionarySearch, predictor: *Predictor, steps: usize) Checkpoint {
-        const saved = self.pending.?;
-        const n = predictor.hidden.len;
-        const memory = self.saved_predictor.?;
-        @memcpy(predictor.hidden, memory[0..n]);
-        @memcpy(predictor.cell, memory[n..][0..n]);
-        @memcpy(predictor.output, memory[2 * n ..]);
-        std.mem.swap(parakeet_dictionary.State, &self.state, &self.saved_state);
-        self.rejected_steps += steps - saved.step;
-        self.pending = null;
-        self.rewind = false;
-        return saved;
-    }
-};
-
-/// Greedy token-and-duration transducer decoding, one joint row per step with
-/// the prediction network's state on the host. With a dictionary, confirm a
-/// changed token against the rest of its phrase before committing it. Models
-/// decode through `DeviceDecoder` where the backend runs its programs; this
-/// step loop serves dictionary biasing and the backends that do not.
-pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, timing: ?*Timing, options: TranscribeOptions) ![]Token {
-    const now = @import("antfly_platform").time.monotonicNs;
-    const h: usize = config.decoder_hidden_size;
-    const v: usize = config.vocab_size;
-    const outputs: usize = config.jointOutputs();
-    var w = Weights{ .cb = cb };
-
-    const projected_ct = try w.linear(encoded, t, config.hidden_size, h, true, "encoder_projector", .{});
-    defer cb.free(projected_ct);
-    const projected = try cb.toFloat32(projected_ct, allocator);
-    defer allocator.free(projected);
-    if (projected.len != t * h) return error.InvalidOutputShape;
-
-    const head_w = try w.get("joint.head.weight", .{});
-    defer cb.free(head_w);
-    const head_b = try w.get("joint.head.bias", .{});
-    defer cb.free(head_b);
-
-    var predictor = try Predictor.init(cb, allocator, config);
-    defer predictor.deinit();
-    var mark = now();
-    try predictor.step(config.blank_token_id);
-    var predictor_ns: u64 = now() -| mark;
-    var joint_ns: u64 = 0;
-
-    const joint = try allocator.alloc(f32, h);
-    defer allocator.free(joint);
-    var tokens: std.ArrayListUnmanaged(Token) = .empty;
-    errdefer tokens.deinit(allocator);
-    var frame: usize = 0;
-    var symbols: u32 = 0;
-    var steps: usize = 0;
-    var dictionary: DictionarySearch = .{};
-    defer dictionary.deinit(allocator);
-    const blank = config.blank_token_id;
-    const sequences = options.dictionary_sequences;
-    while (frame < t or dictionary.pending != null) {
-        if (options.control) |active| try active.check();
-        var id: u32 = undefined;
-        var duration: u32 = undefined;
-        if (dictionary.rewind or frame >= t) {
-            const saved = dictionary.rollback(&predictor, steps);
-            tokens.shrinkRetainingCapacity(saved.token_count);
-            frame = saved.frame;
-            symbols = saved.symbols;
-            id = saved.plain;
-            duration = saved.duration;
-            if (id != blank and dictionary.rejected_steps < DictionarySearch.max_rejected_decoder_steps) {
-                _ = try dictionary.state.advance(allocator, sequences, id, 0, true);
-            }
-        } else {
-            steps += 1;
-            mark = now();
-            const enc_row = projected[frame * h ..][0..h];
-            for (joint, enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
-            const joint_ct = try cb.fromFloat32Shape(joint, &shapeI32(.{ 1, h }));
-            defer cb.free(joint_ct);
-            const logits_ct = try cb.linear(joint_ct, head_w, head_b, 1, h, outputs);
-            defer cb.free(logits_ct);
-            const logits = try cb.toFloat32(logits_ct, allocator);
-            defer allocator.free(logits);
-            if (logits.len != outputs) return error.InvalidOutputShape;
-            const plain: u32 = @intCast(argmax(logits[0..v]));
-            id = plain;
-            duration = config.durations[argmax(logits[v..outputs])];
-            if (sequences.len != 0 and dictionary.rejected_steps < DictionarySearch.max_rejected_decoder_steps) {
-                var complete = false;
-                id = dictionary.state.choose(sequences, logits[0..v], plain, blank);
-                if (id != blank) {
-                    const tentative = plain != id and dictionary.pending == null;
-                    if (tentative) try dictionary.begin(allocator, &predictor, .{
-                        .frame = frame,
-                        .symbols = symbols,
-                        .token_count = tokens.items.len,
-                        .plain = plain,
-                        .duration = duration,
-                        .step = steps,
-                    });
-                    complete = try dictionary.state.advance(allocator, sequences, id, logits[plain] - logits[id], dictionary.pending == null);
-                }
-                if (dictionary.pending) |saved| {
-                    if (complete) {
-                        dictionary.pending = null;
-                        dictionary.state.matches.clearRetainingCapacity();
-                    } else if (dictionary.state.matches.items.len == 0 or
-                        frame - saved.frame >= DictionarySearch.max_span_frames or
-                        tokens.items.len - saved.token_count >= DictionarySearch.max_speculative_tokens)
-                    {
-                        dictionary.rewind = true;
-                        joint_ns += now() -| mark;
-                        continue;
-                    }
-                }
-            }
-            joint_ns += now() -| mark;
-        }
-        if (id != blank) {
-            // Speculative tokens skip the cap because a rollback discards them.
-            // A confirming token clears `pending` first, so the cap still
-            // counts the whole committed phrase.
-            if (dictionary.pending == null) try options.checkToken(tokens.items.len);
-            try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
-            mark = now();
-            try predictor.step(id);
-            predictor_ns += now() -| mark;
-            symbols += 1;
-        } else if (duration == 0) duration = 1;
-        if (duration == 0 and symbols >= config.max_symbols_per_step) duration = 1;
-        if (duration > 0) symbols = 0;
-        frame += duration;
-    }
-    if (timing) |out| {
-        out.decode_steps = steps;
-        out.joint_ns = joint_ns;
-        out.predictor_ns = predictor_ns;
-    }
-    return tokens.toOwnedSlice(allocator);
-}
-
 /// Frames whose joint network one `DeviceDecoder` iteration evaluates. A
 /// blank leaves the prediction network unchanged, so every frame a run of
 /// blanks can reach shares its output. `ANTFLY_PARAKEET_TDT_WINDOW` sets it
@@ -2869,6 +2588,65 @@ const FakeDecoder = struct {
     }
 };
 
+/// The step loop's match list, scanned in order: the oracle the device
+/// walk's slot layout and tie order are tested against.
+const StepLoopMatches = struct {
+    matches: std.ArrayList(Match) = .empty,
+
+    const Match = struct { next: usize, end: usize, debt: f32 };
+
+    fn deinit(self: *StepLoopMatches, allocator: std.mem.Allocator) void {
+        self.matches.deinit(allocator);
+    }
+
+    /// Only an active prefix may challenge blank, with a stricter margin
+    /// than when the acoustic winner is another token.
+    fn choose(self: StepLoopMatches, sequences: []const i32, logits: []const f32, plain: u32, blank: u32) u32 {
+        const D = transducer_step.Dictionary;
+        const limit = if (plain == blank) D.blank_allowance else D.continuation_allowance;
+        const best = logits[plain];
+        var pick = plain;
+        var score: f32 = 0;
+        for (self.matches.items) |match| {
+            const id: u32 = @intCast(sequences[match.next]);
+            const budget = @min(D.phrase_allowance - match.debt, limit);
+            const candidate = budget - (best - logits[id]);
+            if (candidate > score or (candidate == score and id == plain)) {
+                score = candidate;
+                pick = id;
+            }
+        }
+        return pick;
+    }
+
+    /// Once an edit is tentative, only the phrases containing that edit can
+    /// confirm it. Starting an unrelated phrase cannot validate a bad prefix.
+    fn advance(self: *StepLoopMatches, allocator: std.mem.Allocator, sequences: []const i32, id: u32, debt: f32, allow_start: bool) !bool {
+        var kept: usize = 0;
+        var complete = false;
+        for (self.matches.items) |match| {
+            if (sequences[match.next] != id or match.debt + debt > transducer_step.Dictionary.phrase_allowance) continue;
+            if (match.next + 1 == match.end) {
+                complete = true;
+            } else {
+                self.matches.items[kept] = .{ .next = match.next + 1, .end = match.end, .debt = match.debt + debt };
+                kept += 1;
+            }
+        }
+        self.matches.shrinkRetainingCapacity(kept);
+        var at: usize = 0;
+        while (allow_start and at < sequences.len) {
+            const count: usize = @intCast(sequences[at]);
+            const end = at + 1 + count;
+            if (count > 1 and sequences[at + 1] == id) {
+                try self.matches.append(allocator, .{ .next = at + 2, .end = end, .debt = debt });
+            }
+            at = end;
+        }
+        return complete;
+    }
+};
+
 const StepLoopToken = struct { id: u32, frame: u32, duration: u32 };
 
 /// The step loop's dictionary rules over `FakeDecoder` (the host loop the
@@ -2878,9 +2656,9 @@ fn fakeStepLoop(a: std.mem.Allocator, seed: u32, frames: u32, sequences: []const
     const F = FakeDecoder;
     const D = transducer_step.Dictionary;
     const Checkpoint = struct { frame: u32, symbols: u32, count: usize, plain: u32, duration: u32, step: usize, predictor: u32 };
-    var state: parakeet_dictionary.State = .{};
+    var state: StepLoopMatches = .{};
     defer state.deinit(a);
-    var saved_state: parakeet_dictionary.State = .{};
+    var saved_state: StepLoopMatches = .{};
     defer saved_state.deinit(a);
     var pending: ?Checkpoint = null;
     var rewind = false;
@@ -2896,7 +2674,7 @@ fn fakeStepLoop(a: std.mem.Allocator, seed: u32, frames: u32, sequences: []const
         if (rewind or frame >= frames) {
             const saved = pending.?;
             predictor = saved.predictor;
-            std.mem.swap(parakeet_dictionary.State, &state, &saved_state);
+            std.mem.swap(StepLoopMatches, &state, &saved_state);
             rejected += steps - saved.step;
             pending = null;
             rewind = false;
