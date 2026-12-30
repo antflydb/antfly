@@ -96,6 +96,14 @@ pub fn executeStorageKernelGraphExpand(
     if (req.topology_epoch != 0) return error.InvalidArgument;
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
+    const control = db_mod.types.SearchRequest{
+        .execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms),
+        .cancellation = req.cancellation,
+    };
+    try checkQueryDeadline(control);
+    // All frontier items share one physical scan budget and one deadline.
+    // The coordinator consumes this group's actual cost before the next group.
+    var remaining_scans: usize = req.max_scanned_rows;
     const expansions = try alloc.alloc(local_graph.GraphExpansion, req.frontier.len);
     var initialized: usize = 0;
     errdefer {
@@ -103,12 +111,20 @@ pub fn executeStorageKernelGraphExpand(
         alloc.free(expansions);
     }
     for (req.frontier, 0..) |item, i| {
+        if (remaining_scans == 0) return error.GraphExploredEdgesBudgetExceeded;
+        var item_scanned: usize = 0;
+        var scoped = req;
+        scoped.execution_deadline_ns = control.execution_deadline_ns;
+        scoped.max_scanned_rows = @intCast(remaining_scans);
+        scoped.physical_scan_observation = &item_scanned;
         const frontier_key = try alloc.dupe(u8, item.key);
         errdefer alloc.free(frontier_key);
-        const search_req = try local_graph.frontierItemToSearchRequest(alloc, req, item);
+        const search_req = try local_graph.frontierItemToSearchRequest(alloc, scoped, item);
         defer local_graph.freeExpandSearchRequest(alloc, search_req);
         var result = try db.search(alloc, search_req);
         defer result.deinit();
+        if (item_scanned > remaining_scans) return error.InvalidGraphExpandResponse;
+        remaining_scans -= item_scanned;
         var graph_result = if (result.graph_results.len > 0) take: {
             if (req.exclude_nodes.len == 0 and req.exclude_edges.len == 0) {
                 // Search and expansion share the allocator, and this result is
@@ -132,8 +148,9 @@ pub fn executeStorageKernelGraphExpand(
         };
         initialized += 1;
     }
+    try checkQueryDeadline(control);
     try raw_graph.check();
-    return .{ .expansions = expansions };
+    return .{ .expansions = expansions, .scanned_rows = @intCast(req.max_scanned_rows - remaining_scans) };
 }
 
 pub fn executeStorageKernelGraphHydrate(
@@ -228,20 +245,12 @@ pub fn executeStorageKernelGraphEdges(
 ) !local_graph.GraphEdgesResponse {
     if (comptime storage_engine.enabled) return storage_engine.call("queryExecuteStorageKernelGraphEdges", .{ alloc, db, req });
     if (req.topology_epoch != 0) return error.InvalidArgument;
-    var raw_graph = try db.beginRawGraphReadLease();
-    defer raw_graph.release();
-    const control_req = db_mod.types.SearchRequest{
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms),
-        .cancellation = req.cancellation,
-    };
-    try checkQueryDeadline(control_req);
-    try local_graph.validateGraphEdgesTensorAccessPath(alloc, req);
-    var result = try db.graphEdgesForInternalRead(alloc, req);
-    errdefer result.deinit(alloc);
-    try checkQueryDeadline(control_req);
-    try raw_graph.check();
-    return result;
+    // The physical edge read owns the policy lease through final delivery.
+    var controlled = req;
+    controlled.execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms);
+    try checkQueryDeadline(.{ .execution_deadline_ns = controlled.execution_deadline_ns, .cancellation = req.cancellation });
+    try local_graph.validateGraphEdgesTensorAccessPath(alloc, controlled);
+    return db.graphEdgesForInternalRead(alloc, controlled);
 }
 
 pub fn currentIdentityReadGenerationForDb(requested: ?u64, db: *db_mod.DB) !u64 {

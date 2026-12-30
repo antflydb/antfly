@@ -1775,14 +1775,14 @@ pub const GraphIndex = struct {
     }
 
     pub fn beginEdgeReadContext(self: *GraphIndex, direction: EdgeDirection) !EdgeReadContext {
-        return .{ .definition = self.readDefinition(), .direction = direction, .reads = try self.beginReadEdgeTxns(direction) };
+        return self.captureEdgeRead(direction, false);
     }
 
     /// A pair whose mutation epochs agree certifies one completed graph apply.
     /// Older outgoing stores have no fence; keep their complete-key reads until
     /// a normal writer batch stamps the fence. Reads never migrate storage.
     pub fn beginEdgeReadContextWithProof(self: *GraphIndex, direction: EdgeDirection) !EdgeReadContext {
-        var context: EdgeReadContext = .{ .definition = self.readDefinition(), .direction = direction, .reads = try self.beginReadEdgeTxns(.both), .owner_generation = self.rebuild_owner_generation };
+        var context = try self.captureEdgeRead(direction, true);
         errdefer context.deinit();
         const key = try outgoingReadGenerationKeyAlloc(self.alloc, self.index_name);
         defer self.alloc.free(key);
@@ -1814,15 +1814,24 @@ pub const GraphIndex = struct {
     }
 
     fn beginReadEdgeTxns(self: *GraphIndex, direction: EdgeDirection) !OwnershipReads {
-        if (self.borrowed_owner) |owner| return owner.beginReadEdgeTxns(direction);
+        return (try self.captureEdgeRead(direction, false)).reads;
+    }
+
+    fn captureEdgeRead(self: *GraphIndex, direction: EdgeDirection, proof: bool) !EdgeReadContext {
+        if (self.borrowed_owner) |owner| return owner.captureEdgeRead(direction, proof);
         @import("antfly_platform").sync.lockYielding(&self.ownership_mutex);
         defer self.ownership_mutex.unlock();
         var reads: OwnershipReads = .{};
-        errdefer if (reads.outgoing) |*txn| txn.abort();
-        if (direction != .in) reads.outgoing = if (self.ownership_handoff) |handoff| try handoff.outgoing.forkRead() else try self.beginOwnershipRead(false);
+        errdefer reads.deinit();
+        if (proof or direction != .in) reads.outgoing = if (self.ownership_handoff) |handoff| try handoff.outgoing.forkRead() else try self.beginOwnershipRead(false);
         if (builtin.is_test) if (test_ownership_read_pair_hook) |hook| hook(self);
-        if (direction != .out or self.needsContributorSelection()) reads.incoming = if (self.ownership_handoff) |handoff| try handoff.reverse.forkRead() else try self.beginOwnershipRead(true);
-        return reads;
+        // One observation decides both the reverse pin and how every page
+        // interprets the pair, even when the first contributor arrives.
+        const definition = self.readDefinition();
+        if (proof or direction != .out or needsContributorSelection(definition)) {
+            reads.incoming = if (self.ownership_handoff) |handoff| try handoff.reverse.forkRead() else try self.beginOwnershipRead(true);
+        }
+        return .{ .definition = definition, .direction = direction, .reads = reads, .owner_generation = self.rebuild_owner_generation };
     }
 
     fn startOwnershipHandoff(self: *GraphIndex, handoff: *OwnershipHandoff) !void {
@@ -7844,8 +7853,11 @@ pub const GraphIndex = struct {
             }
         }
         try bumpReverseReadGeneration(&batch);
-        try batch.commit();
+        // Enable selection before the first marker can become visible. A
+        // reader with an older reverse transaction (or after an aborted
+        // commit) finds no marker and uses the original projected value.
         self.contributor_ordering_enabled.store(true, .release);
+        try batch.commit();
     }
 
     fn needsContributorSelection(self: anytype) bool {
@@ -8676,14 +8688,11 @@ pub const GraphIndex = struct {
     pub fn refreshCatalogDelta(self: *GraphIndex, forward: []const native_catalog_backend.Mutation, reverse: []const native_catalog_backend.Mutation) !void {
         if (self.outgoing_owner != .native_catalog or self.reverse_owner != .native_catalog) return error.UnsupportedRefresh;
         var counters = self.committedStats();
-        var has_contributor_writes = false;
         for (reverse) |mutation| {
             if (mutation.namespace != null) continue;
             const key = mutation.key;
             if (std.mem.eql(u8, key, maintenance.ownership_key) or std.mem.eql(u8, key, maintenance.range_key) or
                 std.mem.eql(u8, key, maintenance.counters_key)) return error.UnsupportedRefresh;
-            if (!mutation.is_delete and (std.mem.startsWith(u8, key, edge_contribution_prefix) or
-                std.mem.startsWith(u8, key, relationship_contribution_prefix))) has_contributor_writes = true;
             const field: *u64 = if (std.mem.eql(u8, key, graph_edge_count_key))
                 &counters.edge_count
             else if (std.mem.eql(u8, key, graph_node_count_key))
@@ -8701,7 +8710,6 @@ pub const GraphIndex = struct {
             field.* = if (mutation.is_delete) 0 else std.mem.readInt(u64, mutation.value[0..8], .little);
         }
         try self.publishCatalogDelta(forward, reverse, counters, true);
-        if (has_contributor_writes) self.contributor_ordering_enabled.store(true, .release);
     }
 
     fn publishCatalogDelta(self: *GraphIndex, forward_mutations: []const native_catalog_backend.Mutation, reverse_mutations: []const native_catalog_backend.Mutation, counters: Stats, verify_pair: bool) !void {
@@ -8723,9 +8731,15 @@ pub const GraphIndex = struct {
             if (outgoing.len != 8 or incoming.len != 8 or !std.mem.eql(u8, outgoing, incoming))
                 return error.UnsupportedRefresh;
         }
+        const enable_selection = for (reverse_mutations) |mutation| {
+            if (mutation.namespace != null or mutation.is_delete) continue;
+            if (std.mem.startsWith(u8, mutation.key, edge_contribution_prefix) or
+                std.mem.startsWith(u8, mutation.key, relationship_contribution_prefix)) break true;
+        } else false;
         @import("antfly_platform").sync.lockYielding(&self.ownership_mutex);
         next_forward.publish();
         next_reverse.publish();
+        if (enable_selection) self.contributor_ordering_enabled.store(true, .release);
         self.publishCountersLocked(counters);
         self.ownership_mutex.unlock();
     }
@@ -41368,6 +41382,33 @@ test "graph owned cleanup resumes independent relationship history across bounde
     const edges = try graph.getEdges(alloc, "a", "R", .out);
     defer GraphIndex.freeEdges(alloc, edges);
     try std.testing.expectEqual(@as(usize, 0), edges.len);
+}
+
+test "graph metric native response adoption captures contributor selection with reverse pin" {
+    const a = std.testing.allocator;
+    const Hook = struct {
+        fn enable(g: *GraphIndex) void {
+            g.contributor_ordering_enabled.store(true, .release);
+        }
+    };
+    inline for (.{ ReverseBackend.mem, ReverseBackend.lsm_memory }) |kind| {
+        var g = try GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = kind });
+        defer g.close();
+        try g.addEdge("a", "z", "link", 1, 0, 0, "{}");
+        var earlier = try g.beginEdgeReadContext(.out);
+        defer earlier.deinit();
+        try std.testing.expect(earlier.reads.incoming == null);
+        test_ownership_read_pair_hook = Hook.enable;
+        defer test_ownership_read_pair_hook = null;
+        var current = try g.beginEdgeReadContext(.out);
+        defer current.deinit();
+        try std.testing.expect(current.reads.incoming != null);
+        try std.testing.expect(current.definition.contributor_ordering_enabled.load(.acquire));
+        try std.testing.expect(!earlier.definition.contributor_ordering_enabled.load(.acquire));
+        const projected = try current.getBounded(a, "a", &.{"link"}, 10, 4096, 100, 1, null);
+        defer GraphIndex.freeEdges(a, projected.edges);
+        try std.testing.expectEqual(@as(usize, 1), projected.edges.len);
+    }
 }
 
 test "graph metric native response adoption batch ownership context" {

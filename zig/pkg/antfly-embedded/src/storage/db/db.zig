@@ -9658,9 +9658,14 @@ pub const DB = struct {
     }
 
     /// Pin the catalog and admission checks for one logical graph read.
-    /// The caller releases shared apply after disposing its edge snapshot.
+    /// Once the snapshot retains its definition, owner and stores, release
+    /// shared apply before traversing the graph.
     pub fn lockApplySharedForGraphRead(self: *DB) !void {
-        try self.lockApplySharedForPortableRuntime();
+        return self.lockApplySharedForGraphReadControlled(null, null);
+    }
+
+    fn lockApplySharedForGraphReadControlled(self: *DB, cancellation: ?types.CancellationToken, deadline_ns: ?u64) !void {
+        try self.lockApplySharedControlled(cancellation, deadline_ns);
         errdefer self.core.unlockApplyShared();
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
@@ -45618,7 +45623,7 @@ pub const DB = struct {
         policies: []const graph_mod.GraphIndex.GraphMetricColumnReadPolicy,
     ) !GraphColumnRead {
         const binding = try request.metric_index_identity.fence(request.metric_index_name) orelse return error.IndexGenerationMismatch;
-        try self.lockApplySharedForGraphRead();
+        try self.lockApplySharedForGraphReadControlled(request.cancellation, request.execution_deadline_ns);
         defer self.core.unlockApplyShared();
         _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
         try self.validateIndexFence(binding);
@@ -45634,7 +45639,10 @@ pub const DB = struct {
         alloc: Allocator,
         request: @import("../../api/graph.zig").GraphEdgesRequest,
     ) !@import("../../api/graph.zig").GraphEdgesResponse {
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        const check = @import("../../api/query_execution_contract.zig").checkQueryDeadline;
+        const control = types.SearchRequest{ .cancellation = request.cancellation, .execution_deadline_ns = request.execution_deadline_ns };
+        try check(control);
+        var row_policy_lease = try self.beginRawGraphReadLease();
         defer row_policy_lease.release();
         // Only hold apply until the native readers own their definition and
         // stores. The policy lease stays live until delivery.
@@ -45642,7 +45650,7 @@ pub const DB = struct {
         var owner: ?*index_manager_mod.IndexManager.GraphReadOwner = null;
         defer if (owner) |handle| handle.release();
         var pinned = capture: {
-            try self.lockApplySharedForGraphRead();
+            try self.lockApplySharedForGraphReadControlled(request.cancellation, request.execution_deadline_ns);
             defer self.core.unlockApplyShared();
             // The document generation can remain unchanged across graph
             // replacement. Bind the producer and audience to the edge winner
@@ -45658,12 +45666,17 @@ pub const DB = struct {
             if (hierarchy_graph.isIndex(request.index_name)) {
                 var result = try self.hierarchyEdgesForInternalRead(alloc, request);
                 errdefer result.deinit(alloc);
-                try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+                try check(control);
+                try row_policy_lease.check();
                 return result;
             }
             try self.requireGraphProjectionReady(request.index_name);
             owner = try self.core.index_manager.retainGraphReadOwner(request.index_name);
             const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
+            // Replay can install the base edges and contributor selections
+            // in separate commits. Do not pin the intermediate state.
+            if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
+            defer entry.apply_mutex.unlock();
             if (now_ns == 0) now_ns = entry.index.clock.nowRealtimeNs();
             break :capture if (request.allow_partial_keys and request.keys.len != 0)
                 try entry.index.beginEdgeReadContextWithProof(request.direction)
@@ -45673,7 +45686,8 @@ pub const DB = struct {
         defer pinned.deinit();
         var result = try @import("../../api/graph.zig").readGraphEdgesInContext(alloc, &pinned, request, now_ns);
         errdefer result.deinit(alloc);
-        try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+        try check(control);
+        try row_policy_lease.check();
         return result;
     }
 
@@ -214441,16 +214455,41 @@ test "db graph transaction effects preserve internal producer transport across c
     }
     var reopened = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
     defer reopened.close();
-    var cut = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
-    defer cut.deinit();
-    var page = try reopened.relationalGraphSnapshotPage(&cut, a, .{ .index = "g", .key = "root", .edge_types = &.{"R"} });
-    defer page.deinit(a);
-    try std.testing.expectEqual(@as(usize, 3), page.page.edges.len);
-    for (page.page.edges, page.owner_documents.?) |edge, owners| {
-        try std.testing.expectEqual(@as(usize, 1), owners.len);
-        const expected = if (std.mem.eql(u8, edge.target, "tuple")) "fact:tuple" else if (std.mem.eql(u8, edge.target, "explicit")) "fact:explicit" else "root";
-        try std.testing.expectEqualStrings(expected, owners[0]);
+    {
+        var cut = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
+        defer cut.deinit();
+        {
+            var second = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
+            defer second.deinit();
+            try std.testing.expect(try reopened.deleteIndex("g"));
+            try std.testing.expectError(error.IndexGenerationStillActive, reopened.core.index_manager.finalizeRetiredIndexStorage(reopened.core.store, "g"));
+        }
+        // Only the first snapshot still retains this retired namespace. The
+        // reverse producer rows and their backing stores must remain readable.
+        try std.testing.expectError(error.IndexGenerationStillActive, reopened.core.index_manager.finalizeRetiredIndexStorage(reopened.core.store, "g"));
+        var page = try reopened.relationalGraphSnapshotPage(&cut, a, .{ .index = "g", .key = "root", .edge_types = &.{"R"} });
+        defer page.deinit(a);
+        try std.testing.expectEqual(@as(usize, 3), page.page.edges.len);
+        for (page.page.edges, page.owner_documents.?) |edge, owners| {
+            try std.testing.expectEqual(@as(usize, 1), owners.len);
+            const expected = if (std.mem.eql(u8, edge.target, "tuple")) "fact:tuple" else if (std.mem.eql(u8, edge.target, "explicit")) "fact:explicit" else "root";
+            try std.testing.expectEqualStrings(expected, owners[0]);
+        }
     }
+    for (0..5000) |_| {
+        switch (try reopened.advanceGeneratedArtifactCleanupPage("g")) {
+            .idle => break,
+            .progressed => continue,
+            .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    } else return error.GraphRetirementTimeout;
+    reopened.backend_runtime.durable_jobs.drainOwner(reopened.repair_cleanup_owner_id);
+    try reopened.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try reopened.runUntilIdle();
+    const entry = reopened.core.graphIndex("g") orelse return error.IndexNotFound;
+    const fresh_edges = try entry.index.getEdges(a, "root", "R", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, fresh_edges);
+    try std.testing.expectEqual(@as(usize, 0), fresh_edges.len);
 }
 
 test "privacy primed roots preserve durable retry deadlines and healthy consumers" {
