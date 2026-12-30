@@ -45,11 +45,7 @@ pub const Acknowledgements = struct {
         if (names.len == 0 or names.len > 64) return error.InvalidParticipant;
         var result: @This() = .{ .count = @intCast(names.len) };
         for (names, 0..) |name, index| result.hashes[index] = nameDigest(name);
-        std.mem.sort([32]u8, result.hashes[0..names.len], {}, struct {
-            fn less(_: void, left: [32]u8, right: [32]u8) bool {
-                return std.mem.order(u8, &left, &right) == .lt;
-            }
-        }.less);
+        @import("../sort_strings.zig").sortDigests(result.hashes[0..names.len]);
         var count: usize = 0;
         for (0..names.len) |index| {
             if (count != 0 and std.mem.eql(u8, &result.hashes[index], &result.hashes[count - 1])) continue;

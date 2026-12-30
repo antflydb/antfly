@@ -24,6 +24,15 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
+// Storage digests sort by bytes, independently of the host's integer order.
+pub inline fn sortDigests(items: [][32]u8) void {
+    std.mem.sort([32]u8, items, {}, digestLess);
+}
+
+fn digestLess(_: void, a: [32]u8, b: [32]u8) bool {
+    return std.mem.order(u8, &a, &b) == .lt;
+}
+
 test "storage bytewise ordering preserves the input order of equal keys" {
     var x = [_]u8{'a'};
     var y = [_]u8{'a'};
