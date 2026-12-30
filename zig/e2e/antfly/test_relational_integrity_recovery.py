@@ -36,6 +36,7 @@ from helpers import (
     ddl_publication_pending,
     ddl_statement_not_applied,
     execute_distributed_sql,
+    precommit_batch_retry_delay,
     retryable_precommit_read,
     wait_for_ddl_restore,
     wait_for_schema_validation,
@@ -161,6 +162,9 @@ def _constraints_enforced(cluster, session, table):
         return False
     if response.status_code == 200:
         return response.json().get("state") == "enforced"
+    if response.status_code == 504:
+        cluster.assert_processes_alive()
+        return False
     assert response.status_code in (404, 409, 503), response.text
     return False
 
@@ -182,6 +186,13 @@ def test_constraint_observation_checks_liveness_after_a_timeout(monkeypatch):
         monkeypatch.setattr(session, "get", stalled)
         assert not _constraints_enforced(cluster, session, "parent")
         assert cluster.checks == 1
+
+        deadline = requests.Response()
+        deadline.status_code = 504
+        monkeypatch.setattr(session, "get", lambda *_args, **_kwargs: deadline)
+        assert not _constraints_enforced(cluster, session, "parent")
+        assert cluster.checks == 2
+
         bad = requests.Response()
         bad.status_code = 500
         bad._content = b"unexpected server failure"
@@ -2874,13 +2885,17 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 )
                 with fault.lock:
                     decision_seen = bool(fault.committed_decisions)
-                if (
-                    decision_seen
-                    or result.status_code != 503
-                    or result.text.strip() != "write unavailable"
-                ):
+                if decision_seen:
                     return result
-                time.sleep(0.1)
+                delay = precommit_batch_retry_delay(result)
+                if (
+                    result.status_code == 503
+                    and result.text.strip() == "write unavailable"
+                ):
+                    delay = 0.1
+                if delay is None or delay >= deadline - time.monotonic():
+                    return result
+                time.sleep(delay)
             return result
 
         with ThreadPoolExecutor(max_workers=1) as executor:
