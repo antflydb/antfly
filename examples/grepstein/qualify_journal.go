@@ -131,7 +131,7 @@ func (h *reviewHeads) recheck(ctx context.Context, client *http.Client, tableURL
 // Compare the public projection with the authenticated fragment decision,
 // including its source version, coordinates, reviewer and page number.
 func (c *verificationChecks) checkFragment(page, first int, fragment reviewEvent) error {
-	if !c.availableV1 {
+	if !c.checkDecisions {
 		return nil
 	}
 	actual, projected := c.fragments["p"+strconv.Itoa(page)]

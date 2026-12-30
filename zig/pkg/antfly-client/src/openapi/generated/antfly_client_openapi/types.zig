@@ -10377,10 +10377,12 @@ pub const DocumentArtifactReprocessStatus = struct {
     requested_generation: u64,
     /// Replay sequence committed with the request in the accepting shard, when available.
     accepted_sequence: ?u64 = null,
-    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+    /// Published has a matching manifest and can include failed pages. Pending awaits publication. Failed means the accepted request ended without publishing its target. The previous generation remains available for inspection or guarded repair. Superseded means the configured producer changed or a newer source revision replaced a pending model input. Unverified means a legacy target was reached without a matching receipt.
     status: []const u8,
     worker: ?DocumentArtifactReprocessWorker = null,
     last_retry: ?DocumentArtifactReprocessRetry = null,
+    /// Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests.
+    error_code: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -10389,6 +10391,7 @@ pub const DocumentArtifactReprocessStatus = struct {
         .{ "status", "status", false },
         .{ "worker", "worker", true },
         .{ "last_retry", "last_retry", true },
+        .{ "error_code", "error_code", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
