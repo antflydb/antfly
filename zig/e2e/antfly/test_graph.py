@@ -1187,7 +1187,32 @@ def test_hosted_dag_transactions_across_replica_sets(
             table: {"inserts": {"source": {"parents": "new-target"}, "new-target": {}}}
             for table in replica_counts
         }
-        reparented = submit(endpoint, reparent)
+        if cluster.backend == "quepaxa" and interruption == "lost_reply":
+            # This gateway cannot read the narrow group's reservation
+            # locally. Close one read after its durable vote. A single
+            # submission must recover the identical vote on another voter.
+            with fault.lock:
+                fault.dag_vote_group = groups[narrow]
+            try:
+                reparented = session.post(
+                    f"{endpoint}/batch",
+                    json={"tables": reparent, "sync_level": "write"},
+                    timeout=30,
+                )
+            finally:
+                with fault.lock:
+                    fault.dag_vote_group = None
+                    replies = tuple(fault.dag_vote_replies)
+            assert len(replies) == 2, (
+                reparented.status_code,
+                reparented.text,
+                cluster.debug_logs(),
+            )
+            (first, original), (second, recovered) = replies
+            assert first != second and original == recovered
+            assert json.loads(original)["external_vote_hex"]
+        else:
+            reparented = submit(endpoint, reparent)
         assert reparented.status_code in (201, 202), (
             reparented.text,
             cluster.debug_logs(),

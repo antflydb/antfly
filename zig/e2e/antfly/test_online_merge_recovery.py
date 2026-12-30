@@ -500,6 +500,8 @@ class OwnerLinkFault:
         self.held_dag_group = None
         self.dag_resolution_blocked = threading.Event()
         self.dag_evidence_group = None
+        self.dag_vote_group = None
+        self.dag_vote_replies = []
         self.dag_evidence_attempts = deque(maxlen=2)
         self.dag_evidence_replies = deque(maxlen=8)
         self.accepted_request = None
@@ -561,6 +563,23 @@ class OwnerLinkFault:
         if blocked:
             self.initial_fk_peer_blocked.set()
         return blocked
+
+    def drop_first_vote_reply(self, index, control, receipt):
+        # The status response binds the participant, route and sealed owner.
+        # Drop only the first successful observation, never the PREPARE.
+        path = control.get("_fault_path", "")
+        if not path.endswith("/txn-status") or not control.get("external_owner"):
+            return False
+        with self.lock:
+            if (
+                self.dag_vote_group is None
+                or f"/groups/{self.dag_vote_group}/" not in path
+            ):
+                return False
+            if len(self.dag_vote_replies) == 2:
+                return False
+            self.dag_vote_replies.append((index, receipt))
+            return len(self.dag_vote_replies) == 1
 
     def matches_dag_evidence_read(self, control):
         path = control.get("_fault_path", "")
@@ -1122,6 +1141,22 @@ def test_owner_link_fault_interrupts_only_a_committed_restore_follower():
     assert not fault.redelivered_follower.is_set()
     fault.observe_response(0, resolve(2), accepted)
     assert fault.redelivered_follower.is_set()
+
+
+def test_owner_link_fault_drops_only_one_sealed_vote_observation():
+    fault = OwnerLinkFault("dag_source_commit_reply")
+    read = {"_fault_path": "/internal/v1/groups/71/tables/t/txn-status"}
+    sealed = {**read, "external_owner": {"operation": 2}}
+    assert not fault.drop_first_vote_reply(1, sealed, b"vote")
+    fault.dag_vote_group = 71
+    assert not fault.drop_first_vote_reply(1, read, b"other")
+    for alt in ("70/tables/t/txn-status", "71/tables/t/txn-prepare"):
+        other = {**sealed, "_fault_path": "/internal/v1/groups/" + alt}
+        assert not fault.drop_first_vote_reply(1, other, b"other")
+    assert fault.drop_first_vote_reply(1, sealed, b"vote")
+    assert not fault.drop_first_vote_reply(2, sealed, b"vote")
+    assert not fault.drop_first_vote_reply(0, sealed, b"again")
+    assert fault.dag_vote_replies == [(1, b"vote"), (2, b"vote")]
 
 
 def test_owner_link_fault_targets_committed_dag_source_resolution():
@@ -2491,6 +2526,16 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
                             fault.probe(control, body, send, before=False)
                         if is_owner:
                             fault.observe_response(index, control, response)
+                            if (
+                                response.status_code == 200
+                                and self.headers.get("X-Antfly-Statement-Participant")
+                                == "1"
+                                and fault.drop_first_vote_reply(
+                                    index, control, response.content
+                                )
+                            ):
+                                self.close_connection = True
+                                return
                         if trace:
                             trace.mark(event, "owner_response", response)
                         if (
