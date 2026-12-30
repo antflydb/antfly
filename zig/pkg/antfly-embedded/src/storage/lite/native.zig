@@ -46348,9 +46348,10 @@ fn expectReclaimedVisibility(mapped: bool, mode: enum { direct, deferred, fail_h
     }
     try writer.checkpointRedoLog();
     const before = writer.activeCheckpoint().commit_sequence;
-    var warm: ?NativeFile = if (mapped) try NativeFile.openWithIo(a, io, path, .{ .read_only = true }) else null;
-    defer if (warm) |*reader| reader.close();
-    if (warm) |*reader| try std.testing.expectEqual(before, reader.committedSequence());
+    var warm = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    defer warm.close();
+    warm.test_region_unusable = !mapped;
+    try std.testing.expectEqual(before, warm.committedSequence());
     _ = try writer.reclaimPagesForMaintenanceWithCancel(4096, null, mode == .direct);
     const reclaimed = writer.activeCheckpoint().commit_sequence;
     try std.testing.expect(reclaimed > before);
@@ -46378,7 +46379,20 @@ fn expectReclaimedVisibility(mapped: bool, mode: enum { direct, deferred, fail_h
             try std.testing.expectError(error.OutcomeReconciliationRequired, writer.reconcilePublicationUncertainty());
             try std.testing.expect(writer.durable_header != null);
             writer.uncertain_checkpoint = proposed;
-            try writer.reconcilePublicationUncertainty();
+
+            // The slot write landed but the visibility barrier failed. A
+            // second failure during handoff must keep the lease. The next
+            // sync retries the same publication without appending a group.
+            const tail = writer.redo.?.writer.tail;
+            writer.test_fail_redo_visibility = error.InputOutput;
+            try std.testing.expectError(error.InputOutput, writer.releaseWriterOwnership());
+            try std.testing.expect(writer.writer_lock_file != null);
+            try std.testing.expect(writer.checkpoint_publication_uncertain);
+            try std.testing.expect(writer.durable_header != null);
+            try std.testing.expectEqualDeep(proposed, writer.uncertain_checkpoint.?);
+            try writer.sync();
+            try std.testing.expect(!writer.checkpoint_publication_uncertain);
+            try std.testing.expectEqual(tail, writer.redo.?.writer.tail);
         } else try writer.sync();
     }
     // Keep the lease held. Reopening the writer or issuing another write
@@ -46395,10 +46409,10 @@ fn expectReclaimedVisibility(mapped: bool, mode: enum { direct, deferred, fail_h
         try std.testing.expectEqual(reclaimed, reader.committedSequence());
         try expectRedoDocument(&reader, "alpha", "value-7");
     }
-    if (warm) |*reader| {
-        try reader.refreshCrossProcessRedoOverlay();
-        try std.testing.expectEqual(reclaimed, reader.committedSequence());
-        try expectRedoDocument(reader, "alpha", "value-7");
+    try warm.refreshCrossProcessRedoOverlay();
+    try std.testing.expectEqual(reclaimed, warm.committedSequence());
+    try expectRedoDocument(&warm, "alpha", "value-7");
+    if (mapped) {
         const state = (try writer.regionForInode()).?.readLogStateChecked().?;
         try std.testing.expectEqual(reclaimed, state.checkpoint_sequence);
         try std.testing.expectEqual(reclaimed, state.durable_sequence);

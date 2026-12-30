@@ -3290,6 +3290,7 @@ test "retained read client search cohort isolates installing bounds and rediscov
 test "retained read client search cohort wakes a watchable owner tied with a remote minimum" {
     const Clock = struct {
         observed: *Fixture,
+        repin_ns: u64,
         requested_ns: ?u64 = null,
 
         // Apply wakes the reader three quarters through the first 1 ms
@@ -3297,16 +3298,27 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
         // until the original boundary, never a fresh doubled interval.
         fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            return .{ .nanoseconds = if (self.observed.signal.load(.acquire)) 750_000 else 0 };
+            if (!self.observed.signal.load(.acquire)) return .{ .nanoseconds = 0 };
+            const repin = if (self.observed.total_pins > 1) self.repin_ns else 0;
+            return .{ .nanoseconds = 750_000 + repin + (self.requested_ns orelse 0) };
         }
-        fn cancelSleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (timeout == .duration) self.requested_ns = @intCast(timeout.duration.raw.nanoseconds);
-            return error.Canceled;
+            if (timeout != .duration or self.requested_ns != null) return error.Canceled;
+            self.requested_ns = @intCast(timeout.duration.raw.nanoseconds);
+            if (self.repin_ns == 0) return error.Canceled;
         }
-        fn wait(raw: *anyopaque, cursor: u64, _: u64, _: ?*ProgressTiming) !?ProgressWake {
+        fn wait(raw: *anyopaque, cursor: u64, duration: u64, _: ?*ProgressTiming) !?ProgressWake {
             const state = Fixture.Owner.get(raw).state;
             try std.testing.expectEqual(0, state.held);
+            if (state.signal.load(.acquire)) {
+                // Only the remote minimum needed a second retry at the
+                // original boundary. Resume watching the new cursor.
+                try std.testing.expectEqual(2, state.total_pins);
+                try std.testing.expectEqual(7, cursor);
+                try std.testing.expectEqual(2 * std.time.ns_per_ms, duration);
+                return error.Canceled;
+            }
             try std.testing.expectEqual(1, state.total_pins);
             try std.testing.expectEqual(6, cursor);
             state.signal.store(true, .release);
@@ -3319,10 +3331,19 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
     };
     var clock = std.Io.failing.vtable.*;
     clock.now = Clock.now;
-    clock.sleep = Clock.cancelSleep;
+    clock.sleep = Clock.sleep;
     const T = visibility_clock.Time;
     const ids = [_]u64{ 1, 2, 3 };
-    for ([_]u64{ 3, 1, 3 }, [_]bool{ false, false, true }) |local, stalled| {
+    const Case = struct { local: u64, stalled: bool = false, repin_ns: u64 = 0 };
+    for ([_]Case{
+        .{ .local = 3 },
+        .{ .local = 1 },
+        .{ .local = 3, .stalled = true },
+        .{ .local = 3, .stalled = true, .repin_ns = 100_000 },
+        .{ .local = 3, .stalled = true, .repin_ns = 350_000 },
+    }) |case| {
+        const local = case.local;
+        const stalled = case.stalled;
         var states: [ids.len]Fixture = undefined;
         var owners: [ids.len]Fixture.Owner = undefined;
         var parts: [ids.len]Participant(Fixture.Pin) = undefined;
@@ -3351,18 +3372,19 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
         var turn: CaptureQueue.Turn = .{};
         var opts = Fixture.options;
         opts.required_lineage = @splat(1);
-        var timer = Clock{ .observed = &states[local - 1] };
+        var timer = Clock{ .observed = &states[local - 1], .repin_ns = case.repin_ns };
         opts.replay_budget = .initIo(null, .{ .userdata = &timer, .vtable = &clock });
         opts.capture_turn = &turn;
         const result = acquireRouted(Fixture.Pin, std.testing.allocator, &parts, &ids, opts);
         if (stalled) {
-            // Only a non-row apply. The next normal sleep cancels the
-            // query before any more remote admissions or local wakes.
+            // Cancel in the remainder or after the watch is armed again.
             try std.testing.expectError(error.Canceled, result);
-            try std.testing.expectEqual(250_000, timer.requested_ns.?);
+            const expected: ?u64 = if (case.repin_ns >= 250_000) null else 250_000 - case.repin_ns;
+            try std.testing.expectEqual(expected, timer.requested_ns);
             try std.testing.expectEqual(1, turn.alignment_wakes);
-            try std.testing.expectEqual(2, turn.alignment_repins);
-            try std.testing.expectEqual(2, states[0].total_pins);
+            const pins: usize = if (case.repin_ns == 0) 2 else 3;
+            try std.testing.expectEqual(pins, turn.alignment_repins);
+            try std.testing.expectEqual(pins, states[0].total_pins);
             for (&states) |*state| try std.testing.expectEqual(0, state.held + state.pinned);
             continue;
         }
