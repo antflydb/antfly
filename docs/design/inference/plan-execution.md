@@ -1779,6 +1779,178 @@ Still not done:
   forward already calls the pair on Metal, so it goes with that decoder.
 - Inkling 2's MXFP8 layers (20 to 23) keep their 48-column compact8 tile.
 
+### Shared MoE kernel performance, 2026-12-29
+
+"Measured" means run on glowworm (GB10) under the GPU lock after three
+quiet utilization samples; "inferred" means derived without a direct test.
+Every row is the plan path unless it says otherwise.
+
+**DiffusionGemma's canvas experts: bytes, not skew.** The served pass
+(about 274 ms) and the CLI pass (194 ms) differed in
+`antfly_bf16_grouped_mm`, 1520 against 995 us a call, on the same grids.
+A probe build captured the route counts of the real canvases (256 rows,
+top-8 of 128 experts, 30 layers; measured):
+
+| Canvas | Distinct experts a layer | 64-row tiles a layer |
+|---|---:|---:|
+| random (the CLI's default) | 48.4 | 67.8 |
+| `--text-canvas` (real text) | 75.1 | 88.0 |
+| `--text-canvas --soft` | 63.2 | 79.1 |
+
+Real text spreads its routes over more experts than the random canvas,
+not fewer. The kernel streams each touched expert's weights at about
+190 GB/s, so a call's time follows its distinct experts (75 / 48 = 1.55
+against the 1.53 kernel ratio). Splitting heavy experts' rows across more
+CTAs, the suspected fix, does nothing: with the captured histograms the
+balanced 32-row and 16-row layouts (heaviest first) ran 140 to 163 ms a
+pass against 140.7 for the 64-row tiles. A plain read of the same weights
+in the same pattern takes 122 ms and a linear read 116 ms, so the room was
+in memory parallelism.
+
+**Fix: the paired canvas tile** (`lib/tile` `GroupedBf16.paired`, entry
+`antfly_bf16_grouped_mm_paired`). A 256-thread block takes two
+consecutive 64-row tiles of one expert from the existing grouping (a
+binary search of the expert-ordered tile list finds a tile's place in its
+expert; odd tiles return), eight warps each the unstaged tile's 64 x 32
+product. An expert's weights are read once per 128 rows and twice as many
+weight loads are in flight per SM. Each output keeps its products in the
+same K order: bit-identical (test "CUDA BF16 routed experts on paired
+canvas tiles match the 64-row tiles bit for bit", and the standalone
+harness bytewise on random banks). Canvas calls (under 64 routes an
+expert) take it; prompt chunks keep the staged fused pair.
+
+The first build gained nothing in situ (1643 against 1614 us): through the
+standalone policy path (NVCC 13.0, compute_80 PTX, driver JIT) the tile
+compiled to 206 registers with a 256-byte stack frame, which a native
+sm_121 harness build at 166 registers hid. Unrolling the tile's loops
+gives 186 registers and no stack. Harness under the JIT path, 90 calls,
+real-text histograms: 143.1 ms (64-row tiles), 143.1 (paired, loops not
+unrolled), **131.2** (paired, unrolled).
+
+In situ (nsys, `--text-canvas`, 270 calls, ReleaseFast, same tree but the
+image; measured):
+
+| | 64-row tiles | paired |
+|---|---:|---:|
+| median a call | 1621 us | **1484 us** |
+| experts a pass | 147.1 ms | **136.0 ms** |
+| refinement pass (`ops_s`) | 0.251 s | **0.241 s** |
+
+CLI A/B, `diffusion_gemma generate --repeat 4`, pairs 2 to 4, arms
+interleaved in one hold (measured): random canvas 0.203-0.207 to
+0.193-0.196 s; `--text-canvas --soft` 0.227-0.230 to 0.215-0.220 s. The
+`--text-canvas` arm of that hold overlapped other memory-bandwidth load on
+the host (0.29-0.33 s against 0.25 s alone); its nsys run is the row
+above.
+
+Tried and dropped (all bit-identical, harness, real-text histograms, ms a
+pass): cp.async weight pipelines of 2 to 4 stages (159), eight warps over
+256 columns (132), three 64-row blocks an SM by launch bounds (133, with
+spills), a 256-row tile of 16 warps (164 under the JIT path). BF16 inputs
+with BK = 128 would give 126.4 but need over 48 KB of dynamic shared
+memory, which the standalone loader does not support yet.
+
+Not affected (inferred from the code): A4B's experts are Q4_0, Inkling 2's
+NVFP4/MXFP8, and DiffusionGemma's prompt chunks take the staged pair, so
+their kernels are unchanged.
+
+**Inkling 2's one-row MoE is at vLLM's time.** nsys, code prompt, planned
+greedy decode, per token = (96-token run - 32-token run) / 64; vLLM 0.35 on
+the same GB10, same prompt, decode-grid instances (measured):
+
+| Per layer (44 NVFP4, 4 MXFP8) | ours | vLLM |
+|---|---:|---:|
+| NVFP4 gate/up + SwiGLU, down | 112.2 + 57.3 us | `_expert_gemm` 2 x 84.7 us |
+| MXFP8 gate/up, down | 206.5 + 105.1 us | `_mxfp8_gemm` 2 x 152.4 us |
+| router GEMM + route select | 2.8 + 8.1 us | `_fused_route_kernel` 7.9 us (with its GEMV) |
+| activation quantize | none (BF16 at one row) | `_situ_quantize` 2.6 us |
+| combine | 1.0 us | 1.0 us |
+| **MoE a token** | **9.28 ms, 240 kernels** | **9.22 ms, 240 kernels** |
+
+The earlier "about 230 against about 95 kernels" counted only vLLM's
+route and quantize kernels. The one MoE lever left was route selection:
+`route_select`'s one warp reread and rescored every logit for each of its
+eight slots. Each lane now scores its experts once into registers (up to
+256 experts; the reread loop stays above that), with the same scores and
+comparisons, so the same ids and weights (tests "CUDA route selection
+matches the lib/tile reference with register-resident and reread scores"
+and its Metal twin, 128 and 384 experts with ties). In situ: 8.04 to
+6.49 us a layer, about 0.07 ms a token; launch latency and the one-lane
+weight loop are what remain.
+
+Commits: the paired tile and the register-resident route select (on
+plan-2106-images as 246d2c4dc9 and bf6eecc9f8; images deb3dca6f4).
+
+**Inkling 2's BF16 row projections: one schedule, split 32.** The rest of
+Inkling's decode gap to vLLM (32.3 against 27.1 ms of GPU a token) was the
+BF16 row projections, about 17.7 against 15.3 ms. Their schedule table
+(eight warps over one or four tiles below 16,384 outputs) came from a bench
+that repeated launches on one weight, L2-hot. Read from DRAM as a decode
+step reads them (eight rotating weight copies), thirty-two warps over one
+tile are equal or faster at every shape and at 1, 8 and 24 rows, and a
+one-group launch that loads two of a warp's chunks before multiplying
+(same products, same order) helps at 1 and 8 rows. One row, measured:
+
+| k x n | old schedule | split 32, two-chunk loads |
+|---|---:|---:|
+| 2304 x 8600 (fused attention projection) | 195 us | 173 us |
+| 2304 x 6552 | 146 us | 134 us |
+| 3072 x 2304 (output projection) | 68 us | 67 us |
+| 2304 x 9216 | 202 us | 184 us |
+| 2304 x 128 (router) | 5.1 us | 4.5 us |
+| 2304 x 200058 (head) | 3923 us | 3867 us |
+
+The split changes each output's summation order (not bit-identical to
+before); every row keeps its one-row bits at 1 to 24 rows (test "BF16 rows
+projection gives every row the bits of its one-row projection at every row
+count up to 24"; `inkling2 check-rows 8`: 0 of 60 rows differ). Greedy ids
+of 128 tokens match the old schedule to token 111 (transformer prompt) and
+123 (code prompt). Planned greedy decode, code prompt, 128 tokens, arms
+interleaved in one exclusive hold (measured): 30.37 / 30.63 / 30.48 tok/s
+before, **31.46 / 31.40 / 31.67** after.
+
+First-token distributions against vLLM (`text_first_token.py`, top-20
+total variation from vLLM's default schedule, `--append-rows 8` so the
+whole prompt runs through these projections; measured):
+
+| Prompt | vLLM chunk-64 vs default | before | split 32 | split 32 vs before |
+|---|---:|---:|---:|---:|
+| long (3,233) | 0.240 | 0.307 | 0.309 | 0.019 |
+| doc0 (2,566) | 0.347 | 0.144 | 0.116 | 0.031 |
+| doc1 (3,797) | 0.069 | 0.053 | 0.058 | 0.005 |
+| doc2 (5,243) | 0.104 | 0.127 | 0.104 | 0.037 |
+
+The change moves first tokens by far less than vLLM's own schedules do and
+is no further from vLLM than before. The long prompt was already outside
+the bound at 8-row appends (0.090 at 32-row appends).
+
+**Inkling 2's router has near-ties everywhere.** A diagnostic hook in the
+resident decoder's `selectRoutes` (uncommitted; glowworm
+`~/moeperf/margin`, traces in `~/moeperf/marginrun`) logged each row's 8th
+and 9th biased-sigmoid scores while `verifyPrefillWidths` ran with the
+row-of-eight residual kernels on and off (91,248 row-and-layer decisions a
+run). Half of all margins are under 9.2e-3, 10% under 1.3e-3, 1% under
+1.15e-4. The two arms' top-8 sets first differ at the 26th decision (margins
+7.9e-5 and 3.9e-5), in the width-16 reference first at position 8, and
+after that 26.7% of decisions differ (median flip margin 2.3e-3). Any
+change of reduction order, however exact, reroutes boundary experts from
+the first positions on and the differences compound; the jump at
+positions 57 to 64 is that, not one tie there. The doc2 text outside vLLM's
+drift is plausibly the same mechanism (inferred).
+
+Still not done:
+
+- DiffusionGemma's served depth comparison against vLLM at 31,770 tokens
+  with the paired tile (queued on glowworm, `~/moeperf/dgserve.sh`).
+- Route selection's remaining 6.5 us a layer (launch latency and the
+  one-lane weight loop).
+- Host-streamed routed experts in `moeRoutedExperts` for banks that do not
+  fit a discrete GPU (requested for DiffusionGemma and gpt.zig).
+- Dynamic shared memory in the standalone loader (`EmbeddedModule.launch`
+  has none), for the BK = 128 BF16-input paired tile (-3% more).
+- Prompt-size BF16 experts (the staged fused pair) still run at 24 TFLOPS
+  against cuBLAS's 84; the paired tile's 128-row reuse was not tried there.
+
 ## Prefill kernels
 
 On CUDA, the automatic prefill profile chose a prefill kernel only for
