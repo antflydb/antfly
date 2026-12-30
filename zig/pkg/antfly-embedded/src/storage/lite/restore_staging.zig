@@ -1449,12 +1449,14 @@ pub fn validateLiteRestoreArchive(
     source: std.Io.File,
     stat: std.Io.File.Stat,
     expected: ?[32]u8,
+    cancellation: backups_api.CancellationToken,
 ) !void {
+    try cancellation.check();
     var companion = try readPortableCompanion(alloc, companion_source, null);
     defer if (companion) |*manifest| manifest.deinit(alloc);
     if (companion == null and expected == null) return;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    try backups_api.hashFileContents(io, source, stat, &hash);
+    try backups_api.hashFileContentsCancellable(io, source, stat, &hash, cancellation);
     const digest = hash.finalResult();
     if (expected) |pin| if (!std.mem.eql(u8, &pin, &digest)) return error.SourceFileChanged;
     if (companion) |*manifest| {

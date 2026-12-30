@@ -230,7 +230,7 @@ fn keyDependencies(root: *h.Handle, name: []const u8, secret: []const u8, out: *
         if (entry.value.migration == null or root.open_mode == .status_only) return error.Forbidden;
         var arena = std.heap.ArenaAllocator.init(root.alloc);
         defer arena.deinit();
-        const verified = try protected.verifyMigration(root, arena.allocator(), entry.value);
+        const verified = try protected.verifyMigration(root, arena.allocator(), entry.value, .{});
         const owner = try protected.openRecordedFile(root.alloc, authority.io.io(), verified.path, try authority.config(verified.confirmed), verified.confirmed.relational_schema);
         defer owner.close();
         const dependencies = switch (owner) {
@@ -264,7 +264,7 @@ fn inventoryFiles(root: *h.Handle, name: []const u8, secret: []const u8, out: *B
         if (entry.value.migration == null) return error.Forbidden;
         var arena = std.heap.ArenaAllocator.init(root.alloc);
         defer arena.deinit();
-        const verified = try protected.verifyMigration(root, arena.allocator(), entry.value);
+        const verified = try protected.verifyMigration(root, arena.allocator(), entry.value, .{});
         const bytes = try protected.inventoryPendingMigration(root, verified);
         out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
         return;
@@ -439,6 +439,52 @@ pub fn antfly_db_protected_stage_plaintext_page(ptr: ?*anyopaque, name: Slice, o
     return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), source.bytes(), source_sha256.bytes(), true, window.bytes(), out }, migratePlaintext);
 }
 
+pub fn antfly_db_protected_finish_plaintext(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, schema: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_finish_plaintext), .{ .name = "antfly_db_protected_finish_plaintext" }), .{ ptr, name, operator_secret, schema, request, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), request.bytes(), out }, finishPlaintext);
+}
+
+fn migrationHex(comptime n: usize, input: []const u8) ![n]u8 {
+    if (input.len != n * 2) return error.InvalidArgument;
+    for (input) |digit| if (!std.ascii.isDigit(digit) and (digit < 'a' or digit > 'f')) return error.InvalidArgument;
+    var value: [n]u8 = undefined;
+    _ = std.fmt.hexToBytes(&value, input) catch return error.InvalidArgument;
+    return value;
+}
+
+fn finishPlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, request: []const u8, out: *Buffer) !void {
+    const Request = struct {
+        publish: bool,
+        table_id: u64,
+        file_id: []const u8,
+        stage_id: []const u8,
+        operation_id: ?[]const u8,
+        source_sha256: []const u8,
+        file_sha256: []const u8,
+        rows: u64,
+        timeout_ms: ?u32 = null,
+    };
+    if (request.len > 1024) return error.InvalidArgument;
+    const parsed = std.json.parseFromSlice(Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidArgument;
+    defer parsed.deinit();
+    const req = parsed.value;
+    const limits: @import("../storage/lite/protected_copy.zig").Limits = .{ .timeout_ms = req.timeout_ms };
+    const authority = root.protected_authority orelse return error.Forbidden;
+    const result = try catalog.migratePlaintext(root, name, secret, schema, try migrationHex(32, req.source_sha256), !req.publish, .{ .verified = .{
+        .table_id = req.table_id,
+        .file_id = try migrationHex(16, req.file_id),
+        .stage_id = try migrationHex(16, req.stage_id),
+        .operation_id = if (req.operation_id) |id| try migrationHex(16, id) else null,
+        .file_sha256 = try migrationHex(32, req.file_sha256),
+        .rows = req.rows,
+        .work = try limits.start(authority.io.io()),
+    } });
+    try migrationReceipt(out, result, false);
+}
+
 fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, sha256: []const u8, stage_only: bool, window_json: ?[]const u8, out: *Buffer) !void {
     if (sha256.len != 64) return error.InvalidArgument;
     var digest: [32]u8 = undefined;
@@ -446,18 +492,29 @@ fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schem
     const Window = @import("../storage/lite/protected_documents.zig").Table.CopyWindow;
     const window: ?Window = if (window_json) |bytes| blk: {
         if (bytes.len > 256) return error.InvalidArgument;
-        const Request = struct { operation_id: []const u8, max_rows: u32, after_rows: u64 };
+        const Request = struct {
+            operation_id: []const u8,
+            max_rows: u32,
+            after_rows: u64,
+            copy_limits: @import("../storage/lite/protected_copy.zig").Limits = .{},
+        };
         const parsed = std.json.parseFromSlice(Request, root.alloc, bytes, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidArgument;
         defer parsed.deinit();
-        if (parsed.value.operation_id.len != 32) return error.InvalidArgument;
-        for (parsed.value.operation_id) |digit| if (!std.ascii.isDigit(digit) and (digit < 'a' or digit > 'f'))
-            return error.InvalidArgument;
-        var id: [16]u8 = undefined;
-        _ = std.fmt.hexToBytes(&id, parsed.value.operation_id) catch return error.InvalidArgument;
-        break :blk .{ .operation_id = id, .max_rows = parsed.value.max_rows, .after_rows = parsed.value.after_rows };
+        const id = try migrationHex(16, parsed.value.operation_id);
+        const authority = root.protected_authority orelse return error.Forbidden;
+        break :blk .{
+            .operation_id = id,
+            .max_rows = parsed.value.max_rows,
+            .after_rows = parsed.value.after_rows,
+            .work = try parsed.value.copy_limits.start(authority.io.io()),
+        };
     } else null;
-    const result = try catalog.migratePlaintext(root, name, secret, schema, source, digest, stage_only, window);
-    if (window != null) {
+    const result = try catalog.migratePlaintext(root, name, secret, schema, digest, stage_only, .{ .copy = .{ .source = source, .window = window } });
+    try migrationReceipt(out, result, window != null);
+}
+
+fn migrationReceipt(out: *Buffer, result: @import("../storage/lite/protected_documents.zig").Table.MigrationReceipt, bounded: bool) !void {
+    if (bounded) {
         out.* = try api.stringifyJson(.{ .rows = result.rows, .resumed_rows = result.resumed_rows, .source_sha256 = std.fmt.bytesToHex(result.source_sha256, .lower)[0..], .file_id = std.fmt.bytesToHex(result.enrollment.file_id, .lower)[0..], .verified = result.copy_complete });
         return;
     }
@@ -481,7 +538,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_retired_key_dependencies", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_stage_plaintext_page", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_retired_key_dependencies", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_stage_plaintext_page", "antfly_db_protected_finish_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

@@ -29,6 +29,20 @@ if TYPE_CHECKING:
     from ._database import Database, WriteLike
 
 
+def _copy_limits(timeout_ms: int | None, max_batch_bytes: int | None) -> dict[str, int]:
+    """Encode only explicit, per-call limits for a protected copy."""
+    limits = {}
+    for name, value, maximum in (
+        ("timeout_ms", timeout_ms, (1 << 32) - 1),
+        ("max_batch_bytes", max_batch_bytes, 2 << 20),
+    ):
+        if value is not None:
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{name} must be an integer from 1 to {maximum}")
+            limits[name] = value
+    return limits
+
+
 def protected_call(
     root: Database,
     operation: str,
@@ -339,6 +353,8 @@ class ProtectedTable:
         stage_only: bool = False,
         after_rows: int | None = None,
         verified_successor: dict | None = None,
+        timeout_ms: int | None = None,
+        max_batch_bytes: int | None = None,
     ) -> dict:
         """Copy a bounded page, verify a staged generation, or publish it.
 
@@ -348,6 +364,9 @@ class ProtectedTable:
         reopen the response includes staged_file_id. Use that ID and the
         returned rows_copied as the verified_successor for another verification
         or publication. A missing or rolled-back copy then fails closed.
+        Optional timeout_ms (1 to 4294967295) and max_batch_bytes (1 to
+        2097152 pending key and ciphertext bytes) apply to this call only.
+        Omit both limits when cancelling.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
@@ -359,8 +378,17 @@ class ProtectedTable:
             max_rows=max_rows,
             cancel=cancel,
         )
-        if type(stage_only) is not bool or (cancel and (stage_only or verified_successor is not None)):
+        if type(max_rows) is not int or not 1 <= max_rows <= 256:
+            raise ValueError("max_rows must be an integer from 1 to 256")
+        limits = _copy_limits(timeout_ms, max_batch_bytes)
+        if (
+            type(stage_only) is not bool
+            or type(cancel) is not bool
+            or (cancel and (stage_only or verified_successor is not None or limits))
+        ):
             raise ValueError("invalid staged rekey action")
+        if limits:
+            request["copy_limits"] = limits
         if stage_only:
             request["stage_only"] = True
         if after_rows is not None:

@@ -15,6 +15,8 @@
 
 const std = @import("std");
 
+pub const managed_document = @import("managed_document.zig");
+
 pub const max_request_body_bytes: usize = 64 * 1024 * 1024;
 pub const max_json_value_len: usize = max_request_body_bytes;
 // Binary cursor header: two fingerprints, an offset, and an inclusive flag.

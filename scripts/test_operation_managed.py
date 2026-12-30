@@ -18,7 +18,9 @@
 import json
 import os
 import secrets
+import time
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,7 +28,8 @@ import pytest
 
 import encryption_operation as cli
 from recovery import lifecycle, managed, operations
-from recovery.operation_managed import Migration
+from recovery.evidence import canonical_json_sha256 as digest
+from recovery.operation_managed import Migration, Rotate
 from test_managed_lifecycle import managed_operation_fixture, rewrap_plan, rotation
 
 
@@ -153,11 +156,14 @@ def staged_copy(tmp_path, monkeypatch):
     controller = os.urandom(32)
     jobs, calls = [], []
     h = SimpleNamespace(
-        source=source, jobs=jobs, calls=calls, payload=b"sealed", plan=plan
+        source=source, jobs=jobs, calls=calls, limits=[], payload=b"sealed", plan=plan
     )
 
     def copy(name, schema, **request):
         calls.append(request.get("max_rows"))
+        h.limits.append(
+            {k: request[k] for k in ("timeout_ms", "max_batch_bytes") if k in request}
+        )
         if not jobs:
             assert request["max_rows"] == 1 and request["after_rows"] == 0
             stage_id = secrets.token_hex(16)
@@ -179,9 +185,17 @@ def staged_copy(tmp_path, monkeypatch):
             )
         return dict(jobs[0], verified=True)
 
+    def finish(name, schema, *, reservation, operator_secret, publish, timeout_ms):
+        assert not publish and reservation == jobs[0]
+        assert reservation["state"] == "verified" and reservation["table"] == name
+        calls.append(None)
+        h.limits.append(dict(timeout_ms=timeout_ms))
+        return dict(reservation)
+
     @contextmanager
     def opened(*args, **kwargs):
         yield SimpleNamespace(
+            finish_plaintext_migration=finish,
             pending_plaintext_migrations=lambda **kw: jobs,
             migrate_plaintext_table=copy,
             protected_table=lambda name: None,
@@ -190,18 +204,157 @@ def staged_copy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lifecycle, "open_offline", opened)
 
-    def turn(action="advance"):
+    def turn(action="advance", *, deadline=None):
         checkpoint = tmp_path / (plan["operation_id"] + ".json")
         return operations.run(
             plan,
             checkpoint,
             operator_secret=controller,
             action=action,
+            deadline=deadline,
             adapter=Migration(spec, checkpoint),
         )
 
     h.turn = turn
     return h
+
+
+@pytest.mark.parametrize(
+    "remaining,expected_ms", [(1 / 1024, 1), (1.125, 1125), (2**32, 2**32 - 1)]
+)
+def test_migration_uses_remaining_deadline_and_ephemeral_copy_budget(
+    staged_copy, monkeypatch, remaining, expected_ms
+):
+    h = staged_copy
+    advance_to(h.turn, "execute")
+    clock = [100.0]
+    reservations = lifecycle.migration_reservations
+
+    def observe(db, secret):
+        pending = reservations(db, secret)
+        if not pending:
+            clock[0] += 2
+        return pending
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle, "migration_reservations", observe)
+    assert h.turn(deadline=clock[0] + 2 + remaining)["phase"] == "verify"
+    assert h.limits == [dict(timeout_ms=expected_ms, max_batch_bytes=1 << 20)]
+    # A cold recheck can only consume this reservation, without the source.
+    h.source.unlink()
+    assert h.turn(deadline=clock[0] + 3)["phase"] == "publish"
+    assert h.limits[-1] == {"timeout_ms": 3000}
+    slot = h.source.parent / (h.plan["operation_id"] + ".json")
+    for field in ("timeout_ms", "max_batch_bytes", "copy_limits"):
+        assert field not in slot.read_text() and field not in json.dumps(h.plan)
+
+
+def test_migration_retries_expired_admission_with_fresh_window(
+    staged_copy, monkeypatch
+):
+    h = staged_copy
+    advance_to(h.turn, "execute")
+    clock = [100.0]
+    reservations = lifecycle.migration_reservations
+
+    def observe(db, secret):
+        clock[0] += 2
+        return reservations(db, secret)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "migration_reservations", observe)
+        with pytest.raises(operations.OperationFailed, match="deadline"):
+            h.turn(deadline=clock[0] + 1)
+    assert not h.calls
+    assert h.turn(deadline=clock[0] + 5)["phase"] == "verify"
+    assert h.limits == [dict(timeout_ms=5000, max_batch_bytes=1 << 20)]
+
+
+def test_rotation_copy_verification_and_publication_share_one_deadline(
+    staged_copy, monkeypatch
+):
+    h = staged_copy
+    spec = dict(h.plan["spec"], plan=rotation())
+    plan = spec["plan"]
+    adapter = Rotate(spec, h.source.with_suffix(".json"))
+    next_file = "cc" * 16
+    tables = Path(spec["directory"]) / "embedded/tables"
+    (tables / managed._filename(2, next_file)).write_bytes(b"sealed")
+    active = dict(file_id=plan["expected_file_id"])
+    clock = [100.0]
+    windows = []
+
+    def dependencies(**kwargs):
+        clock[0] += 1
+        return active
+
+    def copy(**kw):
+        windows.append(
+            (
+                kw["timeout_ms"],
+                kw["max_batch_bytes"],
+                kw["stage_only"],
+                kw["after_rows"],
+            )
+        )
+        assert kw["operation_id"] == plan["operation_id"]
+        if kw["verified_successor"]:
+            assert kw["verified_successor"] == dict(file_id=next_file, rows_copied=1)
+        if kw["stage_only"]:
+            return dict(
+                file_id=active["file_id"],
+                staged_file_id=next_file,
+                complete=False,
+                cancelled=False,
+                rows_copied=1,
+            )
+        return dict(file_id=next_file, complete=True, cancelled=False, rows_copied=1)
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        table = SimpleNamespace(
+            key_dependencies=dependencies,
+            rekey_field=copy,
+            policy=lambda: dict(policy=dict(table_id=2)),
+        )
+        yield SimpleNamespace(protected_table=lambda name: table)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    monkeypatch.setattr(lifecycle, "_require_rotation_file", lambda *a, **kw: None)
+    monkeypatch.setattr(lifecycle, "_rotation_file", lambda *a: next_file)
+    monkeypatch.setattr(
+        lifecycle,
+        "_complete_rotation",
+        lambda *a: dict(file_id=next_file, active_dependencies_sha256="ab" * 32),
+    )
+    ctx = operations.Context(
+        plan["operation_id"],
+        "execute",
+        clock[0] + 4 + 1 / 1024,
+        2,
+        64 << 20,
+        1 << 20,
+        lambda: None,
+        {},
+        False,
+    )
+    stage = adapter.execute(ctx, dict(source=digest(active)))
+    verified = adapter.verify(replace(ctx, phase="verify"), stage.data)
+    receipt = adapter.publish(
+        replace(ctx, phase="publish", evidence={"verify": verified.evidence}),
+        verified.data,
+    )
+    assert receipt.evidence["file_id"] == next_file
+    assert windows == [
+        (3001, 2 << 20, True, 0),
+        (2001, 2 << 20, True, None),
+        (1001, 2 << 20, False, None),
+    ]
+    for step in (stage, verified, receipt):
+        assert "timeout_ms" not in json.dumps([step.data, step.evidence])
+        assert "max_batch_bytes" not in json.dumps([step.data, step.evidence])
 
 
 def test_migration_rejects_large_source_at_validation(staged_copy):

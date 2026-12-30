@@ -822,7 +822,7 @@ fn publishRestoreFromSourceFileLocked(
     const source_stat = try source_file.stat(io);
     if (protection.archive_keyring == null) {
         if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
-        try lite_restore_staging.validateLiteRestoreArchive(allocator, io, source_path, source_file, source_stat, protection.source_sha256);
+        try lite_restore_staging.validateLiteRestoreArchive(allocator, io, source_path, source_file, source_stat, protection.source_sha256, .none);
     } else if (source_stat.size > backup_files.default_input_limit) return error.BackupInputLimitExceeded;
 
     var page_size = if (target_key) |key| key.page_size else antfly.lite.native.default_page_size;

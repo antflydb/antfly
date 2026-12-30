@@ -31,6 +31,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -428,7 +429,51 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
 
 
 @pytest.fixture
-def restore_wait_server():
+def restore_wait_server(cli_reply_server):
+    return cli_reply_server
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["default", "namespace"])
+def test_managed_lookup_cli_routes_public_filter_once(cli_reply_server, scoped):
+    server = cli_reply_server
+    scope = ["--database", "clinic", "--namespace", "care"] if scoped else []
+    fields = "visits,patient.*,-patient.ward"
+    predicate = json.dumps(
+        {"conjuncts": [{"term": {"visits": 7}}, {"term": {"ward": "A+B & C/50% #1"}}]}
+    )
+    args = [*scope, "--table", "docs", "--key", "a", "--decrypt", "--fields", fields]
+    doc = {"visits": 7, "patient": {"diagnosis": "stable"}}
+    route = "/db/v1" + ("/databases/clinic/namespaces/care" if scoped else "")
+    for options in ([], ["--filter-query", predicate]):
+        server.replies.append((200, doc))
+        result = server.invoke(*args, *options, command="lookup")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == doc
+        (method, path, _) = server.calls.pop()
+        uri = urlsplit(path)
+        assert method == "GET"
+        assert uri.path == route + "/tables/docs/documents/a"
+        query = {"fields": [fields], "decrypt": ["true"]}
+        if options:
+            query["filter_query"] = [predicate]
+        assert parse_qs(uri.query, keep_blank_values=True, strict_parsing=True) == query
+    for invalid in (
+        [],
+        [""],
+        ["{}"],
+        ['{"term":{"visits":7,"visits":6}}'],
+        ['{"term":{"visits":7.1}}'],
+        [predicate, "--filter-query", predicate],
+        [predicate.ljust(2049)],
+    ):
+        result = server.invoke(*args, "--filter-query", *invalid, command="lookup")
+        assert result.returncode != 0
+        assert "--filter-query" in result.stderr
+        assert not server.calls
+
+
+@pytest.fixture
+def cli_reply_server():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     job_id = "9007199254740993"
     request_key = "encrypted-drill-1"
@@ -496,7 +541,7 @@ def restore_wait_server():
         worker.start()
         url = f"http://127.0.0.1:{server.server_address[1]}"
 
-        def restore(*args, late=False, agent=False, command="restore"):
+        def invoke(*args, late=False, agent=False, command="restore"):
             nonlocal delay
             delay = late
             return subprocess.run(
@@ -520,7 +565,8 @@ def restore_wait_server():
             yield SimpleNamespace(
                 binary=binary,
                 url=url,
-                restore=restore,
+                invoke=invoke,
+                restore=invoke,
                 job=job,
                 calls=calls,
                 replies=replies,

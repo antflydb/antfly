@@ -4208,6 +4208,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "protected Lite relational columns and public indexes",
             "protected Lite plaintext migration verifies every row",
             "managed document term binding",
+            "managed copy work shares cancellation",
             "managed public candidate selection",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

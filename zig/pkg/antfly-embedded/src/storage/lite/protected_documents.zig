@@ -33,6 +33,7 @@ const ManagedKeyEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.Cor
 const Sha = std.crypto.hash.sha2.Sha256;
 const salt_len = FileCipher.salt_len;
 pub const field_overhead = salt_len + Cipher.tag_length;
+const CopyWork = @import("protected_copy.zig").Work;
 const max_document = 256 * 1024;
 
 pub const DependencyReport = struct {
@@ -962,6 +963,7 @@ pub const Table = opaque {
         operation_id: [16]u8,
         after_rows: u64,
         max_rows: u32,
+        work: CopyWork = .{},
     };
 
     pub const CopySession = struct {
@@ -998,27 +1000,31 @@ pub const Table = opaque {
             self.stage.release();
         }
 
-        pub fn checkpoint(self: Candidate) !@import("embedded_catalog.zig").Migration {
+        pub fn checkpoint(self: Candidate, work: CopyWork) !@import("embedded_catalog.zig").Migration {
             const io = self.stage.io;
             if (!self.receipt.copy_complete) return error.InvalidArgument;
-            const digest = try migrationDigest(io, self.stage.path);
+            const digest = try migrationDigest(io, self.stage.path, work);
             try fs.syncDirPortable(io, self.stage.dir);
             try fs.syncDirPortable(io, std.fs.path.dirname(self.stage.dir) orelse ".");
+            try work.check();
             return .{ .stage = self.stage.token, .source_sha256 = self.receipt.source_sha256, .file_sha256 = digest, .rows = self.receipt.rows, .resumed_rows = self.receipt.resumed_rows };
         }
     };
 
-    pub fn migrationDigest(io: std.Io, path: []const u8) ![32]u8 {
+    pub fn migrationDigest(io: std.Io, path: []const u8, work: CopyWork) ![32]u8 {
+        try work.check();
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.SourceFileChanged;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        try @import("../../api/backups.zig").hashFileContents(io, file, stat, &hash);
+        try @import("../../api/backups.zig").hashFileContentsCancellable(io, file, stat, &hash, work.cancellation());
         return hash.finalResult();
     }
 
     pub fn preparePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+        const work: CopyWork = if (session != null and session.?.window != null) session.?.window.?.work else .{};
+        try work.check();
         const resuming = session != null and session.?.resume_stage != null;
         if (session) |copy| if (copy.window) |window| {
             if (window.max_rows == 0 or window.max_rows > 256 or
@@ -1037,8 +1043,8 @@ pub const Table = opaque {
             defer file.close(io);
             const stat = try file.stat(io);
             if (stat.size > 16 * 1024 * 1024 * 1024) return error.StreamTooLong;
-            if (validate_now) try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256);
-            return migrateSource(a, io, source_path, null, file, stat, destination, expected_sha256, config, schema, session);
+            if (validate_now) try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256, work.cancellation());
+            return migrateSource(a, io, source_path, null, file, stat, destination, expected_sha256, config, schema, session, work);
         }
         var source = try db.Connection.open(a, source_path, .query_readonly);
         defer source.close();
@@ -1046,8 +1052,8 @@ pub const Table = opaque {
         if (native.file.page_cipher != null) return error.InvalidProtectedFieldPolicy;
         const file = native.file.file;
         const stat = try file.stat(io);
-        if (validate_now) try verifySource(io, file, stat, expected_sha256);
-        return migrateSource(a, io, source_path, &source, file, stat, destination, expected_sha256, config, schema, session);
+        if (validate_now) try verifySource(io, file, stat, expected_sha256, work);
+        return migrateSource(a, io, source_path, &source, file, stat, destination, expected_sha256, config, schema, session, work);
     }
 
     fn validateMigrationSource(a: A, source: *db.Connection, schema: ?[]const u8) !void {
@@ -1114,11 +1120,12 @@ pub const Table = opaque {
         path: []const u8,
         mirror: ?[]const u8,
         mirror_digest: ?[32]u8 = null,
+        work: CopyWork,
 
         fn validate(input: MigrationInput, a: A, io: std.Io) !void {
             if (input.mirror != null) {
-                try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, input.path, input.raw, input.stat, input.expected);
-            } else try verifySource(io, input.raw, input.stat, input.expected);
+                try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, input.path, input.raw, input.stat, input.expected, input.work.cancellation());
+            } else try verifySource(io, input.raw, input.stat, input.expected, input.work);
         }
 
         fn prepare(input: *MigrationInput, target: *State, io: std.Io, stage: StagedFile, bounded: bool, resuming: bool, imported: *?db.Connection) !void {
@@ -1168,13 +1175,13 @@ pub const Table = opaque {
                     var staging = try db.Connection.createWithOptions(a, path, true, opts);
                     defer staging.close();
                     if (staging.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
-                    try staging.db.importPortableFileIntoUnpublishedEmpty(a, io, input.raw, input.stat.size, db.embeddedRootIdentity());
+                    try staging.db.importPortableFileIntoUnpublishedEmpty(a, io, input.raw, input.stat.size, db.embeddedRootIdentity(), input.work.cancellation());
                     try staging.db.sync(true);
                 }
                 if (bounded) {
-                    try verifySource(io, input.raw, input.stat, input.expected);
+                    try verifySource(io, input.raw, input.stat, input.expected, input.work);
                     try fs.syncDirPortable(io, stage.dir);
-                    image_digest = try migrationDigest(io, path);
+                    image_digest = try migrationDigest(io, path, input.work);
                 }
             }
             imported.* = try db.Connection.openWithOptions(a, path, .query_readonly, opts);
@@ -1197,15 +1204,16 @@ pub const Table = opaque {
             if (!@import("../../api/backups.zig").localArtifactStatsEqual(try input.raw.stat(io), input.stat))
                 return error.SourceFileChanged;
             if (!complete) return;
-            try verifySource(io, input.raw, input.stat, input.expected);
+            try verifySource(io, input.raw, input.stat, input.expected, input.work);
             if (input.mirror_digest) |pin| {
                 const file = source.backend.native_docstore.?.file.file;
-                try verifySource(io, file, try file.stat(io), pin);
+                try verifySource(io, file, try file.stat(io), pin, input.work);
             }
         }
     };
 
-    fn migrateSource(a: A, io: std.Io, source_path: []const u8, direct: ?*db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+    fn migrateSource(a: A, io: std.Io, source_path: []const u8, direct: ?*db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession, work: CopyWork) !Candidate {
+        try work.check();
         if (direct) |source| try validateMigrationSource(a, source, schema);
         const parent = std.fs.path.dirname(destination) orelse ".";
         const token = if (session) |copy| copy.resume_stage else null;
@@ -1229,7 +1237,7 @@ pub const Table = opaque {
         var imported: ?db.Connection = null;
         defer if (imported) |*reader| reader.close();
         var source: *db.Connection = undefined;
-        var input: MigrationInput = .{ .raw = file, .stat = stat, .expected = expected_sha256, .path = source_path, .mirror = import_path };
+        var input: MigrationInput = .{ .raw = file, .stat = stat, .expected = expected_sha256, .path = source_path, .mirror = import_path, .work = work };
         const receipt: MigrationReceipt = blk: {
             const writer = if (token != null)
                 try openWithSchema(a, io, stage.path, config, false, schema)
@@ -1248,14 +1256,16 @@ pub const Table = opaque {
                 };
                 copy.retained = true;
             };
+            try work.check();
             try input.prepare(writer.state(), io, stage, session != null and session.?.window != null, token != null, &imported);
             source = direct orelse &imported.?;
             if (imported != null) try validateMigrationSource(a, source, schema);
-            const progress = try migrateRows(source, writer.state(), false, if (session != null) expected_sha256 else null, if (session) |copy| copy.window else null);
+            const progress = try migrateRows(source, writer.state(), false, if (session != null) expected_sha256 else null, if (session) |copy| copy.window else null, work);
             if (progress.complete and schema == null) try migrateDocumentFloor(source, writer.state(), false);
             try writer.state().connection.db.sync(true);
             break :blk .{ .enrollment = installed, .source_sha256 = expected_sha256, .rows = progress.rows, .resumed_rows = progress.resumed, .copy_complete = progress.complete };
         };
+        try work.check();
         if (receipt.copy_complete) {
             var confirmed = config;
             confirmed.enrollment = .{ .confirmed = receipt.enrollment.tag };
@@ -1263,7 +1273,7 @@ pub const Table = opaque {
             const reader = try openWithSchema(a, io, stage.path, confirmed, true, schema);
             defer reader.close();
             _ = try reader.confirmEnrollment(config.signing_secret);
-            if ((try migrateRows(source, reader.state(), true, null, null)).rows != receipt.rows) return error.SourceFileChanged;
+            if ((try migrateRows(source, reader.state(), true, null, null, work)).rows != receipt.rows) return error.SourceFileChanged;
             if (schema == null) try migrateDocumentFloor(source, reader.state(), true);
         }
         try input.finish(io, source, receipt.copy_complete);
@@ -1279,9 +1289,9 @@ pub const Table = opaque {
         return .{ .stage = stage, .receipt = receipt };
     }
 
-    fn verifySource(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat, expected: [32]u8) !void {
+    fn verifySource(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat, expected: [32]u8, work: CopyWork) !void {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        try @import("../../api/backups.zig").hashFileContents(io, file, stat, &hash);
+        try @import("../../api/backups.zig").hashFileContentsCancellable(io, file, stat, &hash, work.cancellation());
         if (!std.mem.eql(u8, &hash.finalResult(), &expected)) return error.SourceFileChanged;
     }
 
@@ -1316,10 +1326,11 @@ pub const Table = opaque {
 
     const CopyProgress = struct { rows: u64, resumed: u64, complete: bool };
 
-    fn migrateRows(source: *db.Connection, target: *State, verify: bool, digest: ?[32]u8, window: ?CopyWindow) !CopyProgress {
+    fn migrateRows(source: *db.Connection, target: *State, verify: bool, digest: ?[32]u8, window: ?CopyWindow, work: CopyWork) !CopyProgress {
+        try work.check();
         const a = target.alloc;
         const store = target.connection.backend.native_docstore.?;
-        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        var pending: RekeyBatch = .{ .alloc = a, .target = target, .work = work };
         defer pending.deinit();
         // The cursor is encrypted with the candidate. Its identity binds the
         // source cut and physical recipient, even across a replica rollback.
@@ -1352,6 +1363,7 @@ pub const Table = opaque {
         // Verify that prefix exactly before appending any missing rows.
         var reconcile = digest != null;
         while (true) {
+            try work.check();
             const limit: u32 = if (window) |bounded| bounded.max_rows else 256;
             const options: db_types.ScanOptions = .{ .resume_from_key = after.len != 0, .limit = if (window != null) limit + 1 else limit };
             var page = try source.db.scan(a, after, "", options);
@@ -1371,12 +1383,14 @@ pub const Table = opaque {
             for (page.hashes[0..@min(limit, page.hashes.len)], 0..) |entry, i| {
                 try checkRow(entry.id);
                 if (std.mem.order(u8, after, entry.id) != .lt) return error.SourceFileChanged;
+                try work.check();
                 try migrateRow(source, &pending, entry.id, i < existing);
                 @memcpy(cursor[56..][0..entry.id.len], entry.id);
                 after = cursor[56..][0..entry.id.len];
                 rows = try std.math.add(u64, rows, 1);
             }
             try pending.flush();
+            try work.check();
             if (digest != null) {
                 std.mem.writeInt(u64, cursor[48..56], rows, .little);
                 try store.putCatalogRecord(copy_cursor_key, cursor[0 .. 56 + after.len]);
@@ -1722,7 +1736,7 @@ pub const Table = opaque {
         const manifest = opener.manifest.bytes;
         if (manifest.len != header.len + 34 or !std.mem.eql(u8, manifest[0..header.len], &header)) return error.InvalidManagedApplyIdentity;
         var reader: ReplicaRowsReader = .{ .opener = &opener };
-        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        var pending: RekeyBatch = .{ .alloc = a, .target = target, .work = .{} };
         defer pending.deinit();
         var key: [1024]u8 = undefined;
         var last: [1024]u8 = undefined;
@@ -1970,12 +1984,13 @@ pub const Table = opaque {
     /// enrolled successor. A crash can leave a prefix copied before its
     /// checkpoint. Authenticate such rows and preserve their write versions.
     pub fn copyFieldRekeyPage(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32) !RekeyProgress {
-        return self.advanceFieldRekey(destination, operator_secret, limit, .next);
+        return self.advanceFieldRekey(destination, operator_secret, limit, .next, .{});
     }
 
     /// A verified turn must only observe the completed copy. A missing or
     /// earlier checkpoint cannot turn a publication retry into another copy.
-    pub fn advanceFieldRekey(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32, window: RekeyWindow) !RekeyProgress {
+    pub fn advanceFieldRekey(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32, window: RekeyWindow, work: CopyWork) !RekeyProgress {
+        try work.check();
         const source = self.state();
         const target = destination.state();
         try requireOperator(source.config.signing_secret, operator_secret);
@@ -1987,7 +2002,7 @@ pub const Table = opaque {
         source.rekey_mutex.lockUncancelable(source.io);
         defer source.rekey_mutex.unlock(source.io);
         try updateRekeyFence(source, target_id, .verify);
-        return copyRekeyRowsPage(source, target, limit, null, window);
+        return copyRekeyRowsPage(source, target, limit, null, window, work);
     }
 
     /// Reseal rows from a verified read-only checkpoint into a private,
@@ -1997,7 +2012,7 @@ pub const Table = opaque {
     pub fn copyReplicaImportPage(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !RekeyProgress {
         try self.requireReplicaImport(destination, source_secret, target_secret, image_digest, expected);
         if (try destination.orderedApplyReceipt() != null) return error.InvalidProtectedFieldPolicy;
-        return copyRekeyRowsPage(self.state(), destination.state(), limit, image_digest, .next);
+        return copyRekeyRowsPage(self.state(), destination.state(), limit, image_digest, .next, .{});
     }
 
     fn requireReplicaImport(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
@@ -2047,7 +2062,8 @@ pub const Table = opaque {
         if (!std.meta.eql(source_receipt, restored)) return error.InvalidManagedApplyIdentity;
     }
 
-    fn copyRekeyRowsPage(source: *State, target: *State, limit: u32, image_digest: ?[32]u8, window: RekeyWindow) !RekeyProgress {
+    fn copyRekeyRowsPage(source: *State, target: *State, limit: u32, image_digest: ?[32]u8, window: RekeyWindow, work: CopyWork) !RekeyProgress {
+        try work.check();
         const source_id = source.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
         const target_id = target.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
         if (limit == 0 or limit > 256 or std.mem.eql(u8, &source_id, &target_id)) return error.InvalidProtectedFieldPolicy;
@@ -2098,15 +2114,17 @@ pub const Table = opaque {
         for (previous.hashes, page.hashes[0..previous.hashes.len]) |found, wanted| {
             if (!std.mem.eql(u8, found.id, wanted.id)) return error.InvalidProtectedFieldPolicy;
         }
-        var pending: RekeyBatch = .{ .alloc = source.alloc, .target = target };
+        var pending: RekeyBatch = .{ .alloc = source.alloc, .target = target, .work = work };
         defer pending.deinit();
         const count = @min(page.hashes.len, limit);
         for (page.hashes[0..count], 0..) |entry, i| {
             try checkRow(entry.id);
+            try work.check();
             try copyRekeyRow(source, &pending, entry.id, i < previous.hashes.len);
             after = entry.id;
         }
         try pending.flush();
+        try work.check();
         rows = try std.math.add(u64, rows, count);
         const complete = count == page.hashes.len;
         var next: [progress_header + 32 + 1024]u8 = undefined;
@@ -2130,7 +2148,7 @@ pub const Table = opaque {
         versions: std.StringHashMapUnmanaged(u64) = .empty,
         ttl_sources: std.StringHashMapUnmanaged(i128) = .empty,
         bytes: usize = 0,
-        const max_bytes = 2 * 1024 * 1024;
+        work: CopyWork,
 
         fn releaseRows(self: *RekeyBatch) void {
             for (self.writes.items) |write| {
@@ -2152,8 +2170,8 @@ pub const Table = opaque {
 
         fn append(self: *RekeyBatch, key: []const u8, ciphertext: []u8, version: u64, ttl_source: ?i128) !void {
             errdefer self.alloc.free(ciphertext);
+            if (try self.work.needsFlush(self.bytes, key.len, ciphertext.len)) try self.flush();
             const bytes = ciphertext.len + key.len;
-            if (self.bytes + bytes > max_bytes) try self.flush();
             const owned_key = try self.alloc.dupe(u8, key);
             errdefer self.alloc.free(owned_key);
             try self.versions.putNoClobber(self.alloc, owned_key, version);
@@ -2163,6 +2181,7 @@ pub const Table = opaque {
         }
 
         fn flush(self: *RekeyBatch) !void {
+            try self.work.check();
             if (self.writes.items.len == 0) return;
             try self.target.connection.db.batchInternal(.{ .writes = self.writes.items, .sync_level = .write }, null, .{
                 .restore_timestamps = &self.versions,
@@ -2767,8 +2786,8 @@ pub const ColumnTable = opaque {
         return self.table().copyFieldRekeyPage(destination.table(), operator_secret, limit);
     }
 
-    pub fn advanceFieldRekey(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32, window: Table.RekeyWindow) !Table.RekeyProgress {
-        return self.table().advanceFieldRekey(destination.table(), operator_secret, limit, window);
+    pub fn advanceFieldRekey(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32, window: Table.RekeyWindow, work: CopyWork) !Table.RekeyProgress {
+        return self.table().advanceFieldRekey(destination.table(), operator_secret, limit, window, work);
     }
 
     pub fn copyReplicaImportPage(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !Table.RekeyProgress {
@@ -4702,7 +4721,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 try table.fieldRekeyFence(signing, successor, .install);
                 try std.testing.expect(!table.state().rekey_fence_sync_pending);
                 // The row commit survived but the progress record did not.
-                var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state() };
+                var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state(), .work = .{} };
                 defer partial.deinit();
                 try Table.copyRekeyRow(table.state(), &partial, "one", false);
                 try partial.flush();
@@ -4715,18 +4734,22 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             }
             const resumed = try Table.open(a, io, next_path, resume_cfg, false);
             defer resumed.close();
-            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 1 }));
-            const replay = try table.advanceFieldRekey(resumed, signing, 1, .{ .after_rows = 0 });
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 1 }, .{}));
+            const expired: CopyWork = .{ .deadline = .{ .io = io, .ns = std.math.minInt(i96) } };
+            try std.testing.expectError(error.Canceled, Table.migrationDigest(io, next_path, expired));
+            try std.testing.expectError(error.Canceled, table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }, expired));
+            // The committed prefix remains replayable after a deadline.
+            const replay = try table.advanceFieldRekey(resumed, signing, 1, .{ .after_rows = 0 }, .{});
             try std.testing.expect(!replay.complete and replay.rows_copied == 1);
-            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 1, .{ .after_rows = 2 }));
-            const final = try table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 });
-            try std.testing.expectEqual(final, try table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }));
-            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 0 }));
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 1, .{ .after_rows = 2 }, .{}));
+            const final = try table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }, .{});
+            try std.testing.expectEqual(final, try table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }, .{}));
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 0 }, .{}));
             try std.testing.expect(final.complete);
             try std.testing.expectEqual(@as(u64, 3), final.rows_copied);
             try std.testing.expectEqual(final, try table.copyFieldRekeyPage(resumed, signing, 2));
-            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 2 }));
-            try std.testing.expectEqual(final, try table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 3 }));
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 2 }, .{}));
+            try std.testing.expectEqual(final, try table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 3 }, .{}));
             try table.fieldRekeyFence(signing, successor, .release);
             try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(resumed, signing, 2));
             var original_version: u64 = 0;

@@ -6399,6 +6399,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         ):
             self.assertIn(privacy, probe[:encode])
 
+    def test_managed_lookup_filter_grammar_precedes_delivery_and_owner_admission(self):
+        embedded = ROOT / "antfly-embedded/src"
+        cli = function_flow(
+            (ROOT / "antfly/src/cmd/cli/query.zig").read_text(), "lookup"
+        )
+        self.assertLess(
+            cli.index("contract.validateFilter("), cli.index("client.lookupKey(")
+        )
+        self.assertIn(".filter_query=options.filter_query", cli)
+        client = function_flow(
+            (ROOT / "antfly-client/src/client.zig").read_text(), "lookupKey"
+        )
+        self.assertIn(".filter_query=params.filter_query", client)
+        self.assertIn("self.inner.lookupKey(table_name,key,params)", client)
+        handler = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        self.assertIn(
+            "contract.validateFilter(", function_flow(handler, "decodeManagedFilter")
+        )
+        binding = (embedded / "storage/lite/protected_document_filter.zig").read_text()
+        self.assertIn("wire.parseFilter(", function_flow(binding, "validate"))
+        syntax = (embedded / "api/managed_document.zig").read_text()
+        self.assertIn("parseFilter(", function_flow(syntax, "validateFilter"))
+        self.assertNotIn("storage/", syntax)
+        self.assertNotIn("usermgr/", syntax)
+
     def test_managed_projection_restricts_decryption_at_the_owner(self):
         api = ROOT / "antfly/src/api"
         handler = function_flow(

@@ -98,7 +98,9 @@ func (t *ProtectedTable) RewrapKeyJSON(operatorSecret, requestJSON []byte) ([]by
 // then the last acknowledged rows_copied). Retry with unchanged max_rows
 // and after_rows. Once staged_file_id appears, omit after_rows and pass
 // that ID and rows_copied in verified_successor. Keep stage_only for
-// verification or omit it to publish.
+// verification or omit it to publish. Optional copy_limits use the same
+// timeout_ms and max_batch_bytes as StagePlaintextPageJSON. Omit copy_limits
+// entirely when cancelling.
 func (t *ProtectedTable) RekeyFieldJSON(operatorSecret, requestJSON []byte) ([]byte, error) {
 	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
 		return C.antfly_db_protected_rekey_field(db, name, secret, borrowInput(requestJSON), out)
@@ -115,8 +117,9 @@ func (t *ProtectedTable) StagePlaintextJSON(operatorSecret, schemaJSON []byte, s
 // StagePlaintextPageJSON copies one bounded page without publishing. Use a
 // fresh nonzero 32-digit lowercase hex operation_id per import, max_rows
 // from 1 to 256 and after_rows from the last receipt's rows (zero initially).
-// Retry the same window after a lost reply. Only verified=true permits
-// publication with MigratePlaintextJSON.
+// Retry the same window after a lost reply. Optional copy_limits can specify
+// timeout_ms (positive uint32) and max_batch_bytes (1 through 2 MiB).
+// Once verified=true, use FinishPlaintextJSON to check or publish that stage.
 func (t *ProtectedTable) StagePlaintextPageJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string, windowJSON []byte) ([]byte, error) {
 	if len(windowJSON) == 0 || strings.IndexByte(sourcePath, 0) >= 0 {
 		return nil, InvalidArgument
@@ -126,9 +129,25 @@ func (t *ProtectedTable) StagePlaintextPageJSON(operatorSecret, schemaJSON []byt
 	})
 }
 
+// FinishPlaintextJSON rechecks or publishes one verified reservation without
+// opening a source or starting a copy. Use the original schema and the exact
+// approved table_id, stage_id, file_id, operation_id (null for an unpaged
+// import), source_sha256, file_sha256 and rows from PendingProtectedMigrationsJSON.
+// Set publish to false to verify or true to publish. An optional timeout_ms
+// must be a positive uint32. The result has the StagePlaintextJSON receipt shape.
+func (t *ProtectedTable) FinishPlaintextJSON(operatorSecret, schemaJSON, requestJSON []byte) ([]byte, error) {
+	if len(requestJSON) == 0 {
+		return nil, InvalidArgument
+	}
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_finish_plaintext(db, name, secret, borrowInput(schemaJSON), borrowInput(requestJSON), out)
+	})
+}
+
 // MigratePlaintextJSON imports and publishes a new table, preserving the
 // plaintext source. Use the original schema, path and trusted SHA-256 hex
-// digest. Finish any bounded copy with StagePlaintextPageJSON first.
+// digest. For an existing verified stage, use FinishPlaintextJSON to require
+// its exact identity and avoid initiating a new import.
 func (t *ProtectedTable) MigratePlaintextJSON(operatorSecret, schemaJSON []byte, sourcePath, sourceSHA256 string) ([]byte, error) {
 	return t.importPlaintextJSON(operatorSecret, schemaJSON, sourcePath, sourceSHA256, false)
 }

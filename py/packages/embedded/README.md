@@ -484,8 +484,33 @@ candidate's `file_id` and its private staging directory's `stage_id`.
 To abandon an unverified copy, pass its `file_id` to `db.cancel_plaintext_copy`
 or use `--cancel --copy-file-id` with the single-store or fleet runner.
 The runner records `stage_id` to confirm cleanup after an interruption.
-A verified copy can be published with the original schema and source digest
-even when the source is offline.
+For a bounded conversion call `db.migrate_plaintext_table` with
+`stage_only=True`, a fresh 32-character lowercase hexadecimal `operation_id`,
+`max_rows` between 1 and 256 and the last acknowledged `after_rows`
+(initially zero). Repeat the same window if the response is lost.
+Optional `timeout_ms` and `max_batch_bytes` limit one call. Each pending
+key and encoded record must fit the requested batch, up to 2 MiB.
+
+Once the final page reports `verified=True`, save the matching entry from
+`pending_plaintext_migrations`. Check the table, operation, approved source
+digest and file identity before accepting the entry. A verified reservation
+can be checked and published after unmounting the plaintext source.
+
+```python
+receipt = db.finish_plaintext_migration(
+    "reports", schema, reservation=approved_entry,
+    operator_secret=secret, publish=False, timeout_ms=60_000,
+)
+assert receipt["file_id"] == approved_entry["file_id"]
+
+db.finish_plaintext_migration(
+    "reports", schema, reservation=approved_entry,
+    operator_secret=secret, publish=True, timeout_ms=60_000,
+)
+```
+
+These calls cannot create another copy. If the publication response is
+lost, reconcile the active file and pending inventory before retrying.
 
 Migration supports released plaintext stores. Partial encrypted state from
 intermediate PR builds is unsupported. In particular, cancellation checkpoints

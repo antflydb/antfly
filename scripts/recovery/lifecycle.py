@@ -106,6 +106,11 @@ def operation_deadline(args):
     return time.monotonic() + timeout
 
 
+def remaining_timeout_ms(deadline):
+    """Use the current share of an absolute deadline at native dispatch."""
+    return math.ceil(min(remaining_seconds(deadline) * 1000, (1 << 32) - 1))
+
+
 def check_deadline(deadline):
     if deadline is not None:
         _require(math.isfinite(deadline), "invalid lifecycle deadline")
@@ -954,7 +959,7 @@ def migration_reservations(db, secret):
     return jobs
 
 
-def _verified_stage(db, plan, receipt, secret, pin_stage=None):
+def _verified_job(db, plan, receipt, secret, pin_stage=None):
     # The native catalog authenticates this digest along with the reservation.
     # Reading it needs neither the plaintext source nor a second file scan.
     jobs = [
@@ -977,11 +982,19 @@ def _verified_stage(db, plan, receipt, secret, pin_stage=None):
         # Discovery authenticates the reservation without opening its file.
         # Hold the native stage through close and fleet acknowledgement.
         pin_stage(job["table_id"], job["stage_id"])
+    return job
+
+
+def _stage_identity(job):
     return dict(
         table_id=job["table_id"],
         stage_id=job["stage_id"],
         staged_file_sha256=job["file_sha256"],
     )
+
+
+def _verified_stage(db, plan, receipt, secret, pin_stage=None):
+    return _stage_identity(_verified_job(db, plan, receipt, secret, pin_stage))
 
 
 def _published_migration(db, table, plan, state, secret, pin_active=None):
@@ -999,30 +1012,44 @@ def _published_migration(db, table, plan, state, secret, pin_active=None):
     return receipt
 
 
-def _migrate(db, plan, state, secret, check, pin_active, pin_stage):
+def _migrate(
+    db, plan, state, secret, check, pin_active, pin_stage, *, verified_deadline=None
+):
     name = plan["table"]
     table = db.protected_table(name)
     stage = state["phase"] == "planned"
     if stage or name not in db.list_tables():
-        if not stage:
-            # The same bytes in a replacement private stage do not carry
-            # approval to publish that reservation.
-            verified = _verified_stage(db, plan, state, secret)
+        if verified_deadline is not None or not stage:
+            # Check the operator's immutable reservation immediately before
+            # its native compare-and-publish. A lost final page can have a
+            # file identity but no acknowledged stage digest yet.
+            job = _verified_job(db, plan, state, secret)
             _require(
-                all(state[field] == value for field, value in verified.items()),
+                all(
+                    state.get(field) == value or (stage and field not in state)
+                    for field, value in _stage_identity(job).items()
+                ),
                 "staged file digest changed or migration reservation changed",
             )
-        # Opening a table and enumerating reservations may both block.
-        # A changed checkpoint or authority must stop publication itself.
         check()
-        receipt = db.migrate_plaintext_table(
-            name,
-            plan["schema"],
-            source=plan["source"],
-            source_sha256=plan["source_sha256"],
-            stage_only=stage,
-            operator_secret=secret,
-        )
+        if verified_deadline is not None:
+            receipt = db.finish_plaintext_migration(
+                name,
+                plan["schema"],
+                reservation=job,
+                operator_secret=secret,
+                publish=not stage,
+                timeout_ms=remaining_timeout_ms(verified_deadline),
+            )
+        else:
+            receipt = db.migrate_plaintext_table(
+                name,
+                plan["schema"],
+                source=plan["source"],
+                source_sha256=plan["source_sha256"],
+                stage_only=stage,
+                operator_secret=secret,
+            )
         _require(
             receipt["source_sha256"] == plan["source_sha256"]
             and type(receipt["rows"]) is int

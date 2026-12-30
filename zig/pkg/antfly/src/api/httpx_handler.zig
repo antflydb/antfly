@@ -15613,8 +15613,8 @@ pub const AntflyApiHandler = struct {
     }
 
     fn decodeManagedFilter(a: std.mem.Allocator, raw: []const u8) ![]u8 {
-        const planner = @import("antfly_local_sources").storage_lite_protected_documents.document_filter;
-        if (raw.len > 3 * planner.max_bytes) return error.InvalidQueryRequest;
+        const contract = @import("antfly_public_limits").managed_document;
+        if (raw.len > 3 * contract.max_filter_bytes) return error.InvalidQueryRequest;
         // A form-encoded plus is a space. Decode %2B only after that step.
         const form = try a.dupe(u8, raw);
         defer a.free(form);
@@ -15626,7 +15626,7 @@ pub const AntflyApiHandler = struct {
             else => return err,
         };
         errdefer a.free(json);
-        try planner.validateRequest(a, json);
+        try contract.validateFilter(a, json);
         return json;
     }
 

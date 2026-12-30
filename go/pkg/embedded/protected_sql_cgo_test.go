@@ -193,7 +193,7 @@ func TestProtectedFieldRotation(t *testing.T) {
 	}
 	request := map[string]any{
 		"operation_id": "1234567890abcdef1234567890abcdef", "expected_file_id": current.ID,
-		"file_key_id": "next", "field_key_id": "next", "max_rows": 1, "stage_only": true, "after_rows": 0,
+		"file_key_id": "next", "field_key_id": "next", "max_rows": 1,
 	}
 	type receipt struct {
 		Copied   int    `json:"rows_copied"`
@@ -216,6 +216,21 @@ func TestProtectedFieldRotation(t *testing.T) {
 		}
 		return result, err
 	}
+	limits := map[string]uint32{"timeout_ms": 60000, "max_batch_bytes": 2 << 20}
+	request["copy_limits"] = limits
+	request["cancel"] = true
+	if _, err := advance(); err == nil {
+		t.Fatal("accepted copy limits for cancellation")
+	}
+	delete(request, "cancel")
+	request["stage_only"], request["after_rows"] = true, 0
+	for _, size := range []uint32{0, 2<<20 + 1, 1} {
+		limits["max_batch_bytes"] = size
+		if _, err := advance(); err == nil {
+			t.Fatalf("accepted a rekey batch limit of %d bytes", size)
+		}
+	}
+	limits["max_batch_bytes"] = 2 << 20
 	// Lose the first reply and reopen with only the original request.
 	if _, err := advance(); err != nil {
 		t.Fatal(err)

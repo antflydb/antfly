@@ -35,6 +35,15 @@ from .generations import current_generations
 from .operations import Step, require
 
 
+def _copy_limits(ctx):
+    # Recompute immediately before dispatch. Opening and authenticating the
+    # store have already consumed part of this invocation's shared deadline.
+    return dict(
+        timeout_ms=native.remaining_timeout_ms(ctx.deadline),
+        max_batch_bytes=min(2 << 20, ctx.memory_bytes // 4),
+    )
+
+
 def _migration_input(ctx, plan):
     pins = pin_file(plan["source"])
     require(0 < pins[-1][1][2] <= ctx.max_bytes, "migration source exceeds byte limit")
@@ -351,11 +360,17 @@ class Migration(ManagedAdapter):
                 result = native._migrate(
                     db,
                     self.plan,
-                    dict(progress, phase="planned"),
+                    dict(
+                        progress,
+                        phase="planned",
+                        file_id=jobs[0]["file_id"],
+                        rows=jobs[0]["rows"],
+                    ),
                     secret,
                     check,
                     pin.pin_cold_active,
                     pin.pin_stage,
+                    verified_deadline=ctx.deadline,
                 )
                 require(result["phase"] == "staged", "premature migration cutover")
                 if "adopted" not in progress:
@@ -381,6 +396,7 @@ class Migration(ManagedAdapter):
                     max_rows=ctx.max_rows,
                     after_rows=after,
                     operation_id=ctx.operation_id,
+                    **_copy_limits(ctx),
                 )
                 check()
                 require(
@@ -431,8 +447,8 @@ class Migration(ManagedAdapter):
 
     def verify(self, ctx, progress):
         with self.opened(ctx, progress) as (db, secret, pin, check, _):
-            # A stage-only call can start a fresh import when no reservation
-            # exists. Admit only the sealed copy from the bounded execution.
+            # Pin the sealed copy before reopening it for verification.
+            # A later publication rechecks its identity under the catalog lock.
             stage = native._verified_stage(
                 db, self.plan, progress, secret, pin.pin_stage
             )
@@ -450,6 +466,7 @@ class Migration(ManagedAdapter):
                 check,
                 pin.pin_cold_active,
                 pin.pin_stage,
+                verified_deadline=ctx.deadline,
             )
             require(
                 observed == progress and self.table not in db.list_tables(),
@@ -479,6 +496,7 @@ class Migration(ManagedAdapter):
                 check,
                 pin.pin_cold_active,
                 pin.pin_stage,
+                verified_deadline=ctx.deadline,
             )
             require(result["phase"] == "complete", "migration did not publish")
             check()
@@ -622,7 +640,9 @@ class Rotate(ManagedAdapter):
                 stage_only=not publish,
                 after_rows=None if seal else progress.get("rows", 0),
                 verified_successor=claim,
+                **_copy_limits(ctx),
             )
+            ctx.check()
             count = response["rows_copied"]
             require(
                 response["cancelled"] is False

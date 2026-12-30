@@ -24,12 +24,15 @@ import shutil
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import TypedDict
+from unittest.mock import Mock
 
 import pytest
 
 import antfly_embedded as af
+from antfly_embedded import _database, _protected
 from antfly_embedded._protected import decode_protected_response
 from antfly_embedded._sql import SQLStateError
 
@@ -58,6 +61,143 @@ def test_required_protected_response_distinguishes_absence_from_json_null(raw):
         with pytest.raises(RuntimeError, match="empty protected JSON response"):
             decode_protected_response(missing, raw)
     assert decode_protected_response(b"null", raw) == (b"null" if raw else None)
+
+
+@pytest.mark.parametrize("operation_id", [None, "aa" * 16])
+def test_finish_plaintext_requires_exact_verified_reservation(monkeypatch, operation_id):
+    job = dict(
+        table="reports",
+        state="verified",
+        operation_id=operation_id,
+        table_id=2,
+        rows=0,
+        file_id="bb" * 16,
+        stage_id="cc" * 16,
+        source_sha256="dd" * 32,
+        file_sha256="ee" * 32,
+    )
+    calls = []
+
+    def echo(db, operation, table, secret, schema, request, outputs):
+        assert operation == "protected_finish_plaintext" and table == b"reports" and outputs == 1
+        calls.append(json.loads(request))
+        return [request]
+
+    monkeypatch.setattr(_database, "protected_call", echo)
+    finish = partial(
+        af.Database.finish_plaintext_migration, Mock(spec=af.Database), "reports", {}, operator_secret=b"op"
+    )
+    expected = {k: v for k, v in job.items() if k not in {"table", "state"}}
+    assert finish(reservation=job, publish=False) == {**expected, "publish": False}
+    assert finish(reservation=job, publish=True, timeout_ms=1) == {**expected, "publish": True, "timeout_ms": 1}
+    for change in (
+        {"state": "copying"},
+        {"table": "other"},
+        {"rows": False},
+        {"rows": 2**64},
+        {"table_id": 0},
+        {"file_sha256": "ff" * 31},
+        {"source_sha256": "FF" * 32},
+        {"stage_id": ""},
+        {"operation_id": False},
+    ):
+        with pytest.raises(ValueError):
+            finish(reservation={**job, **change}, publish=True)
+    for key in job:
+        with pytest.raises(ValueError):
+            finish(reservation={k: v for k, v in job.items() if k != key}, publish=True)
+    with pytest.raises(TypeError):
+        finish(reservation=job, publish=1)
+    with pytest.raises(ValueError):
+        finish(reservation=job, publish=True, timeout_ms=0)
+    assert len(calls) == 2
+
+
+@pytest.fixture
+def copy_requests(monkeypatch):
+    """Return the exact serialized window without loading the native library."""
+
+    def echo(db, operation, *inputs, outputs):
+        assert outputs == 1
+        assert operation in {"protected_stage_plaintext_page", "protected_rekey_field"}
+        return [inputs[-1]]
+
+    monkeypatch.setattr(_database, "protected_call", echo)
+    monkeypatch.setattr(_protected, "protected_call", echo)
+    db = Mock(spec=af.Database)
+    migrate = partial(
+        af.Database.migrate_plaintext_table,
+        db,
+        "reports",
+        {},
+        source="source.aflite",
+        source_sha256="ab" * 32,
+        operator_secret=b"operator",
+        stage_only=True,
+    )
+    rekey = partial(
+        af.Database.protected_table(db, "reports").rekey_field,
+        "ab" * 16,
+        "cd" * 16,
+        operator_secret=b"operator",
+        file_key_id="next",
+        field_key_id="next",
+    )
+    return migrate, rekey
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"timeout_ms": 1},
+        {"max_batch_bytes": 1},
+        {"timeout_ms": 2**32 - 1, "max_batch_bytes": 2**21},
+        {"timeout_ms": None, "max_batch_bytes": None},
+    ],
+)
+def test_copy_limits_are_optional_and_nested(copy_requests, options):
+    migrate, rekey = copy_requests
+    limits = {key: value for key, value in options.items() if value is not None}
+    page = migrate(max_rows=1, operation_id="ab" * 16, **options)
+    assert page == {
+        "operation_id": "ab" * 16,
+        "max_rows": 1,
+        "after_rows": 0,
+        **({"copy_limits": limits} if limits else {}),
+    }
+    request = rekey(stage_only=True, after_rows=0, **options)
+    assert "timeout_ms" not in request and "max_batch_bytes" not in request
+    assert request.get("copy_limits") == (limits or None)
+    assert ("copy_limits" in request) == bool(limits)
+
+
+@pytest.mark.parametrize("field", ["timeout_ms", "max_batch_bytes"])
+@pytest.mark.parametrize("value", [False, True, 0, -1, 0.5, "1", 2**32])
+def test_copy_limits_reject_invalid_values(copy_requests, field, value):
+    migrate, rekey = copy_requests
+    with pytest.raises(ValueError, match=field):
+        migrate(max_rows=1, operation_id="ab" * 16, **{field: value})
+    with pytest.raises(ValueError, match=field):
+        rekey(**{field: value})
+
+
+def test_copy_limits_require_bounded_migration_or_noncancelled_rekey(copy_requests):
+    migrate, rekey = copy_requests
+    for limits in (dict(timeout_ms=1), dict(max_batch_bytes=1)):
+        with pytest.raises(ValueError, match="max_rows"):
+            migrate(**limits)
+        with pytest.raises(ValueError, match="max_rows"):
+            migrate(stage_only=False, **limits)
+        with pytest.raises(ValueError):
+            rekey(cancel=True, **limits)
+    with pytest.raises(ValueError, match="max_batch_bytes"):
+        migrate(max_rows=1, operation_id="ab" * 16, max_batch_bytes=2**21 + 1)
+    with pytest.raises(ValueError, match="max_batch_bytes"):
+        rekey(max_batch_bytes=2**21 + 1)
+    with pytest.raises(ValueError, match="max_rows"):
+        rekey(max_rows=True)
+    assert "copy_limits" not in rekey(cancel=True)
 
 
 def _policy_hex(value: str | list[int]) -> str:
@@ -775,6 +915,114 @@ def test_plaintext_column_migration(require_native, tmp_path):
         decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
         assert table.get(read, "first") == ({"visits": 5}, None)
         assert table.get(decrypt, "first", decrypt=True) == ({"visits": 5}, value)
+
+
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+def test_protected_copy_limits_resume(require_native, tmp_path, relational):
+    source = tmp_path / "input.aflite"
+    root = tmp_path / "managed"
+    secret, options, schema = _migration_config(tmp_path)
+    for field in ("file_keyring", "field_keyring"):
+        path = Path(options[field])
+        ring = json.loads(path.read_bytes())
+        ring["keys"].append({"id": "next", "key": secrets.token_hex(32)})
+        path.write_text(json.dumps(ring))
+
+    roles = ["reader", "writer", "decryptor"]
+    private = b"private-note-\x00\xff"
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        if relational:
+            plain, roles, schema = _column_schemas()
+            writer.set_schema(plain)
+        notes = base64.b64encode(private).decode() if relational else "only this row"
+        writer.batch_json({"inserts": {"entry": {"visits": 5, "notes": notes}}})
+
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
+    migration_id = secrets.token_hex(16)
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.migrate_plaintext_table(
+                "reports", schema, **request, stage_only=True, max_rows=8, operation_id=migration_id, max_batch_bytes=1
+            )
+        assert "reports" not in db.list_tables()
+
+    # Only the per-call resource limits change after each rejected page.
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        stage = db.migrate_plaintext_table(
+            "reports",
+            schema,
+            **request,
+            stage_only=True,
+            max_rows=8,
+            operation_id=migration_id,
+            max_batch_bytes=2 << 20,
+            timeout_ms=60_000,
+        )
+        assert stage["rows"] == 1 and stage["verified"]
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["operation_id"] == migration_id
+        # Only the sealed reservation remains mounted during verification
+        # and publication. No retry may reopen or recreate the source.
+        detached = source.rename(tmp_path / "detached-source.aflite")
+
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        finish = partial(db.finish_plaintext_migration, "reports", schema, operator_secret=secret, timeout_ms=60_000)
+        for field, value in (
+            ("table_id", job["table_id"] + 1),
+            ("rows", job["rows"] + 1),
+            ("operation_id", None),
+            ("file_id", secrets.token_hex(16)),
+            ("stage_id", secrets.token_hex(16)),
+            ("file_sha256", secrets.token_hex(32)),
+            ("source_sha256", secrets.token_hex(32)),
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                finish(reservation={**job, field: value}, publish=True)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+        assert "reports" not in db.list_tables()
+        verified = finish(reservation=job, publish=False)
+        assert finish(reservation=job, publish=False) == verified
+        assert "reports" not in db.list_tables()
+        published = finish(reservation=job, publish=True)
+        assert published == verified and published["file_id"] == stage["file_id"]
+        assert not source.exists()
+        detached.rename(source)
+        table = db.protected_table("reports")
+        rekey = _RekeyRequest(
+            operation_id=secrets.token_hex(16),
+            expected_file_id=published["file_id"],
+            file_key_id="next",
+            field_key_id="next",
+            max_rows=8,
+            operator_secret=secret,
+        )
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.rekey_field(**rekey, stage_only=True, after_rows=0, max_batch_bytes=1)
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == published["file_id"]
+
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        staged = table.rekey_field(**rekey, stage_only=True, after_rows=0, max_batch_bytes=1 << 20, timeout_ms=60_000)
+        assert staged["rows_copied"] == 1 and not staged["complete"]
+        claim = dict(file_id=staged["staged_file_id"], rows_copied=1)
+        assert table.rekey_field(**rekey, stage_only=True, verified_successor=claim, timeout_ms=60_000) == staged
+        installed = table.rekey_field(**rekey, verified_successor=claim, timeout_ms=60_000, max_batch_bytes=2 << 20)
+        assert installed["complete"] and installed["file_id"] == claim["file_id"]
+        assert table.rekey_field(**rekey) == installed
+
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        proof = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
+        expected = ({"visits": 5}, private) if relational else ({"visits": 5, "notes": notes}, None)
+        assert table.get(proof, "entry", decrypt=True) == expected
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
 
 def test_plaintext_table_migration(require_native, tmp_path):

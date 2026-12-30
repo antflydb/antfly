@@ -21,7 +21,7 @@ const std = @import("std");
 
 pub const ttl_seconds: i64 = 30;
 pub const maximum_token_bytes: usize = 16 * 1024;
-pub const maximum_document_filter_bytes: usize = 2048;
+pub const maximum_document_filter_bytes: usize = @import("antfly_public_limits").managed_document.max_filter_bytes;
 // Each nonempty JSON string needs two quotes, one byte and a separator.
 // Bound general role closures by the proof envelope. SQL role instances
 // have a separate bound for the fixed-size alias validation bitmap.
@@ -45,7 +45,7 @@ pub fn filterDigest(resolved: ?[]const u8) [32]u8 {
 /// Private service transport only; never put principal capabilities in URLs.
 pub const principal_header = "X-Antfly-Row-Policy-Principal";
 pub const database_header = "X-Antfly-Row-Policy-Database";
-pub const maximum_name_bytes: usize = 256;
+pub const maximum_name_bytes: usize = @import("antfly_public_limits").managed_document.max_name_bytes;
 
 pub const Access = enum { read, write };
 

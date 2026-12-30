@@ -457,7 +457,8 @@ pub fn stagedMigrationPath(a: A, io: std.Io, stage_dir: []const u8) ![]const u8 
     return path;
 }
 
-pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
+pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation, work: @import("../storage/lite/protected_copy.zig").Work) !VerifiedMigration {
+    try work.check();
     const authority = handle.protected_authority orelse return error.Forbidden;
     const confirmed = try authenticateMigration(handle, a, entry);
     const job = entry.migration.?;
@@ -470,7 +471,7 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     const installed = locations.installed;
     const path = if (installed) final else try stagedMigrationPath(a, io, dir);
     if (job.file_sha256) |expected| {
-        const digest = try values.Table.migrationDigest(io, path);
+        const digest = try values.Table.migrationDigest(io, path, work);
         if (!std.mem.eql(u8, &expected, &digest)) return error.SourceFileChanged;
     } else if (installed) return error.SourceFileChanged;
     const owner = try openRecordedFile(handle.alloc, io, path, cfg, confirmed.relational_schema);
@@ -478,6 +479,7 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     switch (owner) {
         inline else => |t| _ = try t.confirmEnrollment(authority.secret),
     }
+    try work.check();
     return .{ .confirmed = confirmed, .receipt = receipt, .stage_dir = dir, .path = path, .installed = installed };
 }
 

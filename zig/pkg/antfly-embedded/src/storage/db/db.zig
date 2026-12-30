@@ -59712,9 +59712,11 @@ pub const DB = struct {
         file: std.Io.File,
         file_size: u64,
         target_identity: doc_identity.Namespace,
+        cancellation: types.CancellationToken,
     ) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("importPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, file_size, target_identity });
-        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, .none, null, &.{});
+        try cancellation.check();
+        if (comptime storage_engine.enabled) return storage_engine.call("importPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, file_size, target_identity, cancellation });
+        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, cancellation, null, &.{});
     }
 
     pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace, source_sha256: ?[32]u8) !void {

@@ -782,7 +782,9 @@ antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice tab
  * acknowledged rows_copied. Keep max_rows (1..256) fixed across retries.
  * A completed stage reports staged_file_id without publishing. To verify
  * the sealed copy or publish it, replace after_rows with verified_successor
- * containing that file_id and rows_copied. Omit stage_only to publish. */
+ * containing that file_id and rows_copied. Omit stage_only to publish.
+ * Outside cancellation, copy_limits can bound one call as documented
+ * for antfly_db_protected_stage_plaintext_page. */
 antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_progress_json);
 /* Offline import from a detached single-table Lite file. Requires the operator
  * secret, a new protected table name and the source SHA-256 in hexadecimal. */
@@ -792,8 +794,18 @@ antfly_error_code antfly_db_protected_stage_plaintext(antfly_db *db, antfly_slic
 /* Pass a fresh 32-character lowercase hex operation_id per bounded import.
  * Copy up to max_rows (1..256) after the last acknowledged after_rows.
  * An exact retry observes the already durable cursor. Only verified=true
- * identifies a closed, checked candidate eligible for publication. */
+ * identifies a closed, checked candidate eligible for publication.
+ * Optional copy_limits accepts timeout_ms (1..4294967295, cooperative)
+ * and max_batch_bytes (1..2097152 key and ciphertext bytes per batch).
+ * Limits may vary on retry, independently of the durable copy window. */
 antfly_error_code antfly_db_protected_stage_plaintext_page(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_slice window_json, antfly_buffer *out_receipt_json);
+/* Recheck a verified reservation without opening any plaintext source.
+ * Pass table_id, file_id, stage_id, operation_id (nullable), source_sha256,
+ * file_sha256 and rows from the pending reservation plus a publish boolean.
+ * IDs and digests use lowercase hexadecimal, table_id and rows are integers.
+ * Optional timeout_ms bounds the work before atomic publication begins.
+ * A missing, incomplete or replaced reservation can never initiate a copy. */
+antfly_error_code antfly_db_protected_finish_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice request_json, antfly_buffer *out_receipt_json);
 /* Authenticated migration reservations, including entries awaiting keys. */
 antfly_error_code antfly_db_protected_pending_migrations(antfly_db *db, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Cancel an incomplete copy by the 32-character hexadecimal candidate ID. Verified jobs cannot be cancelled. */

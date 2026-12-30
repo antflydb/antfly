@@ -150,6 +150,7 @@ pub fn populateUnpublishedLiteDbFromPortableFile(
         file,
         file_size,
         connection.embeddedRootIdentity(),
+        .none,
     );
     try finalizeRestoredLiteDb(allocator, db);
 }

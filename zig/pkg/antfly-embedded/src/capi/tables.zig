@@ -508,7 +508,7 @@ pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const 
             };
             if (candidate) |stat| {
                 if (stat.kind != .file) return error.SourceFileChanged;
-                const verified = try protected.verifyMigration(handle, a, pending.value);
+                const verified = try protected.verifyMigration(handle, a, pending.value, .{});
                 if (!job.cancelling) {
                     job.cancelling = true;
                     try copy.update(job);
@@ -529,15 +529,53 @@ pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const 
     try MigrationCopy.discard(&copy);
 }
 
-pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool, window: ?@import("../storage/lite/protected_documents.zig").Table.CopyWindow) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
+/// An approved stage can only be reopened or published. Its request has
+/// no source location and cannot initiate (or continue) a copy.
+pub const MigrationInput = union(enum) {
+    copy: struct {
+        source: []const u8,
+        window: ?@import("../storage/lite/protected_documents.zig").Table.CopyWindow,
+    },
+    verified: struct {
+        table_id: u64,
+        stage_id: [16]u8,
+        file_id: [16]u8,
+        operation_id: ?[16]u8,
+        rows: u64,
+        file_sha256: [32]u8,
+        work: @import("../storage/lite/protected_copy.zig").Work,
+    },
+
+    fn verify(self: @This(), entry: catalog.Reservation) !void {
+        const expected = self.verified;
+        const job = entry.migration orelse return error.SourceFileChanged;
+        const digest = job.file_sha256 orelse return error.SourceFileChanged;
+        if (job.cancelling or entry.protection.policy.table_id != expected.table_id or
+            !std.mem.eql(u8, &entry.reservation.file_id, &expected.file_id) or
+            !std.mem.eql(u8, &job.stage, &expected.stage_id) or
+            !std.meta.eql(job.operation_id, expected.operation_id) or
+            job.rows != expected.rows or !std.mem.eql(u8, &digest, &expected.file_sha256))
+            return error.SourceFileChanged;
+    }
+};
+
+pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, digest: [32]u8, stage_only: bool, input: MigrationInput) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
     const values = @import("../storage/lite/protected_documents.zig");
     const authority = handle.protected_authority orelse return error.Forbidden;
     try values.requireOperator(authority.secret, secret);
     try api.requireEmbeddedCatalogOwnership(handle);
     try requireDatabase(handle);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
-    if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name) or
-        source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.InvalidArgument;
+    if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidArgument;
+    const window = if (input == .copy) input.copy.window else null;
+    const work: @import("../storage/lite/protected_copy.zig").Work = switch (input) {
+        .verified => |approval| approval.work,
+        .copy => |copy| blk: {
+            if (copy.source.len == 0 or std.mem.indexOfScalar(u8, copy.source, 0) != null) return error.InvalidArgument;
+            break :blk if (copy.window) |bounded| bounded.work else .{};
+        },
+    };
+    try work.check();
     try loadCatalog(handle);
     if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name)) return error.TableAlreadyExists;
     try handle.context_directory.beginChange();
@@ -546,6 +584,7 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     defer arena.deinit();
     const a = arena.allocator();
     const pending = handle.pending_enrollments.get(name);
+    if (input == .verified) try input.verify((pending orelse return error.SourceFileChanged).value);
     const id = if (pending) |entry| entry.value.protection.policy.table_id else handle.embedded_next_table_id;
     const desc = (try protected.declaration(a, handle, name, id, schema)) orelse return error.InvalidProtectedFieldPolicy;
     const base = handle.embedded_path orelse return error.InvalidArgument;
@@ -569,7 +608,7 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
                 return error.SourceFileChanged;
         } else if (request.after_rows != 0) return error.SourceFileChanged;
     }
-    if (pending == null or pending.?.value.migration.?.file_sha256 == null) {
+    if (input == .copy and (pending == null or pending.?.value.migration.?.file_sha256 == null)) {
         var copy: MigrationCopy = .{
             .handle = handle,
             .reservation = if (pending) |entry| entry.value else try protected.reserve(handle, desc),
@@ -590,19 +629,19 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
             try protected.ensureTableDirectory(io, base, path);
             break :blk initial;
         };
-        const candidate = try values.Table.preparePlaintext(handle.alloc, io, source, path, digest, cfg, desc.relational_schema, &session);
+        const candidate = try values.Table.preparePlaintext(handle.alloc, io, input.copy.source, path, digest, cfg, desc.relational_schema, &session);
         defer candidate.retain();
         // A private prefix only advances the cursor inside the encrypted
         // file. The signed catalog gets its digest after full cold verification.
         if (!candidate.receipt.copy_complete) return candidate.receipt;
-        try copy.update(try candidate.checkpoint());
+        try copy.update(try candidate.checkpoint(work));
         if (stage_only) return candidate.receipt;
     }
 
     const entry = handle.pending_enrollments.get(name).?.value;
     const job = entry.migration.?;
     if (job.file_sha256 == null) return error.InvalidEmbeddedTableCatalog;
-    const verified = try protected.verifyMigration(handle, a, entry);
+    const verified = try protected.verifyMigration(handle, a, entry, work);
     const result: values.Table.MigrationReceipt = .{ .enrollment = verified.receipt, .rows = job.rows, .source_sha256 = job.source_sha256, .resumed_rows = job.resumed_rows };
     if (stage_only) return result;
     // A failed catalog commit can leave the exact verified file at either

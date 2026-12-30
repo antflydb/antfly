@@ -323,17 +323,36 @@ reopen. Table references retain the root DB and name only.
   on private projections and predicates. Bytea results use PostgreSQL hex text.
   Pass parameters as a JSON array. Keep decrypted results out of ordinary logs.
 
-Operators can stage a detached plaintext copy with `StagePlaintextJSON`,
-list pending copies with `PendingProtectedMigrationsJSON` and resume publication
-with `MigratePlaintextJSON` using the same schema and trusted source digest.
+Operators can import and publish a detached plaintext copy with
+`MigratePlaintextJSON`. To separate copying from publication, use
+`StagePlaintextJSON` or `StagePlaintextPageJSON`.
 For bounded staging, pass `StagePlaintextPageJSON` a final JSON argument like
 `{"operation_id":"1234567890abcdef1234567890abcdef","after_rows":0,"max_rows":128}`.
 Generate a fresh nonzero 16-byte ID per import and encode it as lowercase hex.
 Keep the ID fixed, limit each call to 1–256 rows, and advance `after_rows` to
 the last acknowledged `rows`. Retry the exact window after a lost reply.
-Keep the source mounted until `verified` is true, then publish separately.
-Each reservation identifies the private staging directory with `stage_id`.
-Pass its `file_id` to `CancelPlaintextCopy` for a copying or cancelling job.
+Keep the source mounted until `verified` is true. For a copying or cancelling
+job, pass its `file_id` to `CancelPlaintextCopy`.
+
+Use `PendingProtectedMigrationsJSON` to locate the verified reservation.
+Check it against your recorded table, operation, source digest and copy
+receipt. Retain the approved values across restarts. Pass the original schema
+and a JSON object to `FinishPlaintextJSON` with exactly those `table_id`,
+`stage_id`, `file_id`, `operation_id`, `source_sha256`, `file_sha256` and `rows`
+values. Preserve both unsigned 64-bit numbers with `uint64` or `json.RawMessage`.
+Include `"operation_id": null` for an unpaged import. Set `publish` to false to
+recheck the stage or true to publish it. Either call accepts an optional
+positive `timeout_ms` and returns the ordinary migration receipt. Finish takes
+no source path and cannot start a new copy. After an uncertain publication,
+check the pending reservation and active file identity before proceeding.
+
+The page and field rekey requests accept an optional `copy_limits` object
+such as `{"timeout_ms":60000,"max_batch_bytes":1048576}`. Both members are
+optional. A timeout is a positive 32-bit unsigned count of milliseconds.
+The owner checks it between work units, up to the start of atomic publication.
+The batch allowance is 1–2,097,152 bytes and must fit one encoded row.
+If the first row exceeds the allowance, retry the same cursor with a larger
+budget. Omit `copy_limits` when cancelling a rekey.
 
 Use `KeyDependenciesJSON` for the active generation. For each retained
 file listed by `FileInventoryJSON`, call `RetiredKeyDependenciesJSON` with

@@ -34,6 +34,7 @@ pub const Request = struct {
     stage_only: bool = false,
     /// Expected durable cursor before this bounded copy turn.
     after_rows: ?u64 = null,
+    copy_limits: ?@import("../storage/lite/protected_copy.zig").Limits = null,
     verified_successor: ?struct { file_id: []const u8, rows_copied: u64 } = null,
 };
 
@@ -100,7 +101,9 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     try values.requireOperator(authority.secret, secret);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;
     if (request.max_rows == 0 or request.max_rows > 256) return error.InvalidArgument;
-    if (request.cancel and (request.stage_only or request.verified_successor != null)) return error.InvalidArgument;
+    if (request.cancel and (request.stage_only or request.verified_successor != null or request.copy_limits != null)) return error.InvalidArgument;
+    const limits: @import("../storage/lite/protected_copy.zig").Limits = request.copy_limits orelse .{};
+    const work = try limits.start(authority.io.io());
     if (request.after_rows != null and (!request.stage_only or request.verified_successor != null)) return error.InvalidArgument;
     inline for (.{ request.file_key_id, request.field_key_id }) |id| try @import("../common/secret_contract.zig").validateName(id);
     const operation = try decodeId(request.operation_id);
@@ -179,6 +182,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     field_wrapping.wrapping_key_id = request.field_key_id;
     try file_wrapping.validate();
     try field_wrapping.validate();
+    try work.check();
     if (!matching) {
         if ((request.after_rows orelse 0) != 0) return error.SourceFileChanged;
         var admitted = entry.value;
@@ -216,9 +220,10 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
             inline else => |t, kind| page: {
                 const successor = @field(target, @tagName(kind));
                 try successor.verifyFieldWrapper(secret, job.field_key_id);
-                break :page try t.advanceFieldRekey(successor, secret, request.max_rows, window);
+                break :page try t.advanceFieldRekey(successor, secret, request.max_rows, window, work);
             },
         };
+        try work.check();
         if (!progress.complete) return .{ .rows_copied = progress.rows_copied, .file_id = active };
         const receipt = switch (target) {
             inline else => |t| try t.signedEnrollment(secret),
@@ -242,6 +247,7 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
         },
     }
     try fence(source, secret, job.successor.file_id, .verify);
+    try work.check();
     if (request.stage_only) {
         reopened.close();
         return .{ .file_id = active, .rows_copied = job.rows_copied.?, .staged_file_id = job.successor.file_id };

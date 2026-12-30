@@ -831,6 +831,21 @@ with the original schema and digest to publish. Once staging has committed,
 recovery needs the digest and both wrapping keys. The source path argument
 must be nonempty but the source file may be offline.
 
+For resumable work use `antfly_db_protected_stage_plaintext_page` with
+the same inputs plus a JSON window. Choose a fresh nonzero 32-character
+lowercase hexadecimal `operation_id` for the job. Keep `max_rows` between
+1 and 256 and start with `after_rows` set to zero. Save the last acknowledged
+`rows` as the next offset. Retry the same window on a lost reply. A true
+`verified` in the response means the candidate passed the complete source
+comparison. A page does not publish the table.
+
+An optional `copy_limits` object can set `timeout_ms` (1 through 4,294,967,295)
+and `max_batch_bytes` (1 through 2,097,152). The latter covers pending keys
+and encoded records. One record must fit. These per-call limits can change
+on retry. They do not change the identity of a batch. Field rotation
+accepts the same object for copy and verification work. Omit it when
+cancelling.
+
 `antfly_db_protected_pending_migrations` takes the operator secret and
 an output buffer. It returns a JSON array of authenticated catalog
 reservations ordered by table ID. Each item contains `state`, `table`, `table_id`,
@@ -838,6 +853,17 @@ reservations ordered by table ID. Each item contains `state`, `table`, `table_id
 fields each contain 32 lowercase hexadecimal characters. The candidate file
 has a `file_id`. The recovery worker uses `stage_id` to track its private
 staging directory across retries and confirm cleanup after cancellation.
+A bounded conversion includes its `operation_id`. A one-shot import uses
+a null operation ID.
+
+To resume a verified reservation without a source path, call
+`antfly_db_protected_finish_plaintext` with the table name, operator secret,
+original schema and a request containing the approved `table_id`, `rows`,
+`file_id`, `stage_id`, `operation_id`, `source_sha256` and `file_sha256`.
+Set `publish` to false for a cold check or true to verify again and publish.
+An optional positive `timeout_ms` limits this call. The operation can only
+finish the specified reservation. After an uncertain publication, check
+the active file identity and the pending inventory before retrying.
 
 While `state` is `copying`, `rows` is zero and `file_sha256` is null.
 Repeat `antfly_db_protected_stage_plaintext` with the original source

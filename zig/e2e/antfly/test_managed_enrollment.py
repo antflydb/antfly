@@ -2811,31 +2811,48 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     ANTFLY_USERNAME=reader,
                     ANTFLY_PASSWORD=password,
                 )
-                result = subprocess.run(
-                    [
-                        self.binary,
-                        "--no-agent",
-                        "--output",
-                        "json",
-                        "lookup",
-                        "--table",
-                        "enrolled_records",
-                        "--key",
-                        "visit-a",
-                        "--decrypt",
-                        "--fields",
-                        "visits,patient.*,-patient.ward",
-                    ],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                assert result.returncode == 0, result.stderr
-                assert json.loads(result.stdout) == {
-                    "visits": 7,
-                    "patient": {"diagnosis": diagnosis},
-                }
+
+                def lookup_cli(query=None):
+                    filters = (
+                        [] if query is None else ["--filter-query", json.dumps(query)]
+                    )
+                    return subprocess.run(
+                        [
+                            self.binary,
+                            "--no-agent",
+                            "--output",
+                            "json",
+                            "lookup",
+                            "--table",
+                            "enrolled_records",
+                            "--key",
+                            "visit-a",
+                            "--decrypt",
+                            "--fields",
+                            "visits,patient.*,-patient.ward",
+                            *filters,
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+
+                for selection in (None, predicate):
+                    result = lookup_cli(selection)
+                    assert result.returncode == 0, result.stderr
+                    assert json.loads(result.stdout) == {
+                        "visits": 7,
+                        "patient": {"diagnosis": diagnosis},
+                    }
+                for selection in (
+                    nonmatching,
+                    {"term": {"patient.diagnosis": "hidden"}},
+                ):
+                    result = lookup_cli(selection)
+                    assert result.returncode != 0
+                    assert diagnosis not in result.stdout + result.stderr
+                    assert notes not in result.stdout + result.stderr
             if hasattr(self, "point_proxies"):
                 self.check_remote_revocation(
                     session,

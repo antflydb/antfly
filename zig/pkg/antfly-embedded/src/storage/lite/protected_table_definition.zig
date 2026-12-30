@@ -132,13 +132,10 @@ pub const Policy = struct {
     }
 };
 
-pub fn validField(name: []const u8) bool {
-    if (name.len == 0 or name.len > roles.maximum_name_bytes or !std.ascii.isAlphabetic(name[0])) return false;
-    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    return true;
-}
-
-pub const max_path_depth = 16;
+const managed_document = @import("antfly_public_limits").managed_document;
+pub const validField = managed_document.validField;
+pub const validPath = managed_document.validPath;
+pub const max_path_depth = managed_document.max_path_depth;
 pub const max_protected_fields = 16;
 
 pub fn ancestorPath(parent: []const u8, child: []const u8) bool {
@@ -184,18 +181,6 @@ fn validateIndexReadRoles(grants: []const IndexReadRole, relational: bool) !void
             if (std.mem.eql(u8, previous.index, grant.index)) return error.InvalidProtectedColumnPolicy;
         }
     }
-}
-
-pub fn validPath(path: []const u8, nested: bool) bool {
-    if (!nested) return validField(path);
-    if (path.len > roles.maximum_name_bytes) return false;
-    var parts = std.mem.splitScalar(u8, path, '.');
-    var depth: usize = 0;
-    while (parts.next()) |part| {
-        depth += 1;
-        if (depth > max_path_depth or !validField(part)) return false;
-    }
-    return true;
 }
 
 pub const Grants = struct {
