@@ -20,11 +20,11 @@ list of full local operation plans. Members operate on the same named table
 or restore independent archives to unused offline destinations. Use distinct
 operation IDs. One signed slot covers the entire cohort, including
 the per-store retry cursors. Execution and cancellation rotate through unfinished
-members one writer per turn. Lost replies retry the same member. Cold barriers
-check every member sequentially, keeping physical and authority pins until the
-last check. One deadline covers every member. Reserve the aggregate cold
-footprint and restore probes against the parent before changing a directory.
-Memory buffers and row-copy windows are reused by one child at a time.
+members one writer per turn. Lost replies retry the same member. The initial
+cold verification can overlap independent members under the parent's memory
+and concurrency limits. All members retain their physical and authority pins
+until the final check. One deadline covers every member. Reserve the aggregate
+cold footprint and restore probes before changing a directory.
 Publication advances one store at a time and can be resumed.
 Retirement only removes explicitly selected local predecessors. Restore
 cleanup only releases empty private staging, preserving source archives.
@@ -32,10 +32,12 @@ cleanup only releases empty private staging, preserving source archives.
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from threading import RLock
 from unicodedata import normalize
 
 from managed_lifecycle import read_secret
@@ -106,6 +108,7 @@ class _Destination:
 
 class FleetAdapter:
     backend = "local"
+    parallel_verification = True
     incremental_prepare = True
     incremental_publish = True
 
@@ -209,6 +212,9 @@ class FleetAdapter:
         self.authorities = tuple(dict.fromkeys(self.authorities))
         require(current_generations(self.authorities), "fleet authority changed")
         self.order = tuple(self.plans)
+        # Use stable plan order even when two members finish out of order.
+        # The normalized plan binds these limits to the signed checkpoint.
+        self.limits = dict(plan["limits"])
         self.membership = digest(
             [
                 [
@@ -228,7 +234,40 @@ class FleetAdapter:
             "restore input overlaps a destination",
         )
 
+    def verification_groups(self, concurrency, memory_bytes):
+        group = []
+        reserved = 0
+        for key in self.order:
+            size = self.plans[key]["limits"]["memory_bytes"]
+            require(size <= memory_bytes, "member exceeds fleet memory limit")
+            if group and (len(group) >= concurrency or reserved + size > memory_bytes):
+                yield tuple(group)
+                group, reserved = [], 0
+            group.append(key)
+            reserved += size
+        if group:
+            yield tuple(group)
+
     def describe(self):
+        work = dict(members=len(self.order))
+        if self.restoring:
+            work.update(
+                archive_bytes=sum(
+                    p["estimated"]["archive_bytes"] for p in self.plans.values()
+                )
+            )
+        else:
+            work.update(tables=len(self.order))
+        if self.limits["concurrency"] > 1:
+            groups = list(
+                self.verification_groups(
+                    self.limits["concurrency"], self.limits["memory_bytes"]
+                )
+            )
+            work.update(
+                verification_groups=len(groups),
+                parallel_verifiers=max(map(len, groups)),
+            )
         return dict(
             scope="managed-fleet:" + self.membership,
             dependencies=[
@@ -236,14 +275,7 @@ class FleetAdapter:
                 for key in self.order
                 for dependency in self.plans[key]["dependencies"]
             ],
-            estimated=dict(
-                members=len(self.order),
-                archive_bytes=sum(
-                    p["estimated"]["archive_bytes"] for p in self.plans.values()
-                ),
-            )
-            if self.restoring
-            else dict(members=len(self.order), tables=len(self.order)),
+            estimated=work,
             prerequisites=[
                 *self.plans[self.order[0]]["prerequisites"],
                 "whole-fleet recovery before publication",
@@ -304,7 +336,7 @@ class FleetAdapter:
         )
         if self.restoring:
             return turn.restore_barrier()
-        proofs = {key: turn.call(key, "verify").evidence for key in self.order}
+        proofs = turn.verify_all()
         return Step(data, evidence=self._receipt("verify", proofs))
 
     def publish(self, ctx, data):
@@ -456,7 +488,6 @@ class _BarrierBudget:
 
     def limits(self, key):
         limits = dict(self.fleet.plans[key]["limits"])
-        del limits["concurrency"]
         if self.sizes and (self.fleet.restoring or self.ctx.phase != "execute"):
             # Bound native expansion before dispatch. Leave enough room for
             # every sibling, including ones yet to produce their first page.
@@ -508,6 +539,8 @@ class _Turn:
 
     def __init__(self, fleet, ctx, data):
         self.fleet, self.ctx, self.data = fleet, ctx, data
+        self.guard = RLock()
+        self.failure = None
         self.held = {}
         self.observed = set()
         require(
@@ -567,17 +600,19 @@ class _Turn:
         return key, result
 
     def check(self):
-        self.ctx.check()
-        occupied = set()
-        for key, mount in self.fleet.mounts.items():
-            lifecycle.check_deadline(self.ctx.deadline)
-            self.held.get(key, mount).check(occupied)
-        require(
-            current_generations(self.fleet.authorities)
-            and current_generations(self.observed),
-            "fleet authority changed",
-        )
-        self.ctx.check()
+        with self.guard:
+            require(self.failure is None, "sibling verification failed")
+            self.ctx.check()
+            occupied = set()
+            for key, mount in self.fleet.mounts.items():
+                lifecycle.check_deadline(self.ctx.deadline)
+                self.held.get(key, mount).check(occupied)
+            require(
+                current_generations(self.fleet.authorities)
+                and current_generations(self.observed),
+                "fleet authority changed",
+            )
+            self.ctx.check()
 
     def receipt(self, key, phase):
         return self.ctx.evidence[phase]["receipts"][key]
@@ -594,33 +629,40 @@ class _Turn:
         )
 
     def call(self, key, phase, *, advance=False):
-        self.check()
-        member = self.fleet.adapters[key]
-        if advance:
-            # Keep every sibling pinned while this one changes generation.
-            self.held.pop(key, None)
+        with self.guard:
+            self.check()
+            member = self.fleet.adapters[key]
+            if advance:
+                # Keep every sibling pinned while this one changes generation.
+                self.held.pop(key, None)
 
         def retain(pin, authority):
-            self.check()
-            if pin is not None:
-                require(
-                    pin.identity == self.fleet.mounts[key].identity,
-                    "member reopened on a different store",
-                )
-                self.held[key] = pin
-                self.budget.managed(key, pin)
-            else:
-                for path, _ in authority:
-                    self.fleet.check_restore_input(path)
-            self.observed.update(authority)
+            with self.guard:
+                self.check()
+                if pin is not None:
+                    require(
+                        pin.identity == self.fleet.mounts[key].identity,
+                        "member reopened on a different store",
+                    )
+                    self.held[key] = pin
+                    self.budget.managed(key, pin)
+                else:
+                    for path, _ in authority:
+                        self.fleet.check_restore_input(path)
+                self.observed.update(authority)
 
-        state = self.data["states"][key]
-        ctx = self.context(key, phase, advance=advance)
+        with self.guard:
+            state = self.data["states"][key]
+            ctx = self.context(key, phase, advance=advance)
         member.retain_pins = retain
         try:
             result = getattr(member, phase)(ctx, deepcopy(state))
         finally:
             del member.retain_pins
+        with self.guard:
+            return self._accept(key, phase, advance, state, ctx, result)
+
+    def _accept(self, key, phase, advance, state, ctx, result):
         self.check()
         require(
             isinstance(result, Step)
@@ -640,7 +682,7 @@ class _Turn:
             if "adopted" in state:
                 # An already sealed stage accounts for existing rows without
                 # copying them in this turn. Bind that exception to its receipt.
-                saved = member.spec["retained_stage"]
+                saved = self.fleet.adapters[key].spec["retained_stage"]
                 require(
                     result.done
                     and type(after) is int
@@ -668,6 +710,58 @@ class _Turn:
             require(result.evidence is None, "premature member evidence")
         return result
 
+    def verify_all(self, held=None):
+        """Run only cold checks concurrently. Reduce in plan order.
+
+        All journal writes occur after the pool has drained. A failed
+        verifier makes sibling check points stop admitting more work. Keep
+        native reads outside the lock and serialize admission, evidence
+        updates and the shared physical generation checks.
+        """
+        require(self.ctx.phase == "verify", "parallel check outside verification")
+        groups = self.fleet.verification_groups(
+            self.ctx.concurrency, self.ctx.memory_bytes
+        )
+        verified = {}
+
+        def verify(key):
+            try:
+                return self.call(key, "verify", advance=self.fleet.restoring).evidence
+            except Exception as exc:
+                with self.guard:
+                    if self.failure is None:
+                        self.failure = exc
+                raise
+
+        with ExitStack() as pool:
+            workers = None
+            for group in groups:
+                self.check()
+                if len(group) == 1:
+                    batch = [verify(group[0])]
+                else:
+                    if workers is None:
+                        workers = pool.enter_context(
+                            ThreadPoolExecutor(
+                                max_workers=self.ctx.concurrency,
+                                thread_name_prefix="antfly-verify",
+                            )
+                        )
+                    try:
+                        batch = list(workers.map(verify, group))
+                    except Exception:
+                        # Preserve the first cause even when an earlier
+                        # plan member stopped because its peer failed.
+                        if self.failure is not None:
+                            raise self.failure
+                        raise
+                for key, proof in zip(group, batch, strict=True):
+                    if held is not None:
+                        held.enter_context(self.hold_restore(key, proof))
+                    verified[key] = proof
+                self.check()
+        return verified
+
     def confirm(self, key, phase):
         proof = self.call(key, phase).evidence
         require(proof == self.receipt(key, phase), "changed member proof")
@@ -677,9 +771,12 @@ class _Turn:
         published = self.ctx.evidence.get("publish", {}).get(
             "receipts", self.data.get("published", {})
         )
-        verified = {}
         self.trees = []
         with ExitStack() as held:
+            if field is None:
+                require(not published, "publication before verification")
+                verified = self.verify_all(held)
+                return Step(self.data, evidence=self.fleet._receipt("verify", verified))
             for key in self.fleet.order:
                 if key == current:
                     continue
@@ -687,11 +784,8 @@ class _Turn:
                     proof = published[key]
                 else:
                     # Recheck fresh grants before each independent rename.
-                    proof = self.call(key, "verify", advance=field is None).evidence
-                    verified[key] = proof
+                    proof = self.call(key, "verify").evidence
                 held.enter_context(self.hold_restore(key, proof))
-            if field is None:
-                return Step(self.data, evidence=self.fleet._receipt("verify", verified))
             member = self.fleet.adapters[current]
             member.peers = self.trees
             try:

@@ -152,6 +152,58 @@ class EncryptionPlanSchemaTest(unittest.TestCase):
         ]:
             self.assertFalse(self.validator.is_valid(invalid), invalid)
 
+    def test_only_advertised_local_cohorts_can_opt_into_parallel_checks(self):
+        limits = dict(self.sample["limits"], concurrency=2)
+        for (backend, operation, selector), route in self.routes.items():
+            with self.subTest(backend=backend, operation=operation, scope=selector):
+                spec = {} if selector is None else {"scope": selector}
+                plan = dict(
+                    self.sample,
+                    backend=backend,
+                    operation=operation,
+                    spec=spec,
+                    limits=limits,
+                )
+                self.assertFalse(self.validator.is_valid(plan))
+                members = [
+                    dict(
+                        self.sample,
+                        operation=operation,
+                        operation_id=f"{index:032x}",
+                        spec={},
+                    )
+                    for index in (1, 2)
+                ]
+                cohort = dict(plan, spec=dict(spec, members=members))
+                self.assertEqual(self.validator.is_valid(cohort), route["cohort"])
+                # A parent worker budget never grants a child its own pool.
+                members[0]["limits"] = limits
+                self.assertFalse(self.validator.is_valid(cohort))
+
+    def test_parallel_limits_are_bounded_independently_of_cohort_size(self):
+        rule = self.schema["$defs"]["limits"]["properties"]["concurrency"]
+        self.assertEqual(rule["maximum"], operations.MAX_VERIFIERS)
+        members = [
+            dict(self.sample, operation="restore", operation_id=f"{i:032x}", spec={})
+            for i in range(1, 10)
+        ]
+
+        def cohort(width, children=members):
+            return dict(
+                self.sample,
+                operation="restore",
+                spec={"members": children},
+                limits=dict(self.sample["limits"], concurrency=width),
+            )
+
+        for width in range(1, 9):
+            self.validator.validate(cohort(width))
+        for width in (0, 9, 2.5, True, "2", None):
+            with self.subTest(width=width):
+                self.assertFalse(self.validator.is_valid(cohort(width)))
+        self.validator.validate(cohort(1, members[:1]))
+        self.assertFalse(self.validator.is_valid(cohort(2, members[:1])))
+
     def test_envelope_and_limits_match_the_controller(self):
         adapter = InventoryAdapter(self.sample)
 

@@ -75,6 +75,13 @@
           "type": "object",
           "description": "The selected adapter owns the fields beyond scope and members. Use references to protected files for keys and credentials."
         }
+      },
+      "if": { "properties": { "limits": { "properties": { "concurrency": { "minimum": 2 } } } } },
+      "then": {
+        "properties": {
+          "backend": { "const": "local" },
+          "spec": { "required": ["members"], "properties": { "members": { "minItems": 2 } } }
+        }
       }
     },
     "limits": {
@@ -85,7 +92,12 @@
         "max_rows": { "type": "integer", "minimum": 1, "maximum": 256 },
         "memory_bytes": { "type": "integer", "minimum": 4194304, "maximum": 1125899906842624 },
         "max_bytes": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
-        "concurrency": { "const": 1 }
+        "concurrency": {
+          "description": "Set 1 for every individual plan, including each cohort member. Only a local parent with spec.members can request up to 8 concurrent cold verification workers. Writes and publication still advance one member per turn.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        }
       }
     },
     "implicitScope": {
@@ -94,7 +106,7 @@
     },
     "localCohort": {
       "title": "Local managed cohort",
-      "description": "Each member is a complete individual local plan for the parent's operation. Use distinct IDs and disjoint destinations. The controller checks their relationships and the aggregate budget.",
+      "description": "Each member is a complete individual local plan for the parent's operation. Use distinct IDs and disjoint destinations. The schema bounds concurrency and cohort size separately. The controller also checks that concurrency does not exceed the actual member count and that concurrent work fits the parent budget.",
       "properties": {
         "backend": { "const": "local" },
         "spec": {

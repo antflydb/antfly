@@ -31,8 +31,10 @@ from jsonschema import Draft202012Validator
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = SCRIPTS.parent / "docs/operations/encryption-operation-report-v1.schema.json"
+PLAN_SCHEMA = SCHEMA.with_name("encryption-operation-plan-v1.schema.json")
 with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     from recovery import operations
+    from recovery.operation_fleet import MAX_MEMBERS
 
 
 def _write(path, document):
@@ -294,6 +296,121 @@ class EncryptionOperationSchemaTest(unittest.TestCase):
             with self.subTest(limit=field, value=value):
                 limits = dict(plan["limits"], **{field: value})
                 self.reject(dict(preview, plan=dict(plan, limits=limits)))
+
+    def restore_cohort(self, count, width, memory_slots):
+        # Preview binds the existing private destination parent. Archive,
+        # executable and secret references remain unopened until validation.
+        paths = {
+            name: str(self.root / name)
+            for name in (
+                "antfly",
+                "archive_keyring",
+                "directory_keyring",
+                "options",
+                "operator_secret",
+                "checks",
+            )
+        }
+        members = [
+            dict(
+                self.plan,
+                operation="restore",
+                operation_id=f"{i:032x}",
+                spec=dict(
+                    **paths,
+                    directory_owner="reports",
+                    archive=str(self.root / f"{i}.afe"),
+                    destination=str(self.root / f"restore-{i}"),
+                    archive_size=1024,
+                    archive_sha256="a" * 64,
+                    checks_sha256="b" * 64,
+                ),
+            )
+            for i in range(1, count + 1)
+        ]
+        return dict(
+            self.plan,
+            operation="restore",
+            limits=dict(
+                max_rows=count,
+                max_bytes=count << 20,
+                memory_bytes=memory_slots * self.plan["limits"]["memory_bytes"],
+                concurrency=width,
+            ),
+            spec={"members": members},
+        )
+
+    def test_real_cohort_previews_bound_cold_reads_by_memory_and_members(self):
+        validator = Draft202012Validator(json.loads(PLAN_SCHEMA.read_bytes()))
+        for count, width, slots, groups, workers in (
+            (2, 1, 2, None, None),
+            (3, 2, 2, 2, 2),
+            (3, 3, 1, 3, 1),
+            (8, 8, 8, 1, 8),
+        ):
+            with self.subTest(count=count, width=width, slots=slots):
+                candidate = self.restore_cohort(count, width, slots)
+                validator.validate(candidate)
+                raw = json.dumps(candidate).encode()
+                report = self.cli("plan", data=raw)
+                self.assertEqual(report, self.cli("status", data=raw))
+                plan = report["plan"]
+                self.assertEqual(plan["limits"], candidate["limits"])
+                self.assertRegex(plan["scope"], r"^managed-fleet:[0-9a-f]{64}$")
+                estimates = plan["estimated"]
+                self.assertEqual(estimates["members"], count)
+                self.assertEqual(estimates.get("verification_groups"), groups)
+                self.assertEqual(estimates.get("parallel_verifiers"), workers)
+
+        child = self.restore_cohort(2, 2, 2)
+        member = child["spec"]["members"][0]
+        member["limits"] = dict(member["limits"], concurrency=2)
+        for invalid in (
+            child,
+            self.restore_cohort(2, 3, 3),
+            self.restore_cohort(9, 9, 9),
+        ):
+            result = self.cli("plan", data=json.dumps(invalid).encode(), code=1)
+            self.assertEqual(result["error"], "rejected")
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_parallel_reports_require_local_membership_and_worker_estimates(self):
+        raw = json.dumps(self.restore_cohort(2, 2, 2)).encode()
+        preview = self.cli("plan", data=raw)
+        plan = preview["plan"]
+        cohorts = {
+            (route["backend"], route["operation"])
+            for route in self.cli("capabilities")["capabilities"]
+            if route["cohort"]
+        }
+        for backend in operations.BACKENDS:
+            for operation in operations.KINDS:
+                candidate = dict(plan, backend=backend, operation=operation)
+                self.assertEqual(
+                    self.validator.is_valid(dict(preview, plan=candidate)),
+                    (backend, operation) in cohorts,
+                    (backend, operation),
+                )
+        for scope in (
+            "group-1",
+            "managed-fleet:invalid",
+            "managed-directory:" + "a" * 64,
+        ):
+            self.reject(dict(preview, plan=dict(plan, scope=scope)))
+        for value in (0, 1, 9, 2.5, "2", False):
+            limits = dict(plan["limits"], concurrency=value)
+            self.reject(dict(preview, plan=dict(plan, limits=limits)))
+        for field, minimum, maximum in (
+            ("members", 2, MAX_MEMBERS),
+            ("verification_groups", 1, MAX_MEMBERS),
+            ("parallel_verifiers", 1, operations.MAX_VERIFIERS),
+        ):
+            estimates = dict(plan["estimated"])
+            del estimates[field]
+            self.reject(dict(preview, plan=dict(plan, estimated=estimates)))
+            for value in (minimum - 1, maximum + 1):
+                estimates[field] = value
+                self.reject(dict(preview, plan=dict(plan, estimated=estimates)))
 
     def gated_publication(self, operation):
         # Exercise the real cursor's gating logic without a running cluster.

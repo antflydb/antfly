@@ -95,7 +95,12 @@
             "max_rows": { "type": "integer", "minimum": 1, "maximum": 256 },
             "memory_bytes": { "type": "integer", "minimum": 4194304, "maximum": 1125899906842624 },
             "max_bytes": { "$ref": "#/$defs/counter", "minimum": 1 },
-            "concurrency": { "const": 1 }
+            "concurrency": {
+              "description": "Requested upper bound on concurrent cold verification workers. Each individual plan uses 1. Larger values identify a local managed cohort. The controller checks this bound against actual membership and available resources before work. Writes and publication remain serial.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8
+            }
           }
         },
         "scope": { "$ref": "#/$defs/text" },
@@ -107,6 +112,29 @@
           "additionalProperties": { "$ref": "#/$defs/counter" }
         },
         "prerequisites": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/text" } }
+      },
+      "if": { "properties": { "limits": { "properties": { "concurrency": { "minimum": 2 } } } } },
+      "then": {
+        "description": "A parallel preview or checkpoint must identify the local cohort. The public plan reports its membership digest and size, omitting private child specifications.",
+        "properties": {
+          "backend": { "const": "local" },
+          "operation": { "enum": ["migrate", "rotate", "rewrap", "recover", "restore", "retire"] },
+          "scope": { "pattern": "^managed-fleet:[0-9a-f]{64}$" },
+          "estimated": {
+            "description": "The controller groups independent cold reads within the requested concurrency and parent memory budget. The largest group may contain only one member. The controller verifies relationships among the counts.",
+            "required": ["members", "verification_groups", "parallel_verifiers"],
+            "properties": {
+              "members": { "type": "integer", "minimum": 2, "maximum": 32 },
+              "verification_groups": { "type": "integer", "minimum": 1, "maximum": 32 },
+              "parallel_verifiers": { "type": "integer", "minimum": 1, "maximum": 8 }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "estimated": { "properties": { "verification_groups": false, "parallel_verifiers": false } }
+        }
       }
     },
     "progress": {

@@ -33,11 +33,12 @@ mounts and retention. A submitted job can continue after the CLI exits.
   and inode. Record the latest digest and revision independently. If a
   previously started plan returns to revision zero, stop and investigate.
 
-Plans are limited to 1 MiB and checkpoints to 256 KiB. Set `concurrency` to 1,
-`max_rows` to 1–256, `max_bytes` to 1 through 2⁶³−1 and `memory_bytes` to
-4 MiB through 1 PiB. Supply integer byte counts. Adapters use these budgets for
-batches, probes, files and working buffers. Budget native process memory and
-temporary disk separately.
+Plans are limited to 1 MiB and checkpoints to 256 KiB. Set `max_rows` to
+1–256, `max_bytes` to 1 through 2⁶³−1 and `memory_bytes` to 4 MiB through
+1 PiB. Supply integer byte counts. Keep `concurrency` at 1 except for the
+optional multi-store verification described below. Adapters use these budgets
+for batches, probes, files and working buffers. Budget native process memory
+and temporary disk separately.
 
 ## Rotate an offline managed table
 
@@ -82,6 +83,20 @@ also include `operation` and `table` in `spec.plan`.
 | `rewrap` | `expected_file_id`, `version`, `scope` (`file` or `field`), `key_id`, `file_envelope_sha256` and `field_envelope_sha256` |
 | `recover` or `retire` | Active `expected_file_id` plus predecessor `version` and `envelope_sha256`. Use `null` for the original unsuffixed version. |
 
+During managed migration and field rotation, each bounded native copy gets
+the remaining command time and up to one quarter of the member's memory
+limit, capped at 2 MiB, for pending keys and ciphertext. A single record
+must fit in this batch. The storage owner checks expiry while hashing,
+scanning, copying and verifying. The active file stays in place until
+publication. An in-flight sync or a publication that has already started
+may finish after the deadline. Use `status` before retrying.
+
+After the final migration page the controller uses the sealed reservation
+to verify and publish. The operator can unmount the original plaintext
+source after this page has been verified. A vanished stage, changed
+generation or failed digest comparison stops the operation. Publication
+never starts another import.
+
 [Local restore](../../scripts/recovery/operation_restore.py) uses a separate
 `spec` with `archive`, `archive_size`, `archive_sha256`, `archive_keyring`,
 `destination`, `antfly`, `options`, `operator_secret`, `directory_keyring`,
@@ -98,6 +113,14 @@ resume only the parent.
 - Execution and cancellation rotate through unfinished members. A turn
   writes at most one member. A lost reply retries that same member.
   Publication and reclamation follow the approved order, one member at a time.
+- To verify independent stores in parallel, set the parent `concurrency` no
+  higher than 8 or the number of members, whichever is smaller. Set every
+  child's value to 1. Only the initial cold verification runs concurrently.
+  The plan preview reports `parallel_verifiers` and `verification_groups`
+  when parallelism is requested. Groups follow plan order. Two 64 MiB
+  members can verify together with a 128 MiB parent. A smaller budget
+  puts the two in separate groups. A failed group stops admission,
+  drains in-flight checks and leaves the entire verification due on retry.
 - All work in a call shares one deadline. A writer reuses the row and
   memory budgets. Cold verification checks the whole cohort. For restores,
   set the parent `max_rows` to cover the sum of all probes. Two members

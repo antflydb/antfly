@@ -52,6 +52,7 @@ ACTIONS = ("plan", "status", "advance", "pause", "resume", "cancel")
 KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire")
 BACKENDS = ("local", "raft", "quepaxa", "hot_standby")
 MAX_CHECKPOINT = 256 * 1024
+MAX_VERIFIERS = 8
 _TAG = b"antfly/encryption/operation/v1\0"
 
 
@@ -95,6 +96,7 @@ class Context:
     evidence: dict
     retry: bool
     controller_sha256: str | None = None
+    concurrency: int = 1
 
     def check(self):
         lifecycle.check_deadline(self.deadline)
@@ -122,13 +124,20 @@ def describe(plan, adapter):
             "operation adapter scope mismatch",
         )
     limits = plan["limits"]
+    # Parallelism is a capability of an admitted cohort's cold read phase.
+    # Every ordinary plan, child and replicated operation has one writer.
+    width = 1
+    if plan["backend"] == "local" and getattr(adapter, "parallel_verification", False):
+        members = plan["spec"].get("members")
+        require(type(members) is list, "missing verification cohort")
+        width = min(MAX_VERIFIERS, len(members))
     require(
         type(limits) is dict
         and set(limits) == {"max_rows", "memory_bytes", "max_bytes", "concurrency"}
         and _number(limits["max_rows"], 1, 256)
         and _number(limits["memory_bytes"], 4 * 1024**2, 1 << 50)
         and _number(limits["max_bytes"])
-        and _number(limits["concurrency"], 1, 1),
+        and _number(limits["concurrency"], 1, width),
         "invalid maintenance limits",
     )
     info = adapter.describe()
@@ -485,6 +494,7 @@ def _dispatch(cursor, adapter, deadline, check_current):
         deepcopy(state["evidence"]),
         state["claimed"],
         hashlib.sha256(cursor.secret).hexdigest(),
+        concurrency=plan["limits"]["concurrency"],
     )
     try:
         ctx.check()

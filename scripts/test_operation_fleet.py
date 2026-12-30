@@ -21,6 +21,7 @@ import secrets
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -465,6 +466,134 @@ def test_managed_aggregate_footprint_is_rechecked_across_restarts(
     assert fleet("cancel")["phase"] == "cancelled"
 
 
+@pytest.mark.parametrize("capacity,parallel", [(128, 2), (127, 1), (64, 1)])
+def test_only_cold_checks_can_overlap_within_the_fleet_budget(
+    fleet, monkeypatch, capacity, parallel
+):
+    fleet.plan["limits"].update(concurrency=2, memory_bytes=capacity << 20)
+    work = fleet("plan")["plan"]["estimated"]
+    assert work["parallel_verifiers"] == parallel
+    assert work["verification_groups"] == 3 - parallel
+    advance_to(fleet, "verify")
+    run = Migration.verify
+    barrier = Barrier(parallel, timeout=5)
+    calls = {}
+
+    def check(member, ctx, state):
+        assert ctx.concurrency == 1
+        calls[ctx.operation_id] = (get_ident(), ctx.deadline)
+        barrier.wait()
+        return run(member, ctx, state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Migration, "verify", check)
+        verified = fleet()
+    assert verified["phase"] == "publish" and not fleet.active
+    assert set(calls) == set(fleet.keys)
+    assert len({v[0] for v in calls.values()}) == parallel
+    assert len({v[1] for v in calls.values()}) == 1
+    assert list(verified["evidence"]["verify"]["receipts"]) == fleet.keys
+    assert fleet()["phase"] == "publish"
+    assert list(fleet.active) == fleet.keys[:1]
+
+
+def test_fleet_verifier_failure_drains_peers_and_retries_the_entire_barrier(
+    fleet, monkeypatch
+):
+    fleet.plan["limits"].update(concurrency=2, memory_bytes=128 << 20)
+    advance_to(fleet, "verify")
+    rendezvous = Barrier(2, timeout=5)
+    finished = set()
+
+    def fail(member, ctx, state):
+        try:
+            rendezvous.wait()
+            if ctx.operation_id == fleet.keys[1]:
+                raise ValueError("cold read refused")
+            return Step(state, evidence=dict(stage="uncommitted"))
+        finally:
+            finished.add(ctx.operation_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Migration, "verify", fail)
+        with pytest.raises(operations.OperationFailed) as failed:
+            fleet()
+    assert "cold read refused" in str(failed.value.__cause__)
+    assert finished == set(fleet.keys)
+    after = fleet("status")
+    assert after["phase"] == "verify" and after["claimed"]
+    assert "verify" not in after["evidence"]
+    assert not after["publication_started"] and not fleet.active
+    retry = fleet()
+    assert retry["phase"] == "publish"
+    receipts = retry["evidence"]["verify"]["receipts"]
+    assert receipts == {k: dict(stage=fleet.stage[k]) for k in fleet.keys}
+
+
+@pytest.mark.parametrize("count", [0, True, 3, 9])
+def test_fleet_rejects_unavailable_parallelism(fleet, count):
+    fleet.plan["limits"]["concurrency"] = count
+    with pytest.raises(ValueError):
+        fleet("plan")
+    assert not fleet.calls
+
+
+def test_parallel_verification_lost_reply_rechecks_every_cold_input(fleet, monkeypatch):
+    fleet.plan["limits"].update(concurrency=2, memory_bytes=128 << 20)
+    advance_to(fleet, "verify")
+    save = operations.Cursor.save
+
+    def lose(cursor, **fields):
+        if fields.get("phase") == "publish":
+            assert set(fields["evidence"]["verify"]["receipts"]) == set(fleet.keys)
+            raise LostReply()
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", lose)
+        with pytest.raises(LostReply):
+            fleet()
+    before = fleet("status")
+    assert before["phase"] == "verify" and before["claimed"]
+    assert "verify" not in before["evidence"] and not fleet.active
+    assert fleet("pause")["paused"]
+    assert fleet("resume")["phase"] == "verify"
+    checked = fleet()
+    assert checked["phase"] == "publish" and not fleet.active
+    for key in fleet.keys:
+        assert sum(k == key and phase == "verify" for k, phase, _ in fleet.calls) == 2
+    # Per-member publication still rechecks approved siblings in plan order.
+    fleet.stage[fleet.keys[-1]] = secrets.token_hex(32)
+    with pytest.raises(operations.OperationFailed):
+        fleet()
+    assert not fleet.active
+
+
+def test_parallel_cold_expiry_rejects_both_receipts(fleet, monkeypatch):
+    fleet.plan["limits"].update(concurrency=2, memory_bytes=128 << 20)
+    advance_to(fleet, "verify")
+    clock = [time.monotonic()]
+
+    def expire():
+        clock[0] += fleet.timeout + 1
+
+    crossed = Barrier(2, action=expire, timeout=5)
+
+    def finish(member, ctx, state):
+        crossed.wait()
+        return Step(state, evidence=dict(stage=fleet.stage[ctx.operation_id]))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Migration, "verify", finish)
+        patch.setattr(time, "monotonic", lambda: clock[0])
+        with pytest.raises(operations.OperationFailed) as failed:
+            fleet()
+    assert failed.value.report["error"] == "deadline"
+    assert "verify" not in failed.value.report["evidence"]
+    assert not fleet.active
+    assert fleet()["phase"] == "publish"
+
+
 def test_full_recovery_barrier_rechecks_pending_and_published(fleet):
     first, second = fleet.keys
     advance_to(fleet, "publish")
@@ -657,6 +786,8 @@ def test_real_two_directory_recovery_and_retirement(
 
     def run(plans):
         turn = Fleet(tmp_path, stores, plans)
+        if change == "rotate":
+            turn.plan["limits"].update(memory_bytes=128 << 20, concurrency=2)
         advance_to(turn, "publish")
         turn.lose(monkeypatch, "published")
         with pytest.raises(ValueError, match="authorized"):
@@ -995,6 +1126,31 @@ def test_restore_preflights_probe_counts_from_each_pinned_document(
     assert not turn.worker.attempts
 
 
+def test_parallel_cold_restore_uses_both_workers_before_either_publication(
+    restoring, monkeypatch
+):
+    turn = restoring
+    turn.plan["limits"].update(memory_bytes=128 << 20, concurrency=2)
+    advance_to(turn, "verify")
+    verify = restore.native_report
+    ready = Barrier(2, timeout=5)
+    readers = set()
+
+    def read(*args, **kwargs):
+        readers.add(get_ident())
+        ready.wait()
+        assert not any(path.exists() for path in turn.targets)
+        return verify(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore, "native_report", read)
+        receipt = turn()
+    assert len(readers) == 2 and receipt["phase"] == "publish"
+    assert not any(path.exists() for path in turn.targets)
+    assert turn()["phase"] == "publish"
+    assert [path.exists() for path in turn.targets] == [True, False]
+
+
 def test_restore_cold_workers_spend_the_same_deadline(restoring, monkeypatch):
     turn = restoring
     advance_to(turn, "verify")
@@ -1151,7 +1307,7 @@ def test_real_restore_cohort_lost_publication_and_grant_renewal(tmp_path, monkey
     run = Fleet(tmp_path, None, members)
     # Each member uses one document and one relational probe. The cold
     # barrier authenticates all four in one turn under the parent deadline.
-    run.plan["limits"]["max_rows"] = 4
+    run.plan["limits"].update(max_rows=4, memory_bytes=128 << 20, concurrency=2)
     first, second = [Path(m["spec"]["destination"]) for m in members]
     verified = advance_to(run, "publish")
     for receipt in verified["evidence"]["verify"]["receipts"].values():
