@@ -7238,8 +7238,11 @@ pub const NativeGenerationPipeline = struct {
     fn plainKvStepWith(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
         // A recurrent model's pipelined steps run at a tenth of its ordinary
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
-        // takes those.
-        if (greedy and plain.recurrent == null and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead())) {
+        // takes those there. On CUDA a step relaunches one graph, and the next
+        // one is launched behind it rather than after its token is read.
+        if (greedy and (plain.recurrent == null or self.cb.kind() == .cuda) and !plain.pipeline_declined and
+            PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead() or self.plannedStepDeviceToken()))
+        {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
                 if (plain.recurrent) |*state| state.committed = ids.len;
                 return .{ .token = token };
@@ -7439,10 +7442,11 @@ pub const NativeGenerationPipeline = struct {
 
     fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
         if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
-        // The head and argmax as the fused entry the eager decode takes,
-        // then one id read back.
-        if (ids.len == 1 and self.plannedStepFusedHead()) if (plan_mod.PlanCompute.fromBackend(forward)) |plan| {
-            if (try gpt_arch.forwardGreedyTokenTensor(forward, allocator, self.gpt_config, .{ .id = ids[0] }, 1, ctx, true)) |chosen| {
+        // The head and argmax as the fused entry the eager decode takes, or
+        // the device token choice, then one id read back after the frame:
+        // the step's choice records with it and relaunches.
+        if (ids.len == 1 and (self.plannedStepFusedHead() or self.plannedStepDeviceToken())) if (plan_mod.PlanCompute.fromBackend(forward)) |plan| {
+            if (try gpt_arch.forwardGreedyTokenTensor(forward, allocator, self.gpt_config, .{ .id = ids[0] }, 1, ctx, self.plannedStepFusedHead())) |chosen| {
                 const token = plan.detach(chosen) catch |err| {
                     forward.free(chosen);
                     return err;
@@ -9241,6 +9245,13 @@ pub const NativeGenerationPipeline = struct {
         return self.cb.kind() == .cuda and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config);
     }
 
+    /// A CUDA Qwen 3.5 step (LightOnOCR-3) chooses its greedy token on the
+    /// device inside the step's frame (`argmaxTokenTensor`), so the step is
+    /// one submission rather than a frame and an eager argmax.
+    fn plannedStepDeviceToken(self: *const NativeGenerationPipeline) bool {
+        return self.cb.kind() == .cuda and self.gpt_config.family == .qwen3_5;
+    }
+
     /// Whether this model decodes through planned steps by default. Gemma 4's
     /// step decodes at its gated decoder's speed and pays its first recording
     /// in every new process (about 9 ms on E2B), so it runs only when asked
@@ -9249,13 +9260,16 @@ pub const NativeGenerationPipeline = struct {
         const gemma_requested = plannedStepsRequested(self.cb.kind(), &self.gpt_config);
         // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
         // decodes 155 tok/s against the eager decode's 144 with the same
-        // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is
-        // opt-in until measured. ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
+        // tokens (M4 Max, 0.8B, text and image prompts), and on CUDA for the
+        // vision models, where it decodes 107 tok/s against 83 at 4,000 to
+        // 7,000 tokens with the same text (GB10, 0.8B, dense page). The
+        // Decider's text Qwen 3.5 on CUDA is opt-in until measured.
+        // ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
         // Qwen3-VL's planned steps are qualified on Metal only.
         if (self.gpt_config.family == .qwen3_vl and self.cb.kind() != .metal) return false;
         if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
             const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
-                return self.cb.kind() == .metal;
+                return self.cb.kind() == .metal or self.gpt_config.hasQwen35VisionArchitectureContract();
             return std.mem.eql(u8, choice, "1");
         }
         return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
