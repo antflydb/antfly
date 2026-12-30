@@ -148,6 +148,7 @@ const hierarchy_navigation = @import("../hierarchy_navigation.zig");
 const doc_identity = @import("doc_identity.zig");
 const document_content_hash = @import("document_content_hash.zig");
 const range_cardinality = @import("range_cardinality.zig");
+const count_trace = @import("primary_count_trace.zig");
 const replay_batcher_mod = @import("batcher.zig");
 pub const DocIdentityNamespace = doc_identity.Namespace;
 const doc_set = @import("doc_set.zig");
@@ -4128,6 +4129,7 @@ pub const DB = struct {
             if (opts.initial_owner_range) |initial| try range_state_mod.initializeOwnerRange(alloc, &opened_primary.store, initial);
             profile.primary_store_ns = elapsedSince(open_primary_started_ns);
             @import("open_memory.zig").mark("primary");
+            count_trace.opened();
             const core_resources_started_ns = monotonicTimeNs();
             // openCoreResourcesFromPrimaryStore assumes ownership on entry,
             // including all of its error paths.
@@ -44120,6 +44122,7 @@ pub const DB = struct {
                     if (self.core.textIndex(cfg.name)) |entry| {
                         const text_snapshot = entry.acquireSnapshot();
                         defer text_snapshot.release();
+                        count_trace.text(.stats);
                         item.doc_count = text_snapshot.liveDocCount();
                         item.term_count = textSnapshotTermCount(text_snapshot);
                         serving_observed = true;
@@ -44179,7 +44182,7 @@ pub const DB = struct {
                             identity_stats.live_ordinals
                         else fallback: {
                             if (primary_doc_count_fallback == null) {
-                                primary_doc_count_fallback = self.ownedPrimaryDocCount() catch 0;
+                                primary_doc_count_fallback = self.ownedPrimaryDocCount(.sparse_stats) catch 0;
                             }
                             break :fallback if (primary_doc_count_fallback.? > 0)
                                 primary_doc_count_fallback.?
@@ -44335,7 +44338,8 @@ pub const DB = struct {
                 indexed_doc_count = @max(indexed_doc_count orelse 0, entry.snapshot().liveDocCount());
             }
         }
-        const visible_doc_count = indexed_doc_count orelse try self.ownedPrimaryDocCount();
+        if (indexed_doc_count != null) count_trace.text(.diagnostics);
+        const visible_doc_count = indexed_doc_count orelse try self.ownedPrimaryDocCount(.diagnostics);
         const async_indexing = self.async_context.stats.snapshot();
         const identity_stats = try self.diagnosticDocIdentityStats(byte_range);
         const repair_summary = try self.artifactRepairSummaryRootSnapshot(alloc);
@@ -44983,24 +44987,24 @@ pub const DB = struct {
 
     // Only for the entire unfiltered range under shared apply admission.
     // Partial scans and independent audits always count physical keys.
-    fn ownedPrimaryDocCount(self: *DB) !u64 {
+    fn ownedPrimaryDocCount(self: *DB, source: count_trace.Source) !u64 {
         if (@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RANGE_PRIMARY_COUNT"))
-            return self.primaryDocCountWithCounter();
-        return self.scanPrimaryDocCount(self.core.byteRange());
+            return self.primaryDocCountWithCounter(source);
+        return self.scanOwnedPrimaryDocCount(source, .disabled);
     }
 
-    fn currentRangeCounter(self: *DB) !?u64 {
+    fn currentRangeCounter(self: *DB) !count_trace.Lookup {
         // During a transfer the store can contain staged rows that do not
         // contribute to live ownership. Leave those audits on the scan path.
-        if (self.core.splitState() != null) return null;
+        if (self.core.splitState() != null) return .{ .fallback = .split };
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
-        for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }) |key| {
+        for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }, 0..) |key, i| {
             _ = read.get(key) catch |err| switch (err) {
                 error.NotFound => continue,
                 else => return err,
             };
-            return null;
+            return .{ .fallback = if (i == 0) .merge else .legacy_merge };
         }
         const raw = read.get(range_state_mod.range_key) catch |err| switch (err) {
             error.NotFound => null,
@@ -45008,18 +45012,36 @@ pub const DB = struct {
         };
         const pinned = if (raw) |bytes| try range_state_mod.decodeRangeBorrowed(bytes) else types.ByteRange{ .start = "", .end = "" };
         const owned = self.core.byteRange();
-        if (!std.mem.eql(u8, pinned.start, owned.start) or !std.mem.eql(u8, pinned.end, owned.end)) return null;
-        return range_cardinality.loadFromTxn(&read);
+        if (!std.mem.eql(u8, pinned.start, owned.start) or !std.mem.eql(u8, pinned.end, owned.end))
+            return .{ .fallback = .different_range };
+        const count = (try range_cardinality.loadFromTxn(&read)) orelse return .{ .fallback = .missing };
+        return .{ .hit = count };
     }
 
-    fn primaryDocCountWithCounter(self: *DB) !u64 {
+    fn primaryDocCountWithCounter(self: *DB, source: count_trace.Source) !u64 {
         // A legacy database can lack a counter. Corruption and read errors
         // must not turn into a successful zero count.
-        if (try self.currentRangeCounter()) |count| {
-            if (comptime @import("builtin").is_test) @import("open_memory.zig").used_counter = true;
-            return count;
+        const timer = count_trace.Timer.start(source);
+        const result = self.currentRangeCounter() catch |err| {
+            timer.counter(false);
+            return err;
+        };
+        switch (result) {
+            .hit => |count| {
+                timer.counter(true);
+                if (comptime @import("builtin").is_test) @import("open_memory.zig").used_counter = true;
+                return count;
+            },
+            .fallback => |reason| return self.scanOwnedPrimaryDocCount(source, reason),
         }
-        return self.scanPrimaryDocCount(self.core.byteRange());
+    }
+
+    fn scanOwnedPrimaryDocCount(self: *DB, source: count_trace.Source, reason: count_trace.Reason) !u64 {
+        const timer = count_trace.Timer.start(source);
+        errdefer timer.scan(reason, false);
+        const count = try self.scanPrimaryDocCount(self.core.byteRange());
+        timer.scan(reason, true);
+        return count;
     }
 
     fn scanPrimaryDocCount(self: *DB, byte_range: types.ByteRange) !u64 {
@@ -45231,7 +45253,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("primaryDocCount", .{ self, alloc });
         lockApplyShared(self);
         defer self.core.unlockApplyShared();
-        return self.ownedPrimaryDocCount();
+        return self.ownedPrimaryDocCount(.api);
     }
 
     /// Cheap startup audit for the crash window where generated replay has no
@@ -154466,36 +154488,37 @@ test "lifetime pressure owned count agrees with physical rows through legacy fal
     {
         var db = try DB.open(a, std.mem.span(path), options);
         defer db.close();
-        try std.testing.expectEqual(@as(u64, 0), try db.primaryDocCountWithCounter());
+        try std.testing.expectEqual(@as(u64, 0), try db.primaryDocCountWithCounter(.api));
         try db.batch(.{ .writes = &.{
             .{ .key = "a", .value = "{}" },
             .{ .key = "b", .value = "{}" },
         } });
-        try std.testing.expectEqual(@as(u64, 2), try db.primaryDocCountWithCounter());
+        try std.testing.expectEqual(@as(u64, 2), try db.primaryDocCountWithCounter(.api));
         try db.batch(.{ .writes = &.{.{ .key = "b", .value = "{\"n\":2}" }} });
         try db.batch(.{ .deletes = &.{"a"} });
-        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter());
+        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter(.api));
         try db.sync(true);
     }
     var db = try DB.open(a, std.mem.span(path), options);
     defer db.close();
-    try std.testing.expectEqual(try db.scanPrimaryDocCount(db.core.byteRange()), try db.primaryDocCountWithCounter());
-    try std.testing.expectEqual(@as(?u64, 1), try db.currentRangeCounter());
-    for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }) |key| {
+    try std.testing.expectEqual(try db.scanPrimaryDocCount(db.core.byteRange()), try db.primaryDocCountWithCounter(.api));
+    try std.testing.expectEqual(@as(u64, 1), (try db.currentRangeCounter()).hit);
+    for ([_][]const u8{ merge_state_mod.key, merge_state_mod.legacy_key }, [_]count_trace.Reason{ .merge, .legacy_merge }) |key, reason| {
         try db.core.store.put(key, "staging");
-        try std.testing.expectEqual(@as(?u64, null), try db.currentRangeCounter());
-        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter());
+        try std.testing.expectEqual(reason, (try db.currentRangeCounter()).fallback);
+        try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter(.api));
         try db.core.store.delete(key);
     }
     const other = try range_state_mod.encodeRangeAlloc(a, .{ .start = "c", .end = "" });
     defer a.free(other);
     try db.core.store.put(range_state_mod.range_key, other);
-    try std.testing.expectEqual(@as(?u64, null), try db.currentRangeCounter());
+    try std.testing.expectEqual(count_trace.Reason.different_range, (try db.currentRangeCounter()).fallback);
     try db.core.store.delete(range_state_mod.range_key);
     try db.core.store.put(&internal_keys.range_document_count_key, "bad");
-    try std.testing.expectError(error.InvalidRangeDocumentCount, db.primaryDocCountWithCounter());
+    try std.testing.expectError(error.InvalidRangeDocumentCount, db.primaryDocCountWithCounter(.api));
     try db.core.store.delete(&internal_keys.range_document_count_key);
-    try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter());
+    try std.testing.expectEqual(count_trace.Reason.missing, (try db.currentRangeCounter()).fallback);
+    try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCountWithCounter(.api));
 }
 
 test "db range cardinality remains exact across mutations and reopen" {
