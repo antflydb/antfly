@@ -9798,7 +9798,144 @@ CLI_ARGS="--kv-budget-mb 25088 --scratch-budget-mb 16384" gemma4/cuda_reference/
 `footprint`, no `setsid`), and the reference servers listen on 2899x: the
 GB10's 1899x ports are in use by other jobs.
 
+### Qwen3 rerankers on plans, 2026-12-30
+
+Qwen3-Reranker (the documented default, `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`)
+and Qwen3-VL-Reranker score a pair as one causal prefill whose final row
+meets the `yes - no` head (`gpt.qwen3RerankerLogits`). The pipeline batches
+pairs (eight per forward in the server, `boundRerankBatches`) right-padded
+to the batch's longest prompt, up to 8,192 tokens.
+
+### Where a forward went
+
+- On Metal the default was the decoder region frame
+  (`gpt.tryDenseQwen3Prefill`, `regions.decoder`): hand-built, not a plan.
+  On CUDA it was the eager ops forward (`hiddenForwardResident`).
+- Under `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=gpt` the forward ran
+  through `plan.runOnce`, keyed by the exact input shape. The eager Qwen3
+  prefill calls `evalTensor` after every layer to bound a lazy backend's
+  graph; under a plan each call ended the segment and submitted and waited,
+  so a forward was 29 waited submissions (Metal, `ANTFLY_INFERENCE_PLAN_STATS=1`).
+- A new padded width (every distinct request) was a new plan key, and a
+  new plan asked every optional entry eagerly, each ask another segment
+  break: 34 segments instead of 29 on the first forward of a width.
+- Dense causal attention took `antfly_attention_f32_dense_causal_sg_q16_f16kv_hd128`
+  (41% of GPU time at 8 x 3,804 tokens on the laptop, about 5 TFLOP/s).
+
+### Changes
+
+- **Shared entry outcomes** (`Guides.entry_outcomes`,
+  `Options.share_entry_outcomes`, on for `runOnce`/`runDetached`): a forward
+  at a new shape defers an optional entry every plan of the model saw answer
+  at any shape; a wrong guess surfaces as `PlanDiverged`, marks the entry
+  declined for the model and the forward retries once. With it a stream of
+  new widths (`gpt rerank --vary`) costs what repeating one shape does.
+- **Streamed forwards** (`runOnceStreamed`, `Options.absorb_eval_tensor`):
+  `evalTensor` neither ends the segment nor reaches the backend, and command
+  frames carry across borrowed calls. A reranker forward is one segment and
+  one Metal frame.
+- **Dense causal attention on the prefill description**: F16-staged dense
+  causal attention at head widths 64, 96 and 128 takes
+  `antfly_metal_prefill_sg8_pipeline` over one contiguous block from token
+  zero, the schedule paged prefill already takes. Rows are invariant to the
+  call's row count (test: 33 against 300 rows, bit for bit).
+- **Length-ordered batches**: generative batches take pairs in order of
+  prompt length and return scores in the caller's order.
+- **Mixed Qwen3-VL requests** score their text-only documents in one bounded
+  batched call instead of one forward each.
+- **Plans by default** for Qwen3/Qwen3-VL generative rerankers on Metal and
+  CUDA (regions hidden), run streamed; the region frame is deleted from the
+  reranker head. `gpt rerank --eager` is the off arm.
+
+- **Q8_0 projections on the 32-row tile**: on an M4 Max the 32-row
+  simdgroup tile beat the 64-row one at every measured row count (216 to
+  57,416) with bit-identical scores; the 64-row tile is no longer selected.
+- **CUDA**: Qwen3 text rerankers load on the causal transformer profile
+  (they had no CUDA profile at all), and a dense GQA prefill at head width
+  128 without mask, bias or window takes the D128 tiled prefill instead of
+  the scalar kernel, which walks every key serially per query row
+  (8 x 1,062 tokens took 86 s there).
+
+### Results on Metal
+
+Qwen3-Reranker-0.6B Q8_0, wolfspider (M4 Max, 36 GB), ReleaseFast dev CLI
+`gpt rerank` (one process for every set, eight pairs per forward as the
+server batches them), warm median of four after one; llama.cpp 1.2
+`llama-server --reranking -np 8` (Q8_0, HTTP warm median), PyTorch 2.16 MPS
+(BF16 checkpoint in fp16, batch 8). Milliseconds. Sets are documents x
+approximate tokens (longest prompt in tokens).
+
+| Set | region (old default) | plan (env, before) | plan now | llama.cpp | PyTorch MPS |
+|---|---|---|---|---|---|
+| 1 x 128 (216) | 40.1 | 55.0 | 40.0 | 26.7 | 33.1 |
+| 8 x 128 (216) | 193.9 | 284-355 | 188.1 | 188.4 | 191.8 |
+| 32 x 256 (461) | 1,395 | 1,586 | 1,228 | 1,123 | 1,369 |
+| 8 x 1k (1,062) | 1,078 | 1,251 | 991 | 866 | 1,081 |
+| 8 x 4k (3,804) | 5,297 | 5,926 | 4,605 | 4,153 | 5,708 |
+| 8 x 8k (7,177) | 13,511 | 14,908 | 11,331 | 11,330 | 15,529 |
+| 1 x 8k (6,872) | 1,589 | 1,720 | 1,343 | 1,426 | 1,220 |
+
+Scores agree with llama.cpp's to within 3e-3 with the same order at every
+set (8 x 4k: 0.000446, 0.98637, 0.80279, 0.4990, ... against 0.000447,
+0.98632, 0.80249, 0.49956, ...); the 32- and 64-row tiles give bit-identical
+scores. Peak footprint over the whole seven-set process: 4.57 GB, against
+8.4 GB RSS for llama-server (`-c 65536`) and 15.8 GB for PyTorch at 8 x 8k.
+
+Where the time goes at 8 x 1k (per-kernel GPU attribution): the Q8_0
+projections 73%, the prefill attention description 17%, RoPE 3%, norms 3%.
+The plan runs as one segment and one frame. What remains against llama.cpp
+is padding (8 x 1,062 padded rows against 7,652 tokens) and attention at
+depth; at one short pair, fixed per-forward costs.
+
+### Results on CUDA
+
+Same model and sets on glowworm (GB10), ReleaseFast CUDA dev CLI, one
+process per arm, warm median of four, GPU held exclusively; llama.cpp 1.2
+`llama-server --reranking -np 8` (Q8_0); vLLM 0.35 (BF16 checkpoint,
+`--attention-backend TRITON_ATTN`: the default FlashAttention 2 build fails
+on the GB10 with an unsupported PTX toolchain, `--no-enable-prefix-caching`:
+with the cache on, a repeated request reads its prefix back and reports
+125 ms for 8 x 8k); PyTorch 2.14 BF16 (batch 8). Milliseconds.
+
+| Set | ours, before (no CUDA profile; then scalar attention) | ours now (plan = eager) | llama.cpp | vLLM | PyTorch |
+|---|---|---|---|---|---|
+| 1 x 128 | unsupported; 619 | 102 | 15.0 | 11.2 | 20.6 |
+| 8 x 128 | 4,846 | 724 | 110 | 39.4 | 82 |
+| 32 x 256 | 44,836 | 4,694 | 632 | 217 | 606 |
+| 8 x 1k | 85,933 | 3,622 | 330 | 184 | 568 |
+| 8 x 4k | - | 13,041 | 1,379 | 870 | 2,939 |
+| 8 x 8k | - | 24,994 | 3,599 | 2,472 | 15,689 (min) |
+| 1 x 8k | - | 3,048 | 455 | 314 | 1,261 |
+
+Scores match Metal's and llama.cpp's (8 x 4k: 0.000447, 0.98593, 0.7938,
+0.5073, ...), planned and eager bit for bit. Each fix, at 8 x 1k: the D128
+tiled prefill (measured before the BF16 flash variant was removed upstream; to be remeasured) for dense GQA 85.9 s -> 8.3 s; 64-aligned several-row Q8_0
+projections on the tiled kernel 8.3 -> 7.4 s; the gate/up pair as two tiled
+projections 7.4 -> 3.6 s. The forward still costs about 0.4 ms per token:
+CUDA is 10-20x behind vLLM, the bar there. The per-kernel profile
+(sync after each launch) is the next step; the 1024 -> 2048 and
+3072 -> 1024 projections have no packed tensor-core copy and run the SIMT
+tiled kernel.
+
 ### Not done
+
+- CUDA: the per-kernel profile and the remaining projection and attention
+  kernels, to reach vLLM.
+- Metal: padding. A batch pads every pair to its longest (8 x 1,062 rows for
+  7,652 tokens); packing pairs (per-row positions, per-sequence causal
+  attention) would remove it. One short pair (1 x 128) is 40 ms against
+  llama.cpp's 26.7.
+- Qwen3-VL-Reranker: the text path is on the same plans (family qwen3_vl,
+  explicit M-RoPE positions); image documents still score one at a time on
+  the eager backend, and the VL vision tower move to towerForward
+  (eb4223cd49) is not on plan-2106 yet. CUDA has no profile for the VL
+  reranker (qwen3_vl_generation admits generation bundles only). The Q8
+  bundle converts with llama.cpp 1.2 (Qwen/Qwen3-VL-Reranker-2B-GGUF on
+  glowworm and wolfspider); its bytes differ from the promoted receipt's.
+- Qwen3-Reranker 4B and 8B: downloaded to glowworm, not measured.
+- BF16 safetensors Qwen3-Reranker-0.6B on CUDA fails with WeightNotFound.
+
+## Not done
 
 - Inkling 2 decode: CUDA is level with llama.cpp at 136 and 3,859 tokens
   and behind it at 35k and 132k; Metal at 136 tokens is within 1% of
