@@ -15575,6 +15575,24 @@ test "distributed txn external coordinator freezes authority and resumes every l
             };
             return self.record;
         }
+        fn noProgress(_: *anyopaque, _: std.mem.Allocator, _: ExternalRecord, _: ExternalAction) anyerror!ExternalRecord {
+            return error.CatalogGenerationChanged;
+        }
+        fn replaceBeforeRead(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = try advance(raw, a, prior, action);
+            self.record.identity.plan_digest[0] ^= 1;
+            return error.CatalogGenerationChanged;
+        }
+        fn raceAdvance(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
+            // Another recovery worker wins the registry CAS just before us.
+            // Use the real transition and a distinct commit version.
+            var winner = action;
+            if (winner == .commit) winner.commit.version += 1;
+            _ = try advance(raw, a, prior, winner);
+            return advance(raw, a, prior, action);
+        }
+
         fn nextVersion(_: *anyopaque, floor: u64) anyerror!u64 {
             return floor + 1;
         }
@@ -15827,6 +15845,33 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, stale);
         try std.testing.expectEqualDeep(before, successor.record);
         try std.testing.expectEqual(0, successor.activated | successor.resolved);
+    }
+    // Concurrent recovery can overtake the initiating worker at every
+    // barrier. Join the winning decision without reapplying an acknowledged
+    // row or replacing the committed timestamp with our proposal.
+    {
+        var race: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest } };
+        _ = try preparation.prepare(a, race.worker(), race.authority(), session_identity, .{});
+        var authority = race.authority();
+        const prepared = race.record;
+        authority.advance = Harness.raceAdvance;
+        const done = try recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{});
+        try std.testing.expectEqual(.retired, done.phase);
+        try std.testing.expectEqual(session_identity.begin_timestamp + 2, done.decision.?.version);
+        try std.testing.expectEqual(.committed, done.decision.?.status);
+        try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
+        try std.testing.expectEqual(manifest.len, race.visibility_calls);
+        try std.testing.expectEqualDeep(race.record, done);
+
+        // A domain conflict without durable progress remains a conflict.
+        // A newer admission under the same key is never ours to deliver.
+        race = .{ .record = prepared };
+        authority.advance = Harness.noProgress;
+        try std.testing.expectError(error.CatalogGenerationChanged, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+        try std.testing.expectEqualDeep(prepared, race.record);
+        authority.advance = Harness.replaceBeforeRead;
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+        try std.testing.expectEqual(0, race.activated | race.resolved);
     }
     // Lose the durable metadata vote reply, replace the coordinator (no
     // reader), and redeliver one index barrier at the original maximum.
