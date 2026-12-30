@@ -1019,6 +1019,9 @@ pub const ProjectorStore = struct {
     /// layers through a plan (qualification switch until it is the only
     /// tower).
     sandwich_tower: bool = false,
+    /// Run the audio encoder's layers as one planned forward over the ops
+    /// (qualification switch until it is the only route).
+    planned_audio: bool = false,
     /// Soft tokens an image may take (one of `image_token_budgets`); a model
     /// sets it from its processor's `max_soft_tokens`. Video frames keep
     /// `video_tokens_per_frame`.
@@ -2772,7 +2775,8 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     // runtime submits once instead of committing and waiting after every
     // op. The frame is owned only here; a caller that already composes one
     // keeps it.
-    var frame = try Submission.beginIfNeeded(cb, !cohort and cb.kind() == .metal and gemma4AudioEncoderFrameEnabled());
+    const planned_audio = if (store.owner) |owner| owner.planned_audio and store.gguf != null and !cohort else false;
+    var frame = try Submission.beginIfNeeded(cb, !planned_audio and !cohort and cb.kind() == .metal and gemma4AudioEncoderFrameEnabled());
     errdefer frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
 
     var subsampled = try audioSubsampleCohort(cb, allocator, store, cfg, features_list);
@@ -2798,7 +2802,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     if (valid_count == 0) return error.EmptyEmbeddingInput;
 
     const projector_scope: ?ProjectorAudioParameters.Cuda.ProjectorAudioScope = if (comptime @import("build_options").enable_cuda)
-        if (cb.kind() == .cuda and store.gguf != null and store.owner != null and !cohort) ProjectorAudioParameters.Cuda.beginProjectorAudio(cb) else null
+        if (!planned_audio and cb.kind() == .cuda and store.gguf != null and store.owner != null and !cohort) ProjectorAudioParameters.Cuda.beginProjectorAudio(cb) else null
     else
         null;
     defer if (comptime @import("build_options").enable_cuda) {
@@ -2816,7 +2820,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     const schedule_span = if (cohort) cohort_layer_span else @max(cfg.block_count, 1);
     const schedule_count = if (cohort) @divCeil(cfg.block_count, schedule_span) else @as(usize, @intFromBool(cfg.block_count != 0));
     const fits_retained_schedules = schedule_count <= audio_schedule.retained_plan_capacity;
-    if (cb.kind() == .metal and fits_retained_schedules and audioExecutionEligible(cb, store, cfg, &layer_inputs)) {
+    if (!planned_audio and cb.kind() == .metal and fits_retained_schedules and audioExecutionEligible(cb, store, cfg, &layer_inputs)) {
         if (cb.embedding_stage) |stage| if (stage.audio_scratch_fn) |prepare| {
             const Boundary = struct {
                 store: *ProjectorWeights,
@@ -2862,7 +2866,9 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
         if (pipelined) _ = cb.decoderRuntimeSetPipelinedFrames(false);
     }
 
-    const planned = if (projector_scope != null)
+    const planned = if (planned_audio)
+        try plannedAudioLayers(cb, allocator, store, cfg, hidden, &layer_inputs)
+    else if (projector_scope != null)
         try tryProjectorAudioExecution(cb, allocator, store, cfg, hidden, &layer_inputs, features.frames)
     else if (cb.kind() == .metal and cohort) null else try tryAudioExecutionRange(cb, allocator, store, cfg, hidden, &layer_inputs, 0, cfg.block_count, defer_audio_arena, admitted_recipe);
     if (planned) |next| {
@@ -14890,4 +14896,39 @@ fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
     if (!owner.sandwich_tower) return false;
     return store.gguf != null and !store.huggingface and !store.diffusionSource() and !store.metalDiffusionSource() and
         !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
+}
+
+/// Plans of the audio encoder's layers, one per clip length.
+var audio_layer_plans: ?plan_mod.Cache = null;
+var audio_layer_plans_lock: std.atomic.Mutex = .unlocked;
+
+fn audioLayerPlans() *plan_mod.Cache {
+    platform.sync.lockYielding(&audio_layer_plans_lock);
+    defer audio_layer_plans_lock.unlock();
+    if (audio_layer_plans == null) audio_layer_plans = .init(std.heap.page_allocator, .fromEnv());
+    return &audio_layer_plans.?;
+}
+
+/// The audio encoder's layers (`runAudioLayers`) through a plan over `cb`,
+/// or eagerly on native. The caller keeps `hidden`.
+fn plannedAudioLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs) !CT {
+    if (cb.kind() == .native or !plan_mod.requested()) return runAudioLayers(cb, allocator, store, cfg, hidden, inputs, 0, cfg.block_count);
+    const Forward = struct {
+        store: *ProjectorWeights,
+        allocator: std.mem.Allocator,
+        cfg: AudioConfig,
+        hidden: CT,
+        inputs: *AudioLayerInputs,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
+            return runAudioLayers(backend, f.allocator, f.store, f.cfg, f.hidden, f.inputs, 0, f.cfg.block_count);
+        }
+    };
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    var hasher = std.hash.Wyhash.init(0x67346175);
+    hasher.update(std.mem.asBytes(&[_]usize{ cfg.audio_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, inputs.valid_mask.len, inputs.segments.len, @backingInt(cb.kind()) }));
+    const forward = Forward{ .store = store, .allocator = allocator, .cfg = cfg, .hidden = hidden, .inputs = inputs };
+    return (try plan_mod.runDetachedWith(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward)) orelse
+        runAudioLayers(cb, allocator, store, cfg, hidden, inputs, 0, cfg.block_count);
 }
