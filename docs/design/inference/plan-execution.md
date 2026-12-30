@@ -20469,7 +20469,7 @@ next is a model-lifetime device copy of the tower's weights:
 
 ## Gemma 4 E2B and E4B media on planned prefill, 2026-12-30
 
-Branch `plan-2106-mediaprefill`: plan-2106 2128962e59 with `plan-2106-gemma4-vision` (b5d16127f0) rebased under it.
+Branch `plan-2106-mediaprefill`: plan-2106 2128962e59 merged with `plan-2106-gemma4-vision` 136632069d.
 Image, audio and video requests for E2B and E4B on Metal now take planned
 prefill chunks and planned decode, like their text. The prepared media
 runtime, the decoder runtime's shared-KV prefill and the live executor no
