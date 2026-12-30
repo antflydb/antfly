@@ -1215,7 +1215,7 @@ pub fn estimateBaseModelLoadAdmission(
             );
         if (config) |resolved| {
             const plan = a4bGpuModelLoadAdmission(resolved, weights, backend_runtime.backend);
-            if (backend_runtime.backend != .metal or resolved.residency_mode != .resident or
+            if (backend_runtime.backend != .metal or
                 !@import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlotsAllowed()) return plan;
             const path = man.gguf_projector_path orelse return plan;
             return withMetalProjectorSlotAdmission(plan, std.math.cast(usize, try c_file.fileSize(man.allocator, path)) orelse return error.ResourceLimitExceeded);
@@ -1232,6 +1232,10 @@ pub fn estimateBaseModelLoadAdmission(
     if (backend_runtime.backend == .metal) {
         const host_source_bytes = metalQualifiedSpecialtyF32HostSourceBytes(man, weights);
         try addMetalResidentHostSource(&plan, host_source_bytes);
+        // The projector's prepared slots are the model's
+        // (`gemma4_native_plan.metalProjectorProviderSlots`).
+        if (man.gguf_projector_path) |path| if (@import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlotsAllowed())
+            return withMetalProjectorSlotAdmission(plan, std.math.cast(usize, try c_file.fileSize(man.allocator, path)) orelse return error.ResourceLimitExceeded);
     }
     return plan;
 }

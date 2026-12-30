@@ -711,7 +711,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     else
         try generation.formatMessages(allocator, &messages);
     defer allocator.free(rendered_prompt);
-    const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
+    // Media requests use the model's projector store, as the server's do:
+    // its tower matrices stay bound between requests instead of a copy each.
+    const prompt_projector = if (promptHasMedia(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
     var prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
@@ -10411,4 +10413,9 @@ test "prompt lookup CLI is local and never loads a draft model" {
     try std.testing.expect(selectedServerUrl(opts, "http://localhost:8080") == null);
     try std.testing.expectError(error.UnsupportedDiffusionOption, runDiffusionText(std.testing.allocator, std.testing.io, opts));
     try std.testing.expectError(error.ConflictingDraftSources, parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--draft-model", "draft" }));
+}
+
+fn promptHasMedia(messages: []const generation.Message) bool {
+    for (messages) |message| if (message.hasImages() or message.hasAudio() or message.video_bytes != null) return true;
+    return false;
 }
