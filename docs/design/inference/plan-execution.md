@@ -18789,6 +18789,73 @@ tests, GPT plain KV steps through a plan, and the plan rewrite tests.
   memory bound on wolfspider (2.98 GB against 2.55 GB) in a filtered test
   build. Not from this work.
 
+## Standalone CUDA producers move into lib/tile, 2026-12-29
+
+Branch `plan-2106-standalonemove` (on plan-2106 5ec71d99d2). The hand-written
+standalone CUDA producers under `src/ops/cuda/prototypes/` now live in
+`zig/lib/tile` modules that `tile-kernel-codegen` renders (whole files, or
+regions where a file already had tile regions), and model- or device-named
+images and exports take operation names. `cuda_standalone.zig` has a test
+that every image, family, producer and export is operation-named; the two
+Whisper-logits exports shared with the Metal hook are its only listed
+exception. All standalone PTX is NVCC 13.0.88 through
+`regen_cuda_standalone.py` on glowworm.
+
+Proof of each rename: the regenerated image equals the old image after the
+same symbol rename, including Itanium-mangled statics. These held byte for
+byte for attention_inputs, encoder_block, paged_attention_bf16 (was
+lighton_attention), gated_delta_recurrent (was lighton_recurrent),
+bf16_activation (was lighton_activation), routed_block_scaled_matvec (was
+..._sm120, 46 exports), encoder_decoder_f16 (was florence_fused), the paired
+Q6_K head (was gemma_decode_head) and unmasked_gqa_flash. The verbatim moves
+(dense_bf16_matvec, causal_relative_gqa_training,
+block_scaled_weight_decode, patch_transformer_bf16, merged_lora_q8,
+adamw_f32) kept their PTX. vision_projection_bf16 (was lighton_vision) is
+equal except for three unused rotary constant tables: the checked-in image
+was already stale against `rotary_program.cuh`.
+
+Two producers changed compiler or source, so outputs were compared on the
+GB10 instead:
+
+| replaced | by | result |
+|---|---|---|
+| hand-written `scalar_clamp.ptx` (no source) | lib/tile `precision_boundary_f32` | bit-identical for clamp, widen, non-finite flag, both term splits and the repairing projection finish (short, vector, scalar and F64 paths, NaN/inf/denormal inputs) |
+| Decider NVRTC 12.8 images | `segment_attention`, `grouped_delta_chunk`, `silu_product_f16` (NVCC 13.0) | same probabilities bit for bit as the NVRTC images (below) |
+
+Decider on the NVCC 13.0 producers (glowworm, Debug `decider-cuda-tests`
+of f00fd424c2 against this branch, the PyTorch eager fixtures of
+pplx-decider-flash-v1.2 captured by `decider/decider_reference.sh capture`
+and `long 8192`, shared GPU lane): the v1.2 parity test gives 0 flips and
+max_dprob 0.006729 (679 tokens) and 0.006184 (8,192 tokens) on both
+builds, and every printed option probability is bit-identical between them
+(47 on the short set, 15 at 8,192 tokens); 56 passed, 1 skipped, 0 failed.
+
+The Triton SM121 vision projection images (`projection_{gelu,residual}_sm121_*`,
+`projection_top1_bf16_*`) stay LightOnOCR-3's GELU, residual and top-1
+path. Their lib/tile replacement (`bf16_weight_rows_mma`, bit-identical
+outputs) is on `plan-2106-standalonemove` and is not merged: the top-1 head
+reaches parity, but GELU at K 768 and K 1,024 is still 1.03 to 1.20 times
+Triton between 256 and 8,192 rows, and the residual on small grids (BF16
+K 4,096, 256 to 512 rows) 1.09 to 1.16. Until then the standalone naming
+test lists the three Triton producers as legacy.
+
+What is not done:
+
+- Triton remains only for `paged_causal_prefill_f16.py` (d256), whose
+  callers are the Qwen4 hybrid decoder and an explicit `.mma` prefill
+  profile; the lib/tile `paged_causal_tiles` route already serves the
+  automatic profile. It goes with Qwen4's hybrid decoder.
+- The main-image renames (48 EmbeddingGemma 2 / Gemma 4 exports and two
+  header files) are on `plan-2106-mainimage-names-on-images` 7a014234f2 and
+  wait for the CUDA image owner's next regeneration round; the headers are
+  not yet lib/tile modules.
+- `video_preprocess.cu` (pinned NVRTC 11.8 image), the attention-match
+  kernels and `row_selection_f32.cu`'s Whisper-named exports (shared with
+  the Metal Whisper hook) were not moved. `memorilla_*` and
+  `dense_bf16_matvec`'s width suffixes were kept as static-schedule names.
+- `routed_block_scaled_projection.zig` still gates two fused MoE routes on
+  `compute_minor == 1` (GB10); left to the MoE owner.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
