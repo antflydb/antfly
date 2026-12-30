@@ -18,6 +18,7 @@ from hosted_catalog_recovery import (
     ColdReader,
     ContendedCounter,
     CrashRead,
+    PlacedTableReadiness,
     UnconfirmedIncrement,
     assert_mixed_document,
     assert_storage_error_transport,
@@ -890,6 +891,66 @@ class ComparisonTests(unittest.TestCase):
         ):
             with self.assertRaises(AssertionError):
                 placement_intents_complete([ready[0], invalid], ids)
+
+    def test_placement_waits_for_the_enrolled_table_to_activate(self):
+        enroll = Mock()
+        gate = PlacedTableReadiness()
+        voters = (100, 101, 102)
+        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        placed = {"name": "placed", "table_id": 7, "requires_statement_timeline": True}
+        view = {"tables": [placed], "status": {"metadata_incarnation": "abc"}}
+        for _ in range(2):
+            self.assertFalse(gate.ready(view, voters, stores, enroll))
+        enroll.assert_called_once_with("abc", voters)
+        placed["statement_timeline"] = {"activation_epoch": 1}
+        self.assertTrue(gate.ready(view, voters, stores, enroll))
+        for target, change in (
+            (placed, {"table_id": 8}),
+            (placed, {"requires_statement_timeline": False}),
+            (placed, {"statement_timeline": {"activation_epoch": 0}}),
+            (view["status"], {"metadata_incarnation": "abc2"}),
+            (stores[101], {"replica_root_incarnation": 888}),
+        ):
+            with patch.dict(target, change), self.assertRaises(AssertionError):
+                gate.ready(view, voters, stores, enroll)
+        enroll.assert_called_once_with("abc", voters)
+
+    def test_public_create_enrolls_before_the_first_installation(self):
+        gate = PlacedTableReadiness()
+        voters = tuple(range(100, 105))
+        stores = {i: {"replica_root_incarnation": i + 1} for i in voters}
+        enroll = Mock()
+        old = {"name": "physical:prior", "table_id": 3}
+        view = {"tables": [old], "status": {"metadata_incarnation": "abc"}}
+        gate.before_public_create(view, voters, stores, enroll)
+        enroll.assert_called_once_with("abc", voters)
+        gate.before_public_create(view, voters, stores, enroll)
+        self.assertIsNone(gate.placed(view))
+        with (
+            patch.dict(stores[104], {"replica_root_incarnation": 111}),
+            self.assertRaises(AssertionError),
+        ):
+            gate.enroll_once(view, voters, stores, enroll)
+        table = {
+            "name": "physical:placed",
+            "table_id": 7,
+            "requires_statement_timeline": True,
+        }
+        with self.assertRaises(AssertionError):
+            gate.placed({"tables": [old, table, {"name": "another", "table_id": 9}]})
+        view["tables"].append(table)
+        self.assertIs(gate.placed(view), table)
+        self.assertFalse(gate.ready(view, voters, stores, enroll))
+        table["statement_timeline"] = {"activation_epoch": 2}
+        self.assertTrue(gate.ready(view, voters, stores, enroll))
+        enroll.assert_called_once_with("abc", voters)
+
+    def test_placement_without_a_statement_timeline_needs_no_proof(self):
+        enroll = Mock()
+        gate = PlacedTableReadiness()
+        view = {"tables": [{"name": "placed", "table_id": 7}]}
+        self.assertTrue(gate.ready(view, (), {}, enroll))
+        enroll.assert_not_called()
 
     def test_retained_storage_counts_offline_voters_and_excludes_process_logs(self):
         with tempfile.TemporaryDirectory() as directory:

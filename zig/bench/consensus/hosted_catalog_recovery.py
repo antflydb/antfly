@@ -5852,6 +5852,72 @@ def check_register_history(operations):
         raise AssertionError(("no legal register write order", err.args[1])) from err
 
 
+class PlacedTableReadiness:
+    """Wait for the catalog to activate the same table on the enrolled roots."""
+
+    def __init__(self):
+        self.enrolled = None
+        self.pending = None
+        self.prior_tables = None
+
+    def before_public_create(self, snapshot, voters, stores, enroll):
+        self.enroll_once(snapshot, voters, stores, enroll)
+        if self.prior_tables is None:
+            self.prior_tables = {t["table_id"] for t in snapshot["tables"]}
+
+    def placed(self, snapshot):
+        if self.prior_tables is None:
+            return next((t for t in snapshot["tables"] if t["name"] == "placed"), None)
+        # Public names are resolved through SQL namespaces. The private
+        # catalog can expose only the physical name. This isolated fixture
+        # has exactly one creator until the workload begins.
+        created = [
+            t for t in snapshot["tables"] if t["table_id"] not in self.prior_tables
+        ]
+        assert len(created) <= 1, "ambiguous public table creation"
+        if not created:
+            return None
+        table = created[0]
+        assert table.get("logical_name", "placed") == "placed"
+        return table
+
+    def enroll_once(self, snapshot, voters, stores, enroll):
+        incarnation = snapshot["status"]["metadata_incarnation"]
+        roots = tuple((i, stores[i]["replica_root_incarnation"]) for i in voters)
+        identity = incarnation, roots
+        if self.enrolled is not None:
+            assert self.enrolled == identity, (
+                "catalog or root changed during activation"
+            )
+            return
+        enroll(incarnation, voters)
+        self.enrolled = identity
+
+    def ready(self, snapshot, voters, stores, enroll):
+        table = self.placed(snapshot)
+        if table is None:
+            assert self.pending is None, "placed table disappeared during activation"
+            return False
+        if not table.get("requires_statement_timeline", False):
+            assert self.pending is None, "placed table lost its statement requirement"
+            return True
+        fresh = self.enrolled is None
+        self.enroll_once(snapshot, voters, stores, enroll)
+        identity = table["table_id"]
+        if self.pending is None:
+            self.pending = identity
+            if fresh:
+                return False
+        assert self.pending == identity, (
+            "catalog, table or root changed during activation"
+        )
+        timeline = table.get("statement_timeline")
+        if timeline is None:
+            return False
+        assert timeline["activation_epoch"] > 0, timeline
+        return True
+
+
 def placement_intents_complete(intents, ids):
     """Accept only a complete, consistent voter set before starting the workload."""
     if not intents:
@@ -7417,7 +7483,9 @@ def assert_initial_placement(
                 voter: cluster.root / f"data-{voter}" / "data" / "replicas"
                 for voter in voters
             },
-            tuple(sorted(cluster.processes)),
+            (await_raft_metadata_leader(cluster),)
+            if metadata_backend == "raft"
+            else tuple(sorted(cluster.processes)),
         )
 
     def reconcile_replacement(
@@ -12537,6 +12605,8 @@ def assert_initial_placement(
 
         route = "/internal/v1/tables/placed"
         table_created = False
+        readiness = PlacedTableReadiness()
+        creation_status = None
         deadline = time.monotonic() + 90
         last = None
         while time.monotonic() < deadline and all(
@@ -12587,6 +12657,11 @@ def assert_initial_placement(
                     schema["relational_indexes"] = [
                         {"name": "by_label", "keys": [{"column": "label"}]}
                     ]
+                # The public CREATE waits for activation in the request.
+                # Its owners need their enrollment before that wait starts.
+                public_create = data_voters == 5 or voter_replacement == "cross-shard"
+                if public_create:
+                    readiness.before_public_create(last, ids, stores, enroll_voters)
                 if data_voters == 5:
                     public = stores[ids[0]]["api_url"] + "/db/v1"
                     definition = {"num_shards": 1, "tablespace_name": "five"}
@@ -12634,20 +12709,28 @@ def assert_initial_placement(
                             },
                         }[mixed_profile],
                     )
+                creation_status = status
                 if status == 426:
                     # Raft can elect before all metadata decoders report.
                     time.sleep(0.2)
                     continue
                 # A committed creation can still need placement repair. Wait
                 # for all five placements below without resubmitting the DDL.
-                if voter_replacement == "live-snapshot-repair" and status == 202:
+                if (
+                    public_create or voter_replacement == "live-snapshot-repair"
+                ) and status == 202:
                     assert json.loads(body) == {"status": "committed_repair_required"}
                 else:
-                    assert status == 201 or (
-                        (voter_replacement == "cross-shard" or data_voters == 5)
-                        and status == 200
-                    ), (status, body)
+                    assert status == 201 or (public_create and status == 200), (
+                        status,
+                        body,
+                    )
                 table_created = True
+                continue
+            # A complete placement can precede statement activation. Resolve
+            # the committed CREATE by observation before timing any writes.
+            if not readiness.ready(last, ids, stores, enroll_voters):
+                time.sleep(0.2)
                 continue
             intents = last["placement_intents"]
             if grouped_source:
@@ -12694,7 +12777,7 @@ def assert_initial_placement(
             # Poll within the existing setup deadline, outside timed work.
             if placement_intents_complete(intents, ids):
                 if mixed_profile != "custom_schema":
-                    placed = next(t for t in last["tables"] if t["name"] == "placed")
+                    placed = readiness.placed(last)
                     indexes = json.loads(placed["indexes_json"])
                     expected = set(MIXED_FULL_TEXT_INDEXES.get(mixed_profile, ()))
                     assert set(indexes) == expected, placed
@@ -13089,6 +13172,29 @@ def assert_initial_placement(
                     )
                     return intents
             time.sleep(0.2)
+        if not table_created:
+            registered = (
+                []
+                if last is None
+                else [s["store_id"] for s in last["stores"] if s["status_generation"]]
+            )
+            raise AssertionError(
+                f"CREATE did not complete (status={creation_status}, "
+                f"registered={registered}, expected={ids})"
+            )
+        if last is not None:
+            # Distinguish a stalled installation from a missing placement
+            # without dumping schemas or root enrollment material.
+            table = readiness.placed(last)
+            if table is None:
+                raise AssertionError("Committed placement has no catalog table")
+            if table.get("requires_statement_timeline") and not table.get(
+                "statement_timeline"
+            ):
+                raise AssertionError(
+                    f"Statement activation pending for table {table['table_id']} "
+                    f"on {len(last['placement_intents'])} placements"
+                )
         observed = None if last is None else last["placement_intents"]
         raise AssertionError(f"Data nodes did not report the placed shard: {observed}")
     except Exception as err:
