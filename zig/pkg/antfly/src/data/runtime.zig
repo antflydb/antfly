@@ -14194,7 +14194,7 @@ pub const DataServer = struct {
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, context);
         defer desc.deinit(alloc);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
         try target.validate();
         const at = try owner.residentRowTime(group, table, desc, timeline.lineage, context);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
@@ -15219,7 +15219,7 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.view() };
+        const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.statementView() };
         const digest = try target.catalogDigest(alloc);
         const route_digest = try target.admissionDigest(alloc);
         if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
@@ -15459,7 +15459,7 @@ pub const DataServer = struct {
         }
         const before = raft_proof orelse return error.ReadUnavailable;
         const commands = @import("statement_entry.zig");
-        const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
         try target.validate();
         const remaining = deadline -| self.dataRaftMonotonicNs();
         visit.enter(.observe, self.dataRaftMonotonicNs());
@@ -27775,7 +27775,7 @@ pub const DataServer = struct {
                 if (!barrier) _ = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
                 break :installed fence;
             } else try self.projectStatementGroupFence(a, table, group, budget, record.value.fence.statement_timeline);
-            const target = @import("statement_entry.zig").Target{ .table = table, .fence = &prepared, .descriptor = descriptor.view() };
+            const target = @import("statement_entry.zig").Target{ .table = table, .fence = &prepared, .descriptor = descriptor.statementView() };
             const previous = try record.value.target().admissionDigest(a);
             if (!std.meta.eql(previous, try target.admissionDigest(a))) return error.InvalidTimelineOwner;
             if (barrier) {
@@ -28180,7 +28180,7 @@ pub const DataServer = struct {
         phase = .descriptor;
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
         defer desc.deinit(alloc);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
         try target.validate();
         const verifier = owner.statementVerifier(group, table, desc, budget);
         if ((try verifier.statementBinding()).root != range.primary_root) return error.InvalidTimelineOwner;
@@ -28329,7 +28329,7 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         var desc = try owner.loadDescriptorFromRoutingSnapshot(a, group, table, view);
         defer desc.deinit(a);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
         try target.validate();
         const selected = for (plan.next.ranges) |range| {
             if (range.group == group) break range;
@@ -28590,7 +28590,7 @@ pub const DataServer = struct {
         const entries = @import("statement_entry.zig");
         var desc = try owner.loadDescriptorWithContext(a, group, table, request);
         defer desc.deinit(a);
-        const current = entries.Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const current = entries.Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
         const digest = try target.admissionDigest(a);
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const bytes = try prepareStatementSourceStep(a, store, owner, desc, target, record.value.bounds, budget, before.term, before.applied_index, grant, step, boundary, sequence, null);
@@ -28790,7 +28790,7 @@ pub const DataServer = struct {
         var desc = try owner.loadDescriptorWithContext(a, group, table, request);
         defer desc.deinit(a);
         const entries = @import("statement_entry.zig");
-        const current = entries.Target{ .table = table, .fence = target.fence, .descriptor = desc.view() };
+        const current = entries.Target{ .table = table, .fence = target.fence, .descriptor = desc.statementView() };
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const verifier = owner.statementVerifier(group, table, desc, budget);
         const binding = try verifier.statementBinding();
@@ -35900,7 +35900,7 @@ pub const DataServer = struct {
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
         defer desc.deinit(alloc);
-        const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.view() };
+        const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.statementView() };
         try target.validate();
         // ReadIndex and descriptor loading can overlap an idle close. Start
         // the exact observation interval only after both have completed.
@@ -38742,7 +38742,7 @@ pub const DataServer = struct {
         const encoded = if (stamped) try @import("statement_entry.zig").encodeOwnerControl(alloc, .{
             .table = table_name,
             .fence = &fence,
-            .descriptor = descriptor.view(),
+            .descriptor = descriptor.statementView(),
         }, body) else body;
         defer if (stamped) alloc.free(encoded);
         const durable = try self.durableDataRaftBatchProtocolVersion(group);

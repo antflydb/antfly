@@ -237,6 +237,9 @@ pub fn mountedAdmissionFailure(begins: bool, err: anyerror) anyerror {
 /// distinct RaftBatchWriteOutcomeUnknown outcome, which must pass through.
 pub fn mountedDelivery(result: anyerror!void) !void {
     result catch |err| return switch (err) {
+        // A sealed configuration refuses new proposals. Refresh routing on
+        // both local and forwarded requests before crossing the storage ABI.
+        error.ConfigurationSealed => error.TopologyChanged,
         error.MountedOwnerPending,
         error.TableNotMounted,
         error.ReadSlotUnavailable,
@@ -257,6 +260,7 @@ test "retained read client search cohort preserves uncertainty at the mounted de
         error.RaftBatchWriteOutcomeUnknown, error.DecisionConflict, error.EnrichmentWaitTimeout,
         error.DeadlineExceeded,             error.Canceled,         error.PreDispatchDecisionAdmissionUnavailable,
     }) |failure| try std.testing.expectError(failure, mountedDelivery(failure));
+    try std.testing.expectError(error.TopologyChanged, mountedDelivery(error.ConfigurationSealed));
     try mountedDelivery({});
 }
 

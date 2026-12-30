@@ -2773,6 +2773,15 @@ pub const ProvisionedKernelOwnerSource = struct {
             };
         }
 
+        /// The replicated route selects the group's current root. Each voter
+        /// advances its local handle generation independently on snapshot
+        /// installation. A local generation must never enter a route digest.
+        pub fn statementView(self: *const LoadedDescriptor) descriptor_contract.Descriptor {
+            var route = self.view();
+            route.lsm_root_generation = table_reads.backend_current_root_generation;
+            return route;
+        }
+
         fn readPoint(self: *const LoadedDescriptor) ReadPoint {
             return .{ .path = self.path, .descriptor = self.view(), .observation = self.catalog_observation };
         }
@@ -5235,6 +5244,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
+    // Resolve the authenticated current-root selector only at the local
+    // storage boundary. Opening a lease still checks the live generation,
+    // the full namespace, and the physical catalog of this voter.
+    fn statementApplyDescriptor(self: *const ProvisionedKernelOwnerSource, group: u64, route: descriptor_contract.Descriptor) !descriptor_contract.Descriptor {
+        if (route.lsm_root_generation != table_reads.backend_current_root_generation)
+            return error.InvalidTimelineOwner;
+        var local_descriptor = route;
+        local_descriptor.lsm_root_generation = self.visibleRootGeneration(group);
+        return local_descriptor;
+    }
+
     pub fn verifyStatementPredecessor(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -5242,7 +5262,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         prior: @import("../storage/data_raft_projection_wire.zig").StatementPredecessor,
     ) !void {
         const group = record.fence.route.group_id;
-        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, try self.statementApplyDescriptor(group, record.descriptor), false, record.installed);
         defer lease.deinit();
         try record.requireNativeCoverage(try lease.owner().timelineOwner(record.table, group), prior);
         lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5266,7 +5286,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !void {
         const record = &install.record;
         const group = record.fence.route.group_id;
-        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, try self.statementApplyDescriptor(group, record.descriptor), false, record.installed);
         defer lease.deinit();
         const timeline = try lease.owner().timelineOwner(record.table, group);
         try install.replayOrderedReplica(alloc, member, timeline, config);
@@ -5291,7 +5311,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
         defer if (rows) |body| alloc.free(body);
-        const descriptor = decoded.applyDescriptor(target.descriptor);
+        const descriptor = try self.statementApplyDescriptor(group_id, decoded.applyDescriptor(target.descriptor));
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, decoded.needsGraphReplayIndexes(), position);
         defer lease.deinit();
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, .{ .worker = worker, .client = decoded.client_receipt }) catch |err| {
@@ -19360,6 +19380,39 @@ test "committed owner apply preserves ambiguous outcomes at the earlier producer
         try std.testing.expectError(error.StorageReadTemporarilyUnavailable, preflight(err));
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.CommitVisibilityNotSatisfied, error.Canceled, error.RowPolicyDenied }) |err|
         try std.testing.expectError(err, preflight(err));
+}
+
+test "statement route survives local snapshot replacement without trusting a remote handle generation" {
+    const Fixture = struct {
+        fn visible(ptr: *anyopaque, group: u64) u64 {
+            std.debug.assert(group == 11);
+            return @as(*u64, @ptrCast(@alignCast(ptr))).*;
+        }
+    };
+    const a = std.testing.allocator;
+    var source = ProvisionedKernelOwnerSource.init(a, "unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    var generation: u64 = 0;
+    _ = source.withGroupVisibleRootGeneration(.{ .ptr = &generation, .visible_root_generation_for_group = Fixture.visible });
+    var descriptor: ProvisionedKernelOwnerSource.LoadedDescriptor = .{
+        .path = &.{},
+        .schema_json = &.{},
+        .indexes_json = &.{},
+        .generation = generation,
+        .identity = .{ .table_id = 7, .shard_id = 11, .range_id = 13 },
+    };
+    const installed = descriptor.statementView();
+    const old = descriptor.view();
+    try std.testing.expectEqualDeep(old, try source.statementApplyDescriptor(11, installed));
+    generation += 1;
+    descriptor.generation = generation;
+    try std.testing.expectEqualDeep(installed, descriptor.statementView());
+    const current = try source.statementApplyDescriptor(11, installed);
+    try std.testing.expectEqualDeep(descriptor.view(), current);
+    try std.testing.expect(old.lsm_root_generation != current.lsm_root_generation);
+    try std.testing.expectError(error.InvalidTimelineOwner, source.statementApplyDescriptor(11, current));
+    descriptor.identity.range_id += 1;
+    try std.testing.expect(!installed.identity.eql(descriptor.statementView().identity));
 }
 
 test "committed owner apply queues one catalog refresh for a blocked statement publication" {

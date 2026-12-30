@@ -1593,7 +1593,7 @@ pub const TableHost = struct {
                 // Read repair and profile activation precede the caller's row.
                 // The mount wraps uncertainty from the row proposal separately.
                 error.ReadUnavailable, error.StorageOwnerAdmissionPending, error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable => error.StorageReadTemporarilyUnavailable,
-                error.ConfigurationSealed, error.PreDispatchCatalogGenerationChanged => error.TopologyChanged,
+                error.PreDispatchCatalogGenerationChanged => error.TopologyChanged,
                 error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
                 else => err,
             };
@@ -2143,7 +2143,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, read.table)) return error.InvalidTimelineOwner;
-            const target: @import("statement_entry.zig").Target = .{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const target: @import("statement_entry.zig").Target = .{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.statementView() };
             try target.validate();
             const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
             if (remaining == 0) return error.DeadlineExceeded;
@@ -2298,7 +2298,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const route = try store.installedStatementRoute(a, group);
                 defer route.deinit();
                 const target = route.value.target();
-                const current = @import("statement_entry.zig").Target{ .table = verifier.table, .fence = target.fence, .descriptor = verifier.descriptor.view() };
+                const current = @import("statement_entry.zig").Target{ .table = verifier.table, .fence = target.fence, .descriptor = verifier.descriptor.statementView() };
                 if (!std.meta.eql(try current.admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
                 _ = try self.checkpoint_binding.?.placementFor(group, before.point.config.epoch, target.fence.*);
                 const binding = try verifier.statementBindingWithCancellation(context.cancellation);
@@ -2509,7 +2509,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config))
                 return error.InvalidTimelineOwner;
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            const target = @import("statement_entry.zig").Target{ .table = read.table, .descriptor = read.descriptor.view(), .fence = &read.fence };
+            const target = @import("statement_entry.zig").Target{ .table = read.table, .descriptor = read.descriptor.statementView(), .fence = &read.fence };
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const Capture = struct {
@@ -2594,7 +2594,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const record = try store.installedStatementRoute(alloc, group);
             defer record.deinit();
-            const target = @import("statement_entry.zig").Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const target = @import("statement_entry.zig").Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.statementView() };
             if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
             const verifier = read.verifierFor(group);
             const prefix = Activation.QuePaxaPrefix{
@@ -2630,7 +2630,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const bytes = try @import("statement_route.zig").encodeInstall(alloc, plan, accepted, .{
                 .table = read.table,
                 .fence = &read.fence,
-                .descriptor = read.descriptor.view(),
+                .descriptor = read.descriptor.statementView(),
             }, current.predecessor);
             defer alloc.free(bytes);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -2739,7 +2739,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const active = try projection.raftBatchProtocolVersionForRequest(group);
             if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
             const commands = @import("statement_entry.zig");
-            const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.statementView() };
             const installed = try projection.installedStatementRoute(alloc, group);
             defer installed.deinit();
             if (!std.meta.eql(try installed.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
@@ -3196,7 +3196,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, preflight_write) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
                 var checked = target;
-                checked.descriptor = verified.view();
+                if (verified.generation != read.descriptor.generation) return error.InvalidTimelineOwner;
+                checked.descriptor = verified.statementView();
                 if (!std.meta.eql(try checked.admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
                 // The structural digest intentionally ignores indexes. A
                 // replacement since observation requires a fresh proposal
