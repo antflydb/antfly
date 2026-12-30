@@ -7,100 +7,6 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
-## Verification after #2316
-
-[PR #2316](https://github.com/antflydb/antfly/pull/2316) merged at
-9acfc08b1a with the same tree as 24095f12c9. Keep 977aae4178 as the
-pre-change control for the comparison that started before the merge.
-These results describe the mainline controls and the original #2324
-fixture. The stacked branch must qualify its own combined tree after
-[#2300](https://github.com/antflydb/antfly/pull/2300) incorporates #2316.
-The optimized instrumentation build 07529a784b predates the pacing and
-Lite fixes. Run a separate series on their final tree. A build on which
-an injected failure never reaches the intended event cannot prove recovery.
-
-### Reader admission while the limiting shard is idle
-
-Between the early and late trials in `pair165a`, normal readers that
-started in one 3 ms interval sometimes finished admission far apart.
-For each group of four readers dispatched during the same 24-row
-replacement, compare the slowest and fastest admission. The p99
-differences for main, candidate, candidate and main were 38.35, 51.53,
-52.03 and 38.01 ms. The original samples did not separate waiting for an
-applied position from waiting out the retry interval. Measure the requested
-delay, actual elapsed time, overrun, registration, park, release and
-unconditional delay on the same request. A request interrupted by a
-notification can spend less than the delay it initially requested.
-
-The case in cd7c2f9da3 wakes the waiter at 750 µs of a 1 ms interval
-without advancing row visibility. The original logic scheduled a fresh
-2 ms wait. b5bb785188 charges the first wake and reader acquisition
-against the original interval. 2811a699b4 also exercises a 100 µs repin,
-a 350 µs repin, a subsequent watch on the new cursor and cancellation.
-The remaining waits should be 150 µs and zero respectively. 24095f12c9
-uses nanoseconds on the native clock as well. Verify time under the
-controlled clock separately from program latency under concurrent load.
-
-### Lite export after deferred reclamation
-
-On b876050596 two full Lite runs passed all 597 source checks and both
-restart probes. One of those logged a background catalog timeout. Two
-more runs lost one check each. The first failure exhausted a short
-test-only sync deadline. 146e1e382b tracks one submitted native job
-to completion and joins the worker before cleaning up its tables. The
-second failed on media search after all six native jobs completed. The
-retained reader reported `FileBusy` opening the image. The persisted
-checkpoint was ahead of the synced regionless visibility hint. Retrying
-a query or reopening the writer first would hide that condition.
-
-The storage regression in 0c9d1a44b3 keeps the writer lease while it
-opens the reader. 20bc0cdaf2 advances the folded checkpoint only when
-no pending overlay remains, then publishes the synced watermark.
-24095f12c9 reconciles an uncertain slot before a subsequent sync can
-release the writer. Verify cold and warm reads, a missed slot write,
-a failed visibility update followed by a second failure during handoff,
-and a bounded snapshot export followed by a newer committed row.
-The old image must still return the original row. Run the full Sources
-suite and restart probes after these storage checks pass.
-
-A separate allocator warning during vacuum involved counting references
-to pages whose successors had not yet been reserved. All 41 focused
-vacuum tests passed after 48b7cfd431. Keep these checks independent of
-the publication failure. The restore checks on 6edc9a482b passed all
-six targeted cases, 170 ranked cohort checks and one applied-prefix
-notification check.
-
-### Delivery and failover controls
-
-The isolated b876050596 server passed the four hourly failover and
-restore cases and the four cold merge variants. One of four held-page
-merge trials returned HTTP 503 (`distributed_query_unavailable`) on
-QuePaxa after replacing the metadata owner. This was the one-page case.
-The first data owner had returned a new published floor after an ordinary
-write. The second failed the first ranked `at_least` request for that
-floor after the merge finalized. Keep the original acknowledgement level
-and require one successful operation. A later passing response would not
-explain this failure.
-
-The same single-request check failed in one of six further runs of
-`test_statement_merge_resumes_after_metadata_owner_loss[one-page-quepaxa]`
-with `ANTFLY_TEST_HOLD_MERGE_PAGE=1` and `ANTFLY_STATEMENT_PHASES=1`.
-The first attempt failed during pinning. The second recorded
-`ConnectionRefused` on a retained RPC during admission, after 9.5 ms of
-acquisition and 16.6 ms of client time. The text of the transport error
-alone cannot establish the delivery state. Require explicit proof that
-no request was sent before changing the admission route.
-
-On both quorum protocols the remote revocation fixture failed to observe
-a completed ranked response. It watched the old query path. The new
-check uses the physical table identified by the pinned placement and
-requires a published page with the expected authorized IDs before
-changing the grant. The join check waits for the pinned right-hand page.
-After a revoked credential is rejected, no retained read may reach the
-owner. Both cases passed on the same server after changing the fixture.
-Run `test_remote_document_revocation.py` with a packaged `antfly` binary
-and `ANTFLY_E2E_QUEPAXA=1`. A skipped backend cannot qualify delivery.
-
 ## Follow-up recovery on main
 
 The control for [#2312](https://github.com/antflydb/antfly/pull/2312)
@@ -376,6 +282,134 @@ both methods reached all 1,200 slots in a four-thread timer-only
 control. This establishes a source of missed dispatches on the benchmark
 host. It does not attribute server wait time to the timer. Retain the
 client clocks, late dispatches and compiler exclusions in the verdict.
+
+## Verification after #2316
+
+[PR #2316](https://github.com/antflydb/antfly/pull/2316) merged at
+9acfc08b1a with the same tree as 24095f12c9. The new test clock shadowed
+the Zig function `repin` and blocked compilation. fb1d71d17a renamed the
+local variable to `repin_elapsed` in the merge included in 7c57786b03. Keep 977aae4178 as the
+pre-change control for the comparison that started before the merge.
+These results describe the mainline controls and the original #2324
+fixture. The stacked branch must qualify its own combined tree after
+[#2300](https://github.com/antflydb/antfly/pull/2300) incorporates #2316.
+The optimized instrumentation build 07529a784b predates the pacing and
+Lite fixes. Run a separate series on their final tree. A build on which
+an injected failure never reaches the intended event cannot prove recovery.
+
+### Hourly sentinel and the six rejected trials
+
+`series180a` used `--native-main --release-series --size release
+--reader-period-ms 100` on Stinkbug. The pre-merge baseline was
+977aae4178 and the instrumentation build was 07529a784b. The first pair
+had no host exclusions. The last four trials overlapped another compiler.
+Each trial confirmed 1,200 replacements. All 44,488 measured reads and
+both quiet histograms in each trial passed. All six then returned HTTP 400
+on submission of batch 1,201. None qualifies.
+
+The reader report loop used `name` as its timing variable. Its last
+value, `release`, replaced the table name captured by the write closure.
+The 960-row, four-shard control on the same 07529a784b executable recorded
+20 successful replacements on `hourly_activation` followed by a one-row
+POST to `/tables/release/batch`. The fix binds a single submitter when
+the table opens. With that change alone, the same control sent the final
+row to `/tables/hourly_activation/batch` and both new histograms passed.
+Compilation overlapped the latter run. This verifies routing only.
+
+Use the small comparison fixture with the production clock reduction and
+run `test_comparison_sentinel_uses_original_table_and_index_barrier` for
+both acknowledgment levels. The seed and final row must always use
+`full_index`. Keep the terminal event probe on the separate trace-enabled
+build. It observes no events on a timing binary built with
+`-Dstatement-terminal-trace=false`.
+
+### Reader admission while the limiting shard is idle
+
+Between the early and late trials in `pair165a`, normal readers that
+started in one 3 ms interval sometimes finished admission far apart.
+For each group of four readers dispatched during the same 24-row
+replacement, compare the slowest and fastest admission. The p99
+differences for main, candidate, candidate and main were 38.35, 51.53,
+52.03 and 38.01 ms. The original samples did not separate waiting for an
+applied position from waiting out the retry interval. Measure the requested
+delay, actual elapsed time, overrun, registration, park, release and
+unconditional delay on the same request. A request interrupted by a
+notification can spend less than the delay it initially requested.
+
+The ranked test on cd7c2f9da3 failed exactly this assertion. The case wakes the waiter at 750 µs of a 1 ms interval
+without advancing row visibility. The original logic scheduled a fresh
+2 ms wait. b5bb785188 charges the first wake and reader acquisition
+against the original interval. 2811a699b4 also exercises a 100 µs repin,
+a 350 µs repin, a subsequent watch on the new cursor and cancellation.
+The remaining waits should be 150 µs and zero respectively. 24095f12c9
+uses nanoseconds on the native clock as well. Verify time under the
+controlled clock separately from program latency under concurrent load.
+
+### Lite export after deferred reclamation
+
+The deferred reclamation tests on 0c9d1a44b3 failed in three ways. A
+regionless reader saw `FileBusy`, a mapped reader observed revision 10
+after 11 had synced, and an uncertain hint update produced the wrong
+outcome. With 20bc0cdaf2 included, cd7c2f9da3 passed all three test
+groups (35, 1 and 10 cases) with zero skips or leaks.
+
+On b876050596 two full Lite runs passed all 597 source checks and both
+restart probes. One of those logged a background catalog timeout. Two
+more runs lost one check each. The first failure exhausted a short
+test-only sync deadline. 146e1e382b tracks one submitted native job
+to completion and joins the worker before cleaning up its tables. The
+second failed on media search after all six native jobs completed. The
+retained reader reported `FileBusy` opening the image. The persisted
+checkpoint was ahead of the synced regionless visibility hint. Retrying
+a query or reopening the writer first would hide that condition.
+
+The storage regression in 0c9d1a44b3 keeps the writer lease while it
+opens the reader. 20bc0cdaf2 advances the folded checkpoint only when
+no pending overlay remains, then publishes the synced watermark.
+24095f12c9 reconciles an uncertain slot before a subsequent sync can
+release the writer. Verify cold and warm reads, a missed slot write,
+a failed visibility update followed by a second failure during handoff,
+and a bounded snapshot export followed by a newer committed row.
+The old image must still return the original row. Run the full Sources
+suite and restart probes after these storage checks pass.
+
+A separate allocator warning during vacuum involved counting references
+to pages whose successors had not yet been reserved. All 41 focused
+vacuum tests passed after 48b7cfd431. Keep these checks independent of
+the publication failure. The restore checks on 6edc9a482b passed all
+six targeted cases, 170 ranked cohort checks and one applied-prefix
+notification check.
+
+### Delivery and failover controls
+
+The isolated b876050596 server passed the four hourly failover and
+restore cases and the four cold merge variants. One of four held-page
+merge trials returned HTTP 503 (`distributed_query_unavailable`) on
+QuePaxa after replacing the metadata owner. This was the one-page case.
+The first data owner had returned a new published floor after an ordinary
+write. The second failed the first ranked `at_least` request for that
+floor after the merge finalized. Keep the original acknowledgement level
+and require one successful operation. A later passing response would not
+explain this failure.
+
+The same single-request check failed in one of six further runs of
+`test_statement_merge_resumes_after_metadata_owner_loss[one-page-quepaxa]`
+with `ANTFLY_TEST_HOLD_MERGE_PAGE=1` and `ANTFLY_STATEMENT_PHASES=1`.
+The first attempt failed during pinning. The second recorded
+`ConnectionRefused` on a retained RPC during admission, after 9.5 ms of
+acquisition and 16.6 ms of client time. The text of the transport error
+alone cannot establish the delivery state. Require explicit proof that
+no request was sent before changing the admission route.
+
+On both quorum protocols the remote revocation fixture failed to observe
+a completed ranked response. It watched the old query path. The new
+check uses the physical table identified by the pinned placement and
+requires a published page with the expected authorized IDs before
+changing the grant. The join check waits for the pinned right-hand page.
+After a revoked credential is rejected, no retained read may reach the
+owner. Both cases passed on the same server after changing the fixture.
+Run `test_remote_document_revocation.py` with a packaged `antfly` binary
+and `ANTFLY_E2E_QUEPAXA=1`. A skipped backend cannot qualify delivery.
 
 ## Earlier public recovery and placement checks
 
