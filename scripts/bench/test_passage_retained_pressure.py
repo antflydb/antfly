@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import pathlib
 import sys
@@ -278,6 +279,18 @@ class RetainedPressureTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "stage sampling"):
             comparison([detailed, traced])
+        previous = copy.deepcopy(detailed)
+        for p in previous["passes"]:
+            p["stage_io"] = {k: p["stage_io"][k] for k in pressure.TRAVERSAL_STAGES}
+        self.assertEqual(
+            1, comparison([previous])[0]["passes"][0]["stage_io"]["traversal"]["reads"]
+        )
+        with self.assertRaisesRegex(ValueError, "stage sampling"):
+            comparison([previous, detailed])
+        partial = copy.deepcopy(detailed)
+        del partial["passes"][0]["stage_io"]["ordered_postings"]
+        with self.assertRaisesRegex(ValueError, "incomplete stage"):
+            comparison([partial])
         with self.assertRaises(ValueError):
             pressure.stage_totals([row, detailed["passes"][0]])
         del detailed["passes"][0]["stage_io"]["mapping"]

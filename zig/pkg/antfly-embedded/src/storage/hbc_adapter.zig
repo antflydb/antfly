@@ -13316,6 +13316,9 @@ pub const HBCIndex = struct {
             return null;
         }
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return null;
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const prior_phase = SearchIo.enter(.centroid_load);
+        defer SearchIo.restore(prior_phase);
         // The hot online path layers only this immutable delta's changed
         // centroids over the parent generation's already-built directory.
         // This avoids rescanning the base segment and the complete delta chain
@@ -25862,6 +25865,9 @@ pub const HBCIndex = struct {
         const writable = !@typeInfo(@TypeOf(frontier)).pointer.attrs.@"const";
         const probes: if (writable) []Probe else []const Probe = frontier;
         if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const prior_phase = SearchIo.enter(.ordered_postings);
+        defer SearchIo.restore(prior_phase);
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
         if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
         const root = experimentalPostingRootState(generation) orelse return;
@@ -26025,6 +26031,11 @@ pub const HBCIndex = struct {
         req: SearchRequest,
     ) !void {
         if (!lease.deferred_flat_bandwidth) return;
+        // Sample once per frontier. Per-leaf cgroup polling would dominate
+        // warm requests and distort the scan being measured.
+        const SearchIo = @import("benchmark_device_io.zig").SearchIo;
+        const prior_phase = SearchIo.enter(.scan_admission);
+        defer SearchIo.restore(prior_phase);
         const generation = experimentalPostingGenerationFromTxn(txn) orelse
             return error.PostingWalMutationStoreUnavailable;
         if (lease.generation_identity != generation) return error.StalePublishedSnapshot;

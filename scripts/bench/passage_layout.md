@@ -2701,11 +2701,23 @@ Use one switch at a time against the unmodified policy.
 
 Set `ANTFLY_BENCH_RETAINED_STAGE_IO=1` for both arms of a single-caller
 Linux measurement. Sample the same cgroup and device at synchronous call
-boundaries. The three disjoint intervals are
+boundaries. The current meter separates the following intervals.
 
+* `filter` and `mapping` for eligibility and identity translation
+* `centroid_load` when loading a persisted flat routing directory
+* `scan_admission` for the selected frontier, including computing leaf costs,
+  planning adjacent reads and waiting for scan bandwidth
+* `ordered_postings` inside the admitted ordered-read operation
+* `traversal` for remaining routing, lookup and scoring work
 * `payload` inside exact batch reads, including calls outside reranking
 * `rerank` during external batch scoring, excluding those nested reads
+* `identity` and `projection` for hit resolution and document loading
 * `other` for the rest of the request
+
+These are nested scopes with exclusive counters. Sampling happens once at
+each boundary, avoiding per-leaf polling. A cache hit or a different HBC
+path may bypass a scope. The reporter accepts older three- and eight-stage
+receipts independently and rejects comparisons that mix layouts.
 
 The reporter checks that reads and bytes balance with each request total.
 These counters indicate when I/O was charged. Read-ahead, helper threads
@@ -3155,3 +3167,45 @@ The instrumented process measured 993 / 604 ms p95. Additional device
 sampling changes timing, so compare the cache policies using the
 matched runs above. All results here are diagnostics. Qualification
 immediately after ingestion with shipping defaults remains open.
+
+### Full HBC rewrites over a populated base
+
+Use the Linux memory-cycle worker and an idle VM. The seed counts toward
+`--rows`. The measured load starts after publishing a populated native
+base. It appends the remaining rows, waits for searchable convergence,
+then joins a full checkpoint at the stable tip. The serving DB continues
+its 500 ms schedule through publication. After that, the benchmark queries
+the new generation before and after maintenance, reopens and repeats.
+
+```sh
+seeded_pressure() {
+    python3 scripts/bench/passage_pressure.py "$BENCH" "$@" \
+        --rows 65536 --seed-rows 61440 --schedule controlled --route hbc \
+        --queries 20 --rate 300 --limit-mib 896
+}
+seeded_pressure plain.json
+seeded_pressure plan.json --control plain.json --enable FLATTEN_STAGES
+seeded_pressure inputs.json --control plain.json --enable FLATTEN_STAGES --enable FLATTEN_SCAN_INPUTS
+seeded_pressure nav.json --control plain.json --enable SST_NAVIGATION
+seeded_pressure page.json --control plain.json --enable FLATTEN_PAGE_PLAN
+```
+
+Inspect each exit status. A receipt with `no_planned_full_publication`
+does not establish the three-stage policy ran. The topology-only arm
+independently requires positive page calls and bytes on one full
+publication. The seeded receipt excludes initial and final shutdown
+publications. The `rewrite` interval is nested inside `load` and includes
+concurrent serving. It reports explicit consolidation time and device
+charges separately from automatic work that ran before catch-up. Do not
+add its counters to the outer interval. Time through publication includes
+checkpoint work that time to searchability excludes.
+
+For a short correctness check, set
+`ANTFLY_BENCH_PASSAGE_SCHEDULE=check-seed` on
+`zig build antfly-memory-cycle-test`. It checks eight interleaved filters
+over 6,144 seed rows and 2,048 inserts. All 100 IDs and scores must match
+before and after the rewrite and after reopen. In an isolated Linux
+cgroup with a populated device counter, also set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` and `ANTFLY_BENCH_RETAINED_STAGE_IO=1`
+to validate that the traversal subintervals balance with device totals.
+This extra instrumentation runs outside the timed pressure arms.

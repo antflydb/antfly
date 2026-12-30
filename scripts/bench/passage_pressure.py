@@ -57,6 +57,7 @@ TABLES = (
     "SST_COMPACT_PREFIXES",
     "FLATTEN_STAGES",
     "FLATTEN_SCAN_INPUTS",
+    "FLATTEN_PAGE_PLAN",
 )
 
 # Match vdb_scale's policy. This driver runs standalone on the VM.
@@ -457,6 +458,8 @@ def settings_for(enable, guard, io_aware):
         raise ValueError("compact prefixes require SST navigation")
     if "FLATTEN_SCAN_INPUTS" in enable and "FLATTEN_STAGES" not in enable:
         raise ValueError("additional scan inputs require FLATTEN_STAGES")
+    if "FLATTEN_PAGE_PLAN" in enable and "FLATTEN_STAGES" in enable:
+        raise ValueError("FLATTEN_STAGES already includes FLATTEN_PAGE_PLAN")
     flags = {
         "ANTFLY_EXPERIMENT_" + name: "1"
         for option in enable
@@ -478,7 +481,7 @@ def publication_activity(lines):
     counts = {kind: 0 for kind in ("full", "delta", "compact_deltas")}
     costs = {kind + "_bytes": 0 for kind in counts}
     advice = {stage: dict(calls=0, bytes=0) for stage in ("page", "directory", "scan")}
-    planned = 0
+    planned = page_planned = 0
     for line in lines:
         _, marker, tail = line.partition("passage_publication ")
         if not marker:
@@ -492,6 +495,9 @@ def publication_activity(lines):
         costs[kind + "_bytes"] += size
         if kind != "full":
             continue
+        page_planned += (
+            int(fields["page_plan_calls"]) > 0 and int(fields["page_plan_bytes"]) > 0
+        )
         complete = True
         for stage, counters in advice.items():
             for metric in counters:
@@ -499,7 +505,13 @@ def publication_activity(lines):
                 counters[metric] += amount
                 complete &= amount > 0
         planned += complete
-    return {**counts, **costs, "planned": planned, "advice": advice}
+    return {
+        **counts,
+        **costs,
+        "planned": planned,
+        "page_planned": page_planned,
+        "advice": advice,
+    }
 
 
 def navigation_activity(lines, flags):
@@ -530,10 +542,14 @@ def treatment_evidence(control, data):
         data.get("navigation") or {}
     ).get("loads"):
         missing.append("no_sst_index_loads")
-    if "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN" in flags and not data.get(
-        "publications", {}
-    ).get("planned"):
-        missing.append("no_planned_full_publication")
+    publications = data.get("publications", {})
+    if "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN" in flags:
+        if not publications.get("planned"):
+            missing.append("no_planned_full_publication")
+    elif "ANTFLY_EXPERIMENT_FLATTEN_PAGE_PLAN" in flags and not publications.get(
+        "page_planned"
+    ):
+        missing.append("no_topology_advice")
     if data.get("study", {}).get("name") == "certified":
         broad = data["study"]["unfiltered"]
         if (

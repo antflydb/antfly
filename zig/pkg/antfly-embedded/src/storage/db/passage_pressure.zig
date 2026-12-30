@@ -670,6 +670,17 @@ fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usi
             try db.sync(false);
         }
         try db.waitForCurrentSyncLevel(.full_index);
+        // Exercise the retained-index meter on generated data without
+        // adding any sampling to the timed pressure comparison.
+        const SearchIo = @import("../benchmark_device_io.zig").SearchIo;
+        const trace = seed_rows != 0 and platform.env.getenvBool("ANTFLY_BENCH_RETAINED_STAGE_IO");
+        var meter: SearchIo = undefined;
+        if (trace) {
+            meter = .{ .last = try Device.sample() orelse return error.MissingBenchmarkDevice };
+            try meter.attach();
+        }
+        defer if (trace) meter.detach();
+        const initial = if (trace) meter.last else undefined;
         for (&first, 0..) |*expected, q| {
             var work = Work{};
             var request = Sample{ .mode = "hbc", .interleaved = seed_rows != 0 };
@@ -681,6 +692,21 @@ fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usi
                 try std.testing.expectEqualSlices(u32, &expected.ids, &answer.ids);
                 try std.testing.expectEqualSlices(f32, &expected.scores, &answer.scores);
             }
+        }
+        if (trace) {
+            const end = try Device.sample() orelse return error.MissingBenchmarkDevice;
+            const totals = try meter.finish(end);
+            const delta = try end.difference(initial);
+            var reads: u64 = 0;
+            var bytes: u64 = 0;
+            inline for (@typeInfo(SearchIo.Totals).@"struct".field_names) |name| {
+                reads += @field(totals, name).reads;
+                bytes += @field(totals, name).bytes;
+            }
+            try std.testing.expect(totals.traversal.spans >= first.len);
+            try std.testing.expectEqual(delta.reads, reads);
+            try std.testing.expectEqual(delta.bytes, bytes);
+            emit("traversal_check", .{ .iteration = iteration, .device = delta, .stage_io = totals });
         }
     }
 }
