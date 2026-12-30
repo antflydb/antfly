@@ -26,16 +26,19 @@ import json
 import math
 import os
 import select
+import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from managed_lifecycle import read_secret
 from recovery import operations
 from recovery.authority import pin_file, read_bytes
-from recovery.evidence import VerificationError, remaining_seconds, unique_fields
+from recovery.evidence import remaining_seconds, unique_fields
 from recovery.generations import current_generations
 from recovery.operations import require
 
@@ -228,7 +231,42 @@ def implementation(plan, checkpoint):
 _MAX_PLAN_BYTES = 1024 * 1024
 
 
-def _streamed_plan(descriptor, deadline):
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default diagnostics may echo paths and raw option values.
+        raise ValueError("invalid operation arguments")
+
+
+@contextmanager
+def _interrupt_checks():
+    """Let an in-flight publication finish before observing a stop request."""
+    interrupted = False
+
+    def stop(_signal, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    def check():
+        if interrupted:
+            raise InterruptedError("operation interrupted")
+
+    previous = {}
+    try:
+        # Embedded callers may invoke main from a worker thread. Only the
+        # main thread can temporarily replace process signal handlers.
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(signum)
+                if handler is not None:
+                    signal.signal(signum, stop)
+                    previous[signum] = handler
+        yield check
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _streamed_plan(descriptor, deadline, check_interrupted=lambda: None):
     """Read one bounded plan from a private pipe under the invocation deadline."""
     require(not os.isatty(descriptor), "expected non-interactive plan input")
     poll = select.poll()
@@ -237,9 +275,13 @@ def _streamed_plan(descriptor, deadline):
     while True:
         # Drain a final partial write before accepting EOF. A producer which
         # still holds the pipe open must not outlive the controller deadline.
-        timeout = math.ceil(min(remaining_seconds(deadline), 60) * 1000)
+        # Python retries poll when a signal handler returns normally. Give
+        # a blocked producer a bounded interval between cancellation checks.
+        check_interrupted()
+        timeout = math.ceil(min(remaining_seconds(deadline), 0.25) * 1000)
         if not poll.poll(timeout):
             continue
+        check_interrupted()
         remaining_seconds(deadline)
         chunk = os.read(descriptor, min(65536, _MAX_PLAN_BYTES + 1 - len(data)))
         if not chunk:
@@ -248,8 +290,8 @@ def _streamed_plan(descriptor, deadline):
         require(len(data) <= _MAX_PLAN_BYTES, "plan exceeds size limit")
 
 
-def run(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def run(argv=None, *, check_interrupted=lambda: None):
+    parser = _Parser(description=__doc__)
     parser.add_argument("action", choices=(*operations.ACTIONS, "capabilities"))
     parser.add_argument("--plan", type=Path, help="plan file, or - for a private pipe")
     parser.add_argument("--state-dir", type=Path)
@@ -265,6 +307,7 @@ def run(argv=None):
         help="confirm required_approval for the verified predecessor, cohort or dependency audit",
     )
     args = parser.parse_args(argv)
+    check_interrupted()
     if args.action == "capabilities":
         return capabilities()
     if None in (args.plan, args.state_dir, args.controller_secret_file):
@@ -286,19 +329,18 @@ def run(argv=None):
     raw = (
         read_bytes(plan_pin, limit=_MAX_PLAN_BYTES)
         if plan_pin
-        else _streamed_plan(sys.stdin.fileno(), deadline)
+        else _streamed_plan(sys.stdin.fileno(), deadline, check_interrupted)
     )
+    check_interrupted()
     remaining_seconds(deadline)
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     del raw
-    require(
-        type(plan) is dict and operations.valid_operation_id(plan.get("operation_id")),
-        "invalid operation ID",
-    )
+    operations.validate_plan(plan)
     operator = read_secret(args.controller_secret_file)
     path = args.state_dir / (plan["operation_id"] + ".json")
 
     def current():
+        check_interrupted()
         require(
             current_generations([*plan_pin, *operator_pin]), "control input changed"
         )
@@ -344,25 +386,21 @@ def run(argv=None):
 
 
 def main(argv=None):
-    try:
-        report = run(argv)
-    except operations.OperationFailed as failure:
-        print(json.dumps(failure.report, sort_keys=True, allow_nan=False))
-        return 1
-    except (
-        KeyError,
-        ValueError,
-        TypeError,
-        OSError,
-        VerificationError,
-        RecursionError,
-    ) as exc:
-        # Never export arbitrary paths, provider errors or input values.
-        error = operations._error(exc)
-        print(json.dumps(dict(version=1, error=error, finished=False)))
-        return 1
-    print(json.dumps(report, sort_keys=True, allow_nan=False))
-    return 0
+    with _interrupt_checks() as check:
+        try:
+            report = run(argv, check_interrupted=check)
+        except operations.OperationFailed as failure:
+            print(json.dumps(failure.report, sort_keys=True, allow_nan=False))
+            return 1
+        except Exception as exc:
+            # Setup and revalidation can fail outside a claimed turn. Give
+            # the operator an invocation error without inventing a receipt
+            # or exporting private paths, provider errors or input values.
+            error = operations._error(exc)
+            print(json.dumps(dict(version=1, error=error, finished=False)))
+            return 1
+        print(json.dumps(report, sort_keys=True, allow_nan=False))
+        return 0
 
 
 if __name__ == "__main__":

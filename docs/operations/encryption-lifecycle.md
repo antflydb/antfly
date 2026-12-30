@@ -226,6 +226,19 @@ deadline. Only `advance` accepts multiple turns, up to 1024 under one deadline.
 Batches stop for cold rejoin or approval. Check the exit status and JSON
 `error` before proceeding.
 
+The CLI handles SIGINT and SIGTERM at the next safe boundary. A process
+waiting for a streamed plan checks at least every 250 ms while polling.
+An adapter already writing a batch can finish its write. If you receive
+`interrupted` or lose the response, read `status` with the same plan. Retry
+a claimed turn under its original operation ID and use the returned
+checkpoint for `--if-match`. The adapter reacquires admission and reconciles
+any saved dispatch before advancing. A signal alone sets no persistent
+pause or cancellation flag. Use `pause` to hold a job across invocations
+or `cancel` for cleanup before publication begins.
+
+Invalid arguments and setup failures return a versioned JSON error
+without the supplied values. Such an error has no new completion receipt.
+
 If a volume, provider or keyring becomes unavailable, the CLI can read
 `status`, `pause` or `resume` an existing unfinished checkpoint using the
 approved plan and controller secret. A pause takes effect between durable

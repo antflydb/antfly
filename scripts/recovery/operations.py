@@ -140,7 +140,8 @@ class Context:
         lifecycle.check_deadline(self.deadline)
 
 
-def describe(plan, adapter):
+def validate_plan(plan):
+    """Validate the common envelope before loading a provider or opening a slot."""
     require(
         type(plan) is dict
         and set(plan)
@@ -152,6 +153,20 @@ def describe(plan, adapter):
         and type(plan["spec"]) is dict,
         "invalid maintenance plan",
     )
+    limits = plan["limits"]
+    require(
+        type(limits) is dict
+        and set(limits) == {"max_rows", "memory_bytes", "max_bytes", "concurrency"}
+        and _number(limits["max_rows"], 1, 256)
+        and _number(limits["memory_bytes"], 4 * 1024**2, 1 << 50)
+        and _number(limits["max_bytes"])
+        and _number(limits["concurrency"], 1, MAX_VERIFIERS),
+        "invalid maintenance limits",
+    )
+
+
+def describe(plan, adapter):
+    validate_plan(plan)
     for field in ("operation", "backend", "spec"):
         require(
             getattr(adapter, field, plan[field]) == plan[field],
@@ -165,15 +180,7 @@ def describe(plan, adapter):
         members = plan["spec"].get("members")
         require(type(members) is list, "missing verification cohort")
         width = min(MAX_VERIFIERS, len(members))
-    require(
-        type(limits) is dict
-        and set(limits) == {"max_rows", "memory_bytes", "max_bytes", "concurrency"}
-        and _number(limits["max_rows"], 1, 256)
-        and _number(limits["memory_bytes"], 4 * 1024**2, 1 << 50)
-        and _number(limits["max_bytes"])
-        and _number(limits["concurrency"], 1, width),
-        "invalid maintenance limits",
-    )
+    require(limits["concurrency"] <= width, "invalid maintenance limits")
     # Reject a request that cannot fit even its declared inputs before
     # claiming a durable turn. Mutable inputs still need live admission.
     check_limits = getattr(adapter, "check_limits", None)
@@ -605,14 +612,6 @@ def _dispatch(cursor, adapter, deadline, check_current):
     state = cursor.state
     phase = state["phase"]
     plan = state["plan"]
-    # Publication may span multiple independently durable stores. The
-    # point of no return is the first intent, including lost replies.
-    cursor.save(
-        claimed=True,
-        attempts=state["attempts"] + 1,
-        error=None,
-        publication_started=state["publication_started"] or phase == "publish",
-    )
 
     def check():
         cursor.check()
@@ -698,6 +697,14 @@ def _dispatch(cursor, adapter, deadline, check_current):
         )
 
     try:
+        # The claim itself can become durable just as the invocation ends.
+        # Keep the first publication intent even if no adapter call followed.
+        cursor.save(
+            claimed=True,
+            attempts=state["attempts"] + 1,
+            error=None,
+            publication_started=state["publication_started"] or phase == "publish",
+        )
         ctx.check()
         # Replicated adapters acquire a fresh backend-owned fence on every
         # attempt. No leadership, learner or promotion authority is persisted.
@@ -725,7 +732,9 @@ def _dispatch(cursor, adapter, deadline, check_current):
     except Exception as exc:
         # Retain the exact input even after a committed, unacknowledged turn.
         cursor.check()
-        if cursor.state["claimed"]:
+        # A pre-replacement failure must never annotate an older retry's
+        # claim. Only a new, verified claim belongs to this attempt.
+        if cursor.state["claimed"] and cursor.state["attempts"] > state["attempts"]:
             failure = "deadline" if time.monotonic() >= deadline else _error(exc)
             cursor.save(error=failure)
             raise OperationFailed(cursor.report()) from exc
@@ -768,6 +777,7 @@ def run(
         and path.name == request["operation_id"] + ".json",
         "checkpoint must use the operation ID",
     )
+    validate_plan(request)
 
     def resolve_plan(saved):
         nonlocal adapter

@@ -17,10 +17,12 @@
 
 import json
 import os
+import signal
 import stat
 import time
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
 
 import pytest
@@ -40,6 +42,27 @@ def test_streamed_plan_needs_eof_before_the_deadline():
     finally:
         os.close(reader)
         os.close(writer)
+
+
+def test_waiting_for_streamed_plan_observes_a_stop_request(monkeypatch):
+    import encryption_operation as cli
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    class Poll:
+        def register(self, *args):
+            pass
+
+        def poll(self, timeout):
+            assert 0 < timeout <= 250
+            assert signal.getsignal(signal.SIGTERM) != previous
+            signal.raise_signal(signal.SIGTERM)
+            return []
+
+    monkeypatch.setattr(cli.select, "poll", Poll)
+    with cli._interrupt_checks() as check, pytest.raises(InterruptedError):
+        cli._streamed_plan(-1, time.monotonic() + 60, check)
+    assert signal.getsignal(signal.SIGTERM) == previous
 
 
 def after_receipt_sync(patch, phase, callback, *, dispatch=False):
@@ -145,6 +168,154 @@ def case(tmp_path):
         pin,
         partial(ops.run, plan, pin, operator_secret=os.urandom(32), adapter=owner),
     )
+
+
+@pytest.fixture
+def cli_turn(case, monkeypatch, capsys):
+    import encryption_operation as cli
+
+    owner, plan, pin, turn = case
+    route = (plan["backend"], plan["operation"], "")
+    capability = replace(cli.ROUTES[route], factory=lambda *_: owner)
+    monkeypatch.setitem(cli.ROUTES, route, capability)
+    path = pin.parent / "plan.json"
+    path.write_text(json.dumps(plan))
+    key = pin.parent / "controller.key"
+    key.write_bytes(turn.keywords["operator_secret"])
+    key.chmod(0o600)
+
+    def invoke(action, *options, code=0):
+        args = [
+            action,
+            "--plan",
+            str(path),
+            "--state-dir",
+            str(pin.parent),
+            "--controller-secret-file",
+            str(key),
+            *options,
+        ]
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            assert cli.main(args) == code
+        finally:
+            assert all(signal.getsignal(s) == h for s, h in saved.items())
+        output = capsys.readouterr()
+        assert not output.err
+        assert str(pin.parent) not in output.out and "private" not in output.out
+        return json.loads(output.out)
+
+    return invoke
+
+
+def test_cli_redacts_argument_and_setup_failures(cli_turn, case):
+    owner, _, pin, _ = case
+    rejected = {"version": 1, "error": "rejected", "finished": False}
+    assert cli_turn("private-action", code=1) == rejected
+    assert cli_turn("advance", "--max-turns", "private", code=1) == rejected
+
+    def fail():
+        raise RuntimeError("private provider diagnostic")
+
+    owner.describe = fail
+    assert cli_turn("advance", code=1) == dict(rejected, error="adapter")
+    assert not pin.exists()
+
+
+@pytest.mark.parametrize("invalid", [{"backend": []}, {"spec": []}, {"limits": {}}])
+def test_invalid_plan_rejected_before_adapter_or_checkpoint(case, invalid):
+    _, plan, pin, turn = case
+    with pytest.raises(ValueError, match="invalid maintenance"):
+        ops.run(
+            dict(plan, **invalid),
+            pin,
+            operator_secret=turn.keywords["operator_secret"],
+            adapter_factory=lambda: pytest.fail("loaded provider for an invalid plan"),
+        )
+    assert not pin.exists()
+
+
+def test_cli_restores_handlers_and_preserves_unhandled_crash(cli_turn, case):
+    owner, _, _, _ = case
+    owner.interrupt = "validate"
+    with pytest.raises(Crash):
+        cli_turn("advance")
+    saved = cli_turn("status")
+    assert saved["claimed"] and saved["error"] is None
+    assert cli_turn("advance")["turns"] == 1
+    assert owner.started == [("validate", False), ("validate", True)]
+
+
+@pytest.mark.parametrize("signum", (signal.SIGINT, signal.SIGTERM))
+def test_cli_interrupt_during_publication_reconciles_one_writer(cli_turn, case, signum):
+    owner, _, pin, _ = case
+    ready = cli_turn("advance", "--max-turns", "5")
+    assert ready["phase"] == "publish"
+    written = []
+    previous = signal.getsignal(signum)
+
+    def publish(ctx, data):
+        if not ctx.dispatched():
+            assert not ctx.retry
+            ctx.before_dispatch()
+            assert signal.getsignal(signum) != previous
+            signal.raise_signal(signum)
+            # No asynchronous exception may split this simulated mutation.
+            written.append(ctx.operation_id)
+        else:
+            assert ctx.retry and written == [ctx.operation_id]
+        return ops.Step(data, evidence={"published": True})
+
+    owner.publish = publish
+    failed = cli_turn("advance", "--max-turns", "5", code=1)
+    assert failed["error"] == "interrupted" and failed["claimed"]
+    assert failed["turns"] == ready["turns"] and failed["phase"] == "publish"
+    assert failed["progress_sha256"] == ready["progress_sha256"]
+    assert failed["evidence"] == ready["evidence"]
+    assert ops._DISPATCH in json.loads(pin.read_bytes())["state"]["data"]
+    assert cli_turn("cancel", code=1)["error"] == "rejected"
+    assert cli_turn("status") == failed
+    recovered = cli_turn("advance", "--if-match", failed["checkpoint_sha256"])
+    assert recovered["phase"] == "retire" and not recovered["claimed"]
+    assert recovered["evidence"]["publish"] == {"published": True}
+    assert written == [ready["plan"]["operation_id"]]
+
+
+def test_interrupt_after_claim_sync_reports_only_the_adopted_attempt(
+    case, cli_turn, monkeypatch
+):
+    owner, _, pin, _ = case
+    persist = ops.publish_checkpoint_bytes
+    previous = signal.getsignal(signal.SIGINT)
+
+    def save(directory, path, expected, **options):
+        state = json.loads(expected)["state"]
+        if state["claimed"] and not state["error"]:
+            assert signal.getsignal(signal.SIGINT) != previous
+            if state["attempts"] == 1:
+                generation = persist(directory, path, expected, **options)
+                signal.raise_signal(signal.SIGINT)
+                return generation
+            signal.raise_signal(signal.SIGINT)
+        return persist(directory, path, expected, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ops, "publish_checkpoint_bytes", save)
+        failed = cli_turn("advance", code=1)
+        assert failed["error"] == "interrupted" and failed["claimed"]
+        assert failed["attempts"] == 1 and failed["turns"] == 0
+        before = pin.read_bytes()
+        # The second attempt ended before replacement. It cannot claim
+        # the previous failure as its own or advance the journal.
+        assert cli_turn("advance", code=1) == {
+            "version": 1,
+            "error": "interrupted",
+            "finished": False,
+        }
+        assert pin.read_bytes() == before and not owner.started
+    assert cli_turn("status") == failed
+    assert cli_turn("advance")["phase"] == "prepare"
+    assert owner.started == [("validate", True)]
 
 
 @pytest.mark.parametrize("phase", ops.PHASES[1:])
