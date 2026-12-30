@@ -46244,8 +46244,15 @@ test "db DAG catalog activation accepts only the promoted receiver and physical 
     successor.generation += 1;
     try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
     try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, checkpoint);
     try manager.clearActiveIndexRootPointer(canonical);
     try std.testing.expectError(error.InvalidIndexRootPointer, manager.activeIndexSelectionForConfig(cfg));
+    // A missing locator is not proof that its attested shadow is garbage.
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const recovered = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(recovered.path);
+    try std.testing.expectEqualStrings(target, recovered.path);
 }
 
 test "native pointer validation rejects interrupted activation and preserves legacy generations" {

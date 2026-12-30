@@ -15842,6 +15842,11 @@ test "distributed txn external coordinator freezes authority and resumes every l
             try std.testing.expectEqual(@as(usize, 2), request.participants.len);
             if (self.unsupported_ack) return error.UnsupportedOperation;
             self.acknowledgements += 1;
+            if (self.handoff_error == error.CommitDecisionUnknown) {
+                // A peer completed the cleanup before our ACK came back.
+                _ = try advance(raw, allocator, self.record, .handoff);
+                return self.handoff_error;
+            }
         }
         fn acknowledgeLocal(raw: *anyopaque, allocator: std.mem.Allocator, group: u64, table: []const u8, request: TxnAcknowledgeRequest) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -16073,7 +16078,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         graph.operation_id = graph.txn_id;
         graph.manifest_digest = try external_registry.manifestDigest(a, &graph_parts, graph.metadata_incarnation);
         const graph_owner = try graph.owner(a);
-        for ([_]anyerror{ error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown }) |lost| {
+        for ([_]anyerror{ error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown, error.CommitDecisionUnknown }) |lost| {
             for ([_]u64{ 0, 2 }) |repair| {
                 var delivered: Harness = .{ .handoff_error = lost, .record = .{
                     .identity = graph,
@@ -16165,7 +16170,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         authority.read = Harness.read;
 
         authority.advance = Harness.loseHandoff;
-        for ([_]anyerror{ error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown }) |lost| {
+        for ([_]anyerror{ error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown, error.CommitDecisionUnknown }) |lost| {
             race = .{ .record = prepared, .handoff_error = lost };
             try std.testing.expectError(lost, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
             try std.testing.expectEqual(.retired, race.record.phase);

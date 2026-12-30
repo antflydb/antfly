@@ -221715,9 +221715,41 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
         recovery.open_mode = .writer_no_replay;
         db = try DB.open(alloc, source_path, recovery);
         open = true;
-        const result = try db.advanceIndexRepairIntent(alloc, id, .{});
+        // Lose the successor between sampling the progress-v2 cursor
+        // and sampling the repair pin. Neither sample alone is stale.
+        const Rollback = struct {
+            database: *DB,
+            repair_id: u128,
+            result: ?DB.IndexRepairAdvanceResult = null,
+
+            fn duringClamp(raw: *anyopaque, allocator: Allocator) anyerror!u64 {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try std.testing.expect(self.result == null);
+                self.result = try self.database.advanceIndexRepairIntent(allocator, self.repair_id, .{});
+                return local_mutation.extraConsumerMinAppliedSequenceCallback(self.database.async_context, allocator);
+            }
+        };
+        var rollback = Rollback{ .database = &db, .repair_id = id };
+        {
+            const store = db.core.store;
+            store.setExtraConsumerProgressProvider(&rollback, Rollback.duringClamp);
+            defer store.setExtraConsumerProgressProvider(db.async_context, local_mutation.extraConsumerMinAppliedSequenceCallback);
+            store.requestRetirement(target + 1);
+            const retired = try store.serviceRetirement(alloc, true, .{});
+            try std.testing.expect(retired.retired_through <= predecessor.applied_sequence);
+        }
+        const result = rollback.result orelse return error.TestUnexpectedResult;
         try std.testing.expect(!result.terminal);
         try std.testing.expect(result.attempted and result.deferred);
+        {
+            _ = try db.core.store.serviceRetirement(alloc, true, .{});
+            const remaining = try db.core.store.iterateReplayFrom(alloc, target);
+            defer {
+                for (remaining) |*record| record.deinit(alloc);
+                alloc.free(remaining);
+            }
+            try std.testing.expect(remaining.len > 0 and remaining[0].sequence == target);
+        }
         const previous = try db.core.index_manager.captureActiveIndexRootPointer(cfg.name);
         defer if (previous) |path| alloc.free(path);
         try std.testing.expectEqualDeep(adopted, previous);
