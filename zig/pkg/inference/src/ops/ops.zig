@@ -1362,6 +1362,28 @@ pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
 /// backend's `moeRoutedExperts` prefers, once at load. Values and their
 /// products are unchanged; only the byte order is. Returns false where the
 /// backend keeps the checkpoint order.
+/// Prepare a BF16 vocabulary head `[out_width, in_width]` for `greedyHead`
+/// (a backend copy in its matvec layout and a coarse shortlist). The weight
+/// itself is unchanged.
+pub const PrepareGreedyHeadRequest = struct {
+    weight: CT,
+    in_width: u32,
+    out_width: u32,
+};
+
+/// The argmax of `softcap(input @ weight^T)` for each of `rows` BF16 input
+/// rows, over a head prepared with `prepareGreedyHead`: a coarse shortlist
+/// bounds which outputs may win and the winner comes from exact BF16 dots,
+/// so no `[rows, out_width]` logits are written.
+pub const GreedyHeadRequest = struct {
+    input: CT,
+    weight: CT,
+    rows: u32,
+    in_width: u32,
+    out_width: u32,
+    softcap: f32,
+};
+
 pub const PrepareBlockScaledExpertsRequest = struct {
     values: CT,
     scales: CT,
@@ -4612,6 +4634,9 @@ pub const ComputeBackend = struct {
         /// A vision encoder's bidirectional attention (`VisionAttentionRequest`).
         visionAttention: ?*const fn (ctx: *anyopaque, request: *const VisionAttentionRequest) anyerror!?CT = null,
         prepareBlockScaledExperts: ?*const fn (ctx: *anyopaque, request: *const PrepareBlockScaledExpertsRequest) anyerror!bool = null,
+        /// Head preparation and greedy choice (`GreedyHeadRequest`).
+        prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
+        greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
         pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
         /// Three-way BF16 residual sum (`ResidualSum3Request`).
@@ -9217,6 +9242,17 @@ pub const ComputeBackend = struct {
     pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
         const op = self.vtable.bf16Linear orelse return null;
         return op(self.ptr, request);
+    }
+
+    pub fn prepareGreedyHead(self: *const ComputeBackend, request: *const PrepareGreedyHeadRequest) !bool {
+        const op = self.vtable.prepareGreedyHead orelse return false;
+        return op(self.ptr, request);
+    }
+
+    /// Null when the backend has no greedy head or `weight` was not prepared.
+    pub fn greedyHead(self: *const ComputeBackend, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) !?[]u32 {
+        const op = self.vtable.greedyHead orelse return null;
+        return op(self.ptr, request, allocator);
     }
 
     pub fn prepareBlockScaledExperts(self: *const ComputeBackend, request: *const PrepareBlockScaledExpertsRequest) !bool {
