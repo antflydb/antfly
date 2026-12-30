@@ -2737,14 +2737,6 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     const features = features_list[0];
     const cohort = features_list.len > 1;
 
-    // As for the vision tower: Gemma 4 generation reduces norm rows across a
-    // SIMD group; EmbeddingGemma 2 keeps its qualified scalar row order.
-    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-    const audio_row_norm = if (comptime @import("build_options").enable_metal) store.gguf != null and Metal.setVisionRowNorm(cb, true) else false;
-    defer if (comptime @import("build_options").enable_metal) if (audio_row_norm) {
-        _ = Metal.setVisionRowNorm(cb, false);
-    };
-
     var profile = AudioProfile{ .cb = cb };
     const profile_enabled = gemma4AudioMetalProfileEnabled();
     const previous_profile = active_audio_profile;
@@ -2760,15 +2752,6 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
         if (features.resident) |tensor| try embeddingGemma2StageTensor(cb, allocator, "audio_features", tensor) else try embeddingGemma2Stage(allocator, "audio_features", features.data);
     }
     audioProfileMark(.features);
-
-    // Its projections take the MPP tensor-op tiles, as the vision tower's do.
-    const audio_mpp = if (comptime @import("build_options").enable_metal)
-        audio_row_norm and Metal.setVisionMppProjections(cb, true)
-    else
-        false;
-    defer if (comptime @import("build_options").enable_metal) if (audio_mpp) {
-        _ = Metal.setVisionMppProjections(cb, false);
-    };
 
     // From the conv stack to the output projection every op runs on device
     // over device-resident inputs: keep them in one Metal frame so the
@@ -5384,22 +5367,6 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
         cache_scope = try stage.visionCache(cb, .{ .batch = batch, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .source_sequence = source_sequence, .allow_yield = output == null }, &.{&hidden});
     };
     defer cache_scope.close();
-    // Gemma 4 generation towers reduce wide norm rows across a SIMD group;
-    // EmbeddingGemma 2 keeps its qualified scalar row order.
-    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-    const vision_row_norm = if (comptime @import("build_options").enable_metal) store.gguf != null and Metal.setVisionRowNorm(cb, true) else false;
-    defer if (comptime @import("build_options").enable_metal) if (vision_row_norm) {
-        _ = Metal.setVisionRowNorm(cb, false);
-    };
-    // The tower's projections take the MPP tensor-op tiles: warm image TTFT
-    // on an M4 Max E2B 300 -> 269 ms, E4B 425 -> 395 ms, the same text.
-    const vision_mpp = if (comptime @import("build_options").enable_metal)
-        vision_row_norm and Metal.setVisionMppProjections(cb, true)
-    else
-        false;
-    defer if (comptime @import("build_options").enable_metal) if (vision_mpp) {
-        _ = Metal.setVisionMppProjections(cb, false);
-    };
     if (cfg.embedding_gemma2_f32_attention) if (cb.vtable.embeddingRotaryPrepare) |prepare| try prepare(cb.ptr, .{ .vision = true, .dim = @intCast(cfg.vision_hidden / cfg.head_count), .x = @intCast(geometry.grid_x), .y = @intCast(geometry.grid_y), .theta = cfg.rope_theta });
     const previous = cb.requireVisionWorkspace(cfg.require_prepared_vision);
     defer _ = cb.requireVisionWorkspace(previous);
@@ -14857,18 +14824,6 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
     const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch };
-    // DIAGNOSTIC: the source tower's Metal schedule toggles.
-    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
-    const diag_toggles = comptime @import("build_options").enable_metal;
-    const toggles = platform.env.getenvSlice("ANTFLY_G4V_DIAG_TOGGLES") orelse "";
-    const row_norm = if (diag_toggles) std.mem.indexOf(u8, toggles, "row") != null and Metal.setVisionRowNorm(cb, true) else false;
-    defer if (diag_toggles) if (row_norm) {
-        _ = Metal.setVisionRowNorm(cb, false);
-    };
-    const mpp = if (diag_toggles) std.mem.indexOf(u8, toggles, "mpp") != null and Metal.setVisionMppProjections(cb, true) else false;
-    defer if (diag_toggles) if (mpp) {
-        _ = Metal.setVisionMppProjections(cb, false);
-    };
     // Native runs the ops eagerly, one layer's converted weights at a time.
     const planned = plan_mod.requested() and cb.kind() != .native;
     var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
@@ -14887,16 +14842,16 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     const forward = Forward{ .store = store, .weights = &weights, .allocator = allocator, .cfg = cfg, .input = input };
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
-    if (platform.env.getenvBool("ANTFLY_G4V_DIAG_NO_REWRITES")) options.rewrites = &.{};
+    // Backend rewrites (Metal's norm and residual fusions) bought nothing for
+    // the tower and changed its bits: E2B 280 tokens 153.4 ms with and
+    // without them on an M4 Max.
+    options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67347674);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
-    var diag_frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and platform.env.getenvBool("ANTFLY_G4V_DIAG_FRAME"));
-    defer diag_frame.deinit();
     const projected = if (planned)
         (try plan_mod.runDetachedWith(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
     else
         try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
-    if (diag_frame.owns) try diag_frame.finish();
     return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
 }
 

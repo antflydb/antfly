@@ -1847,8 +1847,6 @@ typedef struct antfly_metal_decode_runtime {
     // Paged-attention block tables too long for setBytes, by content.
     id<MTLBuffer> block_table_buffers[4];
     uint32_t block_table_buffer_next;
-    // A vision tower's projections take the MPP tensor-op tiles (rows >= 32).
-    bool vision_mpp_projections;
     id<MTLLibrary> precise_library;
     id<MTLComputePipelineState> moe_slot_activation_pack_f32_pipeline;
     // The legacy precise slot may contain a fast fallback. Strict consumers
@@ -2216,9 +2214,6 @@ typedef struct antfly_metal_decode_runtime {
     /// Q6_K matrix kernels (`antfly_metal_configure_high_row_mm`) takes them
     /// for any shape.
     BOOL high_row_mm_model_enabled;
-    /// Gemma 4 vision and audio rows (`antfly_metal_configure_vision_row_norm`)
-    /// reduce each RMS norm row across a SIMD group instead of on one lane.
-    BOOL vision_row_norm_model_enabled;
     BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
@@ -29605,22 +29600,7 @@ int antfly_metal_configure_high_row_mm(antfly_metal_decode_runtime *runtime, int
     return 0;
 }
 
-int antfly_metal_configure_vision_row_norm(antfly_metal_decode_runtime *runtime, int enable) {
-    if (runtime == NULL) return -1;
-    runtime->vision_row_norm_model_enabled = enable != 0;
-    return 0;
-}
-
 static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime *runtime);
-
-// Scoped by a vision tower: its BF16 projections over many rows take the MPP
-// tensor-op tiles (F32 activations, F32 accumulation) where the shape has one.
-int antfly_metal_configure_vision_mpp_projections(antfly_metal_decode_runtime *runtime, int enable) {
-    if (runtime == NULL) return -1;
-    if (enable) antfly_metal_initialize_lightonocr3_mpp(runtime);
-    runtime->vision_mpp_projections = enable != 0;
-    return 0;
-}
 
 int antfly_metal_configure_prefill_sg(antfly_metal_decode_runtime *runtime, int enable) {
     if (runtime == NULL) return -1;
@@ -42544,12 +42524,6 @@ uint32_t antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(
     size_t rows,
     size_t hidden_size
 ) {
-    // Media towers that declared SIMD-reduced row norms take them for head
-    // norms too (64 wide, one row per head and patch): a scalar lane per row
-    // took ~205 us for a vision layer's 29k query rows.
-    if (runtime != NULL && runtime->vision_row_norm_model_enabled && rows >= 1u && rows <= 32768u &&
-        hidden_size >= 32u && (hidden_size % 4u) == 0u && runtime->rms_norm_rows_simd4_reduce_pipeline != nil &&
-        runtime->rms_norm_rows_simd4_reduce_pipeline.threadExecutionWidth == 32u) return 32u;
     if (runtime == NULL || !runtime->embeddinggemma2_rms_norm_enabled ||
         runtime->rms_norm_rows_simd4_reduce_pipeline == nil ||
         runtime->rms_norm_rows_simd4_reduce_pipeline.threadExecutionWidth != 32u ||
@@ -54257,8 +54231,15 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     // Qualify that owned command buffer just as the sixteen-row head does.
     const bool wide_head = wide_rows && out_dim == 248320 && (in_dim == 1024 || in_dim == 2560);
     const bool small_rows = small_default || wide_decode || wide_head || short_prefill;
-    const bool vision_rows = runtime->vision_mpp_projections && rows >= 32;
-    if (!(antfly_metal_lightonocr3_fast_projections(runtime) || vision_rows) || (rows < 32 && !small_rows) || rows > 16384 ||
+    // Every BF16 projection over at least 32 rows whose widths keep the
+    // tensor-op tiles' row strides aligned takes them, whichever model calls
+    // it (Gemma 4 vision towers: 182 -> 153 ms for a 280-token image on an
+    // M4 Max). The F32 activations and F32 accumulation are the SIMD-group
+    // kernel's.
+    const bool aligned_rows = rows >= 32 && rows <= 16384 && in_dim % 16 == 0 && out_dim % 16 == 0 &&
+        runtime->linear_weight_dtypes[slot] == ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16;
+    if (aligned_rows) antfly_metal_initialize_lightonocr3_mpp(runtime);
+    if (!(antfly_metal_lightonocr3_fast_projections(runtime) || aligned_rows) || (rows < 32 && !small_rows) || rows > 16384 ||
         input_offset % 16 != 0 ||
         output_offset % 4 != 0 || runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16)
         return 0;
@@ -54273,10 +54254,10 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
                        (in_dim == 1024 && (out_dim == 1024 || out_dim == 3072 || out_dim == 4096)) ||
                        (in_dim == 4096 && (out_dim == 1024 || out_dim == 2560 || out_dim == 4096)) ||
                        (in_dim == 9216 && out_dim == 2560) ||
-                       // A 1152-wide vision tower with a 4304-wide FFN (the Gemma 4 26B projector),
-                       // inside a vision projection scope: 2,430 rows take the 32x64 tensor-op tile at
-                       // about 7.6 TFLOPS on an M4 Max against 4.5 for the SIMD-group BF16 kernel.
-                       (vision_rows && ((in_dim == 1152 && (out_dim == 1152 || out_dim == 4304)) || (in_dim == 4304 && out_dim == 1152)));
+                       // Any aligned BF16 projection over 32 or more rows (a 1152-wide
+                       // tower's 2,430 rows: about 7.6 TFLOPS on an M4 Max against 4.5
+                       // for the SIMD-group BF16 kernel).
+                       aligned_rows;
     if (!shape)
         return 0;
     const bool n32 = (in_dim == 4096 && out_dim == 4096) ||
