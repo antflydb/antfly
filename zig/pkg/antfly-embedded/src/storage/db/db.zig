@@ -35353,12 +35353,14 @@ pub const DB = struct {
         // configured indexes are opened. Materialize those durable artifacts
         // before repairing reverse edges; rebuilding reverse state alone would
         // silently publish an empty graph for an otherwise valid backup.
-        try applySplitGraphArtifactsInRange(
+        try applyGraphArtifactStream(
             self.alloc,
-            self.getRange().start,
-            self.getRange().end,
             self.core.store,
             self.core.index_manager,
+            self.getRange().start,
+            self.getRange().end,
+            graph_repair_rebuild_batch_size,
+            .portable_restore,
         );
         return try self.core.index_manager.rebuildGraphSplitDestination(
             self.getRange().start,
@@ -91027,6 +91029,44 @@ fn applySplitGraphArtifactsForIndex(
     return mutation_count;
 }
 
+/// A projection rebuild alone must never rewrite primary artifacts. Both
+/// the restore owner and authorized single-index repair bind only explicitly
+/// portable payloads, before contributor snapshots read the primary.
+const GraphGenerationBindings = struct {
+    pending: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
+
+    fn admit(self: *@This(), alloc: Allocator, key: []const u8, value: []const u8, generation: u64, expected: u64, replica_local_only: bool) !bool {
+        if (enrichment_artifact_codec.isLegacyUnboundGraphEdge(value)) return false;
+        if (!enrichment_artifact_codec.isPortableUnboundGraphEdge(value)) return generation == expected;
+        if (replica_local_only) return error.RepairSourceCoverageIncomplete;
+        const bound_value = try enrichment_artifact_codec.bindGraphEdgeGenerationAlloc(alloc, value, expected);
+        errdefer alloc.free(bound_value);
+        const bound_key = try alloc.dupe(u8, key);
+        errdefer alloc.free(bound_key);
+        try self.pending.append(alloc, .{ .key = bound_key, .value = bound_value });
+        return true;
+    }
+
+    fn clear(self: *@This(), alloc: Allocator) void {
+        for (self.pending.items) |binding| {
+            alloc.free(@constCast(binding.key));
+            alloc.free(@constCast(binding.value));
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *@This(), alloc: Allocator) void {
+        self.clear(alloc);
+        self.pending.deinit(alloc);
+    }
+
+    fn flush(self: *@This(), alloc: Allocator, store: *docstore_mod.DocStore) !void {
+        if (self.pending.items.len == 0) return;
+        try store.putBatch(self.pending.items, &.{});
+        self.clear(alloc);
+    }
+};
+
 fn applySplitGraphArtifactsStreaming(
     alloc: Allocator,
     dest_store: *docstore_mod.DocStore,
@@ -91034,6 +91074,20 @@ fn applySplitGraphArtifactsStreaming(
     lower: []const u8,
     upper: []const u8,
     batch_size: usize,
+) !void {
+    try applyGraphArtifactStream(alloc, dest_store, dest_indexes, lower, upper, batch_size, .projection_only);
+}
+
+const GraphArtifactReplay = enum { projection_only, portable_restore };
+
+fn applyGraphArtifactStream(
+    alloc: Allocator,
+    dest_store: *docstore_mod.DocStore,
+    dest_indexes: *index_manager_mod.IndexManager,
+    lower: []const u8,
+    upper: []const u8,
+    batch_size: usize,
+    replay: GraphArtifactReplay,
 ) !void {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
@@ -91073,6 +91127,8 @@ fn applySplitGraphArtifactsStreaming(
         initialized_buffers: usize = 0,
         indexes_by_name: std.StringHashMapUnmanaged(usize) = .empty,
         pending_writes: usize = 0,
+        replay: GraphArtifactReplay,
+        bindings: GraphGenerationBindings = .{},
         store: *docstore_mod.DocStore,
         field_indexes: std.ArrayListUnmanaged(usize) = .empty,
 
@@ -91101,6 +91157,7 @@ fn applySplitGraphArtifactsStreaming(
             if (state.buffers.len > 0) state.alloc.free(state.buffers);
             state.indexes_by_name.deinit(state.alloc);
             state.field_indexes.deinit(state.alloc);
+            state.bindings.deinit(state.alloc);
         }
 
         fn flush(state: *@This()) !void {
@@ -91108,6 +91165,10 @@ fn applySplitGraphArtifactsStreaming(
             if (comptime builtin.is_test) {
                 _ = test_graph_repair_stream_flushes.fetchAdd(1, .monotonic);
             }
+            // The contributor snapshot is authoritative even when empty.
+            // Bind the whole bounded page first so direct edges on an index
+            // with field producers cannot acquire an empty snapshot.
+            try state.bindings.flush(state.alloc, state.store);
             for (state.buffers[0..state.initialized_buffers]) |*buffer| {
                 if (buffer.writes.items.len == 0) continue;
                 try state.dest_indexes.applyGraphMutationsByName(buffer.index_name, buffer.writes.items, &.{});
@@ -91207,6 +91268,10 @@ fn applySplitGraphArtifactsStreaming(
             const buffer_index = state.indexes_by_name.get(parsed.index_name) orelse return .@"continue";
             var decoded = try enrichment_artifact_codec.decodeGraphEdgeAlloc(state.alloc, value);
             defer decoded.deinit(state.alloc);
+            if (state.replay == .portable_restore) {
+                const expected = state.dest_indexes.graph_indexes.items[buffer_index].config.coverage_generation;
+                if (!try state.bindings.admit(state.alloc, key, value, decoded.generation, expected, false)) return .@"continue";
+            }
             try state.appendDecodedWrite(buffer_index, parsed, &decoded);
             if (state.pending_writes >= state.batch_size) try state.flush();
             return .@"continue";
@@ -91218,6 +91283,7 @@ fn applySplitGraphArtifactsStreaming(
         .dest_indexes = dest_indexes,
         .store = dest_store,
         .batch_size = effective_batch_size,
+        .replay = replay,
     };
     defer state.deinit();
     try state.initBuffers();
@@ -91355,7 +91421,7 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
         replica_local_only: bool,
         has_fields: bool,
         writes: std.ArrayListUnmanaged(types.GraphEdgeWrite) = .empty,
-        generation_bindings: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty,
+        bindings: GraphGenerationBindings = .{},
         mutation_count: usize = 0,
 
         fn freeWrites(state: *@This()) void {
@@ -91372,32 +91438,20 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
             state.writes.clearRetainingCapacity();
         }
 
-        fn freeGenerationBindings(state: *@This()) void {
-            for (state.generation_bindings.items) |binding| {
-                state.ctx.alloc.free(@constCast(binding.key));
-                state.ctx.alloc.free(@constCast(binding.value));
-            }
-            state.generation_bindings.clearRetainingCapacity();
-        }
-
         pub fn deinit(state: *@This()) void {
             state.freeWrites();
             state.writes.deinit(state.ctx.alloc);
-            state.freeGenerationBindings();
-            state.generation_bindings.deinit(state.ctx.alloc);
+            state.bindings.deinit(state.ctx.alloc);
         }
 
         fn flush(state: *@This()) !void {
             try checkAsyncRepairCancelled(state.ctx);
-            if (state.writes.items.len == 0 and state.generation_bindings.items.len == 0) return;
+            if (state.writes.items.len == 0) return;
             try checkAsyncRepairCapacityBoundary(state.ctx);
             if (comptime builtin.is_test) {
                 _ = test_graph_repair_stream_flushes.fetchAdd(1, .monotonic);
             }
-            if (state.generation_bindings.items.len > 0) {
-                try state.ctx.store.putBatch(state.generation_bindings.items, &.{});
-                state.freeGenerationBindings();
-            }
+            try state.bindings.flush(state.ctx.alloc, state.ctx.store);
             try state.ctx.index_manager.applyGraphMutationsByName(state.index_name, state.writes.items, &.{});
             state.mutation_count += state.writes.items.len;
             state.freeWrites();
@@ -91447,33 +91501,9 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
                     return .@"continue";
                 },
             };
-            if (enrichment_artifact_codec.isLegacyUnboundGraphEdge(value)) {
-                decoded.deinit(state.ctx.alloc);
+            defer decoded.deinit(state.ctx.alloc);
+            if (!try state.bindings.admit(state.ctx.alloc, key, value, decoded.generation, state.expected_generation, state.replica_local_only))
                 return .@"continue";
-            }
-            const generation_unbound = enrichment_artifact_codec.isPortableUnboundGraphEdge(value);
-            if (decoded.generation != state.expected_generation and !generation_unbound) {
-                decoded.deinit(state.ctx.alloc);
-                return .@"continue";
-            }
-            if (generation_unbound) {
-                // Binding a portable artifact mutates the authoritative store.
-                // Replica-local maintenance may only rebuild the projection.
-                if (state.replica_local_only) {
-                    decoded.deinit(state.ctx.alloc);
-                    return error.RepairSourceCoverageIncomplete;
-                }
-                const bound_value = try enrichment_artifact_codec.bindGraphEdgeGenerationAlloc(
-                    state.ctx.alloc,
-                    value,
-                    state.expected_generation,
-                );
-                errdefer state.ctx.alloc.free(bound_value);
-                const bound_key = try state.ctx.alloc.dupe(u8, key);
-                errdefer state.ctx.alloc.free(bound_key);
-                try state.generation_bindings.append(state.ctx.alloc, .{ .key = bound_key, .value = bound_value });
-            }
-            errdefer decoded.deinit(state.ctx.alloc);
             try state.writes.append(state.ctx.alloc, .{
                 .index_name = try state.ctx.alloc.dupe(u8, parsed.index_name),
                 // Entity-sourced relations rebuild from the key's embedded
@@ -91491,7 +91521,6 @@ fn applySplitGraphArtifactsForIndexStreamingContext(
                 .metadata_json = decoded.metadata_json,
             });
             decoded.metadata_json = &.{};
-            decoded.deinit(state.ctx.alloc);
             if (state.writes.items.len >= state.batch_size) try state.flush();
             return .@"continue";
         }
@@ -104249,6 +104278,69 @@ test "db relational semantic no-op refreshes authoritative row timestamp" {
     const visible = (try db.get(alloc, "row:refresh")) orelse return error.TestExpectedEqual;
     defer alloc.free(visible);
     try std.testing.expectEqualStrings(value, visible);
+}
+
+test "db portable restore binds direct edges before field contributor snapshots" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("restore-graph-contributors");
+    defer directory.cleanup();
+    const opts = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
+    const key = try internal_keys.graphEdgeArtifactKeyAlloc(a, "z:last", "links", "cites", "0:first");
+    defer a.free(key);
+    const stale_key = try internal_keys.graphEdgeArtifactKeyAlloc(a, "z:last", "links", "cites", "8:middle");
+    defer a.free(stale_key);
+    const portable = try enrichment_artifact_codec.encodePortableUnboundGraphEdgeAlloc(a, 0.8, 3, 5, "");
+    defer a.free(portable);
+    {
+        var db = try DB.open(a, directory.path(), opts);
+        defer db.close();
+        try db.batch(.{ .writes = &.{
+            .{ .key = "0:first", .value = "{\"parent_id\":\"z:last\"}" },
+            .{ .key = "8:middle", .value = "{}" },
+            .{ .key = "z:last", .value = "{}" },
+        } });
+        try db.addIndex(.{ .name = "links", .kind = .graph, .config_json =
+            \\{"edge_types":[{"name":"cites"},{"name":"parent","field":"parent_id"}]}
+        });
+        const generation = db.core.index_manager.graphIndex("links").?.config.coverage_generation;
+        const stale = try enrichment_artifact_codec.encodeGraphEdgeAlloc(a, null, generation + 1, 1, 0, 0, "");
+        defer a.free(stale);
+        try db.core.store.putBatch(&.{.{ .key = key, .value = portable }}, &.{});
+
+        // A projection-only scan lacks authority to bind a portable key.
+        try applySplitGraphArtifactsStreaming(a, db.core.store, db.core.index_manager, "", "", 1);
+        const unchanged = try db.core.store.get(a, key);
+        defer a.free(unchanged);
+        try std.testing.expectEqualSlices(u8, portable, unchanged);
+        try db.core.store.putBatch(&.{.{ .key = stale_key, .value = stale }}, &.{});
+        for (0..2) |_| {
+            try std.testing.expectEqual(@as(usize, 2), try db.rebuildGraphDerivedState());
+            const raw = try db.core.store.get(a, key);
+            defer a.free(raw);
+            try std.testing.expect(!enrichment_artifact_codec.isPortableUnboundGraphEdge(raw));
+            var decoded = try enrichment_artifact_codec.decodeGraphEdgeAlloc(a, raw);
+            defer decoded.deinit(a);
+            try std.testing.expectEqual(generation, decoded.generation);
+            const ignored = try db.core.store.get(a, stale_key);
+            defer a.free(ignored);
+            try std.testing.expectEqualSlices(u8, stale, ignored);
+            const edges = try db.getEdges(a, "links", "z:last", "cites", .out);
+            defer graph_mod.GraphIndex.freeEdges(a, edges);
+            try std.testing.expectEqual(@as(usize, 1), edges.len);
+            try std.testing.expectEqualStrings("0:first", edges[0].target);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.8), edges[0].weight, 0.0001);
+        }
+    }
+    var reopened = try DB.open(a, directory.path(), opts);
+    defer reopened.close();
+    const incoming = try reopened.getEdges(a, "links", "0:first", "cites", .in);
+    defer graph_mod.GraphIndex.freeEdges(a, incoming);
+    try std.testing.expectEqual(@as(usize, 1), incoming.len);
+    try std.testing.expectEqualStrings("z:last", incoming[0].source);
+    const parent = try reopened.getEdges(a, "links", "0:first", "parent", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, parent);
+    try std.testing.expectEqual(@as(usize, 1), parent.len);
+    try std.testing.expectEqualStrings("z:last", parent[0].target);
 }
 
 test "db portable restore graph repair publishes a paired statement read" {
