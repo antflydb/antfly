@@ -375,7 +375,7 @@ pub const Participant = struct {
     /// coordinator ownership and live names never enter WAL replay.
     lineages: ?[]const [16]u8 = null,
     operation: union(enum) {
-        begin: struct { timestamp: u64, created: u64 },
+        begin: Begin,
         complete: struct { seal: bool, timestamp: u64, commit: ?[16]u8 },
         purge: struct { timestamp: u64, commit: ?[16]u8, retry_cut: u64 },
         // Only the coordinator consumes votes. Other owners replay a
@@ -394,6 +394,20 @@ pub const Participant = struct {
             prepared_v1: ?visibility.PreparedVoteV1 = null,
         },
     },
+
+    const Begin = struct {
+        timestamp: u64,
+        created: u64,
+        retain_terminal: bool = false,
+
+        // Only session transactions need the extended retry window.
+        // Keep the ordinary participant stamp independent of that option.
+        pub fn jsonStringify(self: Begin, writer: anytype) !void {
+            if (self.retain_terminal)
+                return writer.write(.{ .timestamp = self.timestamp, .created = self.created, .retain_terminal = true });
+            return writer.write(.{ .timestamp = self.timestamp, .created = self.created });
+        }
+    };
 
     fn validateAt(self: Participant, a: std.mem.Allocator, fence: *const Fence) !void {
         const index = try self.validate(a, fence.route.group_id);
@@ -617,9 +631,9 @@ pub const Participant = struct {
             },
             .begin => |b| {
                 if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerWithAdmission")) {
-                    _ = try db.beginReplicatedProducerWithAdmission(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary, worker);
+                    _ = try db.beginReplicatedProducerWithAdmission(self.id, b.timestamp, b.created, roster, ordinal == 0, b.retain_terminal, receipt, null, .ordinary, worker);
                 } else {
-                    _ = try db.beginReplicatedTransactionAtOrderedReceipt(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt);
+                    _ = try db.beginReplicatedTransactionAtOrderedReceipt(self.id, b.timestamp, b.created, roster, ordinal == 0, b.retain_terminal, receipt);
                 }
             },
             .prepare => |p| {
@@ -1826,6 +1840,7 @@ fn requireLiteralControl(control: anytype) !void {
             std.mem.eql(u8, name, "begin_timestamp") or std.mem.eql(u8, name, "created_at_ns") or
             std.mem.eql(u8, name, "participants") or std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "commit_version") or std.mem.eql(u8, name, "statement_abort_group")) continue;
         const field = @field(control, name);
+        if (comptime @hasField(@TypeOf(control), "begin_timestamp") and std.mem.eql(u8, name, "retain_terminal")) continue;
         if (comptime std.mem.eql(u8, name, "ordinary_producer")) {
             if (!field) return error.InvalidSourceAdmission;
             continue;
@@ -2129,7 +2144,7 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             var roster: ParticipantProbe = .{};
             try local.api_local_transaction_contract.resolveStatementRoster(a, target.table, begin.participants, &roster.groups, &roster.lineages);
             roster.count = @intCast(begin.participants.len);
-            return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = roster.groups[0..roster.count], .lineages = rosterLineages(&roster), .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns } } });
+            return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = roster.groups[0..roster.count], .lineages = rosterLineages(&roster), .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns, .retain_terminal = begin.retain_terminal } } });
         },
         .prepare => return (try encodePrepare(a, target, probe, clock, rows, observed)).bytes,
         .publish_completion => return error.TimelineDecisionRequired,
@@ -3387,6 +3402,29 @@ fn checkRoster(a: std.mem.Allocator, target: Target) !void {
     const ordinary = try packet.encodeBodyAlloc(a);
     defer a.free(ordinary);
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "lineages") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ordinary, "retain_terminal") == null);
+    {
+        var retained = packet;
+        retained.operation.begin.retain_terminal = true;
+        const bytes = try retained.encodeBodyAlloc(a);
+        defer a.free(bytes);
+        const decoded = try Participant.parse(a, target.fence, Participant.digest(bytes), bytes);
+        defer decoded.deinit();
+        try std.testing.expect(decoded.value.operation.begin.retain_terminal);
+        try std.testing.expectError(error.InvalidTimelineRecord, Participant.parse(a, target.fence, Participant.digest(ordinary), bytes));
+        var tx = Request{ .transaction = .{ .begin = .{
+            .ordinary_producer = true,
+            .txn_id = id,
+            .begin_timestamp = 3,
+            .created_at_ns = 2,
+            .topology_epoch = target.fence.topology_epoch,
+            .participants = &.{single},
+            .retain_terminal = true,
+        } } };
+        try requireLiteralControl(tx.transaction.?.begin);
+        tx.transaction.?.begin.source_checkpoint = true;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, requireLiteralControl(tx.transaction.?.begin));
+    }
     packet.lineages = rosterLineages(&state);
     const body = try packet.encodeBodyAlloc(a);
     defer a.free(body);
