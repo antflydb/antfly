@@ -9030,12 +9030,10 @@ fn cloneTextMatrixAlloc(
 }
 
 fn canDeferStoredProjection(fields: []const []const u8) bool {
-    if (fields.len == 0) return false;
-    for (fields) |field| {
-        if (std.mem.eql(u8, field, "_chunks") or std.mem.eql(u8, field, "_chunks.*")) return false;
-        if (std.mem.eql(u8, field, "_embeddings") or std.mem.eql(u8, field, "_embeddings.*")) return false;
-    }
-    return true;
+    // The coordinator can project stored JSON, but only the owner can
+    // materialize derived fields. Match the loader for named subpaths too.
+    const projection = @import("../storage/db/query/projection.zig");
+    return fields.len != 0 and !projection.buildFieldSelectionPlan(fields, false).special.any();
 }
 
 /// Classify canonical query capabilities using the same normalization as execution.
@@ -18741,6 +18739,13 @@ fn consumerTests() type {
                     ,
                 ),
             );
+        }
+
+        test "api query contract keeps derived projections on the storage owner" {
+            for ([_][]const u8{ "_embeddings", "_embeddings.*", "_embeddings.dense", "_chunks.body.text", "_artifacts.brief" }) |field| {
+                try std.testing.expect(!canDeferStoredProjection(&.{ "title", field }));
+            }
+            try std.testing.expect(canDeferStoredProjection(&.{ "_chunksx", "-_embeddings.dense" }));
         }
 
         test "api query contract projects stored source when explicit fields are supplied" {

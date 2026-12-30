@@ -443,6 +443,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ProtectedFieldKeyRequired,
         error.ProtectedFieldRequired,
         error.ProtectedFieldTooLarge,
+        error.ProtectedReadLimitExceeded,
         error.UndefinedColumn,
         error.UnknownColumn,
         error.LiteFileKeyRequired,
@@ -457,6 +458,11 @@ fn classifyError(err: anyerror) ErrorCode {
         error.LsmDirectoryKeyRequired,
         error.LsmWalKeyRequired,
         error.InvalidArgument,
+        error.SqlResultTooLarge,
+        error.SqlProgramLimitExceeded,
+        error.SqlLimitExceeded,
+        error.SqlWorkingMemoryLimitExceeded,
+        error.RelationalRowResultTooLarge,
         error.SqlArraySubscriptError,
         error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
@@ -659,6 +665,12 @@ test "run until idle no-progress error maps to a dedicated stalled ABI code, not
         "ANTFLY_INTERNAL",
         std.mem.span(errorCodeName(@backingInt(ErrorCode.internal))),
     );
+}
+
+test "embedded SQL work and result limits surface a bounded request error" {
+    inline for (.{ error.SqlResultTooLarge, error.SqlProgramLimitExceeded, error.SqlLimitExceeded, error.SqlWorkingMemoryLimitExceeded, error.RelationalRowResultTooLarge }) |err| {
+        try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(err));
+    }
 }
 
 test "unauthenticated Lite access to an RLS table is a nonretryable capability error" {

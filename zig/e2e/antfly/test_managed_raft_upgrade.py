@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -385,8 +386,71 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
     assert "incomplete committed voter inventory" in rejected.stderr
 
 
+# Preserve duplicate peer acknowledgements for the client to check. The
+# recorder owns the HTTP framing, dates and connection state.
+_PEER_RESPONSE_FIELDS = (
+    "Content-Type",
+    "Content-Encoding",
+    "Retry-After",
+    "X-Antfly-Backup-Cohort-Fence",
+    "X-Antfly-Backup-Outcome",
+    "X-Antfly-Catalog-Route-Fence-Ack",
+    "X-Antfly-Context-Audience",
+    "X-Antfly-Credential-Filter-Applied",
+    "X-Antfly-Document-Policy-Applied",
+    "X-Antfly-Identity-Read-Generation",
+    "X-Antfly-Metadata-Not-Leader",
+    "X-Antfly-Mutation-Claim",
+    "X-Antfly-Native-Backup-Receipt",
+    "X-Antfly-Primary-Digest",
+    "X-Antfly-Privacy-Fence",
+    "X-Antfly-Raft-Batch-Outcome",
+    "X-Antfly-Raft-Mutation-Outcome",
+    "X-Antfly-Read-Index-Absence",
+    "X-Antfly-SQL-Completion",
+    "X-Antfly-Statement-Participant",
+    "X-Antfly-Txn-Pre-Decision-Outcome",
+    "X-Antfly-Typed-Nulls",
+    "X-Antfly-Version",
+)
+
+
+def _peer_response_fields(headers):
+    for name in _PEER_RESPONSE_FIELDS:
+        for value in headers.get_all(name, ()):
+            line = value.replace("\r", "").replace("\n", "")
+            if line != value or not line.isascii() or not line.isprintable():
+                raise ValueError("invalid peer response metadata")
+            yield name, line
+
+
+def test_recorder_preserves_peer_receipts_and_owns_framing():
+    fields = Message()
+    fields["content-type"] = "application/json"
+    fields["Content-Length"] = "1234"
+    fields["X-Antfly-Catalog-Route-Fence-Ack"] = "1"
+    fields["x-antfly-catalog-route-fence-ack"] = "2"
+    fields["Connection"] = "close"
+    fields["Set-Cookie"] = "unused"
+    assert list(_peer_response_fields(fields)) == [
+        ("Content-Type", "application/json"),
+        ("X-Antfly-Catalog-Route-Fence-Ack", "1"),
+        ("X-Antfly-Catalog-Route-Fence-Ack", "2"),
+    ]
+    fields["X-Antfly-Version"] = "incomplete\n field"
+    with pytest.raises(ValueError, match="invalid peer response metadata"):
+        list(_peer_response_fields(fields))
+
+
 def record_traffic(
-    cleanup, port, capture_json_path, deny=None, *, keep_alive=False, before_reply=None
+    cleanup,
+    port,
+    capture_json_path,
+    deny=None,
+    *,
+    keep_alive=False,
+    before_reply=None,
+    record=True,
 ):
     traffic = []
 
@@ -423,24 +487,21 @@ def record_traffic(
                 )
                 response = self.backend.getresponse()
                 payload = response.read()
-                captured = json.loads(body) if self.path == capture_json_path else None
-                traffic.append((self.command, self.path, response.status, captured))
+                if record:
+                    captured = (
+                        json.loads(body) if self.path == capture_json_path else None
+                    )
+                    traffic.append((self.command, self.path, response.status, captured))
                 if before_reply is not None:
                     before_reply(self.path, response.status, payload)
+                try:
+                    fields = list(_peer_response_fields(response.headers))
+                except ValueError:
+                    self.send_error(502, "invalid peer response metadata")
+                    return
                 self.send_response(response.status)
-                for name, value in response.getheaders():
-                    if name.lower() in {
-                        "connection",
-                        "content-length",
-                        "transfer-encoding",
-                    } or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
-                        continue
-                    # Relay only complete single-line fields. Preserve the
-                    # original bytes of accepted metadata and discard controls.
-                    clean_name = re.sub(r"[\r\n]", "", name)
-                    clean_value = re.sub(r"[\x00-\x08\x0a-\x1f\x7f]", "", value)
-                    if (name, value) == (clean_name, clean_value):
-                        self.send_header(clean_name, clean_value)
+                for name, value in fields:
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)

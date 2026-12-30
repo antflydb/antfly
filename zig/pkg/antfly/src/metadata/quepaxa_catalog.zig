@@ -44,6 +44,34 @@ pub const restore_topology_version = topology_protocol.source_restore_guard_vers
 pub const graph_topology_version = topology_protocol.graph_external_commit_version;
 pub const graph_receipt_topology_version = topology_protocol.graph_request_receipt_version;
 
+/// Called behind the admin read barrier. Probe every metadata voter, then
+/// check the competing repair at this exact predecessor epoch. Drafts can
+/// be refreshed while the same migration owns the reservation. Seals also
+/// need an explicit match against the durable protected return intent.
+pub fn nativeReturnPreflight(a: std.mem.Allocator, peer: anytype, store: anytype, group: u64, epoch: u64, reservation: ?[32]u8) !successor.NativeReturnPreflight {
+    const required = topology_protocol.native_return_cutover_version;
+    try peer.requireDecoderVersion(required);
+    const cfg = peer.log.config;
+    if (try store.getQuePaxaSuccessorPlan(a, cfg.group, group, epoch)) |reserved| {
+        defer reserved.deinit();
+        return error.ConflictingSuccessorPlan;
+    }
+    const observed = if (reservation) |expected| blk: {
+        const actual = (try store.nativeReturnReservationDigest(cfg.group, group, epoch)) orelse return error.SuccessorPlanNotApplied;
+        if (!std.meta.eql(actual, expected)) return error.ConflictingSuccessorPlan;
+        break :blk actual;
+    } else null;
+    return .{
+        .group = group,
+        .predecessor_epoch = epoch,
+        .metadata_group = cfg.group,
+        .metadata_incarnation = cfg.incarnation orelse return error.MetadataSnapshotUnavailable,
+        .native_return_decoder = required,
+        .unreserved = true,
+        .native_return_reservation = observed,
+    };
+}
+
 pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     return switch (command) {
         .accept_relational_index_delivery, .complete_relational_index_source => true,
@@ -76,6 +104,71 @@ pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecor
     return requirements.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version;
 }
 
+/// The shared classifier conservatively raises the decoder floor even for
+/// unknown command revisions. Only a real table CREATE with an occupancy
+/// proof may use this exception to the ordinary QuePaxa catalog ceiling.
+fn namedTableCreate(bytes: []const u8) bool {
+    const Shape = struct {
+        version: u16,
+        mutation: struct { kind: enum { table }, action: enum { create } },
+        topology: struct { create: struct { table: struct {} } },
+        sql_catalog_admission: struct {},
+        constraint_name_admission: struct { namespace_id: u64 },
+    };
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const shape = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    return shape.constraint_name_admission.namespace_id != 0 and switch (shape.version) {
+        2, 3, storage.raft_apply_store.SystemCatalogCommand.creation_sources_version => true,
+        else => false,
+    };
+}
+
+/// A generated PRIMARY KEY or FK on a partitioned table needs the name
+/// decoder above the partition floor. The authority preflight validates
+/// the schema and reservations. Project only the bound replicated parent
+/// here, leaving native owners, command fences and child births to their
+/// own admission paths.
+fn namedPartitionParent(bytes: []const u8) bool {
+    const publication = @import("fk_generation_publication.zig");
+    if (bytes.len > publication.max_bytes) return false;
+    const Shape = struct {
+        action: enum { begin, seal_support },
+        expected_revision: u64,
+        plan_id: publication.Id,
+        child_table_id: u64,
+        catalog_coverage: enum { checks_v1 },
+        plan: struct {
+            id: publication.Id,
+            catalog_coverage: enum { checks_v1 },
+            retirement_scope: enum { hosted_store },
+            expected_incarnation: [32]u8,
+            namespace_id: u64,
+            child: struct { table_id: u64, sql_persistence: ?struct {} = null },
+            partition_parent: bool,
+            partition_birth: ?struct {} = null,
+            command_fence: ?struct {} = null,
+            support_pending: bool = false,
+            track_native_lifetime: bool = false,
+            constraint_name_admission: struct { namespace_id: u64, names: []const struct {} },
+        },
+    };
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const header = std.json.parseFromSliceLeaky(Shape, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const plan = header.plan;
+    if (!plan.partition_parent or plan.partition_birth != null or plan.command_fence != null or
+        plan.child.sql_persistence != null or plan.track_native_lifetime or !incarnation.isValid(plan.expected_incarnation)) return false;
+    if (header.child_table_id == 0 or header.child_table_id != plan.child.table_id or
+        std.mem.allEqual(u8, &header.plan_id, 0) or !std.meta.eql(header.plan_id, plan.id)) return false;
+    if (plan.namespace_id == 0 or plan.constraint_name_admission.namespace_id != plan.namespace_id or
+        plan.constraint_name_admission.names.len == 0) return false;
+    return switch (header.action) {
+        .begin => header.expected_revision == 0,
+        .seal_support => header.expected_revision != 0 and !plan.support_pending,
+    };
+}
+
 /// Catalog commands that require a dedicated, membership-scoped activation
 /// above the ordinary QuePaxa topology profile.
 pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionCommand) !?u16 {
@@ -88,6 +181,7 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
         .reserve_sql_catalog_restore => topology_protocol.sql_catalog_reservation_version,
         .accept_sql_catalog_progress => topology_protocol.sql_catalog_progress_version,
         .update_sql_selinux_authority => topology_protocol.sql_selinux_approval_version,
+        .apply_fk_initial_create => |bytes| if (namedPartitionParent(bytes)) topology_protocol.constraint_occupancy_decoder_version else null,
         .apply_system_catalog => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
@@ -97,6 +191,8 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
                 break :blk topology_protocol.sql_selinux_approval_version;
             if (markers.contains(.sql_security_label) or markers.contains(.sql_security_labels))
                 break :blk topology_protocol.sql_security_labels_version;
+            if (markers.contains(.sql_catalog_admission) and namedTableCreate(bytes))
+                break :blk topology_protocol.constraint_occupancy_decoder_version;
             const service = @import("service.zig");
             const base = service.sqlReplicationCatalogDecoder(markers) orelse break :blk null;
             break :blk @max(base, @import("catalog_proof_decoder.zig").publicationVersion(command));
@@ -146,6 +242,7 @@ pub fn isNativeRelationDecoder(version: u16) bool {
         topology_protocol.native_initial_fk_provision_recovery_version,
         topology_protocol.native_initial_fk_forward_recovery_version,
         topology_protocol.native_initial_fk_image_replacement_version,
+        topology_protocol.native_fk_lifetime_version,
         topology_protocol.native_fk_finalization_version,
         topology_protocol.relational_activation_commit_version,
         => true,
@@ -215,6 +312,73 @@ pub fn splitVectorRegistration(command: storage.TransitionCommand) bool {
         .register_store, .upsert_store, .upsert_store_heartbeat => |record| record.artifact_sources_protocol_version == @import("table_manager.zig").split_vector_protocol_version,
         else => false,
     };
+}
+
+test "QuePaxa proof decoder advertisement gates native return preflight on every voter and the exact reservation" {
+    const a = std.testing.allocator;
+    const metadata_group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const Fixture = struct {
+        const Reservation = struct {
+            fn deinit(_: @This()) void {}
+        };
+        log: struct { config: struct { group: u64, incarnation: ?[32]u8 } },
+        decoders: [3]u16,
+        reserved: bool = false,
+        admitted: ?[32]u8 = null,
+
+        fn requireDecoderVersion(self: *@This(), required: u16) !void {
+            for (self.decoders) |version| if (version < required) return error.ApplicationDecoderUnavailable;
+        }
+
+        fn getQuePaxaSuccessorPlan(self: *@This(), _: std.mem.Allocator, catalog: u64, group: u64, epoch: u64) !?Reservation {
+            try std.testing.expect(catalog == metadata_group and group == 13 and epoch == 2);
+            return if (self.reserved) .{} else null;
+        }
+
+        fn nativeReturnReservationDigest(self: *@This(), catalog: u64, group: u64, epoch: u64) !?[32]u8 {
+            try std.testing.expect(catalog == metadata_group and group == 13 and epoch == 2);
+            return self.admitted;
+        }
+    };
+    const floor = topology_protocol.native_return_cutover_version;
+    try std.testing.expectEqual(@as(u16, 400), floor);
+    try std.testing.expectEqual(floor, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_native_return_cutover = "" }));
+    var f: Fixture = .{
+        .log = .{ .config = .{ .group = metadata_group, .incarnation = @splat(7) } },
+        .decoders = .{ floor, floor, floor - 1 },
+    };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, nativeReturnPreflight(a, &f, &f, 13, 2, null));
+    f.decoders[2] = floor;
+    f.reserved = true;
+    try std.testing.expectError(error.ConflictingSuccessorPlan, nativeReturnPreflight(a, &f, &f, 13, 2, null));
+    f.reserved = false;
+    const evidence = try nativeReturnPreflight(a, &f, &f, 13, 2, null);
+    const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
+    defer a.free(bytes);
+    const check = successor.NativeReturnPreflight.require;
+    try check(a, bytes, 13, 2, metadata_group, @splat(7));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 14, 2, metadata_group, @splat(7)));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 13, 1, metadata_group, @splat(7)));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 13, 2, metadata_group + 1, @splat(7)));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 13, 2, metadata_group, @splat(8)));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, check(a, "null", 13, 2, metadata_group, @splat(7)));
+    var old = evidence;
+    old.native_return_decoder = floor - 1;
+    const stale = try std.json.Stringify.valueAlloc(a, old, .{});
+    defer a.free(stale);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, check(a, stale, 13, 2, metadata_group, @splat(7)));
+    const required: [32]u8 = @splat(8);
+    const check_seal = successor.NativeReturnPreflight.requireReservation;
+    try std.testing.expectError(error.SuccessorPlanNotApplied, check_seal(a, bytes, 13, 2, metadata_group, @splat(7), required));
+    try std.testing.expectError(error.SuccessorPlanNotApplied, nativeReturnPreflight(a, &f, &f, 13, 2, required));
+    f.admitted = @splat(9);
+    try std.testing.expectError(error.ConflictingSuccessorPlan, nativeReturnPreflight(a, &f, &f, 13, 2, required));
+    f.admitted = required;
+    const sealed = try nativeReturnPreflight(a, &f, &f, 13, 2, required);
+    const scoped = try std.json.Stringify.valueAlloc(a, sealed, .{});
+    defer a.free(scoped);
+    try check_seal(a, scoped, 13, 2, metadata_group, @splat(7), required);
+    try std.testing.expectError(error.ConflictingSuccessorPlan, check_seal(a, scoped, 13, 2, metadata_group, @splat(7), @splat(1)));
 }
 
 test "QuePaxa scoped index admission keeps lost native work above the signed boot floor" {
@@ -363,6 +527,52 @@ test "QuePaxa scoped index admission needs every decoder and the current voter s
     try std.testing.expect(!active.satisfies(group.topologyActivation(required)));
 }
 
+test "QuePaxa proof decoder advertisement preserves FK generation across a cold voter change" {
+    const a = std.testing.allocator;
+    const Peer = struct {
+        const Log = struct {
+            config: struct {
+                members: [3]u64 = .{ 11, 12, 13 },
+                incarnation: ?[32]u8 = @splat('1'),
+            } = .{},
+        };
+        log: *Log,
+    };
+    var log: Peer.Log = .{};
+    var peer: Peer = .{ .log = &log };
+    const group = Group(Peer){ .peer = &peer, .store = undefined };
+    const sql = ProofPolicy.sql_binding.version();
+    const fk = ProofPolicy.fk_generation.version();
+    const child = ProofPolicy.native_initial_child.version();
+    const split = topology_protocol.split_vector_bootstrap_version;
+    const lifetime = topology_protocol.native_fk_lifetime_version;
+    for ([_][2]u16{
+        .{ sql - 1, 0 },
+        .{ sql, sql },
+        .{ fk - 1, sql },
+        .{ fk, fk },
+        .{ child - 1, fk },
+        .{ child, child },
+        .{ split, split },
+        .{ lifetime, lifetime },
+    }) |pair| try std.testing.expectEqual(pair[1], group.storeRegistrationVersion(group.topologyActivation(pair[0])));
+
+    const encoded = try std.json.Stringify.valueAlloc(a, group.topologyActivation(fk), .{});
+    defer a.free(encoded);
+    const recovered = try topology_protocol.decodeActivation(a, encoded);
+    log.config.members = .{ 13, 11, 12 };
+    try std.testing.expectEqual(fk, group.storeRegistrationVersion(recovered));
+    log.config.members[0] = 14;
+    try std.testing.expectEqual(0, group.storeRegistrationVersion(recovered));
+    const replacement = group.topologyActivation(fk);
+    const renewed = try std.json.Stringify.valueAlloc(a, replacement, .{});
+    defer a.free(renewed);
+    try topology_protocol.requireRetainedProofActivation(a, encoded, renewed);
+    try std.testing.expectEqual(fk, group.storeRegistrationVersion(try topology_protocol.decodeActivation(a, renewed)));
+    log.config.incarnation = @splat('2');
+    try std.testing.expectEqual(0, group.storeRegistrationVersion(replacement));
+}
+
 test "QuePaxa split vector registration has a dedicated catalog decoder" {
     const version = topology_protocol.split_vector_bootstrap_version;
     try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
@@ -385,8 +595,97 @@ pub fn catalogDecoderVersion(version: u16) ?u16 {
     return restoreTopologyDecoderVersion(version);
 }
 
+test "QuePaxa native relation decoder activation matches named CREATE admission" {
+    const a = std.testing.allocator;
+    const floor = topology_protocol.constraint_occupancy_decoder_version;
+    const prefix =
+        \\{"version":2,"mutation":{"kind":"table","action":"create"},"sql_catalog_admission":{},
+        \\"topology":{"create":{"table":{"sql_persistence":{"kind":"unlogged","owner_node_id":4,"owner_store_id":4,"data_generation":1,
+        \\"generation_instance":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}}}},
+    ;
+    const command: storage.TransitionCommand = .{ .apply_system_catalog = prefix ++ "\"constraint_name_admission\":{\"namespace_id\":2}}" };
+    try std.testing.expect(floor > table_topology_version);
+    try std.testing.expectEqual(floor, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, command));
+    try std.testing.expectEqual(@as(?u16, floor), try preparedCatalogDecoder(a, command));
+    try std.testing.expect(catalogDecoderVersion(floor) != null);
+    for ([_][]const u8{
+        prefix ++ "\"constraint_name_admission\":null}",
+        prefix ++ "\"constraint_name_admission\":{\"namespace_id\":0}}",
+        prefix ++ "\"annotation\":{\"constraint_name_admission\":{\"namespace_id\":2}}}",
+        "{\"version\":2,\"sql_catalog_admission\":{},\"constraint_name_admission\":{\"namespace_id\":2}}",
+    }) |bytes| try std.testing.expectEqual(@as(?u16, null), try preparedCatalogDecoder(a, .{ .apply_system_catalog = bytes }));
+}
+
+test "QuePaxa native relation decoder activation scopes generated partition names to the replicated parent" {
+    const publication = @import("fk_generation_publication.zig");
+    const Probe = struct {
+        fn expect(command: *const publication.InitialCommand, expected: ?u16) !void {
+            const a = std.testing.allocator;
+            const bytes = try std.json.Stringify.valueAlloc(a, command.*, .{});
+            defer a.free(bytes);
+            const transition: storage.TransitionCommand = .{ .apply_fk_initial_create = bytes };
+            try std.testing.expectEqual(expected, try preparedCatalogDecoder(a, transition));
+            if (expected) |version|
+                try std.testing.expectEqual(version, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, transition));
+        }
+    };
+    const floor = topology_protocol.constraint_occupancy_decoder_version;
+    try std.testing.expect(floor > topology_protocol.sql_partition_membership_version);
+    const begin: publication.InitialCommand = .{
+        .action = .begin,
+        .plan_id = @splat(1),
+        .child_table_id = 103,
+        .expected_revision = 0,
+        .catalog_coverage = .checks_v1,
+        .plan = .{
+            .id = @splat(1),
+            .expected_incarnation = @splat('1'),
+            .catalog_coverage = .checks_v1,
+            .retirement_scope = .hosted_store,
+            .catalog_id = 3,
+            .expected_catalog_revision = 0,
+            .logical_name = "events",
+            .namespace_id = 2,
+            .child = .{ .table_id = 103, .name = "table:3" },
+            .child_ranges = &.{.{ .table_id = 103, .group_id = 13, .range_id = 13, .start_key = "" }},
+            .parents = &.{},
+            .partition_parent = true,
+            .constraint_name_admission = .{ .namespace_id = 2, .names = &.{.{ .name = "events_pkey", .kind = .primary }} },
+        },
+    };
+    try begin.validateShape();
+    try Probe.expect(&begin, floor);
+    var changed = begin;
+    changed.action = .seal_support;
+    try Probe.expect(&changed, null);
+    changed.expected_revision = 1;
+    try changed.validateShape();
+    try Probe.expect(&changed, floor);
+    changed = begin;
+    changed.plan.?.partition_parent = false;
+    try Probe.expect(&changed, null);
+    changed = begin;
+    changed.plan.?.constraint_name_admission.?.namespace_id = 3;
+    try Probe.expect(&changed, null);
+    changed = begin;
+    changed.plan.?.constraint_name_admission = null;
+    try Probe.expect(&changed, null);
+    changed = begin;
+    changed.plan.?.expected_incarnation = null;
+    try Probe.expect(&changed, null);
+    changed = begin;
+    changed.plan.?.retirement_scope = .local_owner;
+    try Probe.expect(&changed, null);
+    changed = begin;
+    changed.plan.?.child.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 7, .owner_store_id = 7, .generation_instance = @splat(6), .data_generation = 1 };
+    try Probe.expect(&changed, null);
+    changed = begin;
+    changed.plan.?.command_fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .database = 1, .principal = @splat(5), .standalone = false };
+    try Probe.expect(&changed, null);
+}
+
 test "QuePaxa native relation decoder activation covers finalization and prepared commits" {
-    for ([_]u16{ topology_protocol.native_fk_finalization_version, topology_protocol.relational_activation_commit_version }) |version| {
+    for ([_]u16{ topology_protocol.native_fk_finalization_version, topology_protocol.relational_activation_commit_version, topology_protocol.native_fk_lifetime_version }) |version| {
         try std.testing.expect(isNativeRelationDecoder(version));
         try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
         try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
@@ -1214,6 +1513,21 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        /// Registration negotiates native owner evidence independently of
+        /// ordinary DDL. A mixed voter set may support signed FK generations
+        /// before it can recover a newly provisioned native child.
+        pub fn storeRegistrationVersion(self: *const Self, active: topology_protocol.Activation) u16 {
+            const minimum = ProofPolicy.sql_binding.version();
+            if (!active.satisfies(self.topologyActivation(minimum))) return 0;
+            for ([_]u16{
+                topology_protocol.native_fk_lifetime_version,
+                topology_protocol.split_vector_bootstrap_version,
+                ProofPolicy.native_initial_child.version(),
+                ProofPolicy.fk_generation.version(),
+            }) |version| if (active.version >= version) return version;
+            return minimum;
+        }
+
         /// Bootstrap the consumer index and propagate namespace changes one
         /// durable page at a time. The committed cursor is the retry receipt.
         pub fn reconcileResolverNamespaces(self: *Self, owner: jobs.WorkToken) !bool {
@@ -1840,10 +2154,11 @@ pub fn Group(comptime Peer: type) type {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const needs_statement_activation = switch (command) {
                 .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => true,
+                .stage_statement_page => |bytes| (try @import("storage/statement_evidence.zig").Page.read(bytes)).vector.kind != .activation,
                 .apply_sql_prepared_transaction => |bytes| @import("schema_reader_wire.zig").requiresStatementTransaction(bytes),
                 else => false,
             };
-            if (needs_statement_activation or command == .prepare_statement_timeline or command == .activate_statement_timeline or
+            if (needs_statement_activation or command == .stage_statement_page or command == .prepare_statement_timeline or command == .activate_statement_timeline or
                 try command.reservesStatementTimeline(self.peer.alloc))
             {
                 const version = topology_protocol.statement_version;

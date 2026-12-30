@@ -1898,6 +1898,9 @@ pub const Backend = struct {
     obsolete_reclaim_visits: u64 = 0,
     current_manifest_bytes: u64 = 0,
     next_run_id: u64 = 1,
+    // A retained snapshot may keep a backend live without holding an LSM
+    // version. Count these references only in teardown, never compaction.
+    snapshot_readers: @import("snapshot_retention.zig").Readers = .init(0),
     active_readers: usize = 0,
     active_readers_by_kind: [reader_pin_kind_count]usize = @as([reader_pin_kind_count]usize, @splat(0)),
     manifest_dirty: bool = false,
@@ -2354,10 +2357,29 @@ pub const Backend = struct {
         recovery_mod.abandon(Backend, self);
     }
 
+    const SnapshotRetention = @import("snapshot_retention.zig");
+
+    pub fn retainSnapshot(self: *Backend) SnapshotRetention {
+        if (self.options.wal_protection == null) return .{};
+        return SnapshotRetention.acquire(&self.snapshot_readers);
+    }
+
+    /// Observability only, local to the current storage owner. Rewrapping
+    /// the DEK preserves the store ID and does not replace this backend.
+    pub fn statementReadStats(self: *Backend) ?SnapshotRetention.Stats {
+        const protection = self.options.wal_protection orelse return null;
+        return .{ .store_id = protection.scope_id, .readers = &self.snapshot_readers };
+    }
+
+    fn generationReadersDrained(self: *const Backend) bool {
+        return self.active_readers == 0 and self.immutable_flush_users == 0 and
+            self.snapshot_readers.load(.acquire) == 0;
+    }
+
     fn waitForGenerationReadersToDrain(self: *Backend) void {
         while (true) {
             const locked = runtime_mod.lockBackend(Backend, self);
-            const drained = self.active_readers == 0 and self.immutable_flush_users == 0;
+            const drained = self.generationReadersDrained();
             runtime_mod.unlockBackend(Backend, self, locked);
             if (drained) return;
             platform.time.yieldBriefly();
@@ -15443,7 +15465,19 @@ fn implementationTests() type {
                 try std.testing.expectError(error.LsmRootWriterAlreadyOpen, Backend.rewrapClosedDirectoryKey(a, root, opts.directory_key.?, new.provider()));
                 var previous = try db.directoryKeyInventory(a);
                 defer previous.deinit(a);
+                const generation = db.statementReadStats().?;
+                try std.testing.expectEqual(previous.store_id, generation.store_id);
+                var pin = db.retainSnapshot();
+                defer pin.deinit();
+                try std.testing.expect(!db.generationReadersDrained());
+                try std.testing.expect(!db.hasVersionReaderPins());
                 try db.rewrapDirectoryKey(new.provider());
+                const current = db.statementReadStats().?;
+                try std.testing.expectEqual(generation.store_id, current.store_id);
+                try std.testing.expectEqual(generation.readers, current.readers);
+                try std.testing.expect(!db.generationReadersDrained());
+                pin.deinit();
+                try std.testing.expect(db.generationReadersDrained());
                 var updated = try db.directoryKeyInventory(a);
                 defer updated.deinit(a);
                 try std.testing.expectEqualStrings("a", previous.dependency.key_id);

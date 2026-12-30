@@ -1017,13 +1017,25 @@ pub fn commitNativeRaftReturn(svc: anytype, alloc: std.mem.Allocator, context: o
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     if (try store.nativeReturnCutoverDigest(svc.metadata_group_id, group)) |digest|
-        return std.json.Stringify.valueAlloc(alloc, .{ .applied = std.mem.eql(u8, &digest, &request.scope.plan_digest) }, .{});
+        return std.json.Stringify.valueAlloc(alloc, .{ .applied = request.action == .publish and std.meta.eql(digest, request.scope.plan_digest) }, .{});
+    const reserving = request.action == .reserve;
+    const expected = if (reserving)
+        try @import("../metadata/native_return_cutover.zig").reservationDigest(request.plan, request.scope.table_id, svc.metadata_group_id)
+    else
+        request.scope.plan_digest;
+    if (reserving) {
+        if (try store.nativeReturnReservationDigest(svc.metadata_group_id, group, request.plan.source_epoch)) |pending|
+            return std.json.Stringify.valueAlloc(alloc, .{ .applied = std.meta.eql(pending, expected) }, .{});
+    }
     const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_native_return_cutover = bytes });
     svc.unlockCatalogMutation();
     locked = false;
     try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const observed = store.nativeReturnCutoverDigest(svc.metadata_group_id, group) catch return error.MetadataMutationOutcomeUnknown;
-    const applied = if (observed) |digest| std.mem.eql(u8, &digest, &request.scope.plan_digest) else false;
+    const observed = if (reserving)
+        store.nativeReturnReservationDigest(svc.metadata_group_id, group, request.plan.source_epoch) catch return error.MetadataMutationOutcomeUnknown
+    else
+        store.nativeReturnCutoverDigest(svc.metadata_group_id, group) catch return error.MetadataMutationOutcomeUnknown;
+    const applied = if (observed) |digest| std.meta.eql(digest, expected) else false;
     return std.json.Stringify.valueAlloc(alloc, .{ .applied = applied }, .{});
 }
 
@@ -1134,7 +1146,7 @@ fn mutateOrPrepare(svc: anytype, alloc: std.mem.Allocator, context: operation.Re
         });
     }
     const source_version: u16 = if (request.creation_object_comments.len != 0) protocol.sql_object_annotations_version else if (request.creation_sources.len != 0) protocol.sql_creation_sources_version else 0;
-    const required_version = @max(source_version, @max(if (request.mutation.sql_owner != null) protocol.sql_authorization_version else @as(u16, 0), @max(if (request.mutation.native_service != null) protocol.native_service_tables_version else @as(u16, 0), @max(if (resolver_create) protocol.resolver_namespaces_version else @as(u16, 0), if (request.generated_constraint_names.len != 0) @max(ordinary_version, protocol.constraint_occupancy_version) else ordinary_version))));
+    const required_version = @max(source_version, @max(if (request.mutation.sql_owner != null) protocol.sql_authorization_version else @as(u16, 0), @max(if (request.mutation.native_service != null) protocol.native_service_tables_version else @as(u16, 0), @max(if (resolver_create) protocol.resolver_namespaces_version else @as(u16, 0), if (request.generated_constraint_names.len != 0) @max(ordinary_version, protocol.constraint_occupancy_decoder_version) else ordinary_version))));
     const bound_version: u16 = if (request.mutation.expected_parent_id != null) protocol.bound_create_parent_version else if (request.mutation.expected_incarnation != null) protocol.bound_catalog_incarnation_version else if (request.mutation.expected_resource_id != null or request.mutation.expected_tablespace_id != null) protocol.bound_ddl_version else 0;
     const reader_version = if (creation_readers) |requirements|
         if (requirements.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version)
@@ -2737,7 +2749,7 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
     var minimum: u16 = 0;
     if (request.creation_copy != null) minimum = protocol.initial_fk_creation_copy_version;
     if (request.column_sequences.len != 0) minimum = @max(minimum, protocol.initial_fk_column_sequences_version);
-    if (request.generated_constraint_names.len != 0) minimum = @max(minimum, protocol.constraint_occupancy_version);
+    if (request.generated_constraint_names.len != 0) minimum = @max(minimum, protocol.constraint_occupancy_decoder_version);
     if (minimum != 0) _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
@@ -2745,7 +2757,10 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
 }
 
 pub fn selectNativeInitialFkCancel(store: anytype, alloc: std.mem.Allocator, metadata_group: u64, request: fk_publication.InitialCommand) !fk_publication.InitialCommand {
-    if (request.action != .cancel) return request;
+    // Only an ordinary user cancellation can be promoted to an unpublished
+    // cancel. Loss commands must reach the transactional boot and reservation
+    // checks intact, including when the child already has a signed image.
+    if (!request.isPlainCancel()) return request;
     const state = try store.fkInitialCreateStatusJson(alloc, metadata_group, request.child_table_id);
     defer alloc.free(state);
     const parsed = try std.json.parseFromSlice(fk_publication.InitialPublication, alloc, state, .{});
@@ -2772,7 +2787,8 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
         break :command try selectNativeInitialFkCancel(store, alloc, svc.metadata_group_id, requested);
     } else requested;
     const naming = if (command.plan) |plan| plan.constraint_name_admission != null else false;
-    const ordinary_minimum = if (command.catalog_coverage == .checks_v1) protocol.initial_fk_checks_catalog_version else if (naming) @max(protocol.fk_initial_create_version, protocol.constraint_occupancy_version) else protocol.fk_initial_create_version;
+    const catalog_minimum = if (command.catalog_coverage == .checks_v1) protocol.initial_fk_checks_catalog_version else protocol.fk_initial_create_version;
+    const ordinary_minimum = if (naming) @max(catalog_minimum, protocol.constraint_occupancy_decoder_version) else catalog_minimum;
     const owner_minimum: u16 = if (command.plan) |plan| (if (plan.sql_owner != null) protocol.sql_authorization_version else 0) else 0;
     const guarded_minimum: u16 = if (command.plan) |plan| (if (plan.expected_incarnation != null) protocol.guarded_generation_admission_version else if (plan.support_schema_format != .legacy or fk_publication.hasStampedSupport(plan.parents)) protocol.guarded_publication_version else 0) else 0;
     const fence_minimum: u16 = if (command.plan != null and command.plan.?.command_fence != null) protocol.fenced_initial_create_version else 0;
@@ -2784,8 +2800,12 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     else
         0;
     const cancel_minimum: u16 = if (command.action == .cancel_native_unpublished or command.action == .cancel_native_lost) protocol.native_initial_fk_cancel_version else 0;
-    const native_begin_minimum: u16 = if (command.plan) |plan|
-        if (plan.child.sql_persistence != null)
+    const native_begin_minimum: u16 = if (command.track_native_lifetime)
+        protocol.native_fk_lifetime_version
+    else if (command.plan) |plan|
+        if (plan.track_native_lifetime)
+            protocol.native_fk_lifetime_version
+        else if (plan.child.sql_persistence != null)
             (if (plan.parents.len == 0) protocol.native_initial_fk_cancel_version else protocol.store_root_replacement_version)
         else
             0
@@ -3346,7 +3366,7 @@ pub fn callRelationalIndex(svc: anytype, alloc: std.mem.Allocator, context: oper
 
 pub fn readConstraintNames(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
-    _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
+    _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_decoder_version);
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return switch (input) {

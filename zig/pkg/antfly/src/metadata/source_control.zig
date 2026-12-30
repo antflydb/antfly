@@ -36,7 +36,7 @@ pub const retained_payload_protocol_version: u16 = 255;
 pub const payload_prewrite_protocol_version: u16 = 258;
 pub const epoch_attempt_retirement_protocol_version: u16 = 259;
 pub const epoch_attempt_progress_protocol_version: u16 = 260;
-pub const stream_progress_protocol_version: u16 = 400;
+pub const stream_progress_protocol_version: u16 = 403;
 /// Enroll the decoders needed through the first streaming commit before
 /// publishing any snapshot page. A successor may have only a quorum.
 pub const native_bootstrap_decoder_floor = @max(payload_prewrite_protocol_version, stream_progress_protocol_version);

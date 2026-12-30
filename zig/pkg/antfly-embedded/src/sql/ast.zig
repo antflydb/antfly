@@ -356,6 +356,17 @@ pub const Merge = struct {
 };
 /// Array element identity belongs to the accompanying binding descriptor;
 /// an array is never represented as a JSON column or an unknown NULL type.
+pub fn scalarTypeOf(kind: @import("array/value.zig").ElementType) ColumnType {
+    return switch (kind) {
+        .text => .string,
+        .uuid => .uuid,
+        .int16, .int32, .int64 => .integer,
+        .float32, .float64, .numeric => .number,
+        .boolean => .boolean,
+        .jsonb => .json,
+    };
+}
+
 pub const ColumnType = enum { string, uuid, integer, number, boolean, datetime, json, array, numrange, daterange, tsrange, tstzrange, enumeration, bytea, void };
 pub const ForeignKey = struct {
     not_valid: bool = false,

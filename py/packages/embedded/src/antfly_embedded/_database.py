@@ -34,6 +34,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import os
+import re
 import struct
 import threading
 from collections.abc import Iterator, Sequence
@@ -43,7 +44,7 @@ from typing import Any
 
 from . import _ffi, errors
 from ._json import JSONInput, decode_json_response, encode_json_input, encode_text
-from ._protected import ProtectedTable, protected_call
+from ._protected import ProtectedTable, _copy_limits, decode_protected_response, protected_call
 
 __all__ = [
     "TxnStatus",
@@ -387,7 +388,7 @@ class Database:
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (result,) = protected_call(self, "protected_pending_migrations", operator_secret, outputs=1)
-        return decode_json_response(result, False)
+        return decode_protected_response(result)
 
     def cancel_plaintext_copy(self, name: str, *, file_id: str, operator_secret: bytes) -> None:
         """Discard an interrupted, unverified import and release the reserved name.
@@ -406,6 +407,58 @@ class Database:
             encode_text(file_id),
         )
 
+    def finish_plaintext_migration(
+        self,
+        name: str,
+        schema: JSONInput,
+        *,
+        reservation: dict[str, Any],
+        operator_secret: bytes,
+        publish: bool,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Recheck the exact verified reservation, optionally publishing it.
+
+        Keep the approved pending_plaintext_migrations entry across retries.
+        This call cannot initiate another import. After an uncertain publish,
+        first inspect the active file identity and the pending reservations.
+        """
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        if type(publish) is not bool:
+            raise TypeError("publish must be a boolean")
+        if (
+            not isinstance(reservation, dict)
+            or reservation.get("table") != name
+            or reservation.get("state") != "verified"
+        ):
+            raise ValueError("expected a verified reservation for this table")
+        request: dict[str, Any] = {"publish": publish, **_copy_limits(timeout_ms, None)}
+        for field, minimum in (("table_id", 1), ("rows", 0)):
+            number = reservation.get(field)
+            if type(number) is not int or not minimum <= number < 2**64:
+                raise ValueError(f"invalid migration {field}")
+            request[field] = number
+        for field in ("file_id", "stage_id", "operation_id", "file_sha256", "source_sha256"):
+            value = reservation.get(field)
+            length = 64 if field.endswith("_sha256") else 32
+            if field == "operation_id" and value is None and field in reservation:
+                request[field] = None
+                continue
+            if not isinstance(value, str) or len(value) != length or not re.fullmatch("[0-9a-f]+", value):
+                raise ValueError(f"invalid migration {field}")
+            request[field] = value
+        (receipt,) = protected_call(
+            self,
+            "protected_finish_plaintext",
+            encode_text(name),
+            operator_secret,
+            encode_json_input(schema),
+            encode_json_input(request),
+            outputs=1,
+        )
+        return decode_protected_response(receipt)
+
     def migrate_plaintext_table(
         self,
         name: str,
@@ -415,6 +468,11 @@ class Database:
         source_sha256: str,
         operator_secret: bytes,
         stage_only: bool = False,
+        max_rows: int | None = None,
+        after_rows: int = 0,
+        operation_id: str | None = None,
+        timeout_ms: int | None = None,
+        max_batch_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Import a single-table Lite file or .afb export into a new protected table.
 
@@ -425,20 +483,50 @@ class Database:
         same schema and digest after an interruption. A copying job requires
         the unchanged source. A verified job can publish with it unmounted.
         The receipt includes resumed_rows from the last saved copy cursor.
+        For a bounded stage, use a fresh random 32-character lowercase hex
+        operation_id, max_rows and the last acknowledged after_rows.
+        Optional timeout_ms (1 to 4294967295) and max_batch_bytes (1 to
+        2097152 pending key and ciphertext bytes) apply to one bounded window.
+        Retry the same window after a lost reply. Only verified=True confirms
+        the closed candidate passed the complete source comparison.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
+        operation = "protected_stage_plaintext" if stage_only else "protected_migrate_plaintext"
+        window = ()
+        limits = _copy_limits(timeout_ms, max_batch_bytes)
+        if type(after_rows) is not int or not 0 <= after_rows < 2**64:
+            raise ValueError("invalid after_rows")
+        if max_rows is not None:
+            if stage_only is not True or type(max_rows) is not int or not 1 <= max_rows <= 256:
+                raise ValueError("max_rows requires a bounded stage of 1 to 256 rows")
+            operation = "protected_stage_plaintext_page"
+            if (
+                not isinstance(operation_id, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+                or int(operation_id, 16) == 0
+            ):
+                raise ValueError("invalid bounded migration operation_id")
+            request: dict[str, object] = {"operation_id": operation_id, "max_rows": max_rows, "after_rows": after_rows}
+            if limits:
+                request["copy_limits"] = limits
+            window = (encode_json_input(request),)
+        elif after_rows or operation_id is not None:
+            raise ValueError("after_rows and operation_id require max_rows")
+        elif limits:
+            raise ValueError("copy limits require max_rows")
         (receipt,) = protected_call(
             self,
-            "protected_stage_plaintext" if stage_only else "protected_migrate_plaintext",
+            operation,
             encode_text(name),
             operator_secret,
             encode_json_input(schema),
             encode_text(source),
             encode_text(source_sha256),
+            *window,
             outputs=1,
         )
-        return decode_json_response(receipt, False)
+        return decode_protected_response(receipt)
 
     def protected_table(self, name: str) -> ProtectedTable:
         """Access an enrolled table by name. Each data operation accepts its own signed proof."""
@@ -1159,7 +1247,7 @@ def _build_write_intents(writes: Sequence[WriteIntent]):
     if not writes:
         return None, None
     arr = (_ffi.AntflyWriteIntent * len(writes))()
-    keep: list[object] = []
+    keep: list[ctypes.Array[ctypes.c_uint8] | None] = []
     for i, write in enumerate(writes):
         key_slice, key_keep = _ffi.make_slice(encode_text(write.key))
         value_slice, value_keep = (_ffi.AntflySlice(), None) if write.delete else _ffi.make_slice(write.value)

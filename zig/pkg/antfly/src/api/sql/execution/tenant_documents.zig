@@ -524,10 +524,15 @@ pub const Control = struct {
     pub fn commitControl(self: Control, a: A, server: *Server, context: Context, name: S) !void {
         if (!try self.compareAndCommit(a, server, context, name)) return error.VersionConflict;
     }
+    // This private control table and the authorized document owner
+    // participate in one ordinary transaction. Neither is a CDC producer.
+    pub fn participant(self: Control, name: S) local.api_distributed_txn_contract.TableCommitRequest {
+        return .{ .source_producer = .ordinary, .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items };
+    }
     fn compareAndCommit(self: Control, a: A, server: *Server, context: Context, name: S) !bool {
         try context.ensureActive();
         const writer = server.table_writes orelse return error.ReadUnavailable;
-        const result = try writer.commitTransactionWithCancellation(a, &.{.{ .source_producer = .ordinary, .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
+        const result = try writer.commitTransactionWithCancellation(a, &.{self.participant(name)}, .write, context.cancellation) orelse return error.ReadUnavailable;
         return switch (result) {
             .conflict => false,
             .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) error.ReadUnavailable else true,
@@ -553,7 +558,7 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     const result = try writer.commitTransactionWithCancellation(x.a, &.{
         target,
-        .{ .source_producer = .ordinary, .table_name = stream.name, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items },
+        tx.participant(stream.name),
     }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
     const commit = switch (result) {
         .conflict => |conflict| {

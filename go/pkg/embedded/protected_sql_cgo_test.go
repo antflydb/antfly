@@ -121,8 +121,75 @@ func TestProtectedSQLColumnGrants(t *testing.T) {
 	}
 }
 
-func TestProtectedFieldRotation(t *testing.T) {
-	dir := t.TempDir()
+func TestProtectedLifecycleTimeoutValidation(t *testing.T) {
+	// These requests must fail before touching a native handle.
+	table := &ProtectedTable{}
+	for _, value := range []string{"0", "-1", "4294967296", "true", "null", "1.5", `"3"`} {
+		request := fmt.Sprintf(`{"scope":"file","key_id":"next","timeout_ms":%s}`, value)
+		if _, err := table.RewrapKeyJSON(nil, []byte(request)); err != InvalidArgument {
+			t.Errorf("invalid timeout %s produced %v", value, err)
+		}
+	}
+	for _, suffix := range []string{strings.Repeat("0", 32), strings.Repeat("A", 32), strings.Repeat("x", 32), strings.Repeat("a", 31), strings.Repeat("b", 33)} {
+		if err := table.VerifyRetiredFileWithTimeout(nil, suffix, 1); err != InvalidArgument {
+			t.Errorf("invalid suffix %q produced %v", suffix, err)
+		}
+	}
+	if _, err := table.RetiredKeyDependenciesJSONWithTimeout(nil, "", 0); err != InvalidArgument {
+		t.Errorf("zero timeout produced %v", err)
+	}
+	if _, err := table.ReclaimRetiredFileJSONWithTimeout(nil, "", make([]byte, 31), 1); err != InvalidArgument {
+		t.Errorf("short digest produced %v", err)
+	}
+}
+
+func TestProtectedStagedFileRewrapValidation(t *testing.T) {
+	const base = `"scope":"file","key_id":"next"`
+	const id = `"operation_id":"0123456789abcdef0123456789abcdef"`
+	const claim = `"verified_successor":{"version":"abababababababababababababababab","file_envelope_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	for _, fields := range []string{
+		id + `,"stage_only":true,"max_file_bytes":18446744073709551615`,
+		id + `,"cancel":true`,
+		id + "," + claim + `,"stage_only":true`,
+		id + "," + claim + `,"timeout_ms":10,"max_file_bytes":1`,
+	} {
+		if gated, err := rewrapNeedsLifecycleSupport([]byte("{" + base + "," + fields + "}")); err != nil || !gated {
+			t.Errorf("expected lifecycle support check for %s, got %v, %v", fields, gated, err)
+		}
+	}
+	if gated, err := rewrapNeedsLifecycleSupport([]byte("{" + base + "}")); err != nil || gated {
+		t.Fatalf("one-shot rewrap required lifecycle support, got %v, %v", gated, err)
+	}
+	table := &ProtectedTable{}
+	for _, fields := range []string{
+		`"stage_only":true`, claim, id, `"max_file_bytes":1`,
+		`"operation_id":null,"stage_only":true`,
+		`"operation_id":"00000000000000000000000000000000","stage_only":true`,
+		`"operation_id":"abcdef","stage_only":true`,
+		id + `,"stage_only":true,"max_file_bytes":0`,
+		id + `,"stage_only":true,"max_file_bytes":18446744073709551616`,
+		id + `,"cancel":true,"max_file_bytes":1`,
+		id + `,"cancel":true,"stage_only":true`,
+		id + `,"cancel":true,` + claim,
+		id + `,"verified_successor":null`,
+		id + "," + strings.Replace(claim, "abab", "ABAB", 1),
+		id + "," + strings.Replace(claim, "aaaa", "aaa", 1),
+		id + "," + strings.Replace(claim, "{", `{"extra":"field",`, 1),
+	} {
+		if _, err := table.RewrapKeyJSON(nil, []byte("{"+base+","+fields+"}")); err != InvalidArgument {
+			t.Errorf("invalid rewrap %s produced %v", fields, err)
+		}
+	}
+	if _, err := table.RewrapKeyJSON(nil, []byte(`{"scope":"field","key_id":"next","stage_only":true,`+id+"}")); err != InvalidArgument {
+		t.Errorf("field rewrap admitted staged options, got %v", err)
+	}
+	if _, err := table.RewrapKeyJSON(nil, []byte(`{"scope":"field","key_id":"next","cancel":true}`)); err != InvalidArgument {
+		t.Errorf("field rewrap admitted cancellation, got %v", err)
+	}
+}
+
+func protectedRotationFixture(t *testing.T, dir string) ([]byte, func() (*DB, *ProtectedTable)) {
+	t.Helper()
 	cfg, secret := protectedAuthority(t, dir)
 	open := func() (*DB, *ProtectedTable) {
 		t.Helper()
@@ -136,6 +203,133 @@ func TestProtectedFieldRotation(t *testing.T) {
 		}
 		return db, db.ProtectedTable("reports")
 	}
+	return secret, open
+}
+
+func addProtectedRotationKey(t *testing.T, dir, name string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 32)
+	rand.Read(key)
+	raw = bytes.Replace(raw, []byte("]}"), []byte(`,{"id":"next","key":"`+hex.EncodeToString(key)+`"}]}`), 1)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProtectedStagedFileRewrap(t *testing.T) {
+	for _, mode := range []string{"protected_document", "protected_relational"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			secret, open := protectedRotationFixture(t, dir)
+			addProtectedRotationKey(t, dir, "file_keyring")
+			db, table := open()
+			relational := mode == "protected_relational"
+			columns, reader, writer, decryptor := "", "reader", "writer", "doctor"
+			row := []byte(`{"visits":1,"notes":"protected"}`)
+			var private []byte
+			if relational {
+				columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL"
+				reader, writer, decryptor = strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32)
+				row, private = []byte(`{"visits":1}`), []byte("protected")
+			}
+			policy := fmt.Sprintf(`{"field":"notes","read_role":"%s","write_role":"%s","decrypt_role":"%s"}`, reader, writer, decryptor)
+			stmt := fmt.Sprintf("CREATE TABLE reports(%s) WITH (antfly.storage_mode='%s', antfly.managed_encryption='%s')", columns, mode, policy)
+			query, err := json.Marshal(map[string]string{"statement": stmt})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SQLJSON(query); err != nil {
+				t.Fatal(err)
+			}
+			if err := table.Put(protectedProof(t, table, secret, "write", relational, writer), "one", row, private); err != nil {
+				t.Fatal(err)
+			}
+
+			cancelled, operation := strings.Repeat("a1", 16), strings.Repeat("b2", 16)
+			request := map[string]any{"scope": "file", "key_id": "next", "timeout_ms": 60000}
+			rewrap := func(expected string) {
+				t.Helper()
+				body, err := json.Marshal(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := table.RewrapKeyJSON(secret, body)
+				if expected == "reject" {
+					if err == nil {
+						t.Fatalf("accepted mismatched request %s", body)
+					}
+				} else if err != nil || string(got) != expected {
+					t.Fatalf("rewrap %s expected %s, got %s, %v", body, expected, got, err)
+				}
+			}
+			request["stage_only"], request["operation_id"] = true, cancelled
+			rewrap("true")
+			delete(request, "stage_only")
+			request["cancel"], request["operation_id"] = true, operation
+			rewrap("reject")
+			request["operation_id"] = cancelled
+			rewrap("true")
+			rewrap("false")
+			delete(request, "cancel")
+			request["stage_only"], request["operation_id"], request["max_file_bytes"] = true, operation, 64<<20
+			rewrap("true")
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, table = open()
+			rewrap("true")
+			raw, err := table.PolicyJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var enrollment struct {
+				Stage struct {
+					Operation json.RawMessage `json:"operation_id"`
+					Digest    json.RawMessage `json:"verified_envelope_sha256"`
+					Successor struct {
+						Version json.RawMessage `json:"version"`
+					} `json:"successor"`
+				} `json:"file_rewrap"`
+			}
+			if err := json.Unmarshal(raw, &enrollment); err != nil {
+				t.Fatal(err)
+			}
+			stage := enrollment.Stage
+			if hex.EncodeToString(protectedPolicyBytes(t, stage.Operation)) != operation {
+				t.Fatal("staged rewrap changed operation after reopen")
+			}
+			claim := map[string]string{"version": hex.EncodeToString(protectedPolicyBytes(t, stage.Successor.Version)), "file_envelope_sha256": strings.Repeat("0", 64)}
+			request["verified_successor"] = claim
+			rewrap("reject")
+			claim["file_envelope_sha256"] = hex.EncodeToString(protectedPolicyBytes(t, stage.Digest))
+			rewrap("true")
+			delete(request, "stage_only")
+			request["max_file_bytes"] = 1
+			rewrap("reject")
+			request["max_file_bytes"] = 64 << 20
+			rewrap("true")
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, table = open()
+			rewrap("false")
+			grant := protectedProof(t, table, secret, "read", relational, reader, decryptor)
+			public, value, err := table.Get(grant, "one", true)
+			if err != nil || (relational && !bytes.Equal(value, private)) || (!relational && !bytes.Contains(public, []byte("protected"))) {
+				t.Fatalf("published successor failed protected read, got %v", err)
+			}
+		})
+	}
+}
+
+func TestProtectedFieldRotation(t *testing.T) {
+	dir := t.TempDir()
+	secret, open := protectedRotationFixture(t, dir)
 	db, table := open()
 	schema := []byte(`{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"writer","decrypt_role":"doctor"}}`)
 	if err := db.CreateTableJSON("reports", schema); err != nil {
@@ -172,55 +366,120 @@ func TestProtectedFieldRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"field_keyring", "file_keyring"} {
-		path := filepath.Join(dir, name)
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		key := make([]byte, 32)
-		rand.Read(key)
-		raw = bytes.Replace(raw, []byte("]}"), []byte(`,{"id":"next","key":"`+hex.EncodeToString(key)+`"}]}`), 1)
-		if err := os.WriteFile(path, raw, 0600); err != nil {
-			t.Fatal(err)
-		}
+		addProtectedRotationKey(t, dir, name)
 	}
 	db, table = open()
 	for _, expected := range []string{"true", "false"} {
-		changed, err := table.RewrapKeyJSON(secret, []byte(`{"scope":"field","key_id":"next"}`))
+		changed, err := table.RewrapKeyJSON(secret, []byte(`{"scope":"field","key_id":"next","timeout_ms":60000}`))
 		if err != nil || string(changed) != expected {
 			t.Fatalf("field rewrap: %v, changed=%s", err, changed)
 		}
 	}
-	req := []byte(fmt.Sprintf(`{"operation_id":"1234567890abcdef1234567890abcdef","expected_file_id":"%s","file_key_id":"next","field_key_id":"next","max_rows":1}`, current.ID))
-	var progress struct {
-		Copied   int `json:"rows_copied"`
-		Complete bool
-		ID       string `json:"file_id"`
+	if changed, err := table.RewrapKeyJSON(secret, []byte(`{"scope":"field","key_id":"next"}`)); err != nil || string(changed) != "false" {
+		t.Fatalf("rewrap retry without timeout: %v, changed=%s", err, changed)
 	}
-	for step := 0; step < 5; step++ {
-		out, err := table.RekeyFieldJSON(secret, req)
-		if err != nil || json.Unmarshal(out, &progress) != nil {
-			t.Fatalf("step %d: %v", step, err)
+	request := map[string]any{
+		"operation_id": "1234567890abcdef1234567890abcdef", "expected_file_id": current.ID,
+		"file_key_id": "next", "field_key_id": "next", "max_rows": 1,
+	}
+	type receipt struct {
+		Copied   int    `json:"rows_copied"`
+		Complete bool   `json:"complete"`
+		ID       string `json:"file_id"`
+		StagedID string `json:"staged_file_id"`
+	}
+	advance := func() (receipt, error) {
+		t.Helper()
+		body, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := table.RekeyFieldJSON(secret, body)
+		var result receipt
+		if err == nil {
+			if err := json.Unmarshal(out, &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result, err
+	}
+	limits := map[string]uint32{"timeout_ms": 60000, "max_batch_bytes": 2 << 20}
+	request["copy_limits"] = limits
+	request["cancel"] = true
+	if _, err := advance(); err == nil {
+		t.Fatal("accepted copy limits for cancellation")
+	}
+	delete(request, "cancel")
+	request["stage_only"], request["after_rows"] = true, 0
+	for _, size := range []uint32{0, 2<<20 + 1, 1} {
+		limits["max_batch_bytes"] = size
+		if _, err := advance(); err == nil {
+			t.Fatalf("accepted a rekey batch limit of %d bytes", size)
+		}
+	}
+	limits["max_batch_bytes"] = 2 << 20
+	// Lose the first reply and reopen with only the original request.
+	if _, err := advance(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, table = open()
+	request["max_rows"] = 2
+	if _, err := advance(); err == nil {
+		t.Fatal("accepted a changed page size on an incomplete retry")
+	}
+	request["max_rows"] = 1
+	var progress receipt
+	for step := range 3 {
+		request["after_rows"] = progress.Copied
+		progress, err = advance()
+		if err != nil || progress.Copied != step+1 || progress.Complete || progress.ID != current.ID {
+			t.Fatalf("step %d copied %d rows: %v", step, progress.Copied, err)
 		}
 		if step == 0 {
-			if progress.Copied != 1 || progress.Complete {
-				t.Fatal("unbounded copy")
-			}
 			inventory, err := table.FileInventoryJSON(secret)
 			if err != nil || !bytes.Contains(inventory, []byte(`"pending"`)) {
 				t.Fatalf("pending generation: %v", err)
 			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			db, table = open()
 		}
-		if progress.Complete {
-			break
+		if step < 2 && progress.StagedID != "" {
+			t.Fatal("incomplete successor was staged")
 		}
 	}
-	if !progress.Complete || progress.Copied != 3 || progress.ID == current.ID {
-		t.Fatal("rotation incomplete")
+	if progress.Copied != 3 || len(progress.StagedID) != 32 || progress.StagedID == current.ID {
+		t.Fatal("missing staged successor")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, table = open()
+	if replay, err := advance(); err != nil || replay != progress {
+		t.Fatalf("final copy retry changed the staged receipt: %v", err)
+	}
+	claim := map[string]any{"file_id": progress.StagedID, "rows_copied": progress.Copied}
+	request["verified_successor"] = claim
+	if _, err := advance(); err == nil {
+		t.Fatal("accepted a copy cursor during verification")
+	}
+	delete(request, "after_rows")
+	delete(request, "stage_only")
+	claim["rows_copied"] = progress.Copied + 1
+	if _, err := advance(); err == nil {
+		t.Fatal("published successor with wrong row count")
+	}
+	claim["rows_copied"] = progress.Copied
+	request["stage_only"] = true
+	if checked, err := advance(); err != nil || checked != progress {
+		t.Fatalf("staged verification changed the receipt: %v", err)
+	}
+	delete(request, "stage_only")
+	for range 2 {
+		published, err := advance()
+		if err != nil || !published.Complete || published.Copied != 3 || published.ID != progress.StagedID {
+			t.Fatalf("verified rotation did not publish exactly once: %v", err)
+		}
 	}
 	if err := table.VerifyRetiredFile(secret, ""); err != nil {
 		t.Fatal(err)
@@ -234,6 +493,15 @@ func TestProtectedFieldRotation(t *testing.T) {
 	retained, err := table.RetiredKeyDependenciesJSON(secret, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := table.VerifyRetiredFileWithTimeout(secret, "", 60_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := table.RetiredKeyDependenciesJSONWithTimeout(secret, strings.Repeat("a", 32), 60_000); err == nil {
+		t.Fatal("bounded request accepted an unrecorded predecessor")
+	}
+	if bounded, err := table.RetiredKeyDependenciesJSONWithTimeout(secret, "", 60_000); err != nil || !bytes.Equal(bounded, retained) {
+		t.Fatalf("bounded request changed dependency report: %v", err)
 	}
 	type descriptor struct {
 		Reference string `json:"key_reference"`
@@ -255,6 +523,9 @@ func TestProtectedFieldRotation(t *testing.T) {
 	}
 	if _, err := table.ReclaimRetiredFileJSON(secret, "", make([]byte, 32)); err == nil {
 		t.Fatal("unverified reclaim accepted")
+	}
+	if _, err := table.ReclaimRetiredFileJSONWithTimeout(secret, "", make([]byte, 32), 60_000); err == nil {
+		t.Fatal("bounded reclaim accepted an unverified digest")
 	}
 	if err := table.VerifyRetiredFile(secret, ""); err != nil {
 		t.Fatal(err)
@@ -285,10 +556,13 @@ func TestProtectedFieldRotation(t *testing.T) {
 		t.Fatal("retained envelope digests do not match field rewrap and signed file cutover")
 	}
 	for _, expected := range []string{"true", "false"} {
-		removed, err := table.ReclaimRetiredFileJSON(secret, "", digest)
+		removed, err := table.ReclaimRetiredFileJSONWithTimeout(secret, "", digest, 60_000)
 		if err != nil || string(removed) != expected {
 			t.Fatalf("retired generation removal: %v, removed=%s", err, removed)
 		}
+	}
+	if removed, err := table.ReclaimRetiredFileJSON(secret, "", digest); err != nil || string(removed) != "false" {
+		t.Fatalf("retired generation retry without timeout: %v, removed=%s", err, removed)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

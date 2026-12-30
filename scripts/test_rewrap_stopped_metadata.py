@@ -71,13 +71,26 @@ def voter(tmp_path, monkeypatch, request):
             path.chmod(0o600)
             command.append(str(path))
 
-    def verify(binary, path, owner, current, ids):
+    def verify(binary, path, owner, current, ids, *, deadline=None):
+        assert deadline is None
         return dict(
             store_id=owner,
             sha256=hashlib.sha256((path / "directory.key").read_bytes()).hexdigest(),
         )
 
-    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+    def manifest(
+        binary,
+        source,
+        envelope,
+        owner,
+        ring,
+        kind,
+        digest,
+        envelope_digest,
+        *,
+        deadline=None,
+    ):
+        assert deadline is None
         assert ring.name == envelope.read_text() + "-0"
         assert kind in ("wal_protection", "wal_current", "wal_checkpoint", "wal_replay")
         assert digest == hashlib.sha256(source.read_bytes()).hexdigest()
@@ -585,10 +598,10 @@ def test_both_metadata_controls_required_before_any_write(
 
         original = envelope_rotation.verify_directory_control
 
-        def reject(binary, source, *args):
+        def reject(binary, source, *args, **options):
             if source == path:
                 raise ValueError("unauthenticated control")
-            original(binary, source, *args)
+            original(binary, source, *args, **options)
 
         monkeypatch.setattr(envelope_rotation, "verify_directory_control", reject)
     with pytest.raises((ValueError, FileNotFoundError)):
@@ -933,7 +946,8 @@ def auth_voter(voter, monkeypatch, request):
     writes = []
     audits = []
 
-    def verify(binary, path, owner, ring, allowed):
+    def verify(binary, path, owner, ring, allowed, *, deadline=None):
+        assert deadline is None
         active = (path / "directory.key").read_text()
         key = active if active.endswith("-1") else active + "-0"
         assert ring.name == key and key in allowed
@@ -977,7 +991,19 @@ def auth_voter(voter, monkeypatch, request):
         staged.write_text(successor.name)
         staged.replace(path / "directory.key")
 
-    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+    def manifest(
+        binary,
+        source,
+        envelope,
+        owner,
+        ring,
+        kind,
+        digest,
+        envelope_digest,
+        *,
+        deadline=None,
+    ):
+        assert deadline is None
         active = envelope.read_text()
         assert ring.name == (active if active.endswith("-1") else active + "-0")
         assert hashlib.sha256(source.read_bytes()).hexdigest() == digest

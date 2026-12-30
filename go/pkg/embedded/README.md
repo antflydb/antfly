@@ -305,6 +305,21 @@ if err != nil { return err }
 defer clear(result)
 ```
 
+The trusted authority can set [`sql_limits`](../../../zig/CAPI.md#database-sql)
+for named relational queries. The default is 128 result rows with disk
+spill disabled. Only the host can supply an encrypted spill directory
+and byte quota. Scans in one query share their page and record limits.
+
+The first cell returned by `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)`
+contains a JSON plan. Compare `records_examined` with `decrypted_cells`
+under `managed_work` to check how much data a public filter skips.
+The statement runs with the caller's signed grant and the same limits.
+
+For [document point reads](../../../zig/CAPI.md#database-sql), set
+`document_limits.memory_bytes` to bound allocation and
+`document_limits.decryption_bytes` to bound the selected plaintext and the
+largest decoded envelope. A zero decryption budget permits public output.
+
 The trusted issuer uses the enrollment from `PolicyJSON` to bind a short-lived
 proof to a principal, table, roles, revision and optional projection. See the
 [issuer fixture](protected_document_cgo_test.go) and
@@ -323,11 +338,36 @@ reopen. Table references retain the root DB and name only.
   on private projections and predicates. Bytea results use PostgreSQL hex text.
   Pass parameters as a JSON array. Keep decrypted results out of ordinary logs.
 
-Operators can stage a detached plaintext copy with `StagePlaintextJSON`,
-list pending copies with `PendingProtectedMigrationsJSON` and resume publication
-with `MigratePlaintextJSON` using the same schema and trusted source digest.
-Each reservation identifies the private staging directory with `stage_id`.
-Pass its `file_id` to `CancelPlaintextCopy` for a copying or cancelling job.
+Operators can import and publish a detached plaintext copy with
+`MigratePlaintextJSON`. To separate copying from publication, use
+`StagePlaintextJSON` or `StagePlaintextPageJSON`.
+For bounded staging, pass `StagePlaintextPageJSON` a final JSON argument like
+`{"operation_id":"1234567890abcdef1234567890abcdef","after_rows":0,"max_rows":128}`.
+Generate a fresh nonzero 16-byte ID per import and encode it as lowercase hex.
+Keep the ID fixed, limit each call to 1–256 rows, and advance `after_rows` to
+the last acknowledged `rows`. Retry the exact window after a lost reply.
+Keep the source mounted until `verified` is true. For a copying or cancelling
+job, pass its `file_id` to `CancelPlaintextCopy`.
+
+Use `PendingProtectedMigrationsJSON` to locate the verified reservation.
+Check it against your recorded table, operation, source digest and copy
+receipt. Retain the approved values across restarts. Pass the original schema
+and a JSON object to `FinishPlaintextJSON` with exactly those `table_id`,
+`stage_id`, `file_id`, `operation_id`, `source_sha256`, `file_sha256` and `rows`
+values. Preserve both unsigned 64-bit numbers with `uint64` or `json.RawMessage`.
+Include `"operation_id": null` for an unpaged import. Set `publish` to false to
+recheck the stage or true to publish it. Either call accepts an optional
+positive `timeout_ms` and returns the ordinary migration receipt. Finish takes
+no source path and cannot start a new copy. After an uncertain publication,
+check the pending reservation and active file identity before proceeding.
+
+The page and field rekey requests accept an optional `copy_limits` object
+such as `{"timeout_ms":60000,"max_batch_bytes":1048576}`. Both members are
+optional. A timeout is a positive 32-bit unsigned count of milliseconds.
+The owner checks it between work units, up to the start of atomic publication.
+The batch allowance is 1–2,097,152 bytes and must fit one encoded row.
+If the first row exceeds the allowance, retry the same cursor with a larger
+budget. Omit `copy_limits` when cancelling a rekey.
 
 Use `KeyDependenciesJSON` for the active generation. For each retained
 file listed by `FileInventoryJSON`, call `RetiredKeyDependenciesJSON` with
@@ -335,9 +375,67 @@ its version suffix (`""` for the original file). This authenticates both
 historical envelopes and reports the keys needed to recover that generation.
 `RewrapKeyJSON` changes a wrapping key. For data-key replacement, repeat
 `RekeyFieldJSON` with stable operation and source file IDs until complete.
+For retryable staging, set `stage_only` to true and start with `after_rows`
+at zero. Advance `after_rows` to the last acknowledged `rows_copied`.
+After a lost reply, resend the same `after_rows` and `max_rows`, even after
+reopening the database. Once `staged_file_id` appears, omit `after_rows`.
+Pass that ID as `verified_successor.file_id`
+and the same receipt's `rows_copied` as `verified_successor.rows_copied`.
+Keep `stage_only` true to recheck the candidate or omit it to publish.
 Verify retained files before cleanup. Reclaim an idle predecessor only after
 recovery and retention checks, using its raw 32-byte envelope digest. Local
 reclamation cannot establish whether external backups still depend on a key.
+
+For a per-call timeout, supply `timeout_ms` in the `RewrapKeyJSON` request
+or use `VerifyRetiredFileWithTimeout`, `RetiredKeyDependenciesJSONWithTimeout`
+and `ReclaimRetiredFileJSONWithTimeout`. The final argument is a positive
+`uint32` count of milliseconds. Older libraries return `Unsupported` for
+these bounded operations. Omitting the timeout preserves existing behavior.
+
+```go
+if err := table.VerifyRetiredFileWithTimeout(secret, suffix, 60_000); err != nil {
+    return err
+}
+report, err := table.RetiredKeyDependenciesJSONWithTimeout(secret, suffix, 60_000)
+```
+
+After a timeout, inspect the file inventory before retrying with the same
+key ID or predecessor suffix and envelope digest. A timeout alone does
+not establish whether an update was published.
+
+### Staging a file wrapping key change
+
+For a one-shot `RewrapKeyJSON` request, supply `scope` and `key_id`. For
+staged file rotation, persist a fresh nonzero operation ID of 32 lowercase
+hex digits before calling `RewrapKeyJSON`. The following request prepares
+the file and fences writes to the source until publication or cancellation.
+
+```json
+{
+  "scope": "file",
+  "key_id": "next",
+  "operation_id": "3ea24ca0ecc54d8bb382e67fdce3ff05",
+  "stage_only": true,
+  "timeout_ms": 60000,
+  "max_file_bytes": 1073741824
+}
+```
+
+Read `file_rewrap` from `PolicyJSON` and match `operation_id` and
+`successor.wrapping_key_id` against your request. Persist `successor.version`
+and `verified_envelope_sha256` as `verified_successor.version` and
+`verified_successor.file_envelope_sha256`. Encode their raw bytes as 32 and
+64 lowercase hex digits respectively. Policy JSON represents binary values
+as byte arrays or UTF-8 strings.
+
+Send that object under `verified_successor` with the original request to
+recheck the exact file. Omit `stage_only` to publish it. Keep the same IDs and
+claim on retry. To cancel before publication, send the IDs, file scope and
+`cancel: true` without `verified_successor`, `stage_only` or `max_file_bytes`.
+Staging and verification return JSON true. Completed publication and
+cancellation retries return JSON false. The optional `max_file_bytes` is a
+positive `uint64` bounding successor copy and verification. Older native
+libraries return `Unsupported` for staged calls, even without a timeout.
 
 ## SQL and multiple tables
 

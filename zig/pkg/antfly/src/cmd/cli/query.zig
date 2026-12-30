@@ -609,6 +609,7 @@ const LookupOptions = struct {
     key: ?[]const u8 = null,
     read_consistency: ?[]const u8 = null,
     fields: ?[]const u8 = null,
+    filter_query: ?[]const u8 = null,
     decrypt: bool = false,
 };
 
@@ -649,6 +650,9 @@ fn parseLookupOptions(iterator: std.process.Args.Iterator) LookupParseResult {
                     return .{ .issue = .invalid_fields };
             }
             options.fields = fields;
+        } else if (std.mem.eql(u8, arg, "--filter-query")) {
+            if (options.filter_query != null) return .{ .issue = .{ .duplicate = arg } };
+            options.filter_query = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
         } else if (std.mem.eql(u8, arg, "--decrypt")) {
             if (options.decrypt) return .{ .issue = .{ .duplicate = arg } };
             options.decrypt = true;
@@ -678,7 +682,19 @@ pub fn lookup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.A
     const tbl = options.table_name orelse cli.argumentError("--table is required", .{});
     const k = options.key orelse cli.argumentError("--key is required", .{});
 
-    var resp = try client.lookupKey(tbl, k, .{ .fields = options.fields, .consistency = options.read_consistency, .decrypt = if (options.decrypt) "true" else null });
+    if (options.filter_query) |raw| {
+        const contract = @import("antfly_public_limits").managed_document;
+        contract.validateFilter(allocator, raw) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => cli.argumentError("--filter-query requires a managed document term or a conjunction of public terms", .{}),
+        };
+    }
+    var resp = try client.lookupKey(tbl, k, .{
+        .fields = options.fields,
+        .filter_query = options.filter_query,
+        .consistency = options.read_consistency,
+        .decrypt = if (options.decrypt) "true" else null,
+    });
     defer resp.deinit();
     cli.expectHttpSuccess(resp);
     cli.output.context = .{ .scope = .lookup, .execution = .complete };
@@ -710,6 +726,14 @@ test "lookup parser accepts read consistency and decryption and rejects invalid 
     var valid_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--read-consistency", "stale", "--decrypt", "--fields", "patient.*,-patient.notes" };
     const valid = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = valid_argv[0..] }));
     try std.testing.expectEqualStrings("doc:a", valid.value.key.?);
+    try std.testing.expect(valid.value.filter_query == null);
+    const term = "{\"term\":{\"visits\":7}}";
+    var filtered = [_][*:0]const u8{ "--filter-query", term, "--decrypt" };
+    const parsed = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = filtered[0..] }));
+    try std.testing.expectEqualStrings(term, parsed.value.filter_query.?);
+    try std.testing.expect(parsed.value.decrypt);
+    var conflicting = [_][*:0]const u8{ "--filter-query", term, "--filter-query", term };
+    try std.testing.expectEqualStrings("--filter-query", parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = conflicting[0..] })).issue.duplicate);
     try std.testing.expectEqualStrings("stale", valid.value.read_consistency.?);
     try std.testing.expect(valid.value.decrypt);
     try std.testing.expectEqualStrings("patient.*,-patient.notes", valid.value.fields.?);

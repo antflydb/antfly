@@ -26,7 +26,8 @@ pub const path = @import("../internal/routes.zig").managed_range_read;
 pub const content_type = "application/vnd.antfly.managed-range-v1";
 pub const max_request_bytes = 2 * 1024 * 1024;
 pub const timeout_ms = 25 * 1000;
-const magic = "AFRNGE04";
+const magic = "AFRNGE05";
+pub const PageWork = ColumnTable.RangeCursor.Work;
 pub const Token = @import("../storage/retained_read_registry.zig").Token;
 pub const page_rows = 128;
 pub const max_page_bytes = 2 * 1024 * 1024;
@@ -49,10 +50,18 @@ pub const Request = struct {
     upper: ?birth.RangePlanRequest.Bound = null,
     private_columns: []const []const u8 = &.{},
     conditions: []const Condition = &.{},
+    /// Only the retained open can choose public keys. Pages use the
+    /// immutable selection copied by the owner at that snapshot.
+    public_primary_keys: []const []const u8 = &.{},
+    /// Only the retained open can narrow the public row. The snapshot
+    /// resolves the names once and binds the mask for its full lifetime.
+    public_columns: ?[]const []const u8 = null,
+    public_candidates: ?Candidates = null,
 
+    pub const Candidates = ColumnTable.RangeOptions.Candidates;
     pub const Retained = union(enum) {
         open,
-        page: struct { token: Token, sequence: u64, rows: u32 },
+        page: struct { token: Token, sequence: u64, rows: u32, records: u32 },
         close: Token,
     };
 
@@ -78,11 +87,23 @@ pub const Request = struct {
         _ = try self.lookup.key(&key);
         if (self.lower) |bound| _ = try bound.key(&key);
         if (self.upper) |bound| _ = try bound.key(&key);
+        if (self.public_primary_keys.len != 0 and (self.retained == null or self.retained.? != .open or
+            !ColumnTable.RangeOptions.validPublicKeys(self.public_primary_keys))) return error.InvalidCatalogMutation;
+        if (self.public_columns) |columns| {
+            if (self.retained == null or self.retained.? != .open or columns.len > ColumnTable.RangeOptions.max_public_columns)
+                return error.InvalidCatalogMutation;
+            for (columns) |name| if (name.len == 0 or name.len > 1024) return error.InvalidCatalogMutation;
+        }
+        if (self.public_candidates) |order| {
+            if (self.retained == null or self.retained.? != .open or !order.valid() or !order.validProjection(self.public_columns) or
+                self.private_columns.len == 0 or self.public_primary_keys.len != 0)
+                return error.InvalidCatalogMutation;
+        }
         if (self.snapshot_only and (self.conditions.len != 0 or self.retained != null)) return error.InvalidCatalogMutation;
         if (self.retained) |operation| switch (operation) {
             .open => {},
             .page => |page| {
-                if (page.rows == 0 or page.rows > page_rows or page.sequence == std.math.maxInt(u64) or self.conditions.len != 0)
+                if (page.rows == 0 or page.rows > page_rows or page.records == 0 or page.records > PageWork.max_records or page.sequence == std.math.maxInt(u64) or self.conditions.len != 0)
                     return error.InvalidCatalogMutation;
             },
             .close => if (self.conditions.len != 0) return error.InvalidCatalogMutation,
@@ -91,6 +112,17 @@ pub const Request = struct {
             .null, .integer, .bool, .string => {},
             else => return error.InvalidCatalogMutation,
         };
+    }
+
+    /// Dynamic inputs copied into an owner cursor. The lease owns the
+    /// reservation even while a revoked reader still has a live borrow.
+    pub fn retainedInputBytes(self: Request) usize {
+        var bytes = ColumnTable.RangeOptions.selectionBytes(self.public_primary_keys, self.public_candidates);
+        for (self.conditions) |condition| {
+            bytes +|= @sizeOf(ColumnTable.RangeOptions.Condition) +| condition.column.len;
+            if (condition.value == .string) bytes +|= condition.value.string.len;
+        }
+        return bytes;
     }
 
     pub fn matches(self: Request, route: birth.PointRoute) bool {
@@ -118,6 +150,9 @@ pub const Request = struct {
             .upper = if (self.upper) |bound| .{ .key = try bound.key(upper), .inclusive = bound.inclusive } else null,
             .conditions = conditions,
             .private_columns = self.private_columns,
+            .public_columns = self.public_columns,
+            .public_primary_keys = self.public_primary_keys,
+            .public_candidates = self.public_candidates,
         };
     }
 };
@@ -159,7 +194,8 @@ pub const Prefix = struct {
     primary_position: ?local.storage_db_types.OrderedApplyReceipt,
     token: ?Token = null,
     more: bool = false,
-    const wire_len = magic.len + 7 * @sizeOf(u64) + 2 * @sizeOf(u128) + @sizeOf(u32) + 1;
+    work: PageWork = .{},
+    const wire_len = magic.len + 7 * @sizeOf(u64) + 2 * @sizeOf(u128) + 5 * @sizeOf(u32) + 1;
     pub const complete_wire_len = wire_len + @sizeOf(u32);
 
     pub fn write(self: Prefix, writer: *std.Io.Writer) !void {
@@ -177,6 +213,10 @@ pub const Prefix = struct {
         try writer.writeInt(u64, token.sequence, .little);
         try writer.writeInt(u32, token.slot, .little);
         try writer.writeByte(@intFromBool(self.more));
+        try writer.writeInt(u32, self.work.records_examined, .little);
+        try writer.writeInt(u32, self.work.primary_lookups, .little);
+        try writer.writeInt(u32, self.work.public_scores, .little);
+        try writer.writeInt(u32, self.work.projected_bytes, .little);
     }
 
     fn decode(bytes: *const [wire_len]u8) !Prefix {
@@ -199,6 +239,12 @@ pub const Prefix = struct {
             .primary_position = if (primary_term == 0 and primary_index == 0) null else .{ .term = primary_term, .index = primary_index },
             .token = if (token.incarnation != 0) token else null,
             .more = bytes[100] != 0,
+            .work = .{
+                .records_examined = std.mem.readInt(u32, bytes[101..105], .little),
+                .primary_lookups = std.mem.readInt(u32, bytes[105..109], .little),
+                .public_scores = std.mem.readInt(u32, bytes[109..113], .little),
+                .projected_bytes = std.mem.readInt(u32, bytes[113..117], .little),
+            },
         };
         try proof.validate();
         return proof;
@@ -213,8 +259,10 @@ pub const Prefix = struct {
     fn validate(self: Prefix) !void {
         if (self.group == 0 or self.incarnation == 0 or self.mount_epoch == 0 or self.term == 0 or self.applied_index == 0)
             return error.InvalidManagedReadResult;
+        if (!self.work.valid(PageWork.max_records, PageWork.max_projected_bytes, 0))
+            return error.InvalidManagedReadResult;
         if (self.token) |token| {
-            if (token.incarnation != self.incarnation or token.sequence == 0 or self.more)
+            if (token.incarnation != self.incarnation or token.sequence == 0 or self.more or !std.meta.eql(self.work, PageWork{}))
                 return error.InvalidManagedReadResult;
         }
         if (self.primary_position) |position| {
@@ -394,7 +442,10 @@ const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
 const time = @import("antfly_platform").time;
 
+const VoterHints = @import("managed_voter_hints.zig").VoterHints;
+
 pub const Client = struct {
+    voters: ?*VoterHints = null,
     executor: http.RequestExecutor,
     secret: []const u8,
     issuer: []const u8,
@@ -446,8 +497,11 @@ pub const Client = struct {
         }
         if (body.len > max_request_bytes) return error.InvalidCatalogMutation;
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
-        for (shard.replicas) |index| {
-            if (captured) |pinned| if (index != pinned.endpoint) continue;
+        // Hints only order fresh probes. A retained token belongs to one
+        // physical owner, including while a new leader takes over.
+        var probes = Probes.init(shard, self.voters, captured);
+        while (probes.next()) |probe| {
+            const index = probe.endpoint;
             try context.ensureActive();
             const endpoint = plan.endpoints[index].data_url orelse continue;
             if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(endpoint)) return error.InvalidCatalogMutation;
@@ -504,11 +558,74 @@ pub const Client = struct {
                 else => return err,
             };
             if (consumed != true) return error.UnsupportedOperation;
-            return .{ .endpoint = index, .proof = try receiver.decoder.result() };
+            const proof = try receiver.decoder.result();
+            if (mode == .page) {
+                const requested = request.retained.?.page;
+                const delivered = requested.rows - receiver.decoder.row_limit;
+                if (!proof.work.valid(requested.records, PageWork.max_projected_bytes, delivered))
+                    return error.InvalidManagedReadResult;
+            } else if (!std.meta.eql(proof.work, PageWork{})) return error.InvalidManagedReadResult;
+            if (captured == null) {
+                if (self.voters) |voters| voters.remember(shard, probe.ordinal);
+            }
+            return .{ .endpoint = index, .proof = proof };
         }
         return error.ReadUnavailable;
     }
 };
+
+const Probes = struct {
+    replicas: []const u32,
+    ordinal: usize,
+    remaining: usize,
+
+    const Probe = struct { endpoint: u32, ordinal: usize };
+
+    fn init(shard: birth.RangePlan.Shard, voters: ?*VoterHints, captured: ?Client.Capture) Probes {
+        if (captured) |pinned| {
+            const ordinal = std.mem.indexOfScalar(u32, shard.replicas, pinned.endpoint);
+            return .{ .replicas = shard.replicas, .ordinal = ordinal orelse 0, .remaining = @intFromBool(ordinal != null) };
+        }
+        return .{
+            .replicas = shard.replicas,
+            .ordinal = if (voters) |cache| cache.first(shard) else 0,
+            .remaining = shard.replicas.len,
+        };
+    }
+
+    fn next(self: *Probes) ?Probe {
+        if (self.remaining == 0) return null;
+        self.remaining -= 1;
+        const i = self.ordinal;
+        self.ordinal = if (i + 1 == self.replicas.len) 0 else i + 1;
+        return .{ .endpoint = self.replicas[i], .ordinal = i };
+    }
+};
+
+test "managed relational range stream hints never move an owned read" {
+    const t = std.testing;
+    var voters: VoterHints = .{};
+    var shard: birth.RangePlan.Shard = undefined;
+    shard.range.metadata_incarnation = @splat(1);
+    shard.range.group_id = 31;
+    shard.cohort_digest = @splat(2);
+    shard.replicas = &.{ 5, 0, 3 };
+    var start = Probes.init(shard, &voters, null);
+    try t.expectEqual(5, start.next().?.endpoint);
+    voters.remember(shard, 2);
+    var shifted = Probes.init(shard, &voters, null);
+    for ([_]u32{ 3, 5, 0 }) |idx| try t.expectEqual(idx, shifted.next().?.endpoint);
+    try t.expect(shifted.next() == null);
+    var owner = Probes.init(shard, &voters, .{ .endpoint = 0, .proof = undefined });
+    try t.expectEqual(0, owner.next().?.endpoint);
+    try t.expect(owner.next() == null);
+    shard.cohort_digest[0] ^= 1;
+    var rejoined = Probes.init(shard, &voters, null);
+    try t.expectEqual(5, rejoined.next().?.endpoint);
+    shard.replicas = &.{ 5, 3 };
+    var missing = Probes.init(shard, &voters, .{ .endpoint = 0, .proof = undefined });
+    try t.expect(missing.next() == null);
+}
 
 const Receiver = struct {
     context: Context,
@@ -550,6 +667,42 @@ const Receiver = struct {
     }
 };
 
+test "managed relational range stream charges ranked keys until a revoked borrow is released" {
+    const t = std.testing;
+    const accounting = local.storage_resource_manager;
+    const owner = @import("../storage/retained_read_registry.zig");
+    const Held = struct {
+        reservation: accounting.Reservation,
+        fn release(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reservation.release();
+        }
+    };
+    const ranking: Request.Candidates = .{ .column = "visits", .count = 64, .descending = true };
+    const bytes = ColumnTable.RangeOptions.selectionBytes(&.{}, ranking);
+    try t.expect(bytes > 64 * 1024);
+    try t.expectEqual(@as(usize, 2 * @sizeOf([]const u8) + 5), ColumnTable.RangeOptions.selectionBytes(&.{ "aa", "bbb" }, null));
+    var budgets = accounting.Options.defaultBudgets();
+    const slice = accounting.Slice.sql_execution_working_set;
+    budgets[@backingInt(slice)] = .{ .soft_limit_bytes = bytes, .hard_limit_bytes = bytes };
+    var manager = accounting.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(t.allocator);
+    var registry = try owner.Registry.init(t.allocator, t.io, 5, 2, 2, 100);
+    defer registry.deinit();
+    var held = Held{ .reservation = try manager.reserve(slice, bytes) };
+    defer held.reservation.release();
+    const scope = owner.Scope{ .principal = @splat(7), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
+    const token = try registry.insert(scope, 0, 1, 100, .{ .ptr = &held, .kind = .cursor, .close = Held.release });
+    var borrow = try registry.borrow(token, scope, .cursor, 2);
+    defer borrow.deinit();
+    try registry.close(token, scope);
+    try t.expectError(error.RetainedReadExpired, borrow.validate(3));
+    try t.expectError(error.ResourceBudgetExceeded, manager.reserve(slice, 1));
+    borrow.deinit();
+    var next = try manager.reserve(slice, bytes);
+    defer next.release();
+}
+
 test "managed relational range stream requires an ordered complete binary response" {
     const a = std.testing.allocator;
     const Observe = struct {
@@ -577,6 +730,15 @@ test "managed relational range stream requires an ordered complete binary respon
     var invalid = proof;
     invalid.primary_position.?.index = 13;
     try std.testing.expectError(error.InvalidManagedReadResult, invalid.write(&output.writer));
+    var scored = proof;
+    scored.work = .{ .records_examined = 1024, .public_scores = 300, .projected_bytes = 3800 };
+    scored.more = true;
+    try scored.write(&output.writer);
+    try std.testing.expectEqual(scored, try Prefix.decode(output.written()[0..Prefix.wire_len]));
+    try std.testing.expect(proof.sameSnapshot(scored));
+    scored.work.primary_lookups = 1025;
+    try std.testing.expectError(error.InvalidManagedReadResult, scored.write(&output.writer));
+    output.writer.end = 0;
     try proof.write(&output.writer);
     try (Row{ .key = "k", .version = 0x8000_0000_0000_000a, .json = "{}", .private_value = "\x00\xff" }).write(&output.writer);
     try (Row{ .key = "y", .version = 0x8000_0000_0000_0008, .json = "{}", .private_value = "" }).write(&output.writer);

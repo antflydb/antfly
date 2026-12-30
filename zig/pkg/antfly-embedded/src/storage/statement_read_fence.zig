@@ -43,6 +43,8 @@ pub const test_receipts = if (@import("builtin").is_test) @import("db/apply_rece
 pub const max_statement_lag = types.max_statement_lag;
 pub const RankedRead = @import("ranked_read.zig").Read;
 
+/// A logical admission fence. Storage retains the physical dependencies of
+/// each issued snapshot or reader, independently of this short capture.
 pub const Fence = struct {
     /// Opt in only when a deferred graph cut's validate operation finalizes
     /// this fence's admission proof. Custom fences retain explicit validation.

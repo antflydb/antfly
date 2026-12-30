@@ -55,8 +55,8 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
     if (!std.meta.eql(pending.identity.graph_request orelse return error.InvalidSqlBackendResponse, request)) return error.RequestConflict;
     const owner = try pending.identity.owner(a);
     var transport: ParticipantTransport = undefined;
-    try transport.init(source.server);
     const deadline = try source.context.platformDeadline();
+    try transport.init(source.server, deadline.deadline_ns);
     const recovered = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), owner, @import("antfly_platform").time.realtimeNs(), .{
         .fanout_io = source.server.sharedApiIo(),
         .external_deadline_ns = deadline.deadline_ns,

@@ -358,6 +358,16 @@ pub const RetainedCheckpoint = struct {
             .raft => if (options.journal == null) return error.InvalidConfiguration,
             .quepaxa => if (options.replacement != null or (options.journal == null and options.transfer == null)) return error.InvalidConfiguration,
         }
+        return pinKeys(a, io, backend, options);
+    }
+
+    /// Only a protected Raft directory may have a sealed portable image in
+    /// a clear local envelope. This path cannot rewrap or audit a projection.
+    pub fn beginRaftTransfer(a: Allocator, io: std.Io, transfer: Transfer) !RetainedCheckpoint {
+        return pinKeys(a, io, .raft, .{ .transfer = transfer });
+    }
+
+    fn pinKeys(a: Allocator, io: std.Io, backend: Backend, options: Options) !RetainedCheckpoint {
         const destination = options.replacement orelse options.journal;
         var result: RetainedCheckpoint = .{
             .alloc = a,
@@ -385,16 +395,36 @@ pub const RetainedCheckpoint = struct {
     }
 
     pub fn verifyTransfer(self: *RetainedCheckpoint, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        const check: ReturnCheck = if (self.backend == .raft and self.published == null) .directory else .inventory;
+        return self.verifyRetained(check, group, index, term, reader, witness, max_bytes);
+    }
+
+    /// The QuePaxa image for a protected return must also be eligible for
+    /// translation into a fresh Raft origin. Generic key audits can inspect
+    /// managed checkpoints that never activated the handoff protocol.
+    pub fn verifyReturnSource(self: *RetainedCheckpoint, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        if (self.backend != .quepaxa) return error.InvalidConfiguration;
+        return self.verifyRetained(.source, group, index, term, reader, witness, max_bytes);
+    }
+
+    fn verifyRetained(self: *RetainedCheckpoint, check: ReturnCheck, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
         const transfer = self.transfer orelse return error.InvalidConfiguration;
         if (self.keys != null) return error.InvalidSnapshot;
         var ring: local.common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = self.io, .path = transfer.pin.path };
         const authority: Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
-        const keys = try authority.verifyBackendTransferKeys(self.backend, self.alloc, self.io, group, index, term, reader, witness, max_bytes);
+        const keys = try authority.verifyBackendTransferKeys(self.backend, self.alloc, self.io, group, index, term, reader, witness, max_bytes, check);
         errdefer keys.deinit(self.alloc);
         if (self.backend == .quepaxa and (keys.witness == null or keys.primary == null))
             return error.InvalidApplicationSnapshot;
         try transfer.pin.check(self.io);
         self.keys = keys;
+    }
+
+    /// This receipt describes the immutable imported rows. Raft receipts
+    /// appended after the cut can differ between checkpoints of a live group.
+    pub fn nativeReturn(self: *const RetainedCheckpoint) ?NativeReturnReport {
+        const keys = self.keys orelse return null;
+        return keys.native_return;
     }
 
     /// Borrow the verified dependencies until deinit. Even a journal without
@@ -449,8 +479,50 @@ pub const TransferReport = struct {
     frozen_key_id: ?[]const u8,
 };
 
+pub const NativeReturnReport = struct {
+    plan_sha256: [64]u8,
+    cut: u64,
+    receipt_set_sha256: [64]u8,
+    receipt_count: u64,
+};
+
+/// A return translates between two exact backend-specific encodings.
+pub fn requireReturnProtocol(backend: Backend, version: u16) !void {
+    const required = switch (backend) {
+        .quepaxa => protocol.quepaxa_portable_native_snapshot_protocol_version,
+        .raft => protocol.raft_portable_native_snapshot_protocol_version,
+    };
+    if (version != required) return error.UnsupportedSnapshotFormat;
+}
+
+/// The durable marker can advance to the mounted statement floor after
+/// portable transfer activation. It is not a peer decoder advertisement.
+fn isDirectoryMarker(backend: Backend, version: u16) bool {
+    return switch (backend) {
+        .raft => protocol.isRaftDirectoryMarker(version),
+        .quepaxa => protocol.isQuePaxaDirectoryMarker(version),
+    };
+}
+
+fn requireDirectoryProtocol(backend: Backend, version: u16) !void {
+    if (!isDirectoryMarker(backend, version)) return error.UnsupportedSnapshotFormat;
+}
+
+const ReturnCheck = union(enum) {
+    inventory,
+    directory,
+    source,
+    target: Authority.ReturnBinding,
+};
+
+const ReturnInspection = struct {
+    requirement: @import("raft_return_receipts.zig").NativeRequirement,
+    report: NativeReturnReport,
+};
+
 const TransferKeys = struct {
     index: u64,
+    native_return: ?NativeReturnReport = null,
     ciphers: TransferCiphers,
     materialization: [16]u8,
     payload: record.KeyDependency,
@@ -637,7 +709,7 @@ pub const Authority = struct {
         return .{ .materialization = id, .stream = try codec.Sealer.initScoped(a, io, self.provider, payloadIdentity(owner), &id, out) };
     }
 
-    pub const witness_scope = "antfly/data-raft/apply-snapshot-witness/v1";
+    pub const witness_scope = @import("../../replication/native_snapshot_delegate.zig").witness_scope;
 
     fn witnessIdentity(self: Authority, buf: []u8, group: u64, index: u64, id: [16]u8) !record.Identity {
         var short: [96]u8 = undefined;
@@ -662,10 +734,34 @@ pub const Authority = struct {
         return encoded;
     }
 
+    const ReturnBinding = struct { cut: u64, plan: [32]u8, receipts: [32]u8 };
+
+    /// A later Raft checkpoint can be much larger than the bounded handoff.
+    /// Verify the retained origin and every nested key with the same frame
+    /// reader as inventory, without loading the checkpoint into memory.
+    pub fn verifyReturnTransfer(self: Authority, a: Allocator, io: std.Io, group: u64, cut: u64, plan: [32]u8, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64, expected_receipts: [32]u8) !void {
+        if (cut < 2 or index <= cut or witness.len == 0) return error.InvalidSnapshot;
+        const keys = try self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes, .{ .target = .{
+            .cut = cut,
+            .plan = plan,
+            .receipts = expected_receipts,
+        } });
+        defer keys.deinit(a);
+        if (keys.primary == null or keys.witness == null) return error.InvalidSnapshot;
+    }
+
+    /// An ordinary directory has no return authorization. Check the exact
+    /// Raft cut, witness and nested keys before publishing either WAL record.
+    pub fn verifyDirectoryTransfer(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        const keys = try self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes, .directory);
+        defer keys.deinit(a);
+    }
+
     /// Native directory identities bind the consensus backend even though
     /// the payload and witness share the same framing and key provider.
-    fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+    fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64, check: ReturnCheck) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
+        if (check == .directory and (backend != .raft or witness.len == 0)) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
         var payload_id: []u8 = undefined;
@@ -694,7 +790,15 @@ pub const Authority = struct {
             if (witness.len != 0) return error.InvalidSnapshot;
             try input.skipEntries();
         }
-        try input.skipEntries();
+        // Inspect the durable marker on both backends. Discover an authenticated
+        // Raft return even during an ordinary key inventory.
+        const inspected = if (version == format.native_version)
+            try input.inspectReturn(a, backend, group, check, index, witness.len != 0)
+        else blk: {
+            if (check != .inventory) return error.UnsupportedSnapshotFormat;
+            try input.skipEntries();
+            break :blk null;
+        };
         if (version == format.native_version) {
             const size = try input.int(u64);
             const total = try std.math.add(u64, input.position, size);
@@ -708,6 +812,11 @@ pub const Authority = struct {
             try input.read(prefix[header.len..n]);
             const identity = try native_snapshot.identityPrefix(prefix[0..n], size);
             if (identity.group_id != group or identity.through_index != index or identity.native_term > term) return error.InvalidSnapshot;
+            if (inspected) |origin| {
+                if (witness.len == 0) return error.InvalidSnapshot;
+                try origin.requirement.require(identity.namespace, identity.native_index, identity.native_term);
+                keys.native_return = origin.report;
+            }
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
@@ -738,6 +847,8 @@ pub const Authority = struct {
             }
         }
         try input.finish();
+        if (check == .directory and (keys.primary == null or keys.witness == null or keys.native_return != null))
+            return error.InvalidSnapshot;
         return keys;
     }
 
@@ -842,6 +953,11 @@ const ProjectionBuffer = struct {
 
 pub const NativeAdmission = union(enum) {
     live,
+    /// The WAL checked the committed term before forwarding this frame.
+    directory: []const u8,
+    /// Local staging authenticates the separately retained witness before
+    /// installing the initial handoff body. No later cut uses this path.
+    staged_return,
     retained: RetainedEvidence,
     quepaxa: struct { witness: []const u8, term: u64 },
 };
@@ -912,7 +1028,7 @@ pub const NativeInput = struct {
         if (self.state.streamed_native_size != self.size) return error.InvalidGroupStateSnapshot;
         self.projection_summary = try shard_state.inspectGroupStateSnapshotStream(a, group, self.state);
         const version = self.projection_summary.protocol_version;
-        if (version < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+        if (!protocol.isManagedNativeMarker(version)) return error.UnsupportedSnapshotFormat;
 
         errdefer std.crypto.secureZero(u8, &self.prefix);
         const header = self.prefix[0..native_snapshot.header_size];
@@ -923,27 +1039,50 @@ pub const NativeInput = struct {
         if (self.expected.group_id != group or self.expected.through_index != index) return error.InvalidSnapshot;
         self.managed = std.mem.startsWith(u8, header, native_snapshot.managed_magic);
         if (!self.managed and admission != .quepaxa) return error.UnsupportedSnapshotFormat;
-        if (self.managed and admission == .quepaxa and !protocol.isQuePaxaDirectoryMarker(version))
-            return error.UnsupportedSnapshotFormat;
+        if (self.managed and admission == .quepaxa) try requireDirectoryProtocol(.quepaxa, version);
 
         self.expected_digest = null;
-        if (admission != .live) {
-            const encoded, const term = switch (admission) {
-                .retained => |item| .{ item.retained.application_manifest, item.expected_term },
-                .quepaxa => |item| .{ item.witness, item.term },
-                .live => unreachable,
+        if (admission == .staged_return) {
+            try requireStagedReturn(self.projection_summary, self.expected);
+        } else if (admission != .live) {
+            const encoded = switch (admission) {
+                .retained => |item| item.retained.application_manifest,
+                .quepaxa => |item| item.witness,
+                .directory => |witness| blk: {
+                    try requireDirectoryProtocol(.raft, version);
+                    break :blk witness;
+                },
+                .staged_return, .live => unreachable,
             };
             var clear = try authority.openWitness(a, group, index, self.opener.manifest.bytes[0..16].*, encoded);
             defer clear.deinit(a);
             const parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
             defer parsed.deinit();
             const witness = parsed.value;
-            try witness.requireFor(group, index, term, total);
+            switch (admission) {
+                .retained => |item| try witness.requireFor(group, index, item.expected_term, total),
+                .quepaxa => |item| try witness.requireFor(group, index, item.term, total),
+                // The application ABI carries no independent term. Join the
+                // sealed receipt to the complete authenticated native identity
+                // here and compare its footer in finish().
+                .directory => try witness.validate(total),
+                .staged_return, .live => unreachable,
+            }
             if (witness.native_size != self.size or !std.meta.eql(witness.stream.identity, self.expected)) return error.InvalidSnapshot;
             self.expected_digest = witness.stream.footer_digest;
         }
         self.consumed = 0;
         return self;
+    }
+
+    fn requireStagedReturn(controls: shard_state.ProjectionControls, identity: native_snapshot.Identity) !void {
+        try requireReturnProtocol(.raft, controls.protocol_version);
+        const origin = controls.return_manifest orelse return error.InvalidSnapshot;
+        const floor = origin.native_floor orelse return error.InvalidSnapshot;
+        if (origin.cut < 2 or origin.cut != identity.through_index or
+            !std.mem.eql(u8, &floor.namespace, &identity.namespace) or
+            floor.index != identity.native_index or floor.term != identity.native_term)
+            return error.InvalidSnapshot;
     }
 
     fn releaseProjection(self: *NativeInput) void {
@@ -1125,6 +1264,126 @@ const FrameInput = struct {
         };
     }
 
+    // The immutable manifest commits only to the imported receipts. Raft
+    // appends a separate ordered journal whose successes advance the minimum
+    // primary index. Compare retained receipts at install time against the
+    // live projection, where both histories are available.
+    fn inspectReturn(self: *FrameInput, a: Allocator, backend: Backend, group: u64, check: ReturnCheck, through: u64, has_witness: bool) !?ReturnInspection {
+        const receipts = @import("raft_return_receipts.zig");
+        const protocol_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group);
+        defer a.free(protocol_key);
+        const group_separator = std.mem.lastIndexOfScalar(u8, protocol_key, ':') orelse return error.InvalidGroupStateSnapshot;
+        const protocol_prefix = protocol_key[0 .. group_separator + 1];
+        var key: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        var raw: [@max(receipts.Manifest.max_encoded_len, receipts.max_record_len)]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw);
+        if (@max(protocol_key.len, receipts.manifest_key.len, @sizeOf(receipts.Key), @sizeOf(receipts.RaftKey)) > key.len)
+            return error.InvalidGroupStateSnapshot;
+        var version: ?u16 = null;
+        var origin: ?receipts.Manifest = null;
+        var imported = receipts.Stream.init();
+        var previous: ?receipts.RaftKey = null;
+        var last_success: u64 = 0;
+        while (true) {
+            switch (try self.int(u8)) {
+                0 => break,
+                1 => {},
+                else => return error.InvalidGroupStateSnapshot,
+            }
+            const len = try self.int(u32);
+            if (check == .inventory and len != protocol_key.len and len != receipts.manifest_key.len and
+                len != @sizeOf(receipts.Key) and len != @sizeOf(receipts.RaftKey))
+            {
+                if (origin != null) return error.InvalidGroupStateSnapshot;
+                _ = try self.matches(len, "");
+                try self.skipBytes();
+                continue;
+            }
+            // A projection can carry large split and merge controls. Inspect
+            // their key prefix without ever buffering an entire control.
+            const name = key[0..@min(len, key.len)];
+            try self.read(name);
+            if (len > name.len) _ = try self.matches(len - name.len, "");
+            const size = try self.int(u32);
+            const marker = std.mem.eql(u8, name, protocol_key);
+            // Both live directory and handoff images put their single protocol marker first.
+            if (check != .inventory and !marker and (version == null or std.mem.startsWith(u8, name, protocol_prefix)))
+                return error.UnsupportedSnapshotFormat;
+            if (marker) {
+                if (version != null or size != 2) return error.UnsupportedSnapshotFormat;
+                const value = try self.int(u16);
+                if (!protocol.validBatchBarrier(value)) return error.UnsupportedSnapshotFormat;
+                version = value;
+            } else if (backend == .quepaxa and check == .inventory) {
+                // A generic QuePaxa key audit has no imported Raft history.
+                _ = try self.matches(size, "");
+            } else if (check == .source or check == .directory) {
+                // Neither an ordinary directory nor a return source may
+                // import an existing voter history without its approval.
+                if (std.mem.startsWith(u8, name, receipts.manifest_key) or
+                    std.mem.startsWith(u8, name, receipts.receipt_prefix) or
+                    std.mem.startsWith(u8, name, receipts.raft_receipt_prefix))
+                    return error.ConflictingHandoff;
+                _ = try self.matches(size, "");
+            } else if (std.mem.eql(u8, name, receipts.manifest_key)) {
+                try requireDirectoryProtocol(.raft, version orelse 0);
+                if (origin != null or size > receipts.Manifest.max_encoded_len) return error.InvalidGroupStateSnapshot;
+                try self.read(raw[0..size]);
+                const manifest = try receipts.Manifest.decode(raw[0..size]);
+                if (check == .target) {
+                    const binding = check.target;
+                    if (manifest.cut != binding.cut or !std.mem.eql(u8, &manifest.plan, &binding.plan) or
+                        !std.mem.eql(u8, &manifest.digest, &binding.receipts))
+                        return error.ConflictingHandoff;
+                }
+                if (manifest.cut < 2 or manifest.cut > through or std.mem.allEqual(u8, &manifest.plan, 0))
+                    return error.InvalidGroupStateSnapshot;
+                // Only checkpoints after the exact translated cut may have
+                // advanced the durable marker to the statement floor.
+                if (manifest.cut == through) try requireReturnProtocol(.raft, version orelse 0);
+                if (manifest.native_floor == null) return error.MissingHandoffOrigin;
+                origin = manifest;
+            } else if (std.mem.startsWith(u8, name, receipts.receipt_prefix)) {
+                if (origin == null or previous != null or size > receipts.max_record_len) return error.InvalidGroupStateSnapshot;
+                try self.read(raw[0..size]);
+                try imported.add(origin.?.cut, name, raw[0..size]);
+            } else if (std.mem.startsWith(u8, name, receipts.raft_receipt_prefix)) {
+                if (origin == null or size > receipts.max_record_len) return error.InvalidGroupStateSnapshot;
+                if (previous) |prior| if (std.mem.order(u8, &prior, name) != .lt) return error.InvalidGroupStateSnapshot;
+                try self.read(raw[0..size]);
+                const result = try receipts.decodeRaftRecord(name, raw[0..size], origin.?.cut, through);
+                const rejection = @import("../../replication/return_outcome.zig").decode(&result.outcome) catch return error.InvalidGroupStateSnapshot;
+                if (rejection == null) last_success = @max(last_success, result.index);
+                previous = name[0..@sizeOf(receipts.RaftKey)].*;
+            } else {
+                if (origin != null) return error.InvalidGroupStateSnapshot;
+                _ = try self.matches(size, "");
+            }
+        }
+        const manifest = origin orelse {
+            if (check == .target) return error.MissingHandoffOrigin;
+            if (check == .source) try requireReturnProtocol(.quepaxa, version orelse 0);
+            if (check == .directory) try requireDirectoryProtocol(.raft, version orelse 0);
+            // Old generic managed projections did not need a native receipt.
+            // An activated portable checkpoint always does, including when
+            // a retained copy is opened only for key inventory.
+            if (check == .inventory and !has_witness and isDirectoryMarker(backend, version orelse 0))
+                return error.InvalidSnapshot;
+            return null;
+        };
+        try imported.validate(manifest);
+        return .{
+            .requirement = .{ .floor = manifest.native_floor.?, .last_success_index = last_success },
+            .report = .{
+                .plan_sha256 = std.fmt.bytesToHex(manifest.plan, .lower),
+                .cut = manifest.cut,
+                .receipt_set_sha256 = std.fmt.bytesToHex(manifest.digest, .lower),
+                .receipt_count = manifest.count,
+            },
+        };
+    }
+
     /// Validate the NRSP4 controls and file digests without staging any runs.
     /// Each envelope can predate the payload and have a distinct wrapping key.
     fn checkpointDependency(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, evidence: *?CheckpointCiphers) !record.KeyDependency {
@@ -1212,7 +1471,7 @@ const FrameInput = struct {
             const is_protocol = try self.matches(try self.int(u32), protocol_key);
             const length = try self.int(u32);
             if (is_protocol) {
-                if (found or length != 2 or try self.int(u16) < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+                if (found or length != 2 or !protocol.isManagedNativeMarker(try self.int(u16))) return error.UnsupportedSnapshotFormat;
                 found = true;
             } else _ = try self.matches(length, "");
         }
@@ -1287,7 +1546,7 @@ pub const Opened = struct {
 
     pub fn requireNativeIdentity(self: Opened, state: shard_state.GroupStateSnapshotStream) !void {
         const native = state.native_primary orelse return;
-        if (try state.batchProtocolVersion(self.group_id) < protocol.native_managed_snapshot_protocol_version or
+        if (!protocol.isManagedNativeMarker(try state.batchProtocolVersion(self.group_id)) or
             !std.mem.startsWith(u8, native, native_snapshot.managed_magic)) return error.UnsupportedSnapshotFormat;
         const actual = try native_snapshot.identity(native);
         if (actual.group_id != self.group_id or actual.through_index != self.applied_index) return error.InvalidSnapshot;
@@ -1299,6 +1558,220 @@ pub const Opened = struct {
         self.* = undefined;
     }
 };
+
+test "data raft apply store verifies transfer keys against durable directory markers and exact handoff floors" {
+    const t = std.testing;
+    try t.expect(!protocol.isManagedNativeMarker(protocol.native_managed_snapshot_protocol_version - 1));
+    try t.expect(protocol.isManagedNativeMarker(protocol.native_managed_snapshot_protocol_version));
+    try t.expect(protocol.isManagedNativeMarker(protocol.statement_version));
+    try t.expect(!protocol.isManagedNativeMarker(protocol.statement_version + 1));
+    for (126..137) |version| try t.expect(!protocol.isManagedNativeMarker(@intCast(version)));
+    const Case = struct { version: u16, raft: bool, quepaxa: bool };
+    for ([_]Case{
+        .{ .version = protocol.batch_protocol_version, .raft = false, .quepaxa = false },
+        .{ .version = protocol.quepaxa_portable_native_snapshot_protocol_version, .raft = false, .quepaxa = true },
+        .{ .version = protocol.raft_portable_native_snapshot_protocol_version, .raft = true, .quepaxa = true },
+        .{ .version = protocol.statement_version, .raft = true, .quepaxa = true },
+        .{ .version = protocol.statement_version + 1, .raft = false, .quepaxa = false },
+    }) |case| {
+        try t.expectEqual(case.raft, isDirectoryMarker(.raft, case.version));
+        try t.expectEqual(case.quepaxa, isDirectoryMarker(.quepaxa, case.version));
+    }
+    for ([_]Backend{ .raft, .quepaxa }) |backend| {
+        try t.expectError(error.UnsupportedSnapshotFormat, requireReturnProtocol(backend, protocol.statement_version));
+        for (126..137) |version| {
+            try t.expectError(error.UnsupportedSnapshotFormat, requireDirectoryProtocol(backend, @intCast(version)));
+            try t.expectError(error.UnsupportedSnapshotFormat, requireReturnProtocol(backend, @intCast(version)));
+        }
+    }
+}
+
+test "data raft apply store accepts an unframed directory body only at its verified native return floor" {
+    const t = std.testing;
+    const identity: native_snapshot.Identity = .{ .group_id = 17, .namespace = @splat(4), .through_index = 4, .native_index = 2, .native_term = 1 };
+    var controls: shard_state.ProjectionControls = .{ .protocol_version = protocol.raft_portable_native_snapshot_protocol_version, .return_manifest = null };
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, identity));
+    controls.return_manifest = .{ .cut = 4, .plan = @splat(7), .count = 0, .digest = @splat(2) };
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, identity));
+    controls.return_manifest.?.native_floor = .{ .namespace = identity.namespace, .index = identity.native_index, .term = identity.native_term };
+    try NativeInput.requireStagedReturn(controls, identity);
+    var later = identity;
+    later.through_index += 1;
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, later));
+    controls.return_manifest.?.native_floor.?.term += 1;
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, identity));
+    controls.return_manifest.?.native_floor.?.term = identity.native_term;
+    controls.protocol_version = protocol.quepaxa_portable_native_snapshot_protocol_version;
+    try t.expectError(error.UnsupportedSnapshotFormat, NativeInput.requireStagedReturn(controls, identity));
+}
+
+test "data raft apply store verifies transfer keys against the returned checkpoint receipt set" {
+    const t = std.testing;
+    const a = t.allocator;
+    const receipts = @import("raft_return_receipts.zig");
+    const outcome = @import("../../replication/return_outcome.zig");
+    const group = 17;
+    const through = 9;
+    const Fixture = struct {
+        fn read(authority: Authority, expected: Authority.ReturnBinding, controls: []const shard_state.AppliedDataKV) !receipts.NativeRequirement {
+            const inspected = (try inspect(authority, controls, expected)) orelse return error.MissingHandoffOrigin;
+            return inspected.requirement;
+        }
+        fn inspect(authority: Authority, controls: []const shard_state.AppliedDataKV, expected: ?Authority.ReturnBinding) !?ReturnInspection {
+            return inspectAs(authority, controls, if (expected) |value| .{ .target = value } else .inventory);
+        }
+
+        fn inspectAs(authority: Authority, controls: []const shard_state.AppliedDataKV, check: ReturnCheck) !?ReturnInspection {
+            return inspectWithWitness(authority, controls, check, true);
+        }
+
+        fn inspectWithWitness(authority: Authority, controls: []const shard_state.AppliedDataKV, check: ReturnCheck, has_witness: bool) !?ReturnInspection {
+            return inspectFor(authority, if (check == .source) .quepaxa else .raft, controls, check, has_witness);
+        }
+
+        fn inspectFor(authority: Authority, backend: Backend, controls: []const shard_state.AppliedDataKV, check: ReturnCheck, has_witness: bool) !?ReturnInspection {
+            const snapshot = try shard_state.encodeGroupStateSnapshot(a, .{ .start = "a", .end = "z" }, &.{}, controls);
+            defer a.free(snapshot);
+            const view = try shard_state.GroupStateSnapshotStream.init(snapshot);
+            var output = std.Io.Writer.Allocating.init(a);
+            defer output.deinit();
+            var sealed = try authority.start(a, t.io, group, through, &output.writer);
+            defer sealed.stream.deinit(a);
+            try sealed.stream.interface.writeAll(snapshot[view.controls_pos..]);
+            try sealed.stream.finish();
+            var reader: std.Io.Reader = .fixed(output.written());
+            var buf: [96]u8 = undefined;
+            const owner = try authority.name(&buf, group, through);
+            var frames = try codec.Opener.initScoped(a, authority.provider, &reader, payloadIdentity(owner), payload_limit);
+            defer frames.deinit(a);
+            var input: FrameInput = .{ .frames = &frames };
+            const result = try input.inspectReturn(a, backend, group, check, through, has_witness);
+            try input.finish();
+            return result;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "keys.json", a);
+    defer a.free(path);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = t.io, .path = path };
+    const authority: Authority = .{ .scope = @splat(0x41), .provider = ring.provider() };
+    const protocol_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group);
+    defer a.free(protocol_key);
+    var version: [2]u8 = undefined;
+    std.mem.writeInt(u16, &version, protocol.raft_portable_native_snapshot_protocol_version, .little);
+    const original: receipts.Record = .{ .index = 2, .value = 3, .outcome = try outcome.encode(null), .request_digest = @splat(23) };
+    const imported_key = receipts.keyFor(42);
+    var imported_bytes: [receipts.max_record_len]u8 = undefined;
+    const imported = original.encode(&imported_bytes);
+    var stream = receipts.Stream.init();
+    try stream.add(4, &imported_key, imported);
+    const binding: Authority.ReturnBinding = .{ .cut = 4, .plan = @splat(7), .receipts = stream.finish() };
+    const floor: receipts.NativeFloor = .{ .namespace = @splat(4), .index = 2, .term = 1 };
+    const manifest: receipts.Manifest = .{
+        .cut = binding.cut,
+        .plan = binding.plan,
+        .count = stream.count,
+        .digest = binding.receipts,
+        .identified = stream.identified,
+        .native_floor = floor,
+    };
+    var manifest_bytes: [receipts.Manifest.max_encoded_len]u8 = undefined;
+    const meta: shard_state.AppliedDataKV = .{ .key = protocol_key, .value = &version };
+    const origin: shard_state.AppliedDataKV = .{ .key = receipts.manifest_key, .value = manifest.encode(&manifest_bytes) };
+    const source: shard_state.AppliedDataKV = .{ .key = &imported_key, .value = imported };
+    var local_bytes: [receipts.max_record_len]u8 = undefined;
+    var local_result = original;
+    local_result.index = 6;
+    const success_key = receipts.raftKeyFor(8);
+    const success: shard_state.AppliedDataKV = .{ .key = &success_key, .value = local_result.encode(&local_bytes) };
+    var rejected_bytes: [receipts.max_record_len]u8 = undefined;
+    local_result.index = 8;
+    local_result.outcome = try outcome.encode(error.IntentConflict);
+    const rejected_key = receipts.raftKeyFor(9);
+    const rejected: shard_state.AppliedDataKV = .{ .key = &rejected_key, .value = local_result.encode(&rejected_bytes) };
+    // A key inventory may cover an ordinary managed checkpoint with no
+    // return controls. A source bundle must prove exactly QuePaxa's marker.
+    try t.expect((try Fixture.inspect(authority, &.{}, null)) == null);
+    try t.expect((try Fixture.inspectWithWitness(authority, &.{}, .inventory, false)) == null);
+    try t.expectError(error.InvalidSnapshot, Fixture.inspectWithWitness(authority, &.{meta}, .inventory, false));
+    try t.expect((try Fixture.inspectAs(authority, &.{meta}, .directory)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{}, .directory));
+    try t.expectError(error.ConflictingHandoff, Fixture.inspectAs(authority, &.{ meta, origin, source }, .directory));
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{}, .source));
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .source));
+    std.mem.writeInt(u16, &version, protocol.quepaxa_portable_native_snapshot_protocol_version, .little);
+    try t.expect((try Fixture.inspectAs(authority, &.{meta}, .source)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .directory));
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{ meta, meta }, .source));
+    const other_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group + 1);
+    defer a.free(other_key);
+    const other: shard_state.AppliedDataKV = .{ .key = other_key, .value = &version };
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{ meta, other }, .source));
+    for ([_]shard_state.AppliedDataKV{ origin, source, success }) |nested| {
+        try t.expectError(error.ConflictingHandoff, Fixture.inspectAs(authority, &.{ meta, nested }, .source));
+    }
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspect(authority, &.{ meta, origin, source }, null));
+    std.mem.writeInt(u16, &version, protocol.batch_protocol_version, .little);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .source));
+    std.mem.writeInt(u16, &version, protocol.maximum_decodable_batch_protocol_version + 1, .little);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspect(authority, &.{ meta, origin, source }, null));
+    for (126..137) |reserved| {
+        std.mem.writeInt(u16, &version, @intCast(reserved), .little);
+        try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .directory));
+        for ([_]Backend{ .raft, .quepaxa }) |backend| {
+            try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectFor(authority, backend, &.{meta}, .inventory, true));
+        }
+    }
+    std.mem.writeInt(u16, &version, protocol.statement_version, .little);
+    try t.expect((try Fixture.inspectAs(authority, &.{meta}, .directory)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .source));
+    for ([_]Backend{ .raft, .quepaxa }) |backend| {
+        try t.expect((try Fixture.inspectFor(authority, backend, &.{meta}, .inventory, true)) == null);
+        try t.expectError(error.InvalidSnapshot, Fixture.inspectFor(authority, backend, &.{meta}, .inventory, false));
+    }
+    const advanced = try Fixture.read(authority, binding, &.{ meta, origin, source, success, rejected });
+    try t.expectEqualDeep(receipts.NativeRequirement{ .floor = floor, .last_success_index = 6 }, advanced);
+    std.mem.writeInt(u16, &version, protocol.raft_portable_native_snapshot_protocol_version, .little);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.read(authority, binding, &.{ meta, other, origin, source }));
+    const requirement = try Fixture.read(authority, binding, &.{ meta, origin, source, success, rejected });
+    try t.expectEqualDeep(receipts.NativeRequirement{ .floor = floor, .last_success_index = 6 }, requirement);
+    try t.expectError(error.IncompleteHandoff, requirement.require(floor.namespace, 5, 2));
+    try requirement.require(floor.namespace, 6, 2);
+    const inventory = (try Fixture.inspect(authority, &.{ meta, origin, source, success, rejected }, null)).?;
+    try t.expectEqualDeep(requirement, inventory.requirement);
+    try t.expectEqual(std.fmt.bytesToHex(binding.plan, .lower), inventory.report.plan_sha256);
+    try t.expectEqual(binding.cut, inventory.report.cut);
+    try t.expectEqual(1, inventory.report.receipt_count);
+    try t.expectEqual(std.fmt.bytesToHex((try receipts.Manifest.decode(origin.value)).digest, .lower), inventory.report.receipt_set_sha256);
+    try t.expect((try Fixture.inspect(authority, &.{meta}, null)) == null);
+    try t.expectError(error.MissingHandoffOrigin, Fixture.read(authority, binding, &.{meta}));
+    try t.expectError(error.ConflictingHandoff, Fixture.inspect(authority, &.{ meta, origin, source }, .{ .cut = binding.cut, .plan = @splat(8), .receipts = binding.receipts }));
+    var crossed = binding;
+    crossed.receipts[0] ^= 1;
+    try t.expectError(error.ConflictingHandoff, Fixture.read(authority, crossed, &.{ meta, origin, source, success, rejected }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.inspect(authority, &.{ meta, origin, success }, null));
+    const rejected_only = try Fixture.read(authority, binding, &.{ meta, origin, source, rejected });
+    try t.expectEqual(0, rejected_only.last_success_index);
+    try rejected_only.require(floor.namespace, floor.index, floor.term);
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, success }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, rejected, success }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, success, success }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, success, source }));
+    imported_bytes[8] ^= 1;
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source }));
+    imported_bytes[8] ^= 1;
+    local_result.index = through + 1;
+    _ = local_result.encode(&rejected_bytes);
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, rejected }));
+    local_result.index = 8;
+    local_result.outcome = @splat(0xff);
+    _ = local_result.encode(&rejected_bytes);
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, rejected }));
+}
 
 test "data raft apply store verifies transfer keys only after the complete scoped payload" {
     const a = std.testing.allocator;
@@ -1390,6 +1863,11 @@ test "data raft apply store verifies transfer keys and pins Raft and QuePaxa jou
     defer a.free(successor);
     const rotation: RetainedCheckpoint.Options = .{ .journal = current, .replacement = successor };
     try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .raft, .{}));
+    const portable: RetainedCheckpoint.Transfer = .{ .keyring = current, .scope = @splat(1) };
+    try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .raft, .{ .transfer = portable }));
+    var inner = try RetainedCheckpoint.beginRaftTransfer(a, io, portable);
+    defer inner.deinit();
+    try t.expectError(error.InvalidSnapshot, inner.requireStable(false));
     try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .quepaxa, .{}));
     try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .quepaxa, rotation));
     var history = try RetainedCheckpoint.begin(a, io, .quepaxa, .{ .journal = current });

@@ -103,7 +103,7 @@ pub const Policy = struct {
     wire: Wire = .catalog,
     route: enum { forwardable, assigned_worker } = .forwardable,
     pre_admission: enum { propagate, not_applied } = .propagate,
-    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, write_preparation, write_validation } = .ordinary,
+    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, successor_plan, write_preparation, write_validation } = .ordinary,
 
     // An exact receipt can be served at any linearizable cut. Ordinary
     // operations additionally require a host able to accept proposals.
@@ -286,7 +286,7 @@ pub fn definition(tag: Tag) Policy {
         .native_raft_return_cutover => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .native_return },
         .reserve_quepaxa_successor => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
         .quepaxa_replacement_candidate => .{ .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
-        .quepaxa_successor_plan => .{ .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
+        .quepaxa_successor_plan => .{ .read_strategy = .successor_plan, .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
         .record_quepaxa_successor_readiness => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
         .quepaxa_successor_ready_cut => .{ .read_strategy = .successor_ready, .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
         .activate_quepaxa_successor => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
@@ -412,6 +412,8 @@ pub fn readFailure(call: Call, err: anyerror, require_snapshot: bool) ReadDispos
     switch (call.policy().read_strategy) {
         .lock => if (incompatible and call.sql_lock_read.retired_connection != null) return .propagate,
         .successor_ready => if (err == error.TableTopologyProtocolUpgradeRequired and call.quepaxa_successor_ready_cut.check_activation_decoder) return .propagate,
+        .successor_plan => if (call.quepaxa_successor_plan.check_native_return_decoder and
+            (err == error.TableTopologyProtocolUpgradeRequired or err == error.ConflictingSuccessorPlan or err == error.SuccessorPlanNotApplied)) return .propagate,
         .writer_resume => switch (err) {
             error.UnsupportedOperation => return .unsupported_peer,
             error.Forbidden => return .propagate,

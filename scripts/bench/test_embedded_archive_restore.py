@@ -378,6 +378,121 @@ def test_seed_batches_bound_encoded_payload(size, indexed, count):
     assert batches == [[str(i) for i in range(count)], [str(count)]]
 
 
+@pytest.mark.parametrize(
+    "graph, drift",
+    [
+        (False, None),
+        (True, None),
+        (False, "writer"),
+        (True, "exporter"),
+        (False, "library"),
+        (True, "source"),
+        (False, "source_key"),
+        (True, "archive_key"),
+    ],
+)
+def test_export_identifies_its_writer_and_separates_seed_work(
+    tmp_path, monkeypatch, capsys, graph, drift
+):
+    import hashlib
+    import json
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import embedded_archive_restore as bench
+
+    root = tmp_path / "prepare"
+    library, other = tmp_path / "library", tmp_path / "other"
+    library.write_bytes(b"library")
+    other.write_bytes(b"other")
+    loaded = SimpleNamespace(_name=other if drift == "writer" else library)
+    clock = 0
+
+    def tick(delta):
+        nonlocal clock
+        clock += delta
+
+    def backup(archive, *, keyring):
+        tick(2_000_000_000)
+        archive.write_bytes(b"export")
+
+    def create(source, **kw):
+        source.write_bytes(b"fixture")
+        return nullcontext(table)
+
+    table = SimpleNamespace(
+        add_index=lambda config: tick(800),
+        create_table=lambda *a: tick(600),
+        open_table=lambda name: nullcontext(table),
+        batch_json=lambda request: tick(100),
+        run_until_idle=lambda: tick(300),
+        backup_to_file=backup,
+    )
+    sdk = SimpleNamespace(
+        _ffi=SimpleNamespace(get_lib=lambda: loaded),
+        create=create,
+        open_readonly=lambda *a, **kw: nullcontext(table),
+    )
+    monkeypatch.setitem(sys.modules, "antfly_embedded", sdk)
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded._library",
+        SimpleNamespace(find_library=lambda: library),
+    )
+    monkeypatch.setattr(
+        bench,
+        "time",
+        SimpleNamespace(monotonic_ns=lambda: clock, monotonic=lambda: clock / 1e9),
+    )
+    monkeypatch.setattr(bench, "verify_graph", lambda *a: tick(200))
+    monkeypatch.setattr(bench, "document", lambda *a: tick(10))
+    monkeypatch.setattr(
+        bench,
+        "indexed_rows",
+        lambda n, *a, **kw: ((str(i), tick(10)) for i in range(n)),
+    )
+
+    def submit(fn, source, source_key, archive, archive_key, lib):
+        if drift == "exporter":
+            loaded._name = other
+        report = fn(source, source_key, archive, archive_key, lib)
+        paths = {
+            "library": lib,
+            "source": source,
+            "source_key": source_key,
+            "archive_key": archive_key,
+        }
+        if drift in paths:
+            target = paths[drift]
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+        return SimpleNamespace(result=lambda: report)
+
+    monkeypatch.setattr(
+        bench,
+        "ProcessPoolExecutor",
+        lambda **kw: nullcontext(SimpleNamespace(submit=submit)),
+    )
+    args = dict(encrypted_source=True, index_searches=2 if graph else 0, graph=graph)
+    if drift:
+        with pytest.raises(ValueError, match="pinned library|changed during"):
+            bench.prepare(root, 66, 8, **args)
+        assert not capsys.readouterr().out
+        return
+    bench.prepare(root, 66, 8, **args)
+    report = json.loads(capsys.readouterr().out)
+    assert report["library_sha256"] == hashlib.sha256(b"library").hexdigest()
+    assert report["archive_sha256"] == hashlib.sha256(b"export").hexdigest()
+    assert report["seed_input_ns"] == 660
+    assert report["seed_batch_json_ns"] == (200 if graph else 400)
+    assert report["seed_run_until_idle_ns"] == (300 if graph else None)
+    assert report["export_rows_per_second"] == 33
+    assert report["raw_value_export_bytes_per_second"] == 264
+    assert report["archive_export_bytes_per_second"] == 3
+    assert "library_sha256" not in json.loads((root / "fixture.json").read_text())
+
+
 def test_distinct_searches_replay_without_materializing_all_probes():
     from itertools import islice
     from lite_backup_encryption import SearchProbes

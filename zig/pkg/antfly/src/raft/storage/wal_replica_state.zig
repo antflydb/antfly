@@ -26,7 +26,9 @@ const Trigger = enum { records, size, time, snapshot, flush };
 const wal_mod = @import("../../storage/wal_runtime.zig");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const handoff = @import("../../replication/handoff.zig");
+const returned = @import("../return_admission.zig");
 const storage_iface = raft_engine.runtime.storage_iface;
 
 const magic: u32 = 0x41524654; // ARFT
@@ -55,8 +57,6 @@ const applied_watermark_payload_len = 28;
 const max_conf_state_nodes: usize = 1024;
 const min_encoded_entry_len = 8 + 8 + 1 + 4;
 
-var applied_watermark_tmp_nonce: std.atomic.Value(u64) = .init(0);
-
 pub const NodeWalProtection = struct {
     root_incarnation: u128,
     keyring_path: []const u8,
@@ -74,6 +74,9 @@ pub const WalReplicaStateConfig = struct {
         .disable_compression = true,
     },
     managed_row_log: bool = false,
+    // Transport and pending Ready budgets both count the entire frame.
+    // Include its witness before dropping any history needed by a follower.
+    max_directory_transfer_bytes: usize = snapshot_payload_store.max_payload_bytes,
     // Ready frames and the completion watermark are incremental durable
     // checkpoints. Only fold them into a new full image at a replay limit.
     checkpoint_replay_records_threshold: usize = 2048,
@@ -84,6 +87,13 @@ pub const WalReplicaStateConfig = struct {
     checkpoint_replay_target_ns: u64 = 25 * std.time.ns_per_ms,
     checkpoint_replay_bytes_threshold: usize = 256 * 1024,
     applied_watermark_persist_interval: u64 = 64,
+
+    fn requireDirectoryCapacity(self: WalReplicaStateConfig, body: u64, manifest: u64) !void {
+        const transfer = @import("../../replication/return_image.zig").Transfer;
+        if (body > snapshot_payload_store.max_payload_bytes or
+            try transfer.size(body, manifest) > self.max_directory_transfer_bytes)
+            return error.SnapshotPayloadTooLarge;
+    }
 
     /// The caller owns the buffer through open. The journal and its snapshot
     /// directory copy the same stable identity before returning to the host.
@@ -243,7 +253,8 @@ pub const WalReplicaState = struct {
     timed_record_limit: usize = 0,
     reclaim_through: u64 = 0,
     return_guard: ?ReturnGuard = null,
-    return_admission: ?@import("../return_admission.zig").Guard = null,
+    return_admission: ?returned.Guard = null,
+    directory_admission: ?DirectoryAdmission = null,
     stats: WalReplicaStateStats = .{},
 
     pub fn init(
@@ -255,10 +266,18 @@ pub const WalReplicaState = struct {
     }
 
     pub fn initWithBootstrap(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig, pin: ?BootstrapPin) !WalReplicaState {
+        return initForGroup(alloc, layout, cfg, pin, null);
+    }
+
+    const DirectoryAdmission = @import("../../replication/native_snapshot_delegate.zig").DirectoryVerifier.Bound;
+
+    pub fn initForGroup(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig, pin: ?BootstrapPin, admission: ?DirectoryAdmission) !WalReplicaState {
+        if (admission != null and (cfg.managed_row_log or pin != null)) return error.ManagedSnapshotPeerRejected;
         if (pin != null and cfg.wal.directory_keyring == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         var self = try openOwner(alloc, layout, cfg);
         errdefer self.deinit();
         self.requested_bootstrap = pin;
+        self.directory_admission = admission;
         try self.recoverState();
         return self;
     }
@@ -268,7 +287,34 @@ pub const WalReplicaState = struct {
     // they find the newer Raft checkpoint later in the WAL.
     const return_guard_magic = handoff.Receipt.magic ++ "QRR1";
     const image_return_guard_magic = handoff.Receipt.magic ++ "QRN1";
-    const ReturnGuard = [return_guard_magic.len + 32]u8;
+    // Only the original prefix is persisted. Rebuild the roster exclusively
+    // from the independently approved plan on each open, before WAL replay.
+    const ReturnPrefix = [return_guard_magic.len + 32]u8;
+    const ReturnGuard = struct {
+        prefix: ReturnPrefix,
+        roster: returned.FixedRoster,
+        transfer: ?struct { cut: u64, receipts: [32]u8 } = null,
+    };
+
+    fn pinReturn(self: *WalReplicaState, prefix: ReturnPrefix, plan: handoff.ReturnPlan) !void {
+        self.return_guard = .{
+            .prefix = prefix,
+            .roster = .{ .group = plan.target_group, .voters = try self.alloc.dupe(u64, plan.target_voters) },
+            .transfer = if (plan.protected_native) .{ .cut = plan.cut, .receipts = plan.receipts_sha256 } else null,
+        };
+    }
+
+    pub fn returnRoster(self: *const WalReplicaState) !*const returned.FixedRoster {
+        const guard = if (self.return_guard) |*bound| bound else return error.ConflictingHandoff;
+        return &guard.roster;
+    }
+
+    fn requireReturnSnapshot(self: *const WalReplicaState, group: u64, metadata: raft_engine.core.types.SnapshotMetadata) !void {
+        if (self.directory_admission) |admission| if (admission.group != group) return error.InvalidSnapshot;
+        if (self.return_guard) |guard| {
+            if (!guard.roster.matches(group, metadata.conf_state)) return error.ConflictingHandoff;
+        }
+    }
 
     /// Prepare fresh Raft storage and its application image behind an
     /// admission guard. The application stages its image and replay records
@@ -313,13 +359,37 @@ pub const WalReplicaState = struct {
         application: anytype,
     ) !void {
         try plan.verifyImage(authorization, seals, snapshot, receipts);
-        const prepared = try @TypeOf(application).deriveRaftReturnImage(alloc, plan, authorization.plan_digest, snapshot, receipts);
+        if (plan.protected_native and cfg.wal.directory_keyring == null) return error.UnsupportedRaftReturnHost;
+        const prepared = try application.deriveRaftReturnImage(alloc, plan, authorization.plan_digest, snapshot, receipts);
         defer prepared.deinit(alloc);
         if (prepared.image.len() > snapshot_payload_store.max_payload_bytes or
             prepared.image.manifest.len > snapshot_payload_store.max_application_manifest_bytes)
             return error.SnapshotPayloadTooLarge;
+        if (plan.protected_native and prepared.image.len() > max_protected_return_bytes) return error.SnapshotPayloadTooLarge;
+        if (plan.protected_native) try cfg.requireDirectoryCapacity(prepared.image.len(), prepared.image.manifest.len);
         var self = try openReturnStaging(alloc, base_dir, node, cfg, plan, authorization.plan_digest, application);
         defer self.deinit();
+        if (plan.protected_native) {
+            const directory = self.snapshotDirectory();
+            const id: snapshot_payload_store.SnapshotIdentity = .{ .index = plan.cut, .term = prepared.term };
+            // Each transfer creates fresh ciphertext. Before publishing either
+            // half of the application, durably pin the exact bytes that Raft
+            // will publish. Retry the original image after an interrupted install.
+            if (try directory.readProtectedIfPresent(alloc, id, max_protected_return_bytes)) |retained| {
+                defer retained.deinit(alloc);
+                const image: ReturnImage = .{ .bytes = retained.payload, .manifest = retained.manifest };
+                try cfg.requireDirectoryCapacity(image.len(), image.manifest.len);
+                try application.verifyStagedNativeReturn(plan.target_group, plan.cut, prepared.term, authorization.plan_digest, image, plan.receipts_sha256);
+                if (self.wal.lastLsn() == 1) {
+                    self.prepared_snapshot_receipt = retained.receipt;
+                    try application.installRaftReturnImage(alloc, plan, image.bytes);
+                }
+                return self.persistReturnSnapshot(plan, prepared.term, image);
+            }
+            if (self.wal.lastLsn() != 1) return error.IncompleteHandoff;
+            try application.verifyStagedNativeReturn(plan.target_group, plan.cut, prepared.term, authorization.plan_digest, prepared.image, plan.receipts_sha256);
+            self.prepared_snapshot_receipt = try directory.publish(alloc, id, prepared.image);
+        }
         if (self.wal.lastLsn() == 1) {
             try application.installRaftReturnImage(alloc, plan, prepared.image.bytes);
         }
@@ -327,6 +397,7 @@ pub const WalReplicaState = struct {
     }
 
     const ReturnImage = @import("../../replication/return_image.zig").Image;
+    const max_protected_return_bytes = @import("../../replication/return_image.zig").max_staged_snapshot_bytes;
 
     fn openReturnStaging(
         alloc: std.mem.Allocator,
@@ -342,11 +413,12 @@ pub const WalReplicaState = struct {
         // native installation that skipped its empty-destination check.
         const image_return = @TypeOf(image_application) != @TypeOf(null);
         const magic_prefix = if (image_return) image_return_guard_magic else return_guard_magic;
-        const guard: ReturnGuard = magic_prefix.* ++ authorized;
+        const guard: ReturnPrefix = magic_prefix.* ++ authorized;
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.target_group, node);
         defer layout.deinit(alloc);
         var self = try openOwner(alloc, layout, try cfg.forHandoff(.provision));
         errdefer self.deinit();
+        try self.pinReturn(guard, plan);
         if (self.wal.lastLsn() == 0) {
             if (image_return) try image_application.validateFreshRaftReturn(alloc, plan.target_group);
             if (try self.wal.append(&guard) != 1) return error.InvalidReplicaState;
@@ -356,18 +428,16 @@ pub const WalReplicaState = struct {
             if (!std.mem.eql(u8, first.data, &guard)) return error.ConflictingHandoff;
         }
         try self.wal.sync(true);
-        self.return_guard = guard;
         return self;
     }
 
     fn persistReturnSnapshot(self: *WalReplicaState, plan: handoff.ReturnPlan, term: u64, image: ReturnImage) !void {
         if (self.wal.lastLsn() > 1) {
-            const guard = self.return_guard orelse return error.ConflictingHandoff;
-            try self.recoverStateWithReturnGuard(&guard);
+            if (self.return_guard == null) return error.ConflictingHandoff;
+            try self.recoverRecords();
             if (self.completed_applied_index != plan.cut or self.durable_last_index != plan.cut or
                 self.durable_hard_state.current_term != term or self.durable_hard_state.commit_index != plan.cut or
-                self.durable_snapshot.index != plan.cut or self.durable_snapshot.term != term or
-                !std.mem.eql(u64, self.store.snapshot_state.metadata.conf_state.voters, plan.target_voters))
+                self.durable_snapshot.index != plan.cut or self.durable_snapshot.term != term)
                 return error.ConflictingHandoff;
             const snapshot_receipt = try self.publishedSnapshotReceipt(self.durable_snapshot);
             if (!snapshot_receipt.matchesImage(image.bytes, image.manifest)) return error.ConflictingHandoff;
@@ -378,7 +448,13 @@ pub const WalReplicaState = struct {
             .metadata = .{ .index = plan.cut, .term = term, .conf_state = .{ .voters = @constCast(plan.target_voters) } },
             .data = &.{},
         };
-        self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, .{ .index = plan.cut, .term = term }, image);
+        const id: snapshot_payload_store.SnapshotIdentity = .{ .index = plan.cut, .term = term };
+        if (self.prepared_snapshot_receipt) |prepared| {
+            if (!std.meta.eql(prepared.identity, id) or !prepared.matchesImage(image.bytes, image.manifest))
+                return error.ConflictingHandoff;
+        } else {
+            self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, id, image);
+        }
         try self.store.applySnapshot(snapshot);
         self.store.setHardState(.{ .commit_index = plan.cut, .current_term = term });
         self.applied_index = plan.cut;
@@ -439,9 +515,13 @@ pub const WalReplicaState = struct {
         plan: handoff.ReturnPlan,
         authorized: [32]u8,
         application: anytype,
-        format: @import("../return_admission.zig").Format,
+        comptime format: @import("../return_admission.zig").Format,
         access: protection.Access,
     ) !WalReplicaState {
+        if (format == .native) {
+            try application.requireProtection(plan.protected_native);
+            if (plan.protected_native and cfg.wal.directory_keyring == null) return error.UnsupportedRaftReturnHost;
+        } else if (plan.protected_native) return error.UnsupportedRaftReturnHost;
         if (cfg.wal.no_sync or !std.mem.eql(u8, &try plan.digest(), &authorized) or
             std.mem.indexOfScalar(u64, plan.target_voters, node) == null)
             return error.ConflictingHandoff;
@@ -453,22 +533,25 @@ pub const WalReplicaState = struct {
             .raw => return_guard_magic,
             .native => image_return_guard_magic,
         };
-        const guard: ReturnGuard = magic_prefix.* ++ authorized;
-        try self.recoverStateWithReturnGuard(&guard);
+        try self.pinReturn(magic_prefix.* ++ authorized, plan);
+        try self.recoverRecords();
         if (self.durable_snapshot.index < plan.cut or self.completed_applied_index < plan.cut)
             return error.IncompleteHandoff;
-        const configurations = [_]raft_engine.core.ConfState{ self.store.conf_state, self.store.snapshot_state.metadata.conf_state };
-        for (configurations) |current| {
-            if (!std.mem.eql(u64, current.voters, plan.target_voters) or current.auto_leave or
-                current.voters_outgoing.len != 0 or current.learners.len != 0 or current.learners_next.len != 0)
-                return error.ConflictingHandoff;
+        if (format == .native and plan.protected_native and self.durable_snapshot.index == plan.cut) {
+            const id = self.durable_snapshot;
+            const retained = (try self.snapshotDirectory().readProtectedIfPresent(alloc, id, max_protected_return_bytes)) orelse return error.IncompleteHandoff;
+            defer retained.deinit(alloc);
+            if (!std.meta.eql(retained.receipt, try self.publishedSnapshotReceipt(id))) return error.ConflictingHandoff;
+            try application.verifyStagedNativeReturn(plan.target_group, plan.cut, id.term, authorized, .{ .bytes = retained.payload, .manifest = retained.manifest }, plan.receipts_sha256);
+        } else if (format == .native and plan.protected_native) {
+            const receipt = try self.publishedSnapshotReceipt(self.durable_snapshot);
+            try self.snapshotDirectory().verifyReturnCheckpoint(alloc, receipt, plan.target_group, plan.cut, authorized, application, plan.receipts_sha256);
         }
-        // An older return-capable binary could have retained a membership
-        // proposal that a later leader would commit even after the upgrade.
-        for (self.store.entries_state.items) |entry| {
-            if (entry.entry_type != .normal) return error.ConflictingHandoff;
+        if (format == .native) {
+            try application.verifyNativeRaftReturn(plan.target_group, plan.cut, authorized, self.completed_applied_index, if (plan.protected_native) plan.receipts_sha256 else null);
+        } else {
+            try application.verifyRaftReturn(plan.target_group, plan.cut, authorized, self.completed_applied_index);
         }
-        try application.verifyRaftReturn(plan.target_group, plan.cut, authorized, self.completed_applied_index);
         self.cleanupOrphanSnapshotPayloads();
         return self;
     }
@@ -663,19 +746,21 @@ pub const WalReplicaState = struct {
     }
 
     fn recoverState(self: *WalReplicaState) !void {
-        try self.recoverStateWithReturnGuard(null);
+        try self.recoverRecords();
         self.cleanupOrphanSnapshotPayloads();
     }
 
     // An incomplete return can have a staged payload the WAL does not yet
     // reference. Callers clean up after accepting the recovered checkpoint.
-    fn recoverStateWithReturnGuard(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
-        self.return_guard = if (guard) |value| value.* else null;
-        try self.load(guard);
+    fn recoverRecords(self: *WalReplicaState) !void {
+        try self.load();
         try self.store.validate();
         try self.validateDurableSnapshotPayload();
         self.durable_snapshot = snapshotIdentity(self.store.snapshot_state.metadata);
         self.durable_snapshot_receipt = self.prepared_snapshot_receipt;
+        if (self.needsWitness()) {
+            if (self.durable_snapshot_receipt) |receipt| try self.cfg.requireDirectoryCapacity(receipt.payload_len, receipt.manifest_len);
+        }
         if (self.requested_bootstrap != null and self.verified_bootstrap == null and !self.emptyForManagedBootstrap()) return error.ManagedSnapshotPeerRejected;
     }
 
@@ -985,6 +1070,7 @@ pub const WalReplicaState = struct {
     }
 
     pub fn deinit(self: *WalReplicaState) void {
+        if (self.return_guard) |guard| self.alloc.free(guard.roster.voters);
         self.clearJoint();
         self.replaceManagedJoint(null);
         if (self.snapshot_keyring) |keys| keys.free(self.alloc);
@@ -1017,6 +1103,7 @@ pub const WalReplicaState = struct {
                 .first_index = storageFirstIndex,
                 .last_index = storageLastIndex,
                 .snapshot = storageSnapshot,
+                .snapshot_metadata = storageSnapshotMetadata,
             },
         };
     }
@@ -1037,6 +1124,9 @@ pub const WalReplicaState = struct {
     }
 
     pub fn setConfState(self: *WalReplicaState, conf_state: raft_engine.core.ConfState) !void {
+        if (self.return_guard) |*guard| {
+            if (!guard.roster.matches(guard.roster.group, conf_state)) return error.ConflictingHandoff;
+        }
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         try self.store.setConfState(conf_state);
         self.stats.conf_state_updates += 1;
@@ -1106,6 +1196,7 @@ pub const WalReplicaState = struct {
     }
 
     pub fn resumeManagedBootstrap(self: *WalReplicaState, pin: BootstrapPin) !bool {
+        if (self.directory_admission != null) return error.ManagedSnapshotPeerRejected;
         self.bootstrap_proof_mutex.lockUncancelable(self.io_impl.io());
         defer self.bootstrap_proof_mutex.unlock(self.io_impl.io());
         if (self.emptyForManagedBootstrap()) {
@@ -1280,9 +1371,9 @@ pub const WalReplicaState = struct {
                 const started = nowNs();
                 defer task.snapshot_ns = elapsedSince(started);
                 if (task.artifact) |artifact| {
-                    task.payload_receipt = try owner.snapshotDirectory().publish(owner.alloc, snapshotIdentity(snapshot.metadata), artifact);
+                    task.payload_receipt = try owner.publishPreparedArtifact(snapshotIdentity(snapshot.metadata), artifact);
                 } else {
-                    task.payload_receipt = try owner.snapshotDirectory().publishBytes(owner.alloc, snapshotIdentity(snapshot.metadata), snapshot.data);
+                    task.payload_receipt = try owner.publishReceivedSnapshot(snapshot);
                     task.matches_bootstrap = owner.matchesRequestedBootstrap(snapshot);
                 }
             }
@@ -1423,6 +1514,7 @@ pub const WalReplicaState = struct {
 
     fn beginReady(ptr: *anyopaque, group_id: u64, ready: raft_engine.core.Ready, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.return_guard) |*guard| try guard.roster.requireReady(group_id, ready);
         if (self.cfg.managed_row_log and ready.snapshot != null) return error.ManagedApplySnapshotProtectionRequired;
         self.async_enabled = true;
         if (self.asynchronous_failure) |err| return err;
@@ -1480,6 +1572,7 @@ pub const WalReplicaState = struct {
 
     fn beginCompactSnapshot(ptr: *anyopaque, group_id: u64, metadata: raft_engine.core.types.SnapshotMetadata, payload: storage_iface.SnapshotMaterialization, compact_index: u64, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        try self.requireReturnSnapshot(group_id, metadata);
         if (self.cfg.managed_row_log) return error.ManagedApplySnapshotProtectionRequired;
         if (!self.async_enabled) return null;
         if (self.asynchronous_failure) |err| return err;
@@ -1553,8 +1646,8 @@ pub const WalReplicaState = struct {
     }
 
     fn compactSnapshot(ptr: *anyopaque, group_id: u64, snapshot: raft_engine.core.types.Snapshot, compact_index: u64) !void {
-        _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        try self.requireReturnSnapshot(group_id, snapshot.metadata);
         if (self.cfg.managed_row_log) return error.ManagedApplySnapshotProtectionRequired;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const started_ns = nowNs();
@@ -1579,13 +1672,13 @@ pub const WalReplicaState = struct {
         artifact: storage_iface.SnapshotArtifact,
         compact_index: u64,
     ) !void {
-        _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        try self.requireReturnSnapshot(group_id, metadata);
         if (self.cfg.managed_row_log) return error.ManagedApplySnapshotProtectionRequired;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
         const started_ns = nowNs();
-        self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, snapshotIdentity(metadata), artifact);
+        self.prepared_snapshot_receipt = try self.publishPreparedArtifact(snapshotIdentity(metadata), artifact);
         try self.store.compactToSnapshot(.{ .metadata = metadata, .data = &.{} }, compact_index);
         self.last_compacted_index = compact_index;
         self.stats.storage_compactions += 1;
@@ -1604,7 +1697,7 @@ pub const WalReplicaState = struct {
         ready: raft_engine.core.Ready,
         diagnostics: ?*storage_iface.ReadyPersistenceDiagnostics,
     ) !void {
-        _ = group_id;
+        if (self.return_guard) |*guard| try guard.roster.requireReady(group_id, ready);
         if (self.cfg.managed_row_log and ready.snapshot != null) return error.ManagedApplySnapshotProtectionRequired;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         self.stats.persist_ready_calls += 1;
@@ -1679,8 +1772,8 @@ pub const WalReplicaState = struct {
             }
             scan.last = entry.lsn;
             if (scan.guard) |expected| {
-                if (std.mem.startsWith(u8, entry.data, expected)) {
-                    const body = entry.data[@sizeOf(ReturnGuard)..];
+                if (std.mem.startsWith(u8, entry.data, &expected.prefix)) {
+                    const body = entry.data[@sizeOf(ReturnPrefix)..];
                     if (first and body.len == 0) {
                         scan.start = try std.math.add(u64, entry.lsn, 1);
                         return .@"continue";
@@ -1702,7 +1795,7 @@ pub const WalReplicaState = struct {
             if (entry.lsn != scan.receive) return error.InvalidReplicaState;
             scan.receive +|= 1;
             const bytes = if (scan.guard) |expected|
-                if (std.mem.startsWith(u8, entry.data, expected)) entry.data[@sizeOf(ReturnGuard)..] else entry.data
+                if (std.mem.startsWith(u8, entry.data, &expected.prefix)) entry.data[@sizeOf(ReturnPrefix)..] else entry.data
             else
                 entry.data;
             var cursor: usize = @sizeOf(u32);
@@ -1720,16 +1813,27 @@ pub const WalReplicaState = struct {
         }
     };
 
-    fn load(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
-        var scan = Replay{ .owner = self, .guard = guard };
+    fn load(self: *WalReplicaState) !void {
+        var scan = Replay{ .owner = self, .guard = if (self.return_guard) |*bound| bound else null };
         try self.wal.iterateFromStreamingWithContext(1, &scan, Replay.locate);
         if (scan.last != self.wal.lastLsn()) return error.InvalidReplicaState;
         if (scan.first == 0) {
-            if (guard != null) return error.IncompleteHandoff;
+            if (self.return_guard != null) return error.IncompleteHandoff;
             return;
         }
         scan.receive = scan.start;
-        if (scan.start <= scan.last) try self.wal.iterateFromStreamingWithContext(scan.start, &scan, Replay.apply);
+        if (scan.start <= scan.last) {
+            try self.wal.iterateFromStreamingWithContext(scan.start, &scan, Replay.apply);
+            if (self.return_guard) |guard| {
+                // A retained configuration proposal could commit under a
+                // later leader. Check the entire suffix before any migration.
+                try guard.roster.requireReady(guard.roster.group, .{
+                    .conf_state = self.store.conf_state,
+                    .snapshot = self.store.snapshot_state,
+                    .entries = self.store.entries_state.items,
+                });
+            }
+        }
         if (scan.receive != scan.last +| 1) return error.InvalidReplicaState;
         if (scan.start > scan.first and self.checkpoint_encoded_bytes != 0) self.reclaim_through = scan.start - 1;
         wal_mod.recordRaftEvent(.raft_replay_ns, scan.delta_ns);
@@ -1767,7 +1871,62 @@ pub const WalReplicaState = struct {
     }
 
     fn publishSnapshotPayload(self: *WalReplicaState, snapshot: raft_engine.core.types.Snapshot) !void {
-        self.prepared_snapshot_receipt = try self.snapshotDirectory().publishBytes(self.alloc, snapshotIdentity(snapshot.metadata), snapshot.data);
+        // Legacy inline replay can publish a sidecar before the final scan.
+        if (self.return_guard) |*guard| try self.requireReturnSnapshot(guard.roster.group, snapshot.metadata);
+        self.prepared_snapshot_receipt = try self.publishReceivedSnapshot(snapshot);
+    }
+
+    /// Run on the persistence owner before appending a Ready that would
+    /// make this snapshot recoverable. Local compaction publishes an
+    /// artifact directly and never synthesizes a receipt from this frame.
+    fn publishReceivedSnapshot(self: *WalReplicaState, snapshot: raft_engine.core.types.Snapshot) !snapshot_payload_store.PayloadReceipt {
+        const wire = @import("../../replication/return_image.zig").Transfer;
+        const id = snapshotIdentity(snapshot.metadata);
+        if (self.needsWitness()) {
+            const image = try wire.decode(snapshot.data);
+            try self.cfg.requireDirectoryCapacity(image.len(), image.manifest.len);
+            var input = std.Io.Reader.fixed(image.bytes);
+            try (CheckpointVerifier{ .owner = self }).verifyDirectoryCheckpoint(id, image.len(), image.manifest, &input);
+            if (input.bufferedLen() != 0) return error.SnapshotPayloadSizeMismatch;
+            return self.snapshotDirectory().publish(self.alloc, id, image);
+        }
+        if (wire.framed(snapshot.data)) return error.UnsupportedRaftReturnHost;
+        return self.snapshotDirectory().publishBytes(self.alloc, id, snapshot.data);
+    }
+
+    fn needsWitness(self: *const WalReplicaState) bool {
+        return self.directory_admission != null or (self.return_guard != null and self.return_guard.?.transfer != null);
+    }
+
+    /// Received frames and local compactions bind the same group, generation
+    /// and application witness. Returned groups also bind the approved history.
+    const CheckpointVerifier = struct {
+        owner: *const WalReplicaState,
+
+        pub fn verifyDirectoryCheckpoint(self: @This(), id: SnapshotIdentity, len: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+            if (self.owner.return_guard) |*guard| {
+                const binding = guard.transfer orelse return error.ConflictingHandoff;
+                if (id.index <= binding.cut) return error.InvalidSnapshot;
+                const admission = self.owner.return_admission orelse return error.UnsupportedRaftReturnHost;
+                try admission.application.verifyReturnCheckpoint(guard.roster.group, binding.cut, admission.plan, id.index, id.term, len, manifest, input, binding.receipts);
+            } else {
+                const admission = self.owner.directory_admission orelse return error.ManagedApplySnapshotProtectionRequired;
+                try admission.verifyDirectoryCheckpoint(id, len, manifest, input);
+            }
+        }
+    };
+
+    /// The manifest header only selects the format. Authenticate it against
+    /// the staged bytes before advancing the WAL or retiring the previous cut.
+    fn publishPreparedArtifact(self: *WalReplicaState, id: SnapshotIdentity, artifact: storage_iface.SnapshotArtifact) !snapshot_payload_store.PayloadReceipt {
+        if (self.needsWitness()) {
+            const manifest = artifact.applicationManifest();
+            if (@import("../../replication/native_snapshot_delegate.zig").Image.nativeForManifest(manifest) != .protected_native)
+                return error.ManagedApplySnapshotProtectionRequired;
+            try self.cfg.requireDirectoryCapacity(artifact.len(), manifest.len);
+            return self.snapshotDirectory().publishVerified(self.alloc, id, artifact, CheckpointVerifier{ .owner = self });
+        }
+        return self.snapshotDirectory().publish(self.alloc, id, artifact);
     }
 
     fn deleteSupersededSnapshotPayload(
@@ -1800,6 +1959,10 @@ pub const WalReplicaState = struct {
             return;
         }
         if (snapshot.data.len != 0) return error.InvalidReplicaState;
+        if (self.directory_admission) |admission| {
+            self.prepared_snapshot_receipt = try self.snapshotDirectory().verifyPublishedTransfer(self.alloc, snapshotIdentity(snapshot.metadata), null, admission);
+            return;
+        }
         var digest: snapshot_payload_store.ManagedPayloadDigest = .{};
         self.prepared_snapshot_receipt = try self.snapshotDirectory().verify(self.alloc, snapshotIdentity(snapshot.metadata), if (self.requested_bootstrap != null) &digest else null);
         if (self.requested_bootstrap) |pin| {
@@ -1838,6 +2001,29 @@ pub const WalReplicaState = struct {
         return try self.store.storage().lastIndex();
     }
 
+    fn requireManagedBoundary(self: *const WalReplicaState, snapshot: raft_engine.core.types.Snapshot) !void {
+        const receipt = self.durable_snapshot_receipt orelse return error.SnapshotNotPublished;
+        if (!std.meta.eql(receipt.identity, snapshotIdentity(snapshot.metadata)) or receipt.manifest_len == 0 or snapshot.data.len != 0)
+            return error.ManagedApplySnapshotProtectionRequired;
+    }
+
+    fn storageSnapshotMetadata(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.types.SnapshotMetadata {
+        const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        const snapshot = self.store.snapshot_state;
+        // Recovery validates the entire file before publishing its receipt.
+        // A later, uncommitted cut must never borrow the preceding receipt.
+        if (snapshot.metadata.index != 0) {
+            if (self.cfg.managed_row_log) {
+                try self.requireManagedBoundary(snapshot);
+            } else {
+                const receipt = try self.publishedSnapshotReceipt(snapshotIdentity(snapshot.metadata));
+                if (self.needsWitness() and (receipt.manifest_len == 0 or receipt.payload_len == 0)) return error.InvalidSnapshot;
+            }
+        }
+        if (snapshot.data.len != 0) return error.InvalidReplicaState;
+        return snapshot.metadata.clone(alloc);
+    }
+
     fn storageSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.types.Snapshot {
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
         var snapshot = try self.store.storage().snapshot(alloc);
@@ -1846,12 +2032,16 @@ pub const WalReplicaState = struct {
             // Raft needs only the authenticated boundary. The cohort sender
             // publishes the paired checkpoint through its bounded artifact
             // path, so startup and retries never allocate the transfer body.
-            const receipt = self.durable_snapshot_receipt orelse return error.SnapshotNotPublished;
-            if (!std.meta.eql(receipt.identity, snapshotIdentity(snapshot.metadata)) or receipt.manifest_len == 0 or snapshot.data.len != 0)
-                return error.ManagedApplySnapshotProtectionRequired;
+            try self.requireManagedBoundary(snapshot);
             return snapshot;
         }
         if (snapshot.data.len == 0 and snapshot.metadata.index != 0) {
+            if (self.needsWitness()) {
+                const id = snapshotIdentity(snapshot.metadata);
+                const receipt = try self.publishedSnapshotReceipt(id);
+                snapshot.data = try self.snapshotDirectory().readDirectoryTransfer(alloc, receipt);
+                return snapshot;
+            }
             snapshot.data = try self.snapshotDirectory().read(alloc, snapshotIdentity(snapshot.metadata));
         }
         return snapshot;
@@ -1901,7 +2091,7 @@ pub const WalReplicaState = struct {
         var buffer = std.ArrayListUnmanaged(u8).empty;
         errdefer buffer.deinit(self.alloc);
 
-        if (self.return_guard) |guard| try buffer.appendSlice(self.alloc, &guard);
+        if (self.return_guard) |guard| try buffer.appendSlice(self.alloc, &guard.prefix);
         try appendInt(u32, self.alloc, &buffer, magic);
         const boundary = @max(compact_override orelse self.store.compactedIndex(), if (snapshot_override) |snap| snap.index else self.store.snapshot_state.metadata.index);
         const pin: ?ManagedJoint = if (self.managed_joint) |saved| (if (saved.index > boundary) saved else null) else null;
@@ -2109,7 +2299,7 @@ pub const WalReplicaState = struct {
         std.mem.writeInt(u32, payload[24..28], Crc32.hash(payload[0..24]), .little);
         if (self.managed_wal) {
             _ = try self.wal.append(&payload);
-        } else try writeFileAtomically(self.io_impl.io(), self.applied_watermark_path, &payload);
+        } else try snapshot_files.replaceControl(self.io_impl.io(), .cwd(), self.applied_watermark_path, &payload, null);
         wal_mod.recordRaftEvent(.raft_incremental_syncs, 1);
     }
 
@@ -2566,25 +2756,6 @@ pub const WalReplicaState = struct {
 
     fn elapsedSince(started_ns: u64) u64 {
         return nowNs() - started_ns;
-    }
-
-    fn writeFileAtomically(io: anytype, path: []const u8, contents: []const u8) !void {
-        const tmp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp-{d}", .{
-            path,
-            applied_watermark_tmp_nonce.fetchAdd(1, .monotonic),
-        });
-        defer std.heap.page_allocator.free(tmp_path);
-
-        {
-            var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-            defer file.close(io);
-            var writer = file.writer(io, &.{});
-            try writer.interface.writeAll(contents);
-            try writer.end();
-            try file.sync(io);
-        }
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
-        try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
     }
 
     fn decodeConfState(alloc: std.mem.Allocator, bytes: []const u8, cursor: *usize) !raft_engine.core.ConfState {
@@ -3334,29 +3505,41 @@ test "wal replica state streaming replay keeps return guards and seals authorita
     defer layout.deinit(alloc);
     var state = try WalReplicaState.init(alloc, layout, .{});
     defer state.deinit();
-    const guard: WalReplicaState.ReturnGuard = WalReplicaState.return_guard_magic.* ++ @as([32]u8, @splat(1));
-    var foreign = guard;
-    foreign[foreign.len - 1] = 2;
-
-    try std.testing.expectError(error.IncompleteHandoff, state.load(&guard));
+    const guard: WalReplicaState.ReturnPrefix = WalReplicaState.return_guard_magic.* ++ @as([32]u8, @splat(1));
+    var voters = [_]u64{ 3, 4, 5 };
+    state.return_guard = .{
+        .prefix = guard,
+        .roster = .{ .group = 177, .voters = try alloc.dupe(u64, &voters) },
+    };
+    try std.testing.expectError(error.IncompleteHandoff, state.load());
     _ = try state.wal.append(&guard);
-    try state.load(&guard);
-    try std.testing.expectError(error.RaftReplicaSealed, state.load(null));
-    try std.testing.expectError(error.ConflictingHandoff, state.load(&foreign));
+    try state.load();
+    {
+        const bound = state.return_guard;
+        defer state.return_guard = bound;
+        state.return_guard = null;
+        try std.testing.expectError(error.RaftReplicaSealed, state.load());
+        state.return_guard = bound;
+        state.return_guard.?.prefix[guard.len - 1] = 2;
+        try std.testing.expectError(error.ConflictingHandoff, state.load());
+    }
 
-    state.return_guard = guard;
-    state.store.setHardState(.{ .current_term = 9 });
+    try state.store.applySnapshot(.{ .metadata = .{ .index = 1, .term = 9, .conf_state = .{ .voters = &voters } } });
+    state.store.setHardState(.{ .current_term = 9, .commit_index = 1 });
+    state.applied_index = 1;
+    state.completed_applied_index = 1;
     const image = (try state.encodeCheckpoint(null, null, null)).?.bytes;
     defer alloc.free(image);
     _ = try state.wal.append(image);
-    state.store.setHardState(.{});
-    try state.load(&guard);
+    state.store.deinit();
+    state.store = raft_engine.core.MemoryStorage.init(alloc);
+    try state.load();
     try std.testing.expectEqual(@as(u64, 9), state.store.hard_state.current_term);
 
     // A later matching image must not hide an intervening unguarded one.
     _ = try state.wal.append(image[guard.len..]);
     _ = try state.wal.append(image);
-    try std.testing.expectError(error.ConflictingHandoff, state.load(&guard));
+    try std.testing.expectError(error.ConflictingHandoff, state.load());
 }
 
 test "wal replica state streams past a superseded log before truncation" {
@@ -3384,7 +3567,7 @@ test "wal replica state streams past a superseded log before truncation" {
     const original = state.alloc;
     state.alloc = small.allocator();
     defer state.alloc = original;
-    try state.load(null);
+    try state.load();
     try std.testing.expectEqual(@as(u64, 13), state.store.hard_state.current_term);
     try std.testing.expectEqual(@as(usize, 0), state.stats.replayed_delta_records);
 }
@@ -3567,6 +3750,74 @@ test "wal replica state persists snapshots across reopen" {
     }
 }
 
+test "wal replica state starts Raft from bounded snapshot metadata after encrypted recovery" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap", a);
+    defer a.free(key_path);
+    const root = std.fs.path.dirname(key_path).?;
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 241, 2);
+    defer layout.deinit(a);
+    const owner = "raft/group241/replica2/consensus";
+    const options: WalReplicaStateConfig = .{ .wal = .{ .directory_keyring = .{ .owner = owner, .keyring_path = key_path } } };
+    const body = try a.alloc(u8, 256 << 10);
+    defer a.free(body);
+    @memset(body, 0x5a);
+    {
+        var state = try WalReplicaState.init(a, layout, options);
+        defer state.deinit();
+        try state.groupStorage().persistReady(241, .{
+            .hard_state = .{ .current_term = 4, .commit_index = 7 },
+            .snapshot = .{
+                .metadata = .{ .index = 7, .term = 4, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } },
+                .data = body,
+            },
+        });
+        try state.setAppliedIndex(7);
+    }
+    {
+        var recovered = try WalReplicaState.init(a, layout, options);
+        defer recovered.deinit();
+        const storage = recovered.storage();
+        // The WAL owner has already authenticated the image. Neither log
+        // initialization nor membership replay should ask for its bytes.
+        var bounded = storage.vtable.*;
+        bounded.snapshot = struct {
+            fn reject(_: *anyopaque, _: std.mem.Allocator) anyerror!raft_engine.core.types.Snapshot {
+                return error.UnexpectedSnapshotRead;
+            }
+        }.reject;
+        var room: [16 << 10]u8 = undefined;
+        var small = std.heap.FixedBufferAllocator.init(&room);
+        var raw = try raft_engine.core.RawNode.init(small.allocator(), .{
+            .id = 2,
+            .group_id = 241,
+            .peers = &.{ 1, 2 },
+            .election_tick = 5,
+            .heartbeat_tick = 1,
+            .applied = recovered.appliedIndex(),
+        }, .{ .ptr = storage.ptr, .vtable = &bounded });
+        defer raw.deinit();
+        try std.testing.expectEqual(7, raw.raft.log.applied);
+        try std.testing.expectEqual(7, raw.raft.log.committed);
+        try std.testing.expectEqual(4, raw.raft.log.snapshot_term);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, raw.raft.conf_state.voters);
+
+        // Explicit payload readers still receive the complete decrypted image.
+        var full = try storage.snapshot(a);
+        defer full.deinit(a);
+        try std.testing.expectEqualSlices(u8, body, full.data);
+    }
+    // Metadata cannot substitute for a missing file on the next cold open.
+    snapshot_payload_store.delete(a, io, layout.snapshot_dir, 7, 4);
+    try std.testing.expectError(error.FileNotFound, WalReplicaState.init(a, layout, options));
+}
+
 test "wal replica snapshot retention requires checkpoint publication and survives supersession" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3592,11 +3843,13 @@ test "wal replica snapshot retention requires checkpoint publication and survive
             try std.testing.expectError(error.OutOfMemory, state.persistCheckpoint());
         }
         try std.testing.expectError(error.SnapshotNotPublished, state.retainPublishedSnapshot(next, @splat(8)));
+        try std.testing.expectError(error.SnapshotNotPublished, state.storage().snapshotMetadata(alloc));
         var retained = try state.retainPublishedSnapshot(old, reference);
         defer retained.deinit(alloc);
         // Maintenance publication never overlaps a pending async append.
         state.append_in_progress = true;
         try std.testing.expectError(error.ReplicaPersistenceBusy, state.retainPublishedSnapshot(old, reference));
+        try std.testing.expectError(error.ReplicaPersistenceBusy, state.storage().snapshotMetadata(alloc));
         state.append_in_progress = false;
         try state.persistCheckpoint();
         try std.testing.expectError(error.SnapshotNotPublished, state.retainPublishedSnapshot(old, @splat(9)));
@@ -3612,6 +3865,37 @@ test "wal replica snapshot retention requires checkpoint publication and survive
     try snapshot_payload_store.releaseRetained(alloc, std.testing.io, layout.snapshot_dir, recovered);
     try snapshot_payload_store.releaseRetained(alloc, std.testing.io, layout.snapshot_dir, recovered);
     try snapshot_payload_store.releaseRetained(alloc, std.testing.io, layout.snapshot_dir, current);
+}
+
+test "wal replica state shares tracked durable cursor replacement with snapshot recovery" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var attempted = false;
+    try std.testing.expectError(error.FileNotFound, snapshot_files.replaceControl(io, tmp.dir, "generation/control", "first", &attempted));
+    try std.testing.expect(!attempted);
+
+    // A failed rename can have an uncertain outcome. A generation owner must
+    // observe the selected generation before it can discard a prepared WAL.
+    try tmp.dir.createDirPath(io, "generation");
+    if (snapshot_files.replaceControl(io, tmp.dir, "generation", "first", &attempted)) |_| {
+        return error.ExpectedReplacementFailure;
+    } else |_| {}
+    try std.testing.expect(attempted);
+    var iter = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("generation", (try iter.next(io)).?.name);
+    try std.testing.expect(try iter.next(io) == null);
+
+    attempted = false;
+    try snapshot_files.replaceControl(io, tmp.dir, "generation/control", "first", &attempted);
+    try std.testing.expect(attempted);
+    try snapshot_files.replaceControl(io, tmp.dir, "generation/control", "next", null);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("next", try tmp.dir.readFile(io, "generation/control", &buf));
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, "generation/control", .{ .follow_symlinks = false });
+        try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+    }
 }
 
 test "wal replica state persists applied watermark in sidecar and replays only unapplied suffix" {
@@ -3653,6 +3937,10 @@ test "wal replica state persists applied watermark in sidecar and replays only u
             },
         });
         try state.setAppliedIndex(10);
+        if (@import("builtin").os.tag != .windows) {
+            const stat = try std.Io.Dir.cwd().statFile(std.testing.io, state.applied_watermark_path, .{ .follow_symlinks = false });
+            try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+        }
     }
 
     {
@@ -3746,7 +4034,7 @@ test "wal replica completion never infers native completion from legacy watermar
         std.mem.writeInt(u32, legacy[4..8], 2, .little);
         std.mem.writeInt(u64, legacy[8..16], 1, .little);
         std.mem.writeInt(u32, legacy[16..20], Crc32.hash(legacy[0..16]), .little);
-        try WalReplicaState.writeFileAtomically(std.testing.io, state.applied_watermark_path, &legacy);
+        try snapshot_files.replaceControl(std.testing.io, .cwd(), state.applied_watermark_path, &legacy, null);
     }
     var state = try WalReplicaState.init(alloc, layout, .{});
     defer state.deinit();
@@ -5169,4 +5457,606 @@ test "managed consensus snapshot survives async publication supersession restart
     const preserved = try snapshot_payload_store.readAlloc(a, io, legacy.snapshot_dir, 5, 3);
     defer a.free(preserved);
     try std.testing.expectEqualStrings("preexisting-clear-snapshot", preserved);
+}
+
+/// Reproduce an uncommitted membership entry left by an older writer so
+/// both return codecs exercise cold replay independently of live admission.
+pub const ReturnTestFixture = if (@import("builtin").is_test) struct {
+    pub fn appendLegacyChange(state: *WalReplicaState, change: raft_engine.core.Entry) !void {
+        try std.testing.expect(state.return_guard != null and change.entry_type != .normal);
+        try std.testing.expectEqual((try state.storage().lastIndex()) + 1, change.index);
+        const legacy = try state.encodeReadyDelta(.{ .entries = &.{change} });
+        defer state.alloc.free(legacy);
+        _ = try state.wal.append(legacy);
+        try state.wal.sync(true);
+    }
+} else struct {};
+
+test "wal replica state authenticates directory artifacts before compaction and preserves the prior checkpoint on rejection" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const local = @import("antfly_local_sources");
+    const Authority = @import("../../data/storage/managed_apply_snapshot.zig").Authority;
+    const wire = @import("../../replication/return_image.zig").Transfer;
+    const Verifier = @import("../../replication/native_snapshot_delegate.zig").DirectoryVerifier;
+    const group = 42;
+    const term = 5;
+    const Owner = struct {
+        authority: Authority,
+        checks: usize = 0,
+        materialization: [16]u8 = undefined,
+
+        fn frame(self: *@This(), index: u64) ![]u8 {
+            var output: std.Io.Writer.Allocating = .init(t.allocator);
+            defer output.deinit();
+            var sealed = try self.authority.start(t.allocator, t.io, group, index, &output.writer);
+            defer sealed.stream.deinit(t.allocator);
+            try sealed.stream.interface.writeAll("checkpoint");
+            try sealed.stream.finish();
+            self.materialization = sealed.materialization;
+            const witness = try self.authority.sealWitness(t.allocator, t.io, group, index, sealed.materialization, "witness");
+            defer t.allocator.free(witness);
+            const data = try t.allocator.alloc(u8, try wire.size(output.written().len, witness.len));
+            errdefer t.allocator.free(data);
+            @memcpy(try wire.payload(data, witness.len), output.written());
+            try wire.finish(data, witness);
+            return data;
+        }
+
+        pub fn verifyDirectoryCheckpoint(self: *@This(), shard: u64, index: u64, epoch: u64, size: u64, manifest: []const u8, reader: *std.Io.Reader) !void {
+            self.checks += 1;
+            try t.expectEqual(group, shard);
+            try t.expectEqual(term, epoch);
+            var scratch: [4096]u8 = undefined;
+            if (size > scratch.len) return error.InvalidSnapshot;
+            const bytes = scratch[0..@as(usize, @intCast(size))];
+            try reader.readSliceAll(bytes);
+            var body = try self.authority.open(t.allocator, shard, index, bytes);
+            defer body.deinit(t.allocator);
+            var witness = try body.openWitness(t.allocator, manifest);
+            defer witness.deinit(t.allocator);
+            try t.expectEqualStrings("checkpoint", body.bytes);
+            try t.expectEqualStrings("witness", witness.bytes);
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "transfer.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "transfer.json", a);
+    defer a.free(key_path);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    var owner: Owner = .{ .authority = .{ .provider = ring.provider(), .scope = @splat(20) } };
+    const admission = Verifier.init(&owner, null).bind(group).?;
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, std.fs.path.dirname(key_path).?, group, 16);
+    defer layout.deinit(a);
+
+    const first = try owner.frame(1);
+    defer a.free(first);
+    const next = try owner.frame(2);
+    defer a.free(next);
+    const second = try wire.decode(next);
+    // Both witnesses belong to the same group and cut, but only one
+    // authenticates the exact encrypted body captured by this compaction.
+    var different = owner.materialization;
+    different[0] ^= 1;
+    const crossed = try owner.authority.sealWitness(a, io, group, 2, different, "witness");
+    defer a.free(crossed);
+    const bad = try testDirectoryArtifact(tmp.dir, "bad", second.bytes, crossed);
+    defer bad.deinit();
+    const good = try testDirectoryArtifact(tmp.dir, "good", second.bytes, second.manifest);
+    defer good.deinit();
+    const prior: SnapshotIdentity = .{ .index = 1, .term = term };
+    const id: SnapshotIdentity = .{ .index = 2, .term = term };
+    const metadata: raft_engine.core.types.SnapshotMetadata = .{ .index = 2, .term = term };
+    {
+        var state = try WalReplicaState.initForGroup(a, layout, .{}, null, admission);
+        defer state.deinit();
+        const journal = state.groupStorage();
+        try journal.persistReady(group, .{
+            .snapshot = .{ .metadata = .{ .index = 1, .term = term }, .data = first },
+            .hard_state = .{ .current_term = term, .voted_for = 1, .commit_index = 2 },
+            .entries = &.{.{ .term = term, .index = 2, .data = @constCast("tail") }},
+        });
+        try state.setAppliedIndex(2);
+        try t.expectEqual(1, owner.checks);
+        const current = try state.publishedSnapshotReceipt(prior);
+        const lsn = state.wal.lastLsn();
+        try t.expectError(error.CorruptInput, journal.compactSnapshotArtifact(a, group, metadata, bad, 2));
+        try t.expectEqual(2, owner.checks);
+        try t.expectEqual(lsn, state.wal.lastLsn());
+        try t.expectEqual(current, try state.publishedSnapshotReceipt(prior));
+        try t.expectEqual(current, try state.snapshotDirectory().verify(a, prior, null));
+        try t.expectError(error.FileNotFound, state.snapshotDirectory().verify(a, id, null));
+        try t.expectEqual(2, try state.storage().firstIndex());
+    }
+    {
+        var state = try WalReplicaState.initForGroup(a, layout, .{}, null, admission);
+        defer state.deinit();
+        var before = try state.storage().snapshot(a);
+        defer before.deinit(a);
+        try t.expectEqualSlices(u8, first, before.data);
+        try t.expectEqual(3, owner.checks);
+        // Simulate a completed publication followed by a crash before WAL
+        // admission. A failed retry must not remove the existing candidate.
+        const existing = try state.snapshotDirectory().publish(a, id, second);
+        const journal = state.groupStorage();
+        try t.expectError(error.CorruptInput, journal.compactSnapshotArtifact(a, group, metadata, bad, 2));
+        try t.expectEqual(existing, try state.snapshotDirectory().verify(a, id, null));
+        try state.setAppliedIndex(2);
+        try journal.compactSnapshotArtifact(a, group, metadata, good, 2);
+        try t.expectEqual(5, owner.checks);
+        try t.expectEqual(existing, try state.publishedSnapshotReceipt(id));
+    }
+    {
+        var state = try WalReplicaState.initForGroup(a, layout, .{}, null, admission);
+        defer state.deinit();
+        var after = try state.storage().snapshot(a);
+        defer after.deinit(a);
+        try t.expectEqualSlices(u8, next, after.data);
+        try t.expectEqual(6, owner.checks);
+    }
+}
+
+fn testDirectoryArtifact(dir: std.Io.Dir, name: []const u8, body: []const u8, manifest: []const u8) !storage_iface.SnapshotArtifact {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try dir.writeFile(io, .{ .sub_path = name, .data = body });
+    const path = try dir.realPathFileAlloc(io, name, a);
+    defer a.free(path);
+    return storage_mod.file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(a, io, path, body.len, manifest);
+}
+
+test "wal replica state protected native return resumes the original ciphertext and rejects crossed recovery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const local = @import("antfly_local_sources");
+    const admission = @import("../return_admission.zig");
+    const Image = @import("../../replication/return_image.zig").Image;
+    const Authority = @import("../../data/storage/managed_apply_snapshot.zig").Authority;
+    const qp = @import("quepaxa");
+    const Log = qp.ReplicaLog(1, qp.testing.MemoryWal);
+    const group = 41;
+    const source_node = 3;
+    const target_node = 7;
+    const cut = 2;
+    const term = 5;
+    const position: SnapshotIdentity = .{ .index = cut, .term = term };
+
+    // Instrument only the native application boundary. The producer receipt,
+    // protected payloads, witnesses, WAL and snapshot directory use real codecs.
+    const Application = struct {
+        authority: Authority,
+        approved: [32]u8,
+        approved_receipts: [32]u8,
+        fault: enum { guard, install, none } = .none,
+        fresh_checks: usize = 0,
+        installed: bool = false,
+        installs: usize = 0,
+        activations: usize = 0,
+        derived: ?[32]u8 = null,
+        retained: ?[32]u8 = null,
+        verified_payload: [32]u8 = @splat(0),
+        const marker = "AFDS\x04protected return WAL private fixture";
+        const Prepared = struct {
+            image: Image,
+            term: u64,
+
+            pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+                alloc.free(self.image.bytes);
+                alloc.free(self.image.manifest);
+            }
+        };
+
+        fn makeImage(alloc: std.mem.Allocator, authority: Authority, index: u64, binding: [32]u8) !Prepared {
+            var output: std.Io.Writer.Allocating = .init(alloc);
+            defer output.deinit();
+            var sealed = try authority.start(alloc, t.io, group, index, &output.writer);
+            defer sealed.stream.deinit(alloc);
+            try sealed.stream.interface.writeAll(marker);
+            try sealed.stream.interface.writeAll(&binding);
+            try sealed.stream.finish();
+            const witness = try authority.sealWitness(alloc, t.io, group, index, sealed.materialization, &binding);
+            errdefer alloc.free(witness);
+            return .{ .term = term, .image = .{ .bytes = try output.toOwnedSlice(), .manifest = witness } };
+        }
+
+        fn authenticate(alloc: std.mem.Allocator, authority: Authority, index: u64, binding: [32]u8, image: Image) !void {
+            var body = try authority.open(alloc, group, index, image.bytes);
+            defer body.deinit(alloc);
+            var witness = try body.openWitness(alloc, image.manifest);
+            defer witness.deinit(alloc);
+            try t.expectEqualSlices(u8, &binding, witness.bytes);
+            try t.expect(std.mem.startsWith(u8, body.bytes, marker));
+            try t.expectEqualSlices(u8, &binding, body.bytes[marker.len..]);
+        }
+
+        pub fn deriveRaftReturnImage(self: *@This(), alloc: std.mem.Allocator, plan: handoff.ReturnPlan, digest: [32]u8, source: Image, rows: []const handoff.ReplayReceipt) !Prepared {
+            try t.expectEqual(self.approved, digest);
+            try t.expectEqual(digest, try plan.digest());
+            try t.expectEqual(plan.receipts_sha256, try handoff.protectedReceiptHash(rows, cut));
+            try authenticate(alloc, self.authority, cut - 1, @splat(0), source);
+            const next = try makeImage(alloc, self.authority, cut, digest);
+            errdefer next.deinit(alloc);
+            self.derived = try next.image.digest();
+            return next;
+        }
+
+        pub fn validateFreshRaftReturn(self: *@This(), _: std.mem.Allocator, shard: u64) !void {
+            try t.expectEqual(group, shard);
+            self.fresh_checks += 1;
+            try t.expectEqual(1, self.fresh_checks);
+        }
+
+        pub fn verifyStagedNativeReturn(self: *@This(), shard: u64, index: u64, epoch: u64, digest: [32]u8, image: Image, expected_receipts: [32]u8) !void {
+            try t.expectEqual(group, shard);
+            try t.expectEqual(cut, index);
+            try t.expectEqual(term, epoch);
+            try t.expectEqual(self.approved, digest);
+            try t.expectEqual(self.approved_receipts, expected_receipts);
+            try authenticate(t.allocator, self.authority, index, digest, image);
+            if (self.fault == .guard) return error.InterruptedAfterGuard;
+            const image_digest = try image.digest();
+            if (self.retained) |original| try t.expectEqual(original, image_digest);
+            self.retained = image_digest;
+            std.crypto.hash.sha2.Sha256.hash(image.bytes, &self.verified_payload, .{});
+        }
+
+        pub fn installRaftReturnImage(self: *@This(), _: std.mem.Allocator, plan: handoff.ReturnPlan, bytes: []const u8) !void {
+            try t.expectEqual(self.approved, try plan.digest());
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            try t.expectEqual(self.verified_payload, digest);
+            self.installs += 1;
+            if (self.fault == .install) return error.InterruptedApplicationInstall;
+            self.installed = true;
+        }
+
+        fn checkStaged(ptr: *anyopaque, shard: u64, index: u64, epoch: u64, digest: [32]u8, image: Image, expected_receipts: [32]u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.verifyStagedNativeReturn(shard, index, epoch, digest, image, expected_receipts);
+        }
+
+        fn checkTransfer(ptr: *anyopaque, shard: u64, boundary: u64, plan_id: [32]u8, through: u64, epoch: u64, size: u64, manifest: []const u8, reader: *std.Io.Reader, imported: [32]u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try t.expectEqual(group, shard);
+            try t.expectEqual(cut, boundary);
+            try t.expectEqual(self.approved, plan_id);
+            try t.expectEqual(self.approved_receipts, imported);
+            try t.expectEqual(cut + 1, through);
+            try t.expectEqual(term, epoch);
+            try t.expect(manifest.len != 0 and size != 0);
+            var buf: [4096]u8 = undefined;
+            if (size > buf.len) return error.InvalidSnapshot;
+            const bytes = buf[0..@as(usize, @intCast(size))];
+            try reader.readSliceAll(bytes);
+            try authenticate(t.allocator, self.authority, cut, plan_id, .{ .bytes = bytes, .manifest = manifest });
+            // This fixture captured the original cut, never a later one.
+            return error.SnapshotTermMismatch;
+        }
+
+        fn checkReady(ptr: *anyopaque, shard: u64, index: u64, digest: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try t.expectEqual(group, shard);
+            try t.expectEqual(cut, index);
+            try t.expectEqual(cut, applied);
+            try t.expectEqual(self.approved, digest);
+            try t.expectEqual(self.approved_receipts, expected_receipts orelse return error.ConflictingHandoff);
+            if (!self.installed) return error.IncompleteHandoff;
+            self.activations += 1;
+        }
+
+        fn lookup(_: *anyopaque, _: std.mem.Allocator, _: u64, _: [32]u8, _: u128, _: admission.Invocation) !?admission.ReturnedRequest {
+            unreachable;
+        }
+
+        fn verifier(self: *@This()) admission.Application {
+            return .{ .format = .native, .protected_native = true, .ptr = self, .vtable = &.{
+                .verify = checkReady,
+                .verify_staged = checkStaged,
+                .verify_checkpoint = checkTransfer,
+                .lookup = lookup,
+            } };
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "transfer.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "journal.json", a);
+    defer a.free(key_path);
+    const transfer_path = try tmp.dir.realPathFileAlloc(io, "transfer.json", a);
+    defer a.free(transfer_path);
+    const root = std.fs.path.dirname(key_path).?;
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer_path };
+    const authority: Authority = .{ .provider = ring.provider(), .scope = @splat(20) };
+    const source = try Application.makeImage(a, authority, cut - 1, @splat(0));
+    defer source.deinit(a);
+    const verification_root: [32]u8 = @splat(27);
+    const producer = handoff.voterKey(verification_root, group, source_node);
+    const incarnation = "11111111111111111111111111111111".*;
+    const command = try @import("../../replication/request_identity.zig").addToBatch(a, @splat(8), "{\"table\":\"docs\"}");
+    defer a.free(command);
+    const value = Log.digest(5, command);
+    const rows = [_]handoff.ReplayReceipt{.{ .index = 1, .request = 5, .value = value, .request_digest = @as([32]u8, @splat(8)), .outcome = &.{ 0, 0, 0, 0 } }};
+    var plan: handoff.ReturnPlan = .{
+        .migration = 91,
+        .source_group = group,
+        .source_epoch = 1,
+        .source_application = 5,
+        .source_incarnation = incarnation,
+        .prefix_hash = undefined,
+        .cut = cut,
+        .target_group = group,
+        .target_incarnation = "22222222222222222222222222222222".*,
+        .source_voters = &.{source_node},
+        .target_voters = &.{target_node},
+        .image_source = source_node,
+        .identified_rows = true,
+        .protected_native = true,
+        .snapshot_sha256 = try source.image.digest(),
+        .receipts_sha256 = try handoff.protectedReceiptHash(&rows, cut),
+    };
+    const receipt = blk: {
+        const Source = struct {
+            prefix: [32]u8,
+            pub fn raftReturnProtected(_: @This()) !bool {
+                return true;
+            }
+            pub fn raftReturnAppliedCut(self: @This(), _: u64, _: u64) !handoff.AppliedCut {
+                return .{ .index = cut - 1, .hash = self.prefix };
+            }
+            pub fn raftReturnOutcome(_: @This(), _: u64, _: u64, _: u256, _: [32]u8) ![4]u8 {
+                return @splat(0);
+            }
+            pub fn raftReturnSnapshotHash(_: @This(), _: std.mem.Allocator, _: u64, _: u64) ![32]u8 {
+                return error.UnexpectedSnapshotRecapture;
+            }
+        };
+        var wal: qp.testing.MemoryWal = .{ .allocator = a };
+        defer wal.deinit();
+        var log = try Log.create(a, &wal, .{ .node = source_node, .group = group, .epoch = 1, .application = 5, .members = .{source_node}, .incarnation = incarnation, .ordered_membership = true });
+        defer log.deinit();
+        try log.retain(value, 5, command);
+        try log.learnFrom(source_node, try log.slot(1), value);
+        plan.prefix_hash = try log.prefixHash(cut - 1);
+        plan.capture_pin = try plan.captureAuthenticator(producer);
+        const terminal = try (Log.RaftReturn{ .cut = cut, .plan_digest = try plan.digest() }).encode(2);
+        const seal = Log.sealDigest(&terminal);
+        try log.retain(seal, 0, &terminal);
+        try log.learnFrom(source_node, try log.slot(cut), seal);
+        break :blk try plan.attestImage(a, &log, Source{ .prefix = plan.prefix_hash }, source.image, &rows, producer);
+    };
+    const auth: handoff.Authorization = .{ .plan_digest = try plan.digest(), .verification_root = verification_root };
+    const defaults: WalReplicaStateConfig = .{};
+    var owner: protection.OwnerBuffer = undefined;
+    const cfg = try defaults.forNode(.{ .root_incarnation = 88, .keyring_path = key_path }, &owner, group, target_node, .provision);
+    var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(a, root, group, target_node);
+    defer layout.deinit(a);
+    const path = try snapshot_payload_store.pathAlloc(a, layout.snapshot_dir, cut, term);
+    defer a.free(path);
+    const cwd = std.Io.Dir.cwd();
+    var app: Application = .{ .authority = authority, .approved = auth.plan_digest, .approved_receipts = plan.receipts_sha256, .fault = .guard };
+    try t.expectError(error.UnsupportedRaftReturnHost, WalReplicaState.stageRaftReturnImage(a, root, target_node, .{}, plan, auth, &.{receipt}, source.image, &rows, &app));
+    try t.expectError(error.FileNotFound, cwd.access(io, layout.root_dir, .{}));
+
+    // A body that fits without its sealed witness cannot be staged.
+    var small = cfg;
+    small.max_directory_transfer_bytes = source.image.bytes.len;
+    var limited = app;
+    try t.expectError(error.SnapshotPayloadTooLarge, WalReplicaState.stageRaftReturnImage(a, root, target_node, small, plan, auth, &.{receipt}, source.image, &rows, &limited));
+    try t.expectError(error.FileNotFound, cwd.access(io, layout.root_dir, .{}));
+
+    // Interrupt immediately after the guard. Neither ordinary Raft nor a
+    // native return probe may serve the voter or activate its application.
+    try t.expectError(error.InterruptedAfterGuard, WalReplicaState.stageRaftReturnImage(a, root, target_node, cfg, plan, auth, &.{receipt}, source.image, &rows, &app));
+    try t.expectError(error.FileNotFound, cwd.access(io, path, .{}));
+    try t.expectError(error.RaftReplicaSealed, WalReplicaState.init(a, layout, cfg));
+    try t.expectError(error.IncompleteHandoff, WalReplicaState.probeNativeReturnStaging(a, root, target_node, cfg, plan, auth.plan_digest, app.verifier()));
+    try t.expectError(error.IncompleteHandoff, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, app.verifier()));
+    try t.expectEqual(0, app.installs);
+    try t.expectEqual(0, app.activations);
+
+    // The next attempt crashes during install. The original, authenticated
+    // ciphertext and witness must survive reopening an incomplete voter.
+    app.fault = .install;
+    try t.expectError(error.InterruptedApplicationInstall, WalReplicaState.stageRaftReturnImage(a, root, target_node, cfg, plan, auth, &.{receipt}, source.image, &rows, &app));
+    const pinned = app.retained.?;
+    try t.expectEqual(pinned, app.derived.?);
+    const original = try cwd.readFileAlloc(io, path, a, .limited(1 << 20));
+    defer a.free(original);
+    try t.expect(std.mem.indexOf(u8, original, Application.marker) == null);
+    try t.expectError(error.IncompleteHandoff, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, app.verifier()));
+    try t.expectEqual(0, app.activations);
+    try t.expectEqual(1, app.installs);
+    app.fault = .none;
+    {
+        const f = try cwd.openFile(io, path, .{ .mode = .read_write });
+        defer f.close(io);
+        const last = original.len - 1;
+        try f.writePositionalAll(io, &.{original[last] ^ 1}, last);
+        try f.sync(io);
+        try t.expectError(error.AuthenticationFailed, WalReplicaState.stageRaftReturnImage(a, root, target_node, cfg, plan, auth, &.{receipt}, source.image, &rows, &app));
+        try t.expectEqual(1, app.installs);
+        try f.writePositionalAll(io, original[last..], last);
+        try f.sync(io);
+    }
+    try WalReplicaState.stageRaftReturnImage(a, root, target_node, cfg, plan, auth, &.{receipt}, source.image, &rows, &app);
+    try t.expect(!std.mem.eql(u8, &pinned, &app.derived.?));
+    try t.expectEqual(2, app.installs);
+    try t.expect(app.installed);
+    // A lost reply after publication is idempotent and must not reinstall.
+    try WalReplicaState.stageRaftReturnImage(a, root, target_node, cfg, plan, auth, &.{receipt}, source.image, &rows, &app);
+    try t.expectEqual(2, app.installs);
+    try t.expectEqual(1, app.fresh_checks);
+    const resumed = try cwd.readFileAlloc(io, path, a, .limited(1 << 20));
+    defer a.free(resumed);
+    try t.expectEqualSlices(u8, original, resumed);
+
+    var cold: Application = .{ .authority = authority, .approved = auth.plan_digest, .approved_receipts = plan.receipts_sha256, .installed = true, .retained = pinned };
+    var unprotected = cold.verifier();
+    unprotected.protected_native = false;
+    try t.expectError(error.UnsupportedRaftReturnHost, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, unprotected));
+    var missing_verifier = cold.verifier();
+    var callbacks = missing_verifier.vtable.*;
+    callbacks.verify_staged = null;
+    missing_verifier.vtable = &callbacks;
+    try t.expectError(error.UnsupportedRaftReturnHost, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, missing_verifier));
+    callbacks = cold.verifier().vtable.*;
+    callbacks.verify_checkpoint = null;
+    try t.expectError(error.UnsupportedRaftReturnHost, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, missing_verifier));
+    try t.expectError(error.UnsupportedRaftReturnHost, admission.validateBindings(&.{.{ .plan = plan, .authorized = auth.plan_digest, .application = missing_verifier }}));
+    try t.expectError(error.UnsupportedRaftReturnHost, WalReplicaState.initReturningImage(a, root, target_node, .{}, plan, auth.plan_digest, cold.verifier()));
+    var crossed = plan;
+    crossed.migration += 1;
+    crossed.capture_pin = try crossed.captureAuthenticator(producer);
+    try t.expectError(error.ConflictingHandoff, WalReplicaState.initReturningImage(a, root, target_node, cfg, crossed, try crossed.digest(), cold.verifier()));
+    var wrong_owner: protection.OwnerBuffer = undefined;
+    const wrong = try defaults.forNode(.{ .root_incarnation = 89, .keyring_path = key_path }, &wrong_owner, group, target_node, .recover);
+    try t.expectError(error.CorruptInput, WalReplicaState.initReturningImage(a, root, target_node, wrong, plan, auth.plan_digest, cold.verifier()));
+    var wrong_keys = cfg;
+    wrong_keys.wal.directory_keyring.?.keyring_path = transfer_path;
+    try t.expectError(error.CorruptInput, WalReplicaState.initReturningImage(a, root, target_node, wrong_keys, plan, auth.plan_digest, cold.verifier()));
+    cold.authority.scope[0] ^= 1;
+    try t.expectError(error.CorruptInput, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, cold.verifier()));
+    cold.authority = authority;
+    const directory_key = try std.fs.path.join(a, &.{ layout.log_dir, "state-wal", "directory.key" });
+    defer a.free(directory_key);
+    try std.Io.Dir.renamePreserve(cwd, directory_key, tmp.dir, "saved.key", io);
+    try t.expectError(error.InvalidReplicaEnrollment, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, cold.verifier()));
+    try t.expectError(error.FileNotFound, cwd.access(io, directory_key, .{}));
+    try std.Io.Dir.renamePreserve(tmp.dir, "saved.key", cwd, directory_key, io);
+    cold.installed = false;
+    try t.expectError(error.IncompleteHandoff, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, cold.verifier()));
+    cold.installed = true;
+    try t.expectEqual(0, cold.activations);
+    {
+        var recovered = try WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, cold.verifier());
+        defer recovered.deinit();
+        try t.expect(recovered.atNativeReturnCut(cut));
+        try t.expectEqual(1, cold.activations);
+        try t.expectEqual(0, cold.installs);
+        const directory = recovered.snapshotDirectory();
+        try t.expectError(error.SnapshotPayloadTooLarge, directory.readProtectedIfPresent(a, position, 1));
+        const stored = (try directory.readProtectedIfPresent(a, position, 1 << 20)).?;
+        defer stored.deinit(a);
+        try t.expectEqual(pinned, try (Image{ .bytes = stored.payload, .manifest = stored.manifest }).digest());
+        try t.expectEqualDeep(try recovered.publishedSnapshotReceipt(position), stored.receipt);
+
+        // Check that the actual Raft storage callback sends the exact
+        // encrypted witness and body, including after a cold reopen.
+        const wire = @import("../../replication/return_image.zig").Transfer;
+        var outbound = try recovered.storage().snapshot(a);
+        defer outbound.deinit(a);
+        const pair = try wire.decode(outbound.data);
+        try t.expectEqualSlices(u8, stored.payload, pair.bytes);
+        try t.expectEqualSlices(u8, stored.manifest, pair.manifest);
+        try t.expectEqual(pinned, try pair.digest());
+        recovered.return_admission = .{
+            .alloc = a,
+            .roster = try recovered.returnRoster(),
+            .plan = auth.plan_digest,
+            .application = cold.verifier(),
+            .downstream = null,
+            .identified_rows = true,
+        };
+        var received = outbound;
+        received.metadata.index += 1;
+        try t.expectError(error.SnapshotTermMismatch, recovered.publishReceivedSnapshot(received));
+        const stale = try testDirectoryArtifact(tmp.dir, "stale", stored.payload, stored.manifest);
+        defer stale.deinit();
+        try t.expectError(error.SnapshotTermMismatch, recovered.publishPreparedArtifact(snapshotIdentity(received.metadata), stale));
+        try t.expectEqual(stored.receipt, try recovered.publishedSnapshotReceipt(position));
+        received.data = stored.payload;
+        try t.expectError(error.InvalidSnapshot, recovered.publishReceivedSnapshot(received));
+        try t.expect(try directory.readProtectedIfPresent(a, .{ .index = cut + 1, .term = term }, 1 << 20) == null);
+        try t.expectError(error.InvalidSnapshot, wire.decode(stored.payload));
+        try t.expectError(error.InvalidSnapshot, wire.decode(outbound.data[0..wire.magic.len]));
+        try t.expectError(error.InvalidSnapshot, wire.decode(outbound.data[0 .. outbound.data.len - pair.bytes.len]));
+        var crossed_receipt = stored.receipt;
+        crossed_receipt.manifest_digest[0] ^= 1;
+        try t.expectError(error.SnapshotPayloadIdentityConflict, directory.readDirectoryTransfer(a, crossed_receipt));
+        try t.expectError(error.InvalidSnapshot, wire.size(12, 0));
+        try t.expectError(error.InvalidSnapshot, wire.size(12, @import("../../replication/return_image.zig").max_manifest_bytes + 1));
+        for ([_]u32{ 0, std.math.maxInt(u32) }) |bad| {
+            std.mem.writeInt(u32, outbound.data[wire.magic.len..][0..4], bad, .little);
+            try t.expectError(error.InvalidSnapshot, wire.decode(outbound.data));
+        }
+
+        const roster = try recovered.returnRoster();
+        try t.expect(roster.voters.ptr != plan.target_voters.ptr);
+        const approved = recovered.store.conf_state;
+        const journal = recovered.groupStorage();
+        const lsn = recovered.wal.lastLsn();
+        const calls = recovered.stats.persist_ready_calls;
+        const valid: raft_engine.core.types.SnapshotMetadata = .{ .index = cut + 1, .term = term, .conf_state = approved };
+        try roster.requireReady(group, .{ .conf_state = approved, .snapshot = .{ .metadata = valid } });
+        try t.expectError(error.ConflictingHandoff, journal.persistReady(group + 1, .{ .conf_state = approved }));
+
+        var other = [_]u64{target_node + 1};
+        for ([_]raft_engine.core.ConfState{
+            .{},
+            .{ .voters = &other },
+            .{ .voters = approved.voters, .learners = &other },
+            .{ .voters = approved.voters, .learners_next = &other },
+            .{ .voters = approved.voters, .voters_outgoing = &other },
+            .{ .voters = approved.voters, .auto_leave = true },
+        }) |invalid| {
+            var foreign = valid;
+            foreign.conf_state = invalid;
+            try t.expectError(error.ConflictingHandoff, recovered.setConfState(invalid));
+            const snapshot: raft_engine.core.types.Snapshot = .{ .metadata = foreign };
+            for ([_]raft_engine.core.Ready{ .{ .conf_state = invalid }, .{ .snapshot = snapshot } }) |ready| {
+                try t.expectError(error.ConflictingHandoff, journal.persistReady(group, ready));
+                try t.expectError(error.ConflictingHandoff, WalReplicaState.beginReady(&recovered, group, ready, null));
+            }
+            var budget: storage_iface.PersistenceAdmission = .{ .max_bytes = 4096 };
+            try t.expectError(error.ConflictingHandoff, journal.compactSnapshot(group, snapshot, cut));
+            try t.expectError(error.ConflictingHandoff, WalReplicaState.beginCompactSnapshot(&recovered, group, foreign, .{ .bytes = &.{} }, cut, &budget, null));
+            try t.expectEqual(0, budget.observed_bytes);
+        }
+
+        const noop: raft_engine.core.Entry = .{ .index = cut + 1, .term = term };
+        var change = noop;
+        inline for (.{ .conf_change, .conf_change_v2 }) |kind| {
+            change.entry_type = kind;
+            for ([_]raft_engine.core.Ready{ .{ .entries = &.{change} }, .{ .committed_entries = &.{change} } }) |ready| {
+                try t.expectError(error.ConflictingHandoff, journal.persistReady(group, ready));
+                try t.expectError(error.ConflictingHandoff, WalReplicaState.beginReady(&recovered, group, ready, null));
+            }
+        }
+        try t.expectEqual(lsn, recovered.wal.lastLsn());
+        try t.expectEqual(calls, recovered.stats.persist_ready_calls);
+        try t.expect(!recovered.async_enabled and !recovered.append_in_progress);
+        try t.expect(recovered.atNativeReturnCut(cut));
+        try t.expectEqualDeep(stored.receipt, try recovered.publishedSnapshotReceipt(position));
+        try journal.persistReady(group, .{ .entries = &.{noop} });
+        try t.expectEqual(cut + 1, try recovered.storage().lastIndex());
+
+        // A previous writer could have left an uncommitted change in the
+        // retained suffix. Reopening must reject it before invoking the app.
+        change.index = cut + 2;
+        try ReturnTestFixture.appendLegacyChange(&recovered, change);
+    }
+    try t.expectError(error.ConflictingHandoff, WalReplicaState.initReturningImage(a, root, target_node, cfg, plan, auth.plan_digest, cold.verifier()));
+    try t.expectEqual(1, cold.activations);
+}
+
+test "wal replica state reserves the witness and transfer header before compaction" {
+    const cfg: WalReplicaStateConfig = .{ .max_directory_transfer_bytes = 4096 };
+    const transfer = @import("../../replication/return_image.zig").Transfer;
+    const overhead = try transfer.size(1, 512) - 1;
+    try cfg.requireDirectoryCapacity(4096 - overhead, 512);
+    try std.testing.expectError(error.SnapshotPayloadTooLarge, cfg.requireDirectoryCapacity(4097 - overhead, 512));
+    try std.testing.expectError(error.InvalidSnapshot, cfg.requireDirectoryCapacity(1, 0));
+    try std.testing.expectError(error.SnapshotPayloadTooLarge, (WalReplicaStateConfig{}).requireDirectoryCapacity(snapshot_payload_store.max_payload_bytes, 1));
 }

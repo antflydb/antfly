@@ -2574,9 +2574,14 @@ class OpenAiEmbeddingServer:
                         },
                     }
                 ).encode("utf-8")
-                if callback := outer.before_reply:
-                    callback(inputs)
-                self.send_response(200)
+                # An explicit one-shot transient reply exercises the query
+                # embedder's retry path after a synchronous policy change.
+                callback = outer.before_reply
+                if callback and callback(inputs) == 503:
+                    body = b'{"error":{"message":"embedding unavailable"}}'
+                    self.send_response(503)
+                else:
+                    self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -3656,6 +3661,9 @@ def _reusable_stateful_runtime():
     server.stop(test_failed=runtime.test_failed)
 
 
+_REPLICATED_STATUS_AUTH = pytest.StashKey[bool]()
+
+
 @pytest.fixture
 def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
     """Use the standard API client against the first hosted data gateway."""
@@ -3663,6 +3671,9 @@ def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
         "ANTFLY_STATEFUL_URL", three_by_three_backup_cluster.data_urls[0]
     )
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    request.node.stash[_REPLICATED_STATUS_AUTH] = (
+        three_by_three_backup_cluster.data_status_requires_auth
+    )
     api = request.getfixturevalue("stateful_api")
     # This client uses an external URL, so the usual single-process server
     # reference is absent. Retain only the paths for failure diagnostics.
@@ -3710,7 +3721,14 @@ def stateful_api(request: pytest.FixtureRequest):
         base_url, root=default_root if default_root is not None else ""
     )
 
-    if reusable_runtime is None and not wait_for_server(base, timeout=10):
+    # This test owns the cluster. A protected listener returns 401 on the
+    # readiness probe. A missing listener must fail the test, never skip it.
+    replicated_auth = request.node.stash.get(_REPLICATED_STATUS_AUTH, None)
+    if reusable_runtime is None and not wait_for_server(
+        base, timeout=10, allow_unauthorized=bool(replicated_auth)
+    ):
+        if replicated_auth is not None:
+            pytest.fail(f"Replicated API at {base} is not reachable")
         pytest.skip(f"Public API at {base} is not reachable")
 
     session = requests.Session()

@@ -1409,10 +1409,13 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
         "missing",
         "stale",
         "reused",
+        "lost-earlier-restart",
         None,
     ],
 )
 def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
+    from types import SimpleNamespace
+
     import kind_encrypted_data as data
 
     drill = data.DataDrill("unused", "fixture", "fixture")
@@ -1445,13 +1448,25 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
     monkeypatch.setattr(drill, "snapshot", lambda node: {"docs": 41})
     monkeypatch.setattr(drill, "observe_placement", lambda: {"9": {}})
     receipts = [{"store_id": "original" if fault == "reused" else "other"}]
+
+    def confirm_prior():
+        assert reads == list(data.DATA)
+        if fault == "lost-earlier-restart":
+            raise RuntimeError("previous voter changed")
+
+    drill._resumed[2] = SimpleNamespace(confirm=confirm_prior)
+    resumed = SimpleNamespace(
+        rotation=SimpleNamespace(voter=rotated), receipts=receipts, confirm=lambda: None
+    )
     if fault:
         with pytest.raises(RuntimeError):
-            drill.complete_rotation(rotated, receipts)
+            drill.complete_rotation(rotated, resumed)
+        assert list(drill._resumed) == [2]
         assert drill.evidence == [{"store_id": "original"}]
         assert drill.checkpoints == []
     else:
-        drill.complete_rotation(rotated, receipts)
+        drill.complete_rotation(rotated, resumed)
+        assert list(drill._resumed) == [2, rotated]
         assert reads == list(data.DATA)
         assert drill.checkpoints == [
             dict(
@@ -1637,6 +1652,15 @@ fi
         "same_pod",
         "pvc",
         "bad_receipt",
+        "fleet_replaced",
+        "fleet_missing",
+        "fleet_terminating",
+        "fleet_unready",
+        "fleet_restarted",
+        "fleet_manifest",
+        "fleet_checkpoint",
+        "fleet_claim",
+        "fleet_receipt",
     ],
 )
 def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
@@ -1646,6 +1670,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     drill.binary = "a" * 64
     drill.claims = {3: "claim"}
     drill.auth[3] = auth_report(3)
+    during_fleet = bool(fault and fault.startswith("fleet_"))
     from recovery.kind_rotation import Rotation
 
     objects = {}
@@ -1807,13 +1832,21 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                 "rotate": 0,
             }[step]
             obj["status"] = {
+                "phase": "Running" if step == "rotate" else "Failed",
+                "containerStatuses": [
+                    {
+                        "name": "catalog",
+                        "restartCount": int("restarted" in objects),
+                        "ready": not objects.get("unready"),
+                    }
+                ],
                 "initContainerStatuses": [
                     {
                         "name": "wrong" if fault == "wrong_step" else step,
                         "restartCount": int(fault == "restart"),
                         "state": {"terminated": {"exitCode": code}},
                     }
-                ]
+                ],
             }
         return json.dumps(obj)
 
@@ -1851,7 +1884,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         return interrupted, *self.reconcile(), []
 
     monkeypatch.setattr(voters, "run", run)
-    if fault in (
+    if during_fleet or fault in (
         None,
         "substituted_binding",
         "substituted_after_interruption",
@@ -1930,7 +1963,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     monkeypatch.setattr(drill, "launch", launch)
     monkeypatch.setattr(drill, "connect", lambda node: events.append("connect"))
     targets = [("wal", "wal", "journal")]
-    if fault:
+    if fault and not during_fleet:
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
@@ -1994,7 +2027,43 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         }:
             assert "create-pod" not in events
         return
-    assert drill.restart_rotation(3, targets) == check(report(1), report(2))
+    resumed = drill.restart_rotation(3, targets)
+    assert resumed.receipts == check(report(1), report(2))
+    assert not drill.restarts
+
+    def observe_fleet():
+        # The earlier log read and PVC UID check both succeeded.
+        if fault == "fleet_replaced":
+            objects["pod"]["metadata"]["uid"] = "replacement-after-logs"
+        elif fault == "fleet_missing":
+            del objects["pod"]
+        elif fault == "fleet_terminating":
+            objects["pod"]["metadata"]["deletionTimestamp"] = "2026-12-19T00:00:00Z"
+        elif fault == "fleet_unready":
+            objects["unready"] = True
+        elif fault == "fleet_restarted":
+            objects["restarted"] = True
+        elif fault == "fleet_manifest":
+            objects["pod"]["spec"]["containers"][0]["image"] = "different"
+        elif fault == "fleet_checkpoint":
+            objects["configmap"]["metadata"]["uid"] = "another"
+        elif fault == "fleet_claim":
+            del objects["annotations"]
+        elif fault == "fleet_receipt":
+            resumed.receipts[0]["envelope_sha256"] = "0" * 64
+        return dict(pvc_uids=drill.claims, tables=1)
+
+    monkeypatch.setattr(drill, "verify_fleet", observe_fleet)
+    if during_fleet:
+        with pytest.raises(RuntimeError):
+            drill.complete_rotation(3, resumed)
+        assert not drill.restarts and not drill.checkpoints and not drill.evidence
+        return
+    drill.complete_rotation(3, resumed)
+    assert drill.evidence == resumed.receipts
+    with pytest.raises(RuntimeError, match="unexpected resumed voter"):
+        drill.complete_rotation(3, resumed)
+    assert len(drill.checkpoints) == 1
     assert events == [
         "prepare-rotation",
         "create-configmap",
@@ -2571,6 +2640,38 @@ def multi_volume_report():
     if "isolated_reopens" in report:
         add_checkpoints(report)
     return add_receipts(report)
+
+
+@pytest.mark.parametrize("fixture", [fleet_report, multi_volume_report])
+@pytest.mark.parametrize(
+    "fault", ["catalog", "data", "size", "source", "checkpoint", "missing"]
+)
+def test_volume_capture_matches_the_rotated_voter(fixture, fault):
+    report = fixture()
+    qualify_report(json.loads(json.dumps(report)), report["binary_sha256"])
+    volumes = report["volumes"]
+    if fault in ("catalog", "data"):
+        start = 0 if fault == "catalog" else 3
+        left, right = volumes[start : start + 2]
+        left["sha256"], right["sha256"] = right["sha256"], left["sha256"]
+    elif fault == "size":
+        volumes[0]["archive_bytes"] += 1
+    elif fault == "source":
+        volumes[3]["source_volume_uid"] = "different-source"
+    elif fault == "checkpoint":
+        # This valid later sample passed the last outage write and
+        # does not regress at restore, but it belongs to another capture.
+        group = str(report.get("group", 13))
+        report["post_recovery_checkpoints"]["4"][group] = data_cursor(
+            int(group), 17, 18
+        )
+        report["restored_checkpoints"]["4"][group] = data_cursor(int(group), 17, 18)
+        for row in report["post_restore_checkpoints"].values():
+            row[group] = data_cursor(int(group), 17, 19)
+    else:
+        volumes[0].pop("capture_sha256", None)
+    with pytest.raises(ValueError, match="volume capture"):
+        qualify_report(report, None)
 
 
 def test_multi_shard_kind_recovery_requires_owners_and_exact_range_order():
@@ -3418,6 +3519,8 @@ def test_kind_independent_cold_reads_are_not_membership_changes():
     ):
         for row in report[field].values():
             row["25"] = data_cursor(25, 19, index)
+    # Capture this valid later cut after adjusting the independent cold reads.
+    add_receipts(report)
     qualify_report(report, None)
     first["data_checkpoints"]["5"] = first["data_checkpoints"]["4"]
     with pytest.raises(ValueError, match="isolated"):

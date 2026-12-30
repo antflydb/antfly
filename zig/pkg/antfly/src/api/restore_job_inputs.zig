@@ -19,6 +19,8 @@ const std = @import("std");
 pub const version: u32 = 6;
 // The only native encrypted restore job binds the repository policy.
 pub const native_backup_job_version: u32 = 8;
+// Older workers must never execute a pinned table as an unbound snapshot.
+pub const table_manifest_job_version: u32 = 9;
 pub const suffix = ".inputs";
 pub const max_bytes: usize = 64 * 1024 * 1024;
 
@@ -48,13 +50,19 @@ const Header = struct {
     phase: ?[]const u8 = null,
     cancel_requested: bool = false,
     cluster_binding_sha256: ?[]const u8 = null,
+    table_manifest_sha256: ?[]const u8 = null,
     native_backup: ?NativeBackupBinding = null,
 };
 
 /// Recognize the native job even when the typed reader cannot decode a
 /// missing policy. Malformed native jobs must never take the generic path.
 pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
+    return requiresBinding(alloc, encoded, false);
+}
+
+fn requiresBinding(alloc: std.mem.Allocator, encoded: []const u8, include_table: bool) error{OutOfMemory}!bool {
     const Probe = struct {
+        table_manifest_sha256: std.json.Value = .null,
         // A malformed indicator must not prevent checking its siblings.
         format_version: std.json.Value = .null,
         source_kind: std.json.Value = .null,
@@ -69,6 +77,8 @@ pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8
     defer parsed.deinit();
     const probe = parsed.value;
     return probe.native_backup != .null or
+        (include_table and (probe.table_manifest_sha256 != .null or
+            (probe.format_version == .integer and probe.format_version.integer == table_manifest_job_version))) or
         (probe.format_version == .integer and probe.format_version.integer == native_backup_job_version) or
         (probe.source_kind == .string and std.mem.eql(u8, probe.source_kind.string, "native_encrypted_table"));
 }
@@ -209,26 +219,39 @@ pub fn split(alloc: std.mem.Allocator, encoded: []const u8) !Split {
     return .{ .record = try std.json.Stringify.valueAlloc(alloc, tree.value, .{}), .inputs = bytes };
 }
 
+fn tableManifest(header: Header) !?[64]u8 {
+    if ((header.format_version == table_manifest_job_version) != (header.table_manifest_sha256 != null))
+        return error.CorruptRestoreJobStore;
+    const hash = header.table_manifest_sha256 orelse return null;
+    if (hash.len != 64 or std.mem.indexOfNone(u8, hash, "0123456789abcdef") != null or
+        header.cluster_binding_sha256 != null or header.native_backup != null or
+        !std.mem.eql(u8, header.source_kind orelse "", "table_snapshot")) return error.CorruptRestoreJobStore;
+    return hash[0..64].*;
+}
+
 pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?[]const u8) !void {
     const existing = if (previous) |current| std.json.parseFromSlice(Header, alloc, current, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     } else null;
     defer if (existing) |parsed| parsed.deinit();
-    if (existing == null and previous != null and try requiresNativeBackupVersion(alloc, previous.?))
+    if (existing == null and previous != null and try requiresBinding(alloc, previous.?, true))
         return error.CorruptRestoreJobStore;
+    const prior_table = if (existing) |parsed| try tableManifest(parsed.value) else null;
     const prior_pin = if (existing) |parsed| parsed.value.native_backup else null;
     var wanted = std.json.parseFromSlice(Header, alloc, next, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            if (prior_pin != null or try requiresNativeBackupVersion(alloc, next)) return error.CorruptRestoreJobStore;
+            if (prior_pin != null or prior_table != null or try requiresBinding(alloc, next, true)) return error.CorruptRestoreJobStore;
             return;
         },
     };
     defer wanted.deinit();
     const next_pin = wanted.value.native_backup;
     const version_is_native = wanted.value.format_version == native_backup_job_version;
-    if (wanted.value.format_version > version and !version_is_native) return error.CorruptRestoreJobStore;
+    const table = try tableManifest(wanted.value);
+    if (wanted.value.format_version > version and !version_is_native and table == null) return error.CorruptRestoreJobStore;
+    if (previous != null and !std.meta.eql(table, prior_table)) return error.CorruptRestoreJobStore;
     if (version_is_native != (next_pin != null) or
         std.mem.eql(u8, wanted.value.source_kind orelse "", "native_encrypted_table") != (next_pin != null))
         return error.CorruptRestoreJobStore;

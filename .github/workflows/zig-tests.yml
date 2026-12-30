@@ -421,6 +421,10 @@ jobs:
             scripts/managed_lifecycle.py \
             scripts/managed_restore_worker.py \
             scripts/test_managed_lifecycle.py \
+            scripts/encryption_operation.py \
+            scripts/test_encryption_operation_schema.py \
+            docs/operations/encryption-operation-report-v1.schema.json \
+            ':(glob)scripts/test_operation*.py' \
             scripts/test_recovery_authority.py \
             scripts/test_recovery_digest.py \
             scripts/test_raft_placement.py \
@@ -437,6 +441,7 @@ jobs:
             scripts/test_retained_voter_rotation.py \
             scripts/test_local_transport.py \
             scripts/test_native_primary.py \
+            scripts/test_native_report.py \
             scripts/test_sdk_packages.py \
             scripts/test_transport.py \
             scripts/verify_artifact_recovery.py \
@@ -452,6 +457,8 @@ jobs:
             scripts/bench/embedded_archive_restore.py \
             scripts/bench/lite_backup_encryption.py \
             scripts/bench/test_lite_backup_encryption.py \
+            scripts/bench/managed_sql_encryption.py \
+            scripts/bench/test_managed_sql_encryption.py \
             scripts/bench/leann_storage_encryption.py \
             scripts/bench/test_leann_storage_encryption.py \
             scripts/bench/test_embedded_archive_restore.py \
@@ -472,12 +479,20 @@ jobs:
             scripts/test_quepaxa_journals.py \
             scripts/test_compacted_dependencies.py \
             scripts/collect_raft_snapshot_inventory.py \
+            scripts/collect_raft_transfer_inventory.py \
+            scripts/test_raft_transfer_inventory.py \
             scripts/collect_vector_inventory.py \
             scripts/test_collect_vector_inventory.py \
             scripts/test_repair_checkpoint_inventory.py \
             scripts/test_collect_raft_snapshot_inventory.py \
             scripts/test_frozen_inventory.py \
             scripts/verify_retained_backup_keys.py \
+            scripts/collect_native_return_inventory.py \
+            scripts/test_native_return_inventory.py \
+            scripts/test_retained_quepaxa_return.py \
+            scripts/test_retained_return_predecessors.py \
+            scripts/test_retained_return_lineage.py \
+            scripts/test_raft_return_receipt.py \
             scripts/test_verify_retained_backup_keys.py \
             scripts/test_standby_inventory.py \
             scripts/verify_key_retirement_evidence.py \
@@ -882,11 +897,12 @@ jobs:
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
         run: >-
-          zig build antfly-sql-managed-relation-test
+          zig build antfly-sql-managed-relation-test sql-protected-plan-test lite-protected-rows-test
+          antfly-native-ranked-hydration-test opaque-read-session-abi-integration-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
-          antfly-storage-contract-bin leann-storage-bench -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+          antfly-storage-contract-bin leann-storage-bench -Dlocal-inference=false -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Check encrypted LEANN benchmark enrollment and cold rankings
         if: needs.changes.outputs.zig_tests == 'true'
@@ -926,11 +942,40 @@ jobs:
             -Dtest-filter='retrieval agent revocation' \
             -Dtest-filter='research agent revocation' \
             -Dtest-filter='research job store survives reopen'
-          zig build antfly-data-storage-test "${flags[@]}" \
+          zig build antfly-data-storage-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='QuePaxa packages protected native snapshots' \
+            -Dtest-filter='data raft apply store managed snapshot seals spool' \
+            -Dtest-filter='data raft apply store accepts an unframed directory body' \
             -Dtest-filter='data raft apply store verifies transfer keys'
-          zig build antfly-raft-storage-test "${flags[@]}" \
-            -Dtest-filter='raft snapshot rewrap authenticates source and retry'
+          zig build antfly-raft-storage-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='raft snapshot rewrap authenticates source and retry' \
+            -Dtest-filter='native Raft snapshot retargets both managed checkpoints' \
+            -Dtest-filter='managed replica WAL authenticates consensus entries and applied progress' \
+            -Dtest-filter='managed consensus snapshot return checks the publication again' \
+            -Dtest-filter='wal replica state reserves the witness' \
+            -Dtest-filter='wal replica state starts Raft from bounded snapshot metadata' \
+            -Dtest-filter='wal replica state authenticates directory artifacts' \
+            -Dtest-filter='raft snapshot clear journal carries a sealed directory witness'
+          # Keep the embedded planner and byte codecs covered independently
+          # of the HTTP managed-relation suite.
+          zig build sql-test antfly-sql-pgcrypto-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='SQL relation access' -Dtest-filter='pgcrypto SQL bytea'
+          zig build antfly-api-restore-owner-test antfly-api-restore-jobs-test \
+            antfly-table-retirement-manifest-test "${flags[@]}" -Dlocal-inference=false
+          # The worker, private projection and metadata publication must use
+          # the same activation count for a schema-only destination.
+          zig build antfly-managed-raft-recovery-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='private provisioning validates' \
+            -Dtest-filter='staged restore native handoff' \
+            -Dtest-filter='SQL native image published restore proof' \
+            -Dtest-filter='SQL native restore terminal delivery rejoins' \
+            -Dtest-filter='staged restore native target progress bypasses' \
+            -Dtest-filter='staged restore published metadata wins cancellation'
+          zig build quepaxa-hidden-fk-placement-test "${flags[@]}" -Dlocal-inference=false
+          # Released metadata voters can advertise a higher version number
+          # than the wire revision of an SQL command they do not understand.
+          zig build system-catalog-reconciliation-command-test antfly-relation-coordinator-test \
+            antfly-store-reader-admission-test "${flags[@]}" -Dlocal-inference=false
           # Exercise real voter probes, the restore decoder floor and the
           # HTTP distinction between rejected and uncertain index changes.
           zig build quepaxa-http-test antfly-index-alias-http-test "${flags[@]}"
@@ -945,6 +990,25 @@ jobs:
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
             zig/e2e/antfly/test_catalog_mutations.py \
             zig/e2e/antfly/test_released_root_proofs.py \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_compaction_observes_only_the_exact_update \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_setup_requires_explicit_nonapplication \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_transfer_restarts_only_after_confirmed_abort \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_restore_owner_requires_selected_boot_and_current_source \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_exact_owner_and_newer_cancellation \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_matching_fence_and_release_receipts \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_scope_callback_keeps_only_the_schema_admission_digest \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_terminal_observation_matches_only_the_retired_image \
+            zig/e2e/antfly/test_context_sources_auth.py::test_populated_projection_waits_for_all_skips_before_next_index \
+            zig/e2e/antfly/test_context_sources_auth.py::test_projection_error_counts_exclude_unrecognized_log_data \
+            zig/e2e/antfly/test_publication_rollout.py \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_claim_fault_only_holds_delivery \
+            zig/e2e/antfly/test_index_source_proof.py::test_held_validation_uses_the_exact_publication_and_budget \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_source_requires_fresh_signatures_after_pending \
+            zig/e2e/antfly/test_index_source_proof.py::test_owner_validation_does_not_repeat_an_uncertain_page \
+            zig/e2e/antfly/test_index_source_proof.py::test_owner_validation_resume_pins_frozen_target_and_seal \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_source_requires_enrolled_countersignature \
             zig/e2e/antfly/test_checkpoint_verifier_archive.py \
             zig/e2e/antfly/test_standby.py::test_standby_auth_seed_offline_retirement
 
@@ -2334,15 +2398,29 @@ jobs:
           ANTFLY_SDK_NATIVE_REPORT_DIR: ${{ runner.temp }}/embedded-sdk-native-reports
         run: scripts/ci/test-embedded-sdk-native.sh "${RUNNER_TEMP}/native-sdk" "${{ matrix.sdk }}"
 
-      - name: Verify managed rotation and retirement with the installed C ABI
+      - name: Download matching CLI for encrypted recovery
+        if: matrix.sdk == 'python' && matrix.python_shard == 'core'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antfly-e2e-${{ needs.e2e-base-build.result == 'success' && 'base' || 'full' }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/encryption-operation-artifact
+      - name: Install matching CLI for encrypted recovery
+        if: matrix.sdk == 'python' && matrix.python_shard == 'core'
+        run: tar -xzf "${RUNNER_TEMP}/encryption-operation-artifact/"*.tar.gz -C zig
+      - name: Verify encrypted operations with the installed C ABI and CLI
         if: matrix.sdk == 'python' && matrix.python_shard == 'core'
         env:
           ANTFLY_LIBRARY: ${{ runner.temp }}/native-sdk/lib/libantfly.so
+          ANTFLY_CLI: ${{ github.workspace }}/zig/zig-out/bin/antfly
           PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
         run: >-
           uv run --project py/packages/embedded --locked python -m pytest -q
           scripts/bench/test_embedded_archive_export.py
           scripts/test_managed_lifecycle.py
+          scripts/test_operations.py
+          scripts/test_operation_managed.py
+          scripts/test_operation_fleet.py
+          scripts/test_operation_restore.py
           scripts/test_recovery_authority.py
           scripts/test_recovery_digest.py
           scripts/test_verify_key_retirement_evidence.py::test_managed_live_and_retained_fleet
@@ -2442,6 +2520,17 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check out executing dependency policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-dependency-policy
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/install_ubuntu_packages.sh
+          sparse-checkout-cone-mode: false
+      - name: Install Nix archive tools
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh xz-utils
       - name: Install Nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
@@ -2525,6 +2614,8 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check the encryption controller report contract
+        run: uv run --locked --project scripts python scripts/test_encryption_operation_schema.py
       - name: Verify encryption dependency reports and recovery with the candidate CLI
         env:
           ANTFLY_BIN: zig/zig-out/bin/antfly
@@ -2533,6 +2624,7 @@ jobs:
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
+          scripts/bench/test_managed_sql_encryption.py
           scripts/bench/test_leann_storage_encryption.py
           scripts/bench/test_directory_primary_encryption.py
           scripts/bench/test_embedded_archive_restore.py
@@ -2544,6 +2636,10 @@ jobs:
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
           zig/bench/consensus/test_packaged_voter_recovery.py
+          zig/bench/consensus/test_native_raft_return_live.py
+          zig/bench/consensus/test_native_raft_return_donors.py
+          zig/bench/consensus/test_native_raft_return_fleet.py
+          zig/bench/consensus/test_native_raft_return_repair.py
           scripts/test_kind_volumes.py
           scripts/test_revoke_cluster_access.py
           scripts/test_raft_placement.py
@@ -2553,9 +2649,20 @@ jobs:
           scripts/test_rewrap_stopped_raft_snapshots.py
           scripts/test_consensus_rotation.py
           scripts/test_rewrap_stopped_voter.py
+          scripts/test_operation_voter.py
+          scripts/test_operation_archive.py
+          scripts/test_operation_detached.py
+          scripts/test_operation_voter_recovery.py
+          scripts/test_operation_rotation.py
+          scripts/test_operation_replica.py
+          scripts/test_operation_retirement.py
+          scripts/test_operation_standby_rewrap.py
+          scripts/test_operation_standby_restore.py
+          scripts/test_operation_standby.py
           scripts/test_retained_voter_rotation.py
           scripts/test_local_transport.py
           scripts/test_native_primary.py
+          scripts/test_native_report.py
           scripts/test_sdk_packages.py
           scripts/test_transport.py
           scripts/test_verify_artifact_recovery.py
@@ -2565,7 +2672,13 @@ jobs:
           scripts/test_quepaxa_journals.py
           scripts/test_compacted_dependencies.py
           scripts/test_collect_raft_snapshot_inventory.py
+          scripts/test_raft_transfer_inventory.py
           scripts/test_frozen_inventory.py
+          scripts/test_native_return_inventory.py
+          scripts/test_retained_quepaxa_return.py
+          scripts/test_retained_return_predecessors.py
+          scripts/test_retained_return_lineage.py
+          scripts/test_raft_return_receipt.py
           scripts/test_verify_retained_backup_keys.py
           scripts/test_standby_inventory.py
           scripts/test_verify_key_retirement_evidence.py

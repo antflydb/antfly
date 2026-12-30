@@ -119,6 +119,7 @@ pub const storageWalTruncateSuffix = kernel_wal_owner.truncateSuffix;
 pub const storageWalIterate = kernel_wal_owner.iterate;
 pub const storageWalRead = kernel_wal_owner.read;
 pub const storageWalStatsSnapshot = kernel_wal_owner.statsSnapshot;
+pub const storageWalDirectoryStoreId = kernel_wal_owner.directoryStoreId;
 pub const storageWalLastLsn = kernel_wal_owner.lastLsn;
 
 pub const backend_types = antfly.storage_backend;
@@ -3216,7 +3217,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_split_basis, .statement_split_parents, .statement_split_base, .statement_fresh_page, .statement_activation_matches, .statement_owner_proof, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_basis, .statement_split_parents, .statement_split_base, .statement_fresh_page, .statement_activation_matches, .statement_page_matches, .statement_preparation_matches, .statement_signer_pin, .statement_owner_proof, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -3269,16 +3270,28 @@ pub fn metadataApplyStoreProjection(
                             const published = handle.store.statementSplitPublished(group_id, input.table, input.decision, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                             break :blk metadataProjectionJson(alloc, out_json, published);
                         },
+                        .statement_signer_pin => |input| {
+                            const pin = handle.store.statementSignerPin(group_id, input, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, pin);
+                        },
                         .statement_owner_proof => |input| {
                             // Resolve enrollment, current placement and the signer together
                             // in the storage owner's metadata read transaction.
                             const Status = @import("../metadata/storage/raft_apply_contract.zig").StatementOwnerStatus;
-                            handle.store.verifyStatementOwner(group_id, input.table, input.shard, input.challenge, input.proof, budget) catch |err| switch (err) {
+                            handle.store.verifyStatementOwner(group_id, input.table, input.shard, input.challenge, input.proof.*, budget) catch |err| switch (err) {
                                 error.InvalidTimelineOwner => break :blk metadataProjectionJson(alloc, out_json, Status.invalid),
                                 error.StatementStoreRootEnrollmentRequired => break :blk metadataProjectionJson(alloc, out_json, Status.enrollment_required),
                                 else => break :blk storageOwnerStatusFromError(err),
                             };
                             break :blk metadataProjectionJson(alloc, out_json, Status.verified);
+                        },
+                        .statement_preparation_matches => |check| {
+                            const matches = handle.store.statementPreparationMatches(group_id, check, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, matches);
+                        },
+                        .statement_page_matches => |probe| {
+                            const matches = handle.store.statementPageMatchesProbe(group_id, probe, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, matches);
                         },
                         .statement_activation_matches => |input| {
                             const matches = handle.store.statementActivationMatches(group_id, input.table, input.receipt, budget) catch |err| break :blk storageOwnerStatusFromError(err);
@@ -3638,6 +3651,10 @@ pub fn metadataApplyStoreProjection(
                 },
                 .native_return_cutover_digest => |group| {
                     const value = handle.store.nativeReturnCutoverDigest(group_id, group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .native_return_reservation_digest => |input| {
+                    const value = handle.store.nativeReturnReservationDigest(group_id, input.group, input.epoch) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .quepaxa_replacement_candidate => |group| {
@@ -5251,11 +5268,24 @@ pub fn managedFileReadVersioned(owner: ?*anyopaque, request: *const kernel_owner
 fn managedFileReadImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult, out_version: ?*kernel_owner_abi.ManagedFileReadVersion) kernel_owner_abi.Status {
     out_row.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if (request.decrypt > 1 or request.token.ptr == null or request.token.len == 0 or request.key.ptr == null or request.key.len == 0 or request.key.len > 1024)
+    if (request.decrypt > 1 or request.token.ptr == null or request.token.len == 0 or request.key.ptr == null or request.key.len == 0 or request.key.len > 1024 or
+        request.has_execution_deadline > 1 or (request.has_execution_deadline == 0 and request.execution_deadline_ns != 0) or
+        (request.cancellation_ctx == null) != (request.cancellation_fn == null) or (request.checkpoint_fn != null and request.cancellation_fn == null))
         return .invalid_argument;
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    var cancellation = ownerCancellation(request);
+    if (request.checkpoint_fn != null) cancellation.check_fn = struct {
+        fn check(raw: *const anyopaque) !void {
+            const control: *const kernel_owner_abi.ManagedFileReadRequest = @ptrCast(@alignCast(raw));
+            try kernel_error_identity.statusToError(control.checkpoint_fn.?(control.cancellation_ctx));
+        }
+    }.check;
+    const context: @import("antfly_local_sources").api_operation.RequestContext = .{
+        .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else null,
+        .cancellation = cancellation,
+    };
     const a = std.heap.c_allocator;
-    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1, out_version != null) catch |err|
+    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1, out_version != null, &context) catch |err|
         return storageOwnerStatusFromError(err)) orelse return .ok;
     if (out_version) |version| if (row.version) |observed| {
         version.* = .{ .present = 1, .value = observed };
@@ -5295,6 +5325,16 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     if (request.token.ptr == null or request.token.len == 0 or request.lower_inclusive > 1 or request.upper_inclusive > 1 or
         !validRangeBytes(request.lower, 1024) or !validRangeBytes(request.upper, 1024) or
         request.private_count > max_fields or (request.private_count != 0 and request.private_columns == null) or
+        request.project_public > 1 or request.public_count > ManagedRangeTable.RangeOptions.max_public_columns or
+        (request.public_count != 0 and (request.project_public == 0 or request.public_columns == null)) or
+        (request.public_count == 0 and request.public_columns != null) or
+        !validRangeBytes(request.candidate_column, 256) or request.candidate_descending > 1 or
+        (request.candidate_count == 0 and (request.candidate_column.len != 0 or request.candidate_descending != 0)) or
+        (request.candidate_count != 0 and (request.candidate_column.len == 0 or
+            request.candidate_count > ManagedRangeTable.RangeOptions.Candidates.max_rows or
+            request.public_primary_key_count != 0 or request.private_count == 0)) or
+        request.public_primary_key_count > ManagedRangeTable.RangeOptions.max_public_keys or
+        (request.public_primary_key_count != 0 and request.public_primary_keys == null) or
         request.condition_count > 256 or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
     const parent: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     var columns: [max_fields][]const u8 = undefined;
@@ -5303,6 +5343,19 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
         if (name.len == 0 or !validRangeBytes(name, 1024)) return .invalid_argument;
         out.* = name.slice();
     };
+    var projected: [ManagedRangeTable.RangeOptions.max_public_columns][]const u8 = undefined;
+    const public_columns = projected[0..request.public_count];
+    if (request.public_columns) |input| for (input[0..public_columns.len], public_columns) |name, *out| {
+        if (name.len == 0 or !validRangeBytes(name, 1024)) return .invalid_argument;
+        out.* = name.slice();
+    };
+    var keys: [ManagedRangeTable.RangeOptions.max_public_keys][]const u8 = undefined;
+    const public_keys = keys[0..request.public_primary_key_count];
+    if (request.public_primary_keys) |input| for (input[0..public_keys.len], public_keys) |key, *out| {
+        if (key.len == 0 or !validRangeBytes(key, 1024)) return .invalid_argument;
+        out.* = key.slice();
+    };
+    if (!ManagedRangeTable.RangeOptions.validPublicKeys(public_keys)) return .invalid_argument;
     const Condition = ManagedRangeTable.RangeOptions.Condition;
     var conditions: [256]Condition = undefined;
     const filters = conditions[0..request.condition_count];
@@ -5331,7 +5384,14 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
         .lower = if (request.lower.len != 0) .{ .key = request.lower.slice(), .inclusive = request.lower_inclusive != 0 } else null,
         .upper = if (request.upper.len != 0) .{ .key = request.upper.slice(), .inclusive = request.upper_inclusive != 0 } else null,
         .private_columns = requested,
+        .public_columns = if (request.project_public != 0) public_columns else null,
         .conditions = filters,
+        .public_primary_keys = public_keys,
+        .public_candidates = if (request.candidate_count == 0) null else .{
+            .column = request.candidate_column.slice(),
+            .descending = request.candidate_descending == 1,
+            .count = request.candidate_count,
+        },
     }) catch |err| return storageOwnerStatusFromError(err);
     const handle = a.create(ManagedRangeHandle) catch {
         cursor.close();
@@ -5382,7 +5442,12 @@ pub fn managedFileRangeNext(cursor: ?*anyopaque, request: *const kernel_owner_ab
             out.private_value = .fromSlice(value.bytes);
         }
     }
-    const status = consume(context, if (rows.len == 0) null else rows.ptr, @intCast(rows.len), @intFromBool(page.more));
+    const status = consume(context, if (rows.len == 0) null else rows.ptr, @intCast(rows.len), @intFromBool(page.more), &.{
+        .records_examined = page.work.records_examined,
+        .primary_lookups = page.work.primary_lookups,
+        .public_scores = page.work.public_scores,
+        .projected_bytes = page.work.projected_bytes,
+    });
     if (status != .ok) handle.failed = true;
     return status;
 }
@@ -5573,7 +5638,7 @@ pub fn dataApplyStorePrepareSnapshot(
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, false);
+    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared);
 }
 
 pub fn dataApplyStorePinSnapshot(
@@ -5581,7 +5646,7 @@ pub fn dataApplyStorePinSnapshot(
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, true);
+    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared);
 }
 
 fn awaitingQuePaxaSnapshotBarrier(backend: ?TableDirectoryKeys.Backend, portable: bool, native: bool, version: u16) bool {
@@ -5603,7 +5668,6 @@ fn dataApplyStorePrepareSnapshotImpl(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
-    preserve_identities: bool,
 ) kernel_owner_abi.Status {
     out_prepared.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
@@ -5612,7 +5676,7 @@ fn dataApplyStorePrepareSnapshotImpl(
     const portable = kernel_owner_abi.DataApplyPrepareSnapshotRequest.quepaxa_portable_native;
     if (request.flags & ~(retain | portable) != 0 or
         (request.flags & portable != 0 and request.flags & retain == 0)) return .invalid_argument;
-    const prepared = handle.store.prepareSnapshotHandleWithHistory(request.group_id, request.applied_index, if (preserve_identities or request.flags & retain != 0) .retain else .prune) catch |err|
+    const prepared = handle.store.prepareSnapshotHandle(request.group_id, request.applied_index) catch |err|
         return storageOwnerStatusFromError(err);
     const value = prepared orelse return .ok;
     const backend: ?TableDirectoryKeys.Backend = if (handle.context) |context| if (context.table_directory_keys) |keys| keys.backend else null else null;
@@ -5745,6 +5809,24 @@ pub fn dataApplyStoreProjection(
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
     const alloc = handle.alloc;
     const encoded = switch (request.kind) {
+        .prepare_native_return, .verify_staged_native_return => blk: {
+            const verify = request.kind == .verify_staged_native_return;
+            if (request.group_id == 0 or request.after_sequence < 2 or (request.through_sequence != 0) != verify or
+                request.after_key.ptr == null or request.after_key.len == 0 or
+                request.after_key.len > @import("../data/native_raft_return.zig").TransferRequest.max_metadata or
+                (verify and request.after_key.len != data_raft_projection_wire.ReturnVerification.encodedLen(true)) or
+                request.range_start.ptr == null or request.range_start.len == 0 or
+                request.range_start.len > @import("../replication/return_image.zig").max_staged_snapshot_bytes or
+                request.range_end.ptr == null or request.range_end.len == 0 or
+                request.range_end.len > @import("../replication/return_image.zig").max_manifest_bytes or
+                request.max_entries != 0 or request.max_bytes != 0 or
+                !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
+                !std.mem.allEqual(u8, &request.root_incarnation_le, 0)) return .invalid_argument;
+            break :blk protectedNativeReturn(handle, request) catch |err| {
+                if (verify) return encodeRaftReturnProjectionFailure(alloc, out_result, err);
+                return storageOwnerStatusFromError(err);
+            };
+        },
         .statement_baseline => blk: {
             if (request.group_id == 0 or !std.meta.eql(request.*, kernel_owner_abi.DataApplyProjectionRequest{
                 .kind = .statement_baseline,
@@ -5787,7 +5869,11 @@ pub fn dataApplyStoreProjection(
             break :blk alloc.dupe(u8, &.{@backingInt(data_raft_projection_wire.ReturnStatus.ok)}) catch return .out_of_memory;
         },
         .verify_raft_return_receipts, .verify_native_raft_return, .raft_return_receipt => blk: {
-            const expected_len: usize = if (request.kind != .raft_return_receipt) 32 else data_raft_projection_wire.ReturnLookup.encoded_len;
+            const protected = request.kind == .verify_native_raft_return and handle.store.snapshot_authority != null;
+            const expected_len = if (request.kind == .raft_return_receipt)
+                data_raft_projection_wire.ReturnLookup.encoded_len
+            else
+                data_raft_projection_wire.ReturnVerification.encodedLen(protected);
             if (request.group_id == 0 or request.after_key.ptr == null or request.after_key.len != expected_len or
                 request.max_entries != 0 or request.max_bytes != 0 or
                 !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
@@ -5797,13 +5883,13 @@ pub fn dataApplyStoreProjection(
 
             if (request.kind != .raft_return_receipt) {
                 if (request.after_sequence == 0) return .invalid_argument;
-                const plan = request.after_key.slice()[0..32].*;
-                const manifest = handle.store.verifyRaftReturnReceipts(request.group_id, request.after_sequence, plan, request.through_sequence) catch |err|
+                const approval = data_raft_projection_wire.ReturnVerification.decode(request.after_key.slice(), protected) catch return .invalid_argument;
+                const required = handle.store.verifyRaftReturnReceipts(request.group_id, request.after_sequence, approval.plan, request.through_sequence, approval.expected_receipts) catch |err|
                     return encodeRaftReturnProjectionFailure(alloc, out_result, err);
                 if (request.kind == .verify_native_raft_return) {
                     if (!handle.store.native_source_delegate) return encodeRaftReturnProjectionFailure(alloc, out_result, error.WrongHandoffApplication);
-                    const floor = manifest.native_floor orelse return encodeRaftReturnProjectionFailure(alloc, out_result, error.MissingHandoffOrigin);
-                    verifyReturnedNativePrimary(alloc, &handle.store, request.group_id, floor) catch |err|
+                    const floor = required orelse return encodeRaftReturnProjectionFailure(alloc, out_result, error.MissingHandoffOrigin);
+                    verifyReturnedNativePrimary(alloc, handle, request.group_id, floor) catch |err|
                         return encodeRaftReturnProjectionFailure(alloc, out_result, err);
                 }
                 break :blk alloc.dupe(u8, &.{@backingInt(data_raft_projection_wire.ReturnStatus.ok)}) catch return .out_of_memory;
@@ -5822,6 +5908,19 @@ pub fn dataApplyStoreProjection(
             };
             if (lookup.match == .history) break :blk alloc.dupe(u8, &value.encodeHistory()) catch return .out_of_memory;
             break :blk alloc.dupe(u8, &value.encode()) catch return .out_of_memory;
+        },
+        .compact_snapshot_history => {
+            if (request.group_id == 0 or request.after_sequence == 0 or request.after_sequence > request.through_sequence or
+                request.max_entries != 0 or request.max_bytes != 0 or !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
+                !std.mem.allEqual(u8, &request.root_incarnation_le, 0) or request.range_start.len != 0 or
+                request.range_end.len != 0 or request.after_key.len != 0 or request.range_start.ptr != null or
+                request.range_end.ptr != null or request.after_key.ptr != null) return .invalid_argument;
+            if (handle.context) |context| if (context.table_directory_keys) |keys| {
+                if (keys.backend == .quepaxa) return .invalid_argument;
+            };
+            handle.store.compactSnapshotHistory(request.group_id, request.after_sequence, request.through_sequence) catch |err|
+                return storageOwnerStatusFromError(err);
+            return .ok;
         },
         .quepaxa_work_assignment => blk: {
             const assignment = handle.store.workAssignment(request.group_id) catch |err| return storageOwnerStatusFromError(err);
@@ -6010,7 +6109,92 @@ fn checkNativeImportPrimary(alloc: std.mem.Allocator, store: *data_raft_apply.Ra
     try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
 }
 
-fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply.RaftApplyStore, group: u64, floor: @import("../data/storage/raft_return_receipts.zig").NativeFloor) !void {
+const ReturnCheckpointReader = struct {
+    request: *const kernel_owner_abi.DataApplyReturnCheckpoint,
+    remaining: u64,
+    interface: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        if (self.remaining == 0) return error.EndOfStream;
+        if (limit == .nothing) return 0;
+        var block: [16 * 1024]u8 = undefined;
+        const n: usize = @intCast(@min(self.remaining, limit.sliceConst(&block).len));
+        const count = self.request.read.?(self.request.context, &block, n);
+        if (count == 0 or count > n) return error.ReadFailed;
+        try w.writeAll(block[0..count]);
+        self.remaining -= count;
+        return count;
+    }
+};
+
+pub fn dataApplyVerifyReturnCheckpoint(store: ?*anyopaque, request: *const kernel_owner_abi.DataApplyReturnCheckpoint) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asDataApplyStore(store) orelse return .invalid_argument;
+    const payload = @import("../raft/storage/snapshot_payload_store.zig");
+    if (request.group_id == 0 or request.index == 0 or request.term == 0 or
+        request.payload_len == 0 or request.payload_len > payload.max_payload_bytes or request.read == null or request.context == null or
+        request.manifest.ptr == null or request.manifest.len == 0 or request.manifest.len > payload.max_application_manifest_bytes)
+        return .invalid_argument;
+    switch (request.kind) {
+        .native_return => if (request.cut < 2 or request.index <= request.cut or std.mem.allEqual(u8, &request.plan, 0))
+            return .invalid_argument,
+        .directory => if (request.cut != 0 or !std.mem.allEqual(u8, &request.plan, 0) or !std.mem.allEqual(u8, &request.expected_receipts, 0))
+            return .invalid_argument,
+        else => return .invalid_argument,
+    }
+    const keys = protectedReturnKeys(handle) catch |err| return storageOwnerStatusFromError(err);
+    const authority = handle.store.snapshot_authority.?;
+    var buffer: [16 * 1024]u8 = undefined;
+    var input: ReturnCheckpointReader = .{
+        .request = request,
+        .remaining = request.payload_len,
+        .interface = .{ .vtable = &.{ .stream = ReturnCheckpointReader.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+    };
+    const io = keys.mount.keyring.io;
+    const verification = switch (request.kind) {
+        .native_return => authority.verifyReturnTransfer(handle.alloc, io, request.group_id, request.cut, request.plan, request.index, request.term, &input.interface, request.manifest.slice(), request.payload_len, request.expected_receipts),
+        .directory => authority.verifyDirectoryTransfer(handle.alloc, io, request.group_id, request.index, request.term, &input.interface, request.manifest.slice(), request.payload_len),
+        else => unreachable,
+    };
+    verification catch |err| return storageOwnerStatusFromError(err);
+    if (input.remaining != 0 or input.interface.seek != input.interface.end) return storageOwnerStatusFromError(error.InvalidSnapshot);
+    return .ok;
+}
+
+fn protectedReturnKeys(handle: *DataApplyStoreHandle) !TableDirectoryKeys {
+    const ctx = handle.context orelse return error.UnsupportedRaftReturnHost;
+    const keys = ctx.table_directory_keys orelse return error.UnsupportedRaftReturnHost;
+    if (!handle.store.native_source_delegate or handle.store.no_sync or handle.store.managed_keys == null or
+        handle.store.snapshot_authority == null or keys.backend != .raft) return error.UnsupportedRaftReturnHost;
+    return keys;
+}
+
+fn protectedNativeReturn(handle: *DataApplyStoreHandle, request: *const kernel_owner_abi.DataApplyProjectionRequest) ![]u8 {
+    const alloc = handle.alloc;
+    const keys = try protectedReturnKeys(handle);
+    const authority = handle.store.snapshot_authority.?;
+    const image = @import("../replication/return_image.zig").Image{ .bytes = request.range_start.slice(), .manifest = request.range_end.slice() };
+    const transfer = @import("../data/storage/native_return_transfer.zig");
+    if (request.kind == .verify_staged_native_return) {
+        const approval = try data_raft_projection_wire.ReturnVerification.decode(request.after_key.slice(), true);
+        try transfer.verifyStaged(alloc, authority, request.group_id, request.after_sequence, request.through_sequence, approval.plan, image, approval.expected_receipts.?);
+        return alloc.dupe(u8, &.{@backingInt(data_raft_projection_wire.ReturnStatus.ok)});
+    }
+    if (image.bytes.len > @import("../replication/return_image.zig").max_source_snapshot_bytes)
+        return error.HandoffSnapshotTooLarge;
+    const metadata = try std.json.parseFromSlice(@import("../data/native_raft_return.zig").TransferRequest, alloc, request.after_key.slice(), .{});
+    defer metadata.deinit();
+    const proof = metadata.value;
+    if (proof.plan.target_group != request.group_id or proof.plan.cut != request.after_sequence)
+        return error.InvalidHandoffPlan;
+    const prepared = try transfer.derive(alloc, keys.mount.keyring.io, authority, proof.plan, proof.approved, image, proof.rows);
+    defer prepared.deinit(alloc);
+    return (data_raft_projection_wire.NativeReturn{ .term = prepared.term, .bytes = prepared.image.bytes, .manifest = prepared.image.manifest }).encode(alloc);
+}
+
+fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, handle: *DataApplyStoreHandle, group: u64, requirement: @import("../data/storage/raft_return_receipts.zig").NativeRequirement) !void {
+    const store = &handle.store;
     const path = try backup_restore.groupDbPathFromReplicaRoot(alloc, store.root_dir, group);
     defer alloc.free(path);
     const io = if (store.backend_runtime) |runtime|
@@ -6021,14 +6205,25 @@ fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply
         error.FileNotFound => return error.MissingHandoffOrigin,
         else => return err,
     };
-    var db = db_mod.DB.open(alloc, path, .{
+    var options = db_mod.OpenOptions{
         .backend_runtime = store.backend_runtime,
         .resource_manager = store.resource_manager,
         .open_mode = .query_readonly,
         .primary_only_readonly = true,
         .start_index_workers = false,
         .start_optional_runtimes = false,
-    }) catch |err| switch (err) {
+    };
+    // Read-only recovery must open the recipient's enrolled primary. Never
+    // create an enrollment marker, key or directory while attesting the floor.
+    var scope: TableDirectoryKeys.Scope = undefined;
+    const enrolled = try TableDirectoryKeys.enrolled(io, path);
+    const mount = if (handle.context) |ctx| ctx.table_directory_keys else null;
+    if (mount) |keys| {
+        if (keys.backend != .raft or !enrolled or store.managed_keys == null or store.snapshot_authority == null)
+            return error.UnsupportedRaftReturnHost;
+        try keys.configure(path, group, &scope, &options);
+    } else if (enrolled or store.managed_keys != null or store.snapshot_authority != null) return error.UnsupportedRaftReturnHost;
+    var db = db_mod.DB.open(alloc, path, options) catch |err| switch (err) {
         error.FileNotFound => return error.MissingHandoffOrigin,
         else => return err,
     };
@@ -6042,7 +6237,7 @@ fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply
     var namespace: [24]u8 = undefined;
     identity.encodeNamespace(&namespace, stored);
     const receipt = try db.orderedApplyReceipt();
-    try floor.require(namespace, if (receipt) |value| value.index else 0, if (receipt) |value| value.term else 0);
+    try requirement.require(namespace, if (receipt) |value| value.index else 0, if (receipt) |value| value.term else 0);
 }
 
 fn encodeRaftReturnProjectionFailure(alloc: std.mem.Allocator, out: *kernel_owner_abi.OwnedBytes, err: anyerror) kernel_owner_abi.Status {
@@ -10928,7 +11123,10 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
     if (request.raft_context != null or evidence != null or managed != null) {
         if (origin != null) return error.InvalidArgument;
         const handle = projection orelse return error.InvalidSnapshot;
-        if (request.raft_context != null or evidence != null or handle.store.snapshot_authority != null) {
+        if (request.raft_context != null) {
+            if (evidence != null or managed != null) return error.InvalidArgument;
+            stream = try handle.store.openDirectoryTransfer(alloc, request.group_id, request.expected_applied_index, encoded);
+        } else if (evidence != null or handle.store.snapshot_authority != null) {
             stream = try handle.store.openNativeTransfer(alloc, request.group_id, request.expected_applied_index, encoded, if (evidence) |retained| .{ .retained = retained } else .live);
         }
     }
@@ -10949,7 +11147,7 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
         break :blk full;
     };
     if (request.raft_context) |raw| {
-        if (origin != null or evidence != null or managed != null or !borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end)) return error.InvalidArgument;
+        if (!borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end)) return error.InvalidArgument;
         const context = asStorageOwnerContext(raw) orelse return error.InvalidArgument;
         if ((projection orelse return error.InvalidSnapshot).context != context) return error.InvalidArgument;
         const keys = context.table_directory_keys orelse return error.LsmDirectoryKeyRequired;
@@ -11097,7 +11295,12 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
 
 const NativePrimaryStage = struct {
     db: *db_mod.DB,
+    preparation: *db_mod.generation_lifecycle.PreparationTransition,
+    verification: *?db_mod.generation_lifecycle.ExclusiveTransition,
     staged: *db_mod.generation_lifecycle.StagedGeneration,
+    group_id: u64,
+    through_index: u64,
+    managed: ?snapshot_receiver.Managed,
     closed: bool = false,
 
     fn close(self: *NativePrimaryStage) void {
@@ -11109,6 +11312,50 @@ const NativePrimaryStage = struct {
         const self: *NativePrimaryStage = @ptrCast(@alignCast(raw));
         self.close();
         try self.staged.seal();
+    }
+
+    /// The incoming image and the installed primary must be the same cut.
+    /// Authenticate the full incoming stream first, then check both origin
+    /// records against their own physical roots. A newer ordered receipt
+    /// commits the row effects (including deletes) in that same live store.
+    fn verifyNewerReturn(raw: *anyopaque, requirement: @import("../data/storage/raft_return_receipts.zig").NativeRequirement) !void {
+        const self: *NativePrimaryStage = @ptrCast(@alignCast(raw));
+        const native = @import("../raft/storage/native_snapshot.zig");
+        const alloc = std.heap.c_allocator;
+        const io = std.Options.debug_io;
+        const incoming = (try native.loadInstalledOrigin(alloc, io, self.staged.path(), self.group_id, requirement.floor.namespace, self.db.root_incarnation)) orelse return error.InvalidSnapshot;
+        if (incoming.through_index != self.through_index or incoming.replicated_leann) return error.InvalidSnapshot;
+        const at_cut = try self.db.orderedApplyReceipt();
+        self.close();
+
+        // The preparation already holds the live publication lock. Starting
+        // another reconciliation here can conflict with our own staged read.
+        // Keep this precise generation pinned through the comparison and
+        // discard of the superseded candidate. Never publish the candidate.
+        self.verification.* = try self.preparation.promote();
+        var options: db_mod.OpenOptions = .{
+            .exclusive_generation = &self.verification.*.?,
+            .open_mode = .query_readonly,
+            .primary_only_readonly = true,
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+        };
+        if (self.managed) |keys| {
+            options.primary_backend.lsm.directory_key = keys.destination.primary;
+            options.frozen_directory_key = keys.destination.frozen;
+            options.change_journal_directory_key = keys.destination.change_journal;
+        }
+        const path = self.staged.livePath();
+        var live = try db_mod.DB.open(alloc, path, options);
+        defer live.close();
+        const installed = (try native.loadInstalledOrigin(alloc, io, path, self.group_id, requirement.floor.namespace, live.root_incarnation)) orelse return error.InvalidSnapshot;
+        if (installed.through_index != incoming.through_index or installed.replicated_leann or
+            !std.meta.eql(installed.source, incoming.source) or
+            !std.mem.eql(u8, &installed.stream_digest, &incoming.stream_digest)) return error.InvalidSnapshot;
+        const receipt = try live.orderedApplyReceipt();
+        try live.verifyTransferablePrimarySnapshot(requirement.floor.namespace, receipt);
+        if (at_cut) |position| if (!try live.orderedMutationAlreadyApplied(position)) return error.InvalidSnapshot;
+        try requirement.require(requirement.floor.namespace, if (receipt) |position| position.index else 0, if (receipt) |position| position.term else 0);
     }
 };
 
@@ -11152,6 +11399,8 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
     var preparation = try snapshot_receiver.beginPreparation(alloc, std.Options.debug_io, request.path.slice(), managed);
     var preparation_owned = true;
     errdefer if (preparation_owned) preparation.deinit();
+    var verification: ?db_mod.generation_lifecycle.ExclusiveTransition = null;
+    defer if (verification) |*transition| transition.deinit();
     var staged = try preparation.beginStaging();
     var staged_owned = true;
     errdefer if (staged_owned) staged.deinit();
@@ -11167,7 +11416,16 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
         defer if (incoming) |cut| cut.deinit();
         var documents = try state.documentRangeOwned(alloc, request.group_id);
         defer documents.deinit(alloc);
+        const statement_route = @import("../data/statement_route.zig");
+        var installed = if (incoming) |cut| try statement_route.decode(alloc, request.group_id, cut.route) else null;
+        defer if (installed) |*record| record.deinit();
         const receipt: snapshot_receiver.Receipt = .{
+            .statement = if (incoming) |cut| .{
+                .lineage = cut.lineage,
+                .position = cut.effect,
+                .seal = cut.seal,
+                .bounds = installed.?.value.bounds,
+            } else null,
             .group_id = request.group_id,
             .namespace = namespace,
             .applied_index = request.expected_applied_index,
@@ -11181,16 +11439,17 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .streamed => |transfer| try snapshot_receiver.prepareStream(alloc, io, transfer.reader, receipt, &preparation, &staged, managed, .none),
         };
         errdefer db.close();
-        const statement_route = @import("../data/statement_route.zig");
-        var installed = if (incoming) |cut| try statement_route.decode(alloc, request.group_id, cut.route) else null;
-        defer if (installed) |*record| record.deinit();
         try statement_route.verifyPrimary(if (installed) |*record| &record.value else null, request.group_id, expected.through_index, &db);
     }
     {
-        var primary: NativePrimaryStage = .{ .db = &db, .staged = &staged };
+        var primary: NativePrimaryStage = .{ .db = &db, .preparation = &preparation, .verification = &verification, .staged = &staged, .group_id = request.group_id, .through_index = request.expected_applied_index, .managed = managed };
         defer primary.close();
         if (origin) |approved| try persistNativeImportOrigin(alloc, io, &db, approved);
-        const seal: data_raft_apply.RaftApplyStore.PrimarySeal = .{ .context = &primary, .finish = NativePrimaryStage.seal };
+        const seal: data_raft_apply.RaftApplyStore.PrimarySeal = .{
+            .context = &primary,
+            .finish = NativePrimaryStage.seal,
+            .verify_newer_return = if (!replicated_leann and origin == null) NativePrimaryStage.verifyNewerReturn else null,
+        };
         switch (projection) {
             .ordinary => |input| try input.installStaged(alloc, db.core.store, origin, seal),
             .streamed => |transfer| try transfer.installStaged(alloc, db.core.store, seal),
@@ -11605,6 +11864,16 @@ pub fn replicatedBatchStorageKernelJsonAtRaftEntry(
         owned.req,
         raft_entry,
     ) catch |err| return storageOwnerStatusFromError(err);
+    if (owned.req.restore_staging) |command| if (command == .finish) {
+        antfly.capi_dependencies.storage_restore_owner.releaseAppliedSource(handle.alloc, &handle.db, command.finish, raft_entry) catch |err| {
+            // Replay the already committed receipt after local generation
+            // contention. Permanent errors must still stop this replica.
+            return storageOwnerStatusFromError(switch (err) {
+                error.GenerationTransitionActive, error.RestoreSourceDurabilityUncertain => error.RaftApplyWriterUnavailable,
+                else => err,
+            });
+        };
+    };
     if (native_import_complete)
         refreshNativeRestoreCheckpoint(handle, handle.storage_owner_native_restore_plan.?) catch |err| return nativePrimaryStatus(err);
     const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch |err|
@@ -11706,11 +11975,17 @@ pub fn storageOwnerRelationalReadProvider(
     const out: *provider.Provider = @ptrCast(@alignCast(output));
     // Provider callbacks resolve the registry id on every call. Returning the
     // raw Handle here would fail that check and could outlive its generation.
-    out.* = .{ .ptr = owner.?, .vtable = &.{ .open = StorageRelationalRead.open, .try_fence = StorageRelationalRead.tryFence, .open_frozen = StorageRelationalRead.openFrozen } };
+    out.* = .{ .ptr = owner.?, .vtable = &.{ .open = StorageRelationalRead.open, .read_stats = StorageRelationalRead.readStats, .try_fence = StorageRelationalRead.tryFence, .open_frozen = StorageRelationalRead.openFrozen } };
     return .ok;
 }
 
 pub const StorageRelationalRead = struct {
+    fn readStats(ptr: *anyopaque) !?antfly.capi_dependencies.relational_read_provider.ReadStats {
+        const handle = asHandle(ptr) orelse return error.InvalidArgument;
+        const backend = handle.db.core.primary_store_owner.lsmBackend() orelse return null;
+        const stats = backend.statementReadStats() orelse return null;
+        return .{ .store_id = stats.store_id, .retained_snapshots = stats.readers.load(.acquire) };
+    }
     const View = antfly.capi_dependencies.relational_read_provider.View;
     const Fence = antfly.capi_dependencies.statement_read_fence.Fence;
     const Snapshot = antfly.capi_dependencies.statement_read_fence.Snapshot;
@@ -11833,10 +12108,23 @@ pub const StorageRelationalRead = struct {
 
     const FrozenRead = struct {
         alloc: std.mem.Allocator,
+        // This owner borrows the serving store and owns the whole archive.
+        // The archive session itself retains its immutable storage view.
+        serving_snapshot: db_mod.DB.SnapshotRetention,
         archive: db_mod.DB,
         session: *db_mod.DB.RelationalReadSession,
         primary: ?antfly.capi_dependencies.storage_docstore.DocStore.Txn = null,
         serving_policy: @import("antfly_local_sources").storage_db_row_policy_gate.Gate.Lease,
+
+        fn retainArchive(self: *@This(), serving: *db_mod.DB, archive: db_mod.DB) void {
+            self.archive = archive;
+            self.serving_snapshot = .capture(serving);
+        }
+
+        fn releaseArchive(self: *@This()) void {
+            self.archive.close();
+            self.serving_snapshot.deinit();
+        }
 
         fn nextPage(raw: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -11884,8 +12172,8 @@ pub const StorageRelationalRead = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.session.deinit();
             if (self.primary) |*read| read.abort();
-            self.archive.close();
             self.serving_policy.release();
+            self.releaseArchive();
             self.alloc.destroy(self);
         }
     };
@@ -11906,11 +12194,12 @@ pub const StorageRelationalRead = struct {
         errdefer alloc.destroy(owned);
         owned.alloc = alloc;
         owned.serving_policy = policy;
-        owned.archive = handle.db.openPublishedFrozenImage(binding, opts.cancellation orelse .none) catch |err| switch (err) {
+        const archive = handle.db.openPublishedFrozenImage(binding, opts.cancellation orelse .none) catch |err| switch (err) {
             error.RelationPopulationChanged, error.IdentityNamespaceMismatch => return error.SqlRelationOwnerChanged,
             else => return err,
         };
-        errdefer owned.archive.close();
+        owned.retainArchive(&handle.db, archive);
+        errdefer owned.releaseArchive();
         const key = @import("antfly_local_sources").storage_db_relational_population_contract.frozen_key;
         // All births of one logical key occupy a contiguous physical interval.
         // Apply SQL/routing inclusivity to the entire interval.
@@ -13122,7 +13411,7 @@ pub fn storageOwnerRestoreControlJson(owner_ptr: ?*anyopaque, request: *const ke
     input.value.validate(handle.storage_owner_group_id) catch |err| return storageOwnerStatusFromError(err);
     const runtime = handle.db.backend_runtime;
     const io = runtime.filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
-    const cache_path = std.fmt.allocPrint(handle.alloc, "{s}.restore-source-{s}", .{ handle.db.core.path, std.fmt.bytesToHex(input.value.scope.digest(), .lower) }) catch |err| return storageOwnerStatusFromError(err);
+    const cache_path = restore.sourceCachePath(handle.alloc, &handle.db, input.value.scope) catch |err| return storageOwnerStatusFromError(err);
     defer handle.alloc.free(cache_path);
     const Capture = struct {
         alloc: Allocator,
@@ -13358,6 +13647,51 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     const encoded = output.toOwnedSlice() catch |err| return storageOwnerStatusFromError(err);
     out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
     return .ok;
+}
+
+test "frozen read pins serving and archive generations until archive release" {
+    const t = std.testing;
+    const storage = @import("antfly_local_sources").storage_lsm_backend_mod;
+    const Directory = @import("antfly_local_sources").common_test_directory.TestDirectory;
+    var current = try Directory.init("frozen-current-keys");
+    defer current.cleanup();
+    var frozen = try Directory.init("frozen-archive-keys");
+    defer frozen.cleanup();
+    var primary_key = storage.WalProtection.initForDirectory(t.io, &@splat(12), @splat(42));
+    defer primary_key.deinit();
+    var archive_key = storage.WalProtection.initForDirectory(t.io, &@splat(13), @splat(43));
+    defer archive_key.deinit();
+    var serving = try db_mod.DB.open(t.allocator, current.path(), .{
+        .primary_backend = .{ .lsm = .{ .wal_protection = &primary_key } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer serving.close();
+    const readers = serving.core.primary_store_owner.lsmBackend().?.statementReadStats().?.readers;
+    try t.expectEqual(0, readers.load(.acquire));
+    {
+        // Exercise the same unwind used after a failed session open.
+        var owned: StorageRelationalRead.FrozenRead = undefined;
+        owned.retainArchive(&serving, try db_mod.DB.open(t.allocator, frozen.path(), .{
+            .primary_backend = .{ .lsm = .{ .wal_protection = &archive_key } },
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+        }));
+        defer owned.releaseArchive();
+        const archived = owned.archive.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+        try t.expect(readers != archived.readers);
+        try t.expectEqual(1, readers.load(.acquire));
+        try t.expectEqual(@as([16]u8, @splat(43)), archived.store_id);
+        try t.expectEqual(0, archived.readers.load(.acquire));
+        {
+            var cut = try owned.archive.captureRelationalStatementSnapshot();
+            defer cut.deinit();
+            try t.expectEqual(1, archived.readers.load(.acquire));
+            try t.expectEqual(1, readers.load(.acquire));
+        }
+        try t.expectEqual(0, archived.readers.load(.acquire));
+    }
+    try t.expectEqual(0, readers.load(.acquire));
 }
 
 test "storage owner merge transition reads preserve logical bytes and reject another group" {

@@ -43,6 +43,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
+    targets+=(antfly-statement-proof-scale-test antfly-native-raft-snapshot-test antfly-retained-graph-test antfly-retained-graph-db-test capi-cypher-test)
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
@@ -50,13 +51,17 @@ if [[ "$stage" == release ]]; then
         antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
+        antfly-api-restore-owner-test antfly-native-fk-generation-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
+        antfly-storage-owner-test antfly-storage-owner-source-test antfly-storage-hot-standby-test
+        antfly-api-index-maintenance-test antfly-index-alias-http-test antfly-sql-read-fence-test
         "-Dstorage-owner-test-filter=selected owner readiness compiled"
+        "-Dstorage-owner-test-filter=opaque protected"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
         "-Dstorage-owner-source-test-filter=source owner graph replay"
@@ -73,6 +78,35 @@ if [[ "$stage" == release ]]; then
         "db storage kernel graph edges retain typed filters and physical scan budgets"
         "graph edge reads distinguish direct and contributor indexes when the producer changes between named queries"
         "provisioned batch lookup scan and query share one opaque live storage owner"
+        "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
+        "db portable restore binds direct edges before field contributor snapshots"
+        "restore owner verified decoder protects portable staging across reopen"
+        "row-policy coupled schema replay authenticates the ordered prefix before checking current grants"
+        "storage.hot_standby seed verification retains the parent identity after a durable timeline switch"
+        "hot-standby mutation classifier leaves reads and RemoteApply data writes available"
+        "hot-standby public non-GET route matrix has an explicit durability disposition"
+        "hot-standby mutation inventory JSON exactly covers runtime surfaces and dispositions"
+        "retained read client search cohort requires a bound ordered statement envelope"
+        "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
+        "httpx SQL read release fences encoded pages and materialized results after regrant"
+        "SQL relation access filters managed joins before decryption and preserves per-alias grants"
+        "SQL relation access narrows managed joins from explicit public prefix functions"
+        "SQL relation access cancels public prefix planning before publishing either bound"
+        "relational index system native Raft snapshot rebuilds protected LEANN bindings in the receiving voter mode"
+        "retained graph statement cut gates encrypted owner probes on visibility, generation and replay"
+        "graph maintenance artifact reset fences interrupted clears and certifies empty replay"
+        "graph maintenance reverse rebuild preserves the paired epoch and fences old cursors"
+        "graph maintenance interrupted encrypted counter repair preserves producer policy and expiry"
+        "graph maintenance zero generations cannot certify a retained graph read"
+        "db portable restore graph repair publishes a paired statement read"
+        "retained graph statement cut raw admission drains existing calls and rejects new calls throughout policy activation"
+        "capi embedded graph and SQL retain protected physical snapshots across aliases and expiry"
+        "retained graph statement cut owns its physical root until the last fork and rejects a restored alias"
+        "raw graph opaque lease retains the actual gate and releases failed ownership allocation"
+        "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt"
+        "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority"
+        "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers"
+        "retained read client search cohort retains protected storage only with a captured ranked snapshot"
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
         "db dense stored symbolic filter candidate window covers offset pagination"
         "db dense algebraic doc facts feed native dense and sparse symbolic filters"
@@ -185,6 +219,7 @@ if [[ "$stage" == release ]]; then
         "std http executor prefers an idle pool member without reserving it or bypassing shutdown"
         "public execution routing budgets shrink before privacy binding retries"
         "statement visibility and delivery failures survive independently compiled callback domains"
+        "statement owner inspection preserves the missing store root enrollment prerequisite"
         "artifact graph expansion accepts only completed handoffs and preserves producer limits"
         "privacy compact bindings exclude retained job bytes and refresh at semantic publication"
         "catalog projection waiter recovers a canceled policy builder"
@@ -212,6 +247,12 @@ if [[ "$stage" == release ]]; then
         "dense query bundle preserves serving owners on denied replacement until slow readers release"
         "selected owner readiness compiled statement base owns the whole route"
         "selected owner readiness compiled timeline preparation survives store replacement"
+        "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient"
+        "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys"
+        "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment"
+        "retained read client search cohort verifies the hot standby primary at delivery"
+        "storage.hot_standby materialized activation gc deletes raw and live generations as one lifecycle pair"
+        "storage.hot_standby local generation gc crash between paired and raw deletion resumes without live orphan"
         "distributed join rejects a delayed partition and finalizer before recording success"
         "metadata table topology protocol requires one exact statement decoder vote"
         "time series pinned pending replacements rank scalar terms by text and preserve typed composite keys"
@@ -379,7 +420,7 @@ prefix="$reports/install"
 # Each runtime audits its requested filters against its own linked binaries.
 # Keep the curated component inventories independent of both selections.
 flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
-    -Dstatement-test-faults="$test_faults" -Dstrip=true -j1)
+    -Dstatement-test-faults="$test_faults" -Dstrip=true -j1 --summary all)
 "${build[@]}" antfly-raft-runtime-test "${flags[@]}" \
     -Dtest-filter="returned statements require a local matching identity" \
     -Dtest-filter="managed raft progress driver publishes source failure" \
@@ -394,6 +435,8 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
     -Dtest-filter="membership reducer" \
+    -Dtest-filter="data raft apply store verifies transfer keys" \
+    -Dtest-filter="data raft apply store managed snapshot seals spool" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
     -Dtest-filter="shard state native replay preserves split bounds and statement lineage across control refills" \
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
@@ -405,8 +448,13 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
+    -Dtest-filter="remote metadata source statement preparation" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
+    -Dtest-filter="statement proof decoder cannot be inferred" \
+    -Dtest-filter="QuePaxa policy installs reject" \
+    -Dtest-filter="QuePaxa inherited statement replay" \
+    -Dtest-filter="QuePaxa successor work reasserts" \
     -Dtest-filter="raft DAG" \
     -Dtest-filter="Raft logical publication rejects" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
@@ -433,6 +481,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
+    "${build[@]}" sql-test "${flags[@]}" -- "SQL relation access" 2>&1 | tee -a "$reports/component.log"
     cat "$reports/maintenance.log" >> "$reports/component.log"
 fi
 # Some test owners permit empty filters. A renamed or moved regression
@@ -448,6 +497,7 @@ for required in \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     "remote graph cold snapshot affinity wait honors cancellation and deadline" \
     "remote metadata source pins read affinity for a whole pass" \
+    "remote metadata source statement preparation downloads one full plan and rechecks every read" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
     "membership reducer rejects acquire plus configuration in either batch order" \
@@ -477,6 +527,12 @@ for required in \
     "metadata raft apply store statement frontier cutover requests preserve legacy JSON and require a named decision cut" \
     "metadata raft apply store statement frontier binds both QuePaxa split cutovers to installed successor prefixes" \
     "metadata raft apply store statement frontier recovers only admitted QuePaxa split voters after a placement policy change" \
+    "metadata raft apply store statement frontier requires both enrolled keys and the exact witness" \
+    "metadata raft apply store statement frontier verifies canonical evidence pages before publication" \
+    "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint" \
+    "metadata raft apply store statement frontier carries owner evidence through the native projection encoder" \
+    "statement recovery fences every staged hybrid page on term, request and decoder" \
+    "statement recovery confirmations bind only an exact pending plan" \
     "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges" \
     "metadata raft apply store statement frontier keeps split receipt encodings disjoint" \
     "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term" \
@@ -816,6 +872,7 @@ for required in \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "returned statements require a local matching identity, unused key and exact owner permit" \
     "storage.hot_standby client marker binds both outbox identities and rejects damaged links" \
+    "protected owner-local statement pins across storage.hot_standby replay and promotion" \
     "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen" \
     "mutation admission binds replay to the recorded digest and applied result" \
     "identified forwarding escapes a literal table and requires one acknowledged claim independent of intent" \
@@ -833,6 +890,15 @@ for required in \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
+    "QuePaxa inherited statement replay requires the verified successor log and ends before mount" \
+    "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" \
+    "statement proof decoder cannot be inferred from an activated storage marker" \
+    "docstore statement timeline native mount verifies the donor and moves sealed receipts across pages" \
+    "storage.db snapshot admission rechecks scan authority at progress rows and completion" \
+    "data raft apply store verifies transfer keys and pins Raft and QuePaxa journals through publication" \
+    "data raft apply store managed snapshot seals spool and logical export for an independent recipient" \
+    "storage.db snapshot admission pins named embedding values and rechecks their source grants" \
+    "retained read client search cohort obtains a published generation for an authorized graph-only traversal" \
     "aggregation completeness over pinned ranked rows requires proof for every clipped group count" \
     "source owner visibility wait bounds descriptor acquisition" \
     "retained read client search cohort cancels routing on the first lookup, refresh and retry" \
@@ -1008,6 +1074,11 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         # One public contract. Do not allow backend selection or a skip to
         # turn a partial matrix into passing release evidence.
         unset ANTFLY_STATEFUL_URL
+        if [[ -n "${ANTFLY_QUALIFY_ENCRYPTED_VOLUMES:-}" ]]; then
+            PYTHONPATH="$PWD/../scripts${PYTHONPATH:+:$PYTHONPATH}" "${runner[@]}" \
+                -B -m recovery.encryption_release --binary "$ANTFLY_BIN" \
+                --component-log "$reports/component.log" > "$reports/encryption-release.json"
+        fi
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_survives_lost_reply_and_restart receipt-recovery test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_identified_increment_survives_recovery concurrent-receipts test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_across_graph_admission receipt-constraints test_replication_conformance 4

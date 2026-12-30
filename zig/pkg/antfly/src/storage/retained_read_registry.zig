@@ -75,8 +75,10 @@ pub const Registry = struct {
             const registry = self.registry orelse return error.RetainedReadExpired;
             registry.mutex.lockUncancelable(registry.io);
             defer registry.mutex.unlock(registry.io);
-            const entry = registry.slots[self.slot].entry.?;
-            if (entry.revoked or now_ns >= entry.expires_ns) return error.RetainedReadExpired;
+            std.debug.assert(registry.slots[self.slot].entry.?.borrowed);
+            var retired: ?Resource = null;
+            defer std.debug.assert(retired == null);
+            try registry.requireLive(self.slot, now_ns, &retired);
         }
 
         pub fn deinit(self: *Borrow) void {
@@ -89,8 +91,7 @@ pub const Registry = struct {
             entry.borrowed = false;
             const retired = if (entry.revoked) entry.resource else null;
             if (retired != null) slot.entry = null;
-            registry.mutex.unlock(registry.io);
-            if (retired) |resource| resource.close(resource.ptr);
+            registry.unlockAndRelease(retired);
         }
     };
 
@@ -136,11 +137,12 @@ pub const Registry = struct {
 
     pub fn borrow(self: *Registry, token: Token, scope: Scope, kind: Kind, now_ns: u64) !Borrow {
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        var retired: ?Resource = null;
+        defer self.unlockAndRelease(retired);
         const index = self.find(token) orelse return error.RetainedReadNotFound;
         const entry = &self.slots[index].entry.?;
         if (!std.meta.eql(entry.scope, scope)) return error.RetainedReadScopeChanged;
-        if (entry.revoked or now_ns >= entry.expires_ns) return error.RetainedReadExpired;
+        try self.requireLive(index, now_ns, &retired);
         if (entry.resource.kind != kind) return error.InvalidRetainedReadKind;
         if (entry.borrowed) return error.RetainedReadBusy;
         entry.borrowed = true;
@@ -157,9 +159,7 @@ pub const Registry = struct {
             self.mutex.unlock(self.io);
             return error.RetainedReadScopeChanged;
         }
-        const resource = self.revoke(index);
-        self.mutex.unlock(self.io);
-        if (resource) |value| value.close(value.ptr);
+        self.unlockAndRelease(self.revoke(index));
     }
 
     /// Extend only an existing immutable cut, never its mutation capture or a
@@ -170,11 +170,12 @@ pub const Registry = struct {
     pub fn renewSnapshot(self: *Registry, token: Token, scope: Scope, connection: u128, now_ns: u64, expires_ns: u64) !void {
         if (expires_ns <= now_ns or expires_ns - now_ns > self.max_lease_ns) return error.InvalidRetainedReadLease;
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        var retired: ?Resource = null;
+        defer self.unlockAndRelease(retired);
         const index = self.find(token) orelse return error.RetainedReadNotFound;
         const entry = &self.slots[index].entry.?;
         if (!std.meta.eql(entry.scope, scope) or connection == 0 or entry.connection != connection) return error.RetainedReadScopeChanged;
-        if (entry.revoked or now_ns >= entry.expires_ns) return error.RetainedReadExpired;
+        try self.requireLive(index, now_ns, &retired);
         if (entry.resource.kind != .snapshot) return error.InvalidRetainedReadKind;
         // Delayed duplicate heartbeats must not shorten a newer lease.
         entry.expires_ns = @max(entry.expires_ns, expires_ns);
@@ -191,8 +192,7 @@ pub const Registry = struct {
                 if (now_ns >= entry.expires_ns) self.revoke(index) else null
             else
                 null;
-            self.mutex.unlock(self.io);
-            if (resource) |value| value.close(value.ptr);
+            self.unlockAndRelease(resource);
         }
     }
 
@@ -203,8 +203,7 @@ pub const Registry = struct {
                 if (entry.connection == connection) self.revoke(index) else null
             else
                 null;
-            self.mutex.unlock(self.io);
-            if (resource) |value| value.close(value.ptr);
+            self.unlockAndRelease(resource);
         }
     }
 
@@ -218,9 +217,24 @@ pub const Registry = struct {
                 if (entry.connection == connection and std.meta.eql(entry.scope, scope)) self.revoke(index) else null
             else
                 null;
-            self.mutex.unlock(self.io);
-            if (resource) |value| value.close(value.ptr);
+            self.unlockAndRelease(resource);
         }
+    }
+
+    // Look up and authenticate first. The first observation of expiry is
+    // terminal even if a later request sampled an earlier clock value.
+    // A live borrow defers physical teardown, never cancellation.
+    fn requireLive(self: *Registry, index: usize, now_ns: u64, retired: *?Resource) !void {
+        const entry = &self.slots[index].entry.?;
+        if (entry.revoked) return error.RetainedReadExpired;
+        if (now_ns < entry.expires_ns) return;
+        retired.* = self.revoke(index);
+        return error.RetainedReadExpired;
+    }
+
+    fn unlockAndRelease(self: *Registry, retired: ?Resource) void {
+        self.mutex.unlock(self.io);
+        if (retired) |resource| resource.close(resource.ptr);
     }
 
     fn find(self: *Registry, token: Token) ?usize {
@@ -425,4 +439,49 @@ test "retained read registry rejects every changed scope dimension and stale pro
     var live = try registry.borrow(token, scope, .cursor, 2);
     defer live.deinit();
     try live.validate(2);
+}
+
+test "retained read registry observed expiry cancels and retires without a sweep" {
+    const t = std.testing;
+    const ResourceOwner = struct {
+        closed: usize = 0,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn close(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.closed += 1;
+        }
+    };
+    var registry = try Registry.init(t.allocator, t.io, 4, 1, 1, 50);
+    defer registry.deinit();
+    const scope = Scope{ .principal = @splat(7), .authorization_revision = 3, .table_id = 8, .group_id = 12, .topology_revision = 8, .schema_version = 1 };
+    inline for (.{ Kind.capture, Kind.cursor, Kind.snapshot, Kind.graph_snapshot, Kind.ranked }) |kind| {
+        var owner: ResourceOwner = .{};
+        const resource = Resource{ .ptr = &owner, .kind = kind, .close = ResourceOwner.close, .cancellation = &owner.cancelled };
+        const token = try registry.insert(scope, 1, 1, 21, resource);
+        {
+            var running = try registry.borrow(token, scope, kind, 20);
+            defer running.deinit();
+            try t.expectError(error.RetainedReadExpired, running.validate(21));
+            try t.expect(owner.cancelled.load(.acquire));
+            try t.expectEqual(0, owner.closed);
+            try t.expectError(error.RetainedReadExpired, running.validate(20));
+            try t.expectError(error.RetainedReadExpired, registry.borrow(token, scope, kind, 20));
+            try t.expectError(error.RetainedReadAdmissionExceeded, registry.insert(scope, 1, 22, 27, resource));
+        }
+        try t.expectEqual(1, owner.closed);
+        try registry.close(token, scope);
+        owner.cancelled.store(false, .release);
+        const next = try registry.insert(scope, 1, 22, 27, resource);
+        if (kind == .snapshot) {
+            try t.expectError(error.RetainedReadScopeChanged, registry.renewSnapshot(next, scope, 7, 27, 50));
+            try t.expect(!owner.cancelled.load(.acquire));
+            try t.expectError(error.RetainedReadExpired, registry.renewSnapshot(next, scope, 1, 27, 50));
+        } else {
+            try t.expectError(error.RetainedReadExpired, registry.borrow(next, scope, kind, 27));
+        }
+        try t.expect(owner.cancelled.load(.acquire));
+        try t.expectEqual(2, owner.closed);
+        try t.expectError(error.RetainedReadNotFound, registry.borrow(next, scope, kind, 26));
+    }
 }

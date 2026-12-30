@@ -740,12 +740,12 @@ class DataDrill(Drill):
                 self.check_rows(voter, local=True)
         captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
-        receipts = self.restart_rotation(node, self.targets)
+        resumed = self.restart_rotation(node, self.targets)
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
         captures["after"] = self.wait_for_checkpoints(capture.after)
         self.write(node)
-        self.complete_rotation(node, receipts)
+        self.complete_rotation(node, resumed)
         self.checkpoints[-1].update(
             data_checkpoints=captures, placement_reports=placements
         )

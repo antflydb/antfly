@@ -393,6 +393,7 @@ pub fn buildWithPartitionAndScratch(
         .namespace_id = namespace_id,
     };
     var named_plan = plan;
+    named_plan.track_native_lifetime = plan.needsNativeLifetime();
     named_plan.constraint_name_admission = prepared.constraint_name_admission;
     try named_plan.validate(scratch);
     return named_plan;

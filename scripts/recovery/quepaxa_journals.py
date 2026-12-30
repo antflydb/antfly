@@ -45,7 +45,12 @@ TRANSFER_NAMES = frozenset(
         "quepaxa-snapshot-download.v1",
     )
     for suffix in ("", ".partial")
-)
+) | {
+    # stageVoterSnapshot retains the image at the voter root until it
+    # moves into a generation as SNAPSHOT_NAME. Its progress marker only
+    # contains hashes and offsets.
+    "quepaxa-voter-snapshot.partial",
+}
 
 
 def transfer_member(name):
@@ -125,6 +130,18 @@ def _pinned(path, generations, *, directory=False):
     valid = stat.S_ISDIR if directory else stat.S_ISREG
     if not valid(info.st_mode) or file_generation(info) != generations.get(path):
         raise ValueError("changed or invalid QuePaxa generation member")
+    if directory:
+        # Only stopped or mounted trees reach this selector. Each has a
+        # complete inventory. A new name can leave every stat field of
+        # its parent unchanged within a single filesystem clock tick.
+        with os.scandir(path) as entries:
+            for entry in entries:
+                member = path / entry.name
+                observed = generations.get(member)
+                if observed is None:
+                    raise ValueError("unlisted QuePaxa generation member")
+                if file_generation(entry.stat(follow_symlinks=False)) != observed:
+                    raise ValueError("changed QuePaxa generation member")
 
 
 def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:

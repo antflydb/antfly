@@ -4903,6 +4903,47 @@ def _run_tenant_probe(name, *args, input, timeout, env=None):
             failure.add_note(
                 f"SDK assertion in tenant_backup_test.go line {location[1]}"
             )
+            # Only emit known SQLSTATEs or stable SDK classifications. The
+            # actual diagnostic and any statement parameters stay private.
+            for code in (
+                "0A000",
+                "22023",
+                "23505",
+                "25001",
+                "25P02",
+                "28000",
+                "40001",
+                "42501",
+                "42601",
+                "42P01",
+                "54000",
+                "55000",
+                "57014",
+                "57P03",
+                "58000",
+                "XX000",
+            ):
+                if f"SQL execution failed ({code}):" in result.stdout:
+                    failure.add_note(f"SDK SQLSTATE {code}")
+                    break
+            for reason in (
+                "RowPolicyAuthenticationRequired",
+                "QuorumUnavailable",
+                "InvalidTimelineVote",
+                "MembershipChangeFenced",
+                "Unauthorized",
+                "RowPolicyDenied",
+                "UnsupportedTimelineEffect",
+                "InvalidBatchRequest",
+                "TransactionAborted",
+                "Forbidden",
+                "inconsistent tenant delivery result",
+                "context deadline exceeded",
+                "connection refused",
+            ):
+                if reason in result.stdout:
+                    failure.add_note(f"SDK failure class {reason}")
+                    break
         raise failure
     if not any(
         line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
@@ -4981,14 +5022,18 @@ def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
 
     def failed(command, **options):
         return subprocess.CompletedProcess(
-            command, 1, stdout="    tenant_backup_test.go:564: private data"
+            command,
+            1,
+            stdout="    tenant_backup_test.go:564: SQL execution failed (42501): private data, RowPolicyDenied",
         )
 
     monkeypatch.setattr(subprocess, "run", failed)
     with pytest.raises(subprocess.CalledProcessError) as failed_probe:
         _run_tenant_probe(name, input="secret", timeout=1)
     assert failed_probe.value.__notes__ == [
-        "SDK assertion in tenant_backup_test.go line 564"
+        "SDK assertion in tenant_backup_test.go line 564",
+        "SDK SQLSTATE 42501",
+        "SDK failure class RowPolicyDenied",
     ]
     assert failed_probe.value.output is None
     assert capsys.readouterr().out == ""
@@ -6392,6 +6437,18 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
 
 
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+@_tenant_ingress_backends("recovery_cluster")
+def test_tenant_plaintext_snapshot_migration(recovery_cluster, tmp_path):
+    """Convert the pinned in-memory plaintext base without changing consensus."""
+    cold = _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, migrate=True)
+    assert cold["migrated_base_rows"] == 9
+    assert cold["readback_rows"] == 138
+    assert cold["restarted_processes"] == 6
+
+
 def _tenant_catalog_stores(cluster, markers, verified_envelopes):
     from recovery_files import assert_no_cleartext
     from test_backup_restore import _verify_directory_key
@@ -6460,8 +6517,6 @@ _tenant_storage_routes = pytest.mark.parametrize(
     [
         "raft-protected",
         _quepaxa_case("quepaxa-protected"),
-        _quepaxa_case("raft-to-quepaxa"),
-        _quepaxa_case("quepaxa-to-raft"),
     ],
 )
 _requires_tenant_probe = pytest.mark.skipif(
@@ -6577,14 +6632,14 @@ def _protected_tenant_stream(
     ]
     stores = {}
     rotated = {}
-    source, _, target = route.removesuffix("-protected").partition("-to-")
-    stages = iter((("source", source), ("target", target or source)))
+    backend = {"raft-protected": "raft", "quepaxa-protected": "quepaxa"}[route]
+    stages = iter(("source", "target"))
 
     @contextmanager
     def protected_cluster():
         # Open the destination with fresh local keys. Only the portable
         # stream and its separately supplied key cross between deployments.
-        stage, backend = next(stages)
+        stage = next(stages)
         work = (volumes[stage][0] if volumes else tmp_path) / stage
         work.mkdir(mode=0o700)
         with (
@@ -6666,12 +6721,10 @@ def _protected_tenant_stream(
             # able to open a source ring after the source has shut down.
             work.rename(tmp_path / "source-offline")
 
-    migrate = bool(target)
     cold = _check_tenant_streamed_snapshot(
         protected_cluster,
         archive,
         prefix=prefix,
-        migrate=migrate,
         chain_restore=chain_restore,
         offline=volumes["target"][1] if volumes else None,
         archive_offline=volumes["archive"][1] if volumes else None,
@@ -6749,6 +6802,8 @@ def test_encrypted_tenant_streamed_snapshot(request, monkeypatch, large):
 _RESTORE_PHASES = (
     "tenant document request unavailable operation=restore",
     "transaction begin failed",
+    "statement activation scheduling deferred",
+    "statement discovery owner",
     "transaction prepare candidate failed",
     "transaction prepare rejected phase=parse",
     "transaction prepare rejected phase=owner",
@@ -6765,6 +6820,12 @@ _RESTORE_PHASES = (
 _RESTORE_ERRORS = frozenset(
     "AbortDecisionNotDurable CommitDecisionUnknown ConnectionRefused "
     "DeadlineExceeded GroupLeaderUnavailable IntentConflict InvalidArgument "
+    "InvalidBatchRequest InvalidCatalogRouteFence InvalidTimelineOwner "
+    "IncompatibleTimeline InvalidTimelineDecision InvalidTimelinePosition "
+    "MembershipChangeFenced MissingTimelineBaseline MissingTimelineStamp "
+    "PreDispatchDecisionAdmissionUnavailable ShardWorkChanged "
+    "StatementStoreRootEnrollmentRequired TableTopologyProtocolUpgradeRequired "
+    "TopologyChanged UnsupportedTableCommand UnsupportedTimelineEffect "
     "ReadUnavailable RetainedEffectsFull StorageReadTemporarilyUnavailable "
     "Timeout TransactionBeginFailed TransactionPrepareAbortedUnavailable "
     "UnexpectedHttpStatus VersionConflict".split()
@@ -6844,6 +6905,35 @@ def test_restore_diagnostics():
         ("transaction begin failed", "Other"): 1,
         ("tenant document request unavailable operation=restore", "ReadUnavailable"): 1,
     }
+
+
+def _commit_failure(cluster, response):
+    # A failure may include a transaction ID, participant keys or a raw
+    # error. Emit only fixed classifications plus redacted server counters.
+    reason = {
+        "transaction coordinator is temporarily unavailable": "coordinator",
+        "transaction committed; participant recovery is pending": "propagation",
+        "transaction authority unavailable; reconcile this transaction id": "authority",
+        "transaction outcome is unknown; retry this transaction id": "unknown",
+        "transaction outcome is unknown; reconcile this transaction id before retrying": "ambiguous",
+        "transaction ownership changed; retry this transaction id": "ownership",
+        "transaction preflight changed; retry this transaction id": "preflight",
+        "catalog validation unavailable": "catalog",
+    }.get(response.text, "other")
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("code") == "transaction_precommit_aborted":
+        reason = (
+            "admission"
+            if body.get("message") == "Metadata decision admission unavailable."
+            else "precommit"
+        )
+    counts = _restore_diagnostics(
+        _restore_log_lines([*cluster.metadata_log_paths, *cluster.data_log_paths])
+    )
+    return response.status_code, reason, dict(counts)
 
 
 def _seed_tenant_restore_page(admin, endpoint, docs):
@@ -7004,7 +7094,9 @@ def test_protected_tenant_source_lost_commit_reply(tenant_cluster, monkeypatch):
             assert len(writes) <= 3
             response = post(url, **kwargs)
             if url.endswith("/commit"):
-                assert response.status_code in (200, 202), response.status_code
+                assert response.status_code in (200, 202), _commit_failure(
+                    cluster, response
+                )
                 raise requests.Timeout("lost acknowledgement")
             return response
 
@@ -7230,25 +7322,15 @@ def _check_large_tenant_restore(cluster, archive, properties):
 
 @_requires_tenant_probe
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-)
-def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path):
-    # Recover each retained generation onto its own freshly keyed destination.
-    stages = iter(
-        (
-            ("source", "raft"),
-            ("chain", "quepaxa"),
-            ("merged", "raft"),
-            ("rotated", "quepaxa"),
-        )
-    )
+@pytest.mark.parametrize("backend", ["raft", _quepaxa_case("quepaxa")])
+def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path, backend):
+    # Recover each generation into a freshly keyed deployment of the same backend.
+    stages = iter(("source", "chain", "merged", "rotated"))
     incarnations = set()
 
     @contextmanager
     def cluster():
-        name, backend = next(stages)
+        name = next(stages)
         work = tmp_path / name
         work.mkdir(mode=0o700)
         with (
@@ -7257,7 +7339,8 @@ def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path):
                 request, env, protected_work=work, protected_backend=backend
             ) as c,
         ):
-            assert c.catalog_incarnation not in incarnations
+            assert c.backend == c.data_backend == backend
+            assert c.catalog_incarnation and c.catalog_incarnation not in incarnations
             incarnations.add(c.catalog_incarnation)
             yield c
         work.rename(tmp_path / (name + "-offline"))
@@ -7386,6 +7469,8 @@ def _check_tenant_streamed_snapshot(
 
     key, segment_key = fresh_key(), fresh_key()
     with recovery_cluster() as source:
+        source_backend = source.backend
+        assert source.data_backend == source_backend
         base = _install_document_cluster(
             source,
             3,
@@ -7436,6 +7521,7 @@ def _check_tenant_streamed_snapshot(
     receipts, probes = [], {}
 
     def recover(target, ref):
+        assert target.backend == target.data_backend == source_backend
         chain_restore = ref == "chain"
         base = _install_document_cluster(
             target, 2, documents=True, delivery=True, recovery=True
@@ -7606,6 +7692,8 @@ def _check_tenant_streamed_snapshot(
             readback_rows=summary["row_count"],
             source_status=summary["source_status"],
         )
+        if all_generations:
+            cold.update(source_backend=source_backend, target_backend=target.backend)
         if migrate:
             cold["migrated_base_rows"] = base_rows
         return cold

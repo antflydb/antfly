@@ -525,6 +525,23 @@ const Fixture = struct {
         const i = try self.destinationIndex(name, request.restore_staging_scope, request.restore_staging_plan_id, group);
         try self.dbs[i].markTransactionParticipantResolved(request.txn_id, request.participant);
     }
+    fn acknowledgeMany(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, request: distributed.TxnAcknowledgeManyRequest) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const owner_slot = try self.tableIndex(name);
+        // The coordinator owns these acknowledgements, including on
+        // abort. Do not turn a missing test adapter into an unrelated
+        // CommitPropagationIncomplete during the routing fault matrix.
+        const expected = try self.private_catalog.?.source().restoreScopeForGroup(name, group);
+        if (request.external_decision_owner != null or
+            !std.meta.eql(expected, request.restore_staging_scope) or
+            group != self.scopes[owner_slot].target_namespace.shard_id)
+            return error.RestoreStagingScopeChanged;
+        if (request.restore_staging_plan_id) |plan| {
+            if (!std.meta.eql(plan, self.scopes[owner_slot].plan_id)) return error.RestoreStagingScopeChanged;
+        }
+        try self.dbs[owner_slot].markTransactionParticipantsResolved(request.txn_id, request.participants);
+    }
+
     fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, name: []const u8, id: db.types.TxnId) !db.types.TxnStatus {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         return self.dbs[try self.tableIndex(name)].getTransactionStatus(id);
@@ -533,7 +550,7 @@ const Fixture = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try cancel.check();
         self.sequence += 1;
-        return try distributed.executeMultiTableCommit(alloc, self.private_catalog.?.source(), .{ .ptr = self, .vtable = &.{ .begin_group = begin, .prepare_group = prepare, .resolve_group = resolve, .status_group = status, .acknowledge_group = acknowledge } }, @splat(self.sequence), @as(u64, self.sequence) * 1000, @as(u64, self.sequence) * 1000 + 1, requests, sync, null);
+        return try distributed.executeMultiTableCommit(alloc, self.private_catalog.?.source(), .{ .ptr = self, .vtable = &.{ .begin_group = begin, .prepare_group = prepare, .resolve_group = resolve, .status_group = status, .acknowledge_group = acknowledge, .acknowledge_many_group = acknowledgeMany } }, @splat(self.sequence), @as(u64, self.sequence) * 1000, @as(u64, self.sequence) * 1000 + 1, requests, sync, null);
     }
     fn bind(ptr: *anyopaque, _: ?*anyopaque, catalog: *catalog_mod.Catalog) !catalog_mod.ValidationPort.SourcePair {
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -701,7 +718,11 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         fixture.cache_paths[i] = try std.fmt.allocPrint(a, "{s}/decoder-{d}", .{ root, i });
     }
     try svc.runRound();
-    var plan = try @import("relational_rewrite_admission.zig").build(a, plan_id, &records, &ranges, "parent", proposed, &fixture, server.cfg.deployment_mode);
+    // The standalone API dispatches directly to the test owners. The catalog
+    // is always Raft, even when the data owner uses native apply receipts.
+    // Bind its identity and document timeline before hashing the rewrite.
+    const incarnation = (try svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable;
+    var plan = try @import("relational_rewrite_admission.zig").buildBound(a, plan_id, &records, &ranges, "parent", proposed, &fixture, .{}, incarnation, .distributed);
     if (empty_generation) {
         const targets = try a.dupe(stages.Target, plan.targets);
         for (targets) |*target| {
@@ -744,6 +765,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         plan.cohort_digest = @splat(7);
         try plan.validate(a);
     }
+    try plan.requireDistributedTimelines(a);
     // Capture the authenticated plan first. This negative case models an
     // already-admitted plan encountering a root whose authority is missing
     // on recovery, not an unauthenticated source-facts request.
@@ -794,6 +816,11 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
     }
     var published = (try source.adminSnapshot()).?;
     defer source.freeAdminSnapshot(&published);
+    try std.testing.expectEqual(plan.expected_incarnation, published.status.metadata_incarnation);
+    try std.testing.expectEqual(records.len, published.tables.len);
+    for (published.tables) |record| {
+        try std.testing.expectEqual(std.mem.eql(u8, record.name, "docs"), record.requires_statement_timeline);
+    }
     if (unsupported_native_empty) {
         // Recover an already admitted unsupported plan through cancellation,
         // never through a fabricated Raft receipt or an endless retry.
@@ -1036,13 +1063,9 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     var node_config = try Driver.nodeConfig(alloc);
     defer node_config.deinit();
     fixture.node_config = &node_config;
-    // A pair of read/write schemas without a completed source timeline
-    // is restorable only in standalone mode. Check the distributed rejection
-    // with this same manifest below, before preparing the local restore.
-    const deployment: @import("antfly_local_sources").common_config.DeploymentMode = if (policy.migration) .standalone else .distributed;
-    var server = http.ApiHttpServer.init(alloc, .{ .deployment_mode = deployment, .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = if (policy.remote_owner) Fixture.remoteOwner else Fixture.owner }, .restore_validation = .{ .status = source, .factory = .{ .ptr = &fixture, .bind = Fixture.bind }, .timings = if (policy.benchmark_rows > 1) &fixture.validation_timings else null }, .session_router = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = Fixture.local, .local_status = Fixture.localStatus, .group_leader_node_id = Fixture.leader, .node_base_uri = Fixture.uri } } }, source, null, null);
+    var server = http.ApiHttpServer.init(alloc, .{ .deployment_mode = if (fixture.non_raft) .standalone else .distributed, .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = if (policy.remote_owner) Fixture.remoteOwner else Fixture.owner }, .restore_validation = .{ .status = source, .factory = .{ .ptr = &fixture, .bind = Fixture.bind }, .timings = if (policy.benchmark_rows > 1) &fixture.validation_timings else null }, .session_router = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = Fixture.local, .local_status = Fixture.localStatus, .group_leader_node_id = Fixture.leader, .node_base_uri = Fixture.uri } } }, source, null, null);
     defer server.deinit();
-    var owner_server = http.ApiHttpServer.init(alloc, .{ .deployment_mode = deployment, .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = Fixture.owner } }, source, null, null);
+    var owner_server = http.ApiHttpServer.init(alloc, .{ .deployment_mode = server.cfg.deployment_mode, .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = Fixture.owner } }, source, null, null);
     owner_server.cfg.internal_service_secret = "restore-worker-test-secret-0123456789";
     owner_server.cfg.internal_service_issuer = "restore-worker-test";
     defer owner_server.deinit();
@@ -1175,23 +1198,46 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     const aggregate_bytes = try std.json.Stringify.valueAlloc(a, aggregate, .{});
     var aggregate_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(aggregate_bytes, &aggregate_digest, .{});
-    if (policy.migration) {
-        try std.testing.expectError(error.InvalidRestoreMigrationState, driver.buildPlan(a, plan_id, aggregate_digest, sources[0..fixture.owner_count], &.{}, &.{}, "fail_if_exists", .distributed));
-    }
-    var plan = (try driver.buildPlan(a, plan_id, aggregate_digest, sources[0..fixture.owner_count], &.{}, &.{}, "fail_if_exists", server.cfg.deployment_mode)).plan.?;
-    if (policy.migration) {
-        // Exercising the distributed admission check also prevents a
-        // standalone plan from being submitted directly to a voter group.
-        try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(a));
-    }
+    // Reserve against the actual destination. Replicated document tables
+    // need a fresh statement timeline bound to this metadata incarnation.
+    const deployment = server.cfg.deployment_mode;
+    const selected_sources = sources[0..fixture.owner_count];
+    const selected = driver.buildPlan(a, plan_id, aggregate_digest, selected_sources, &.{}, &.{}, "fail_if_exists", deployment);
+    const distributed_migration = policy.migration and !deployment.isStandalone();
+    var plan = if (distributed_migration) rejected: {
+        // A document with an active read mapping is ineligible for a fresh
+        // timeline. Check both the planner and the replicated admission gate
+        // when a client supplies an otherwise valid standalone plan.
+        try std.testing.expectError(error.InvalidRestoreMigrationState, selected);
+        break :rejected (try driver.buildPlan(a, plan_id, aggregate_digest, selected_sources, &.{}, &.{}, "fail_if_exists", .standalone)).plan.?;
+    } else (try selected).plan.?;
     plan.expected_incarnation = incarnation;
     plan.source_location = location;
     plan.source_connection = "test-backups";
+    try plan.bindCohortAudiences(a, try driver.hasSingleTableCohortLineage(a, plan));
+    try driver.rebindCohortContextSources(a, &plan);
+    try plan.validate(a);
     const command = try std.json.Stringify.valueAlloc(a, stages.Command{ .id = plan.id, .action = .reserve, .plan = plan }, .{});
+    if (distributed_migration) {
+        try std.testing.expectError(error.InvalidRestoreStaging, source.applyRestoreStaging(a, command, .{}));
+        try std.testing.expect((try source.getRestoreStaging(a, plan_id, .{})) == null);
+        var unchanged = (try source.adminSnapshot()).?;
+        defer source.freeAdminSnapshot(&unchanged);
+        try std.testing.expectEqual(@as(usize, 0), unchanged.tables.len);
+        try std.testing.expectEqual(@as(usize, 0), unchanged.ranges.len);
+        try std.testing.expectEqual(@as(usize, 0), fixture.owner_calls);
+        try std.testing.expectEqual(@as(usize, 0), fixture.publications);
+        return;
+    }
     const reserved = try source.applyRestoreStaging(a, command, .{});
     const job = try std.json.parseFromSlice(stages.Job, a, reserved, .{});
     try std.testing.expectEqual(stages.State.importing, job.value.state);
+    try std.testing.expectEqualDeep(plan.expected_incarnation, job.value.plan.expected_incarnation);
+    try std.testing.expectEqualDeep(plan.audience_bindings, job.value.plan.audience_bindings);
     for (job.value.plan.targets, 0..) |target, i| {
+        const needs_timeline = !deployment.isStandalone() and std.mem.eql(u8, target.table.name, "docs");
+        try std.testing.expectEqual(needs_timeline, target.table.requires_statement_timeline);
+        try std.testing.expect(target.table.statement_timeline == null);
         const scope = try stages.ownerScope(a, job.value.plan, job.value.plan_digest, target, target.ranges[0]);
         fixture.scopes[i] = scope;
         fixture.cache_paths[i] = try std.fmt.allocPrint(a, "{s}/decoder-{d}", .{ root, i });
@@ -1253,7 +1299,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         }
         if (state.value.phase == .succeeded) {
             try std.testing.expect(!invalid_child);
-            if (policy.remove_connection_after_publication) try std.testing.expect(connection_removed);
+            if (policy.remove_connection_after_publication and !connection_removed) return error.PublicationReplyFaultNotObserved;
             if (policy.portable and !policy.table_restore) {
                 var parent_progress = (try fixture.dbs[0].restoreStagingStatus(a)) orelse return error.RestoreSourceProofMissing;
                 defer parent_progress.deinit();

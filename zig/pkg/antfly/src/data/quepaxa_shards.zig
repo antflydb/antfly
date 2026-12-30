@@ -490,7 +490,7 @@ pub const Host = struct {
             // Each still repairs and captures its own application snapshot.
             .batch_read_probes = true,
             .decoder_version = table.decoder_version,
-            .statement_decoder = @import("../common/data_raft_protocol.zig").statement_version,
+            .statement_decoder = @import("../common/data_raft_protocol.zig").statement_decoder_version,
         };
     }
 

@@ -573,7 +573,12 @@ def verify_dense_postings(
         or not descriptors.keys() <= files.keys()
         or not committed.keys() <= files.keys()
     ):
-        raise ValueError("incomplete vector checkpoint membership")
+        raise ValueError(
+            "incomplete vector checkpoint membership "
+            f"(indexes={len({name, *additional} - postings.keys())}, "
+            f"segments={len(descriptors.keys() - files.keys())}, "
+            f"logs={len(committed.keys() - files.keys())})"
+        )
 
     for index in sorted({name, *additional}):
         verify = partial(_verify_index_file, binary, primary, owner, ring, index)

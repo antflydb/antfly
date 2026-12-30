@@ -183,7 +183,7 @@ const Testing = if (@import("builtin").is_test) struct {
         identity: publication.AdmissionRequest,
         head: Head,
         memory: *std.testing.FailingAllocator,
-        mode: enum { published, lost_reply, oom_reply, absent, foreign, unmirrored, canceled_request, duplicate, cleanup, progress, definite, replication_blocked, corrupt, oversize },
+        mode: enum { published, lost_reply, oom_reply, read_unavailable, absent, foreign, unmirrored, canceled_request, duplicate, cleanup, progress, definite, replication_blocked, corrupt, oversize },
         begins: usize = 0,
         reads: usize = 0,
         canceled: std.atomic.Value(bool) = .init(false),
@@ -207,6 +207,9 @@ const Testing = if (@import("builtin").is_test) struct {
                 try std.testing.expect(self.memory.allocated_bytes - self.memory.freed_bytes <= publication.AdmissionStatus.max_wire_bytes + 1);
                 self.reads += 1;
             }
+            // A read error from begin and its recovery lookup must not
+            // escape as a retryable pre-admission refusal.
+            if (self.mode == .read_unavailable) return error.SqlStatementReadUnavailable;
             if (self.mode == .corrupt) return a.dupe(u8, "{}");
             if (self.mode == .oversize) return a.alloc(u8, publication.AdmissionStatus.max_wire_bytes + 1);
             var head = self.head;
@@ -242,7 +245,7 @@ test "relational index publication SQL admission preserves preowned handles and 
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded.deinit();
-    for ([_]@FieldType(Testing.Source, "mode"){ .published, .lost_reply, .oom_reply, .absent, .foreign, .unmirrored, .canceled_request, .duplicate, .cleanup, .progress, .definite, .replication_blocked, .corrupt, .oversize }) |mode| {
+    for ([_]@FieldType(Testing.Source, "mode"){ .published, .lost_reply, .oom_reply, .read_unavailable, .absent, .foreign, .unmirrored, .canceled_request, .duplicate, .cleanup, .progress, .definite, .replication_blocked, .corrupt, .oversize }) |mode| {
         var memory = std.testing.FailingAllocator.init(a, .{});
         const scratch = memory.allocator();
         var owned = try Testing.owned(scratch);
@@ -273,7 +276,7 @@ test "relational index publication SQL admission preserves preowned handles and 
             try std.testing.expectEqualStrings(&token, outcome.receipt.?.index_publication_token.?);
             try std.testing.expectEqual(if (state == .ready) catalog.MutationOutcome.committed else if (state == .pending) catalog.MutationOutcome.committed_pending else @as(?catalog.MutationOutcome, null), outcome.mutation_outcome);
             if (mode == .progress) try std.testing.expectEqual(@as(usize, 2), source.reads);
-            if (mode == .lost_reply or mode == .oom_reply) try std.testing.expectEqual(@as(usize, 1), source.reads);
+            if (mode == .lost_reply or mode == .oom_reply or mode == .read_unavailable) try std.testing.expectEqual(@as(usize, 1), source.reads);
         }
         try std.testing.expectEqual(@as(usize, 1), source.begins);
     }

@@ -524,6 +524,19 @@ fn mutateReconciled(store: *transactions.DurableSessionStore, action: Action, pr
     return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .reconciliation = true });
 }
 
+/// Connection edits and command journal writes share this gate. Poll the
+/// same request budget while queued and after winning a contested lock.
+pub fn lockMutation(store: *transactions.DurableSessionStore, context: RoutingContext) !*std.atomic.Mutex {
+    const mutation = store.mutationMutex();
+    while (!mutation.tryLock()) {
+        try context.ensureActive();
+        @import("antfly_platform").time.yieldBriefly();
+    }
+    errdefer mutation.unlock();
+    try context.ensureActive();
+    return mutation;
+}
+
 /// Stateless HTTP statements also allocate and retire connections. Collect
 /// their shared directory and the per-connection fences in one quorum read.
 /// Opening a writer does not stage changes or assume these keys are present.
@@ -561,13 +574,8 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
     const context = try options.context.platformDeadline();
     const fence = options.fence;
     const reconciliation = options.reconciliation;
-    const mutation = store.mutationMutex();
-    while (!mutation.tryLock()) {
-        try context.ensureActive();
-        @import("antfly_platform").time.yieldBriefly();
-    }
+    const mutation = try lockMutation(store, context);
     defer mutation.unlock();
-    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     return switch (store.backend) {
         .docstore => |backend| blk: {
@@ -1557,6 +1565,7 @@ const ConnectionCompareHost = struct {
     lose_before_apply: bool = false,
     reads: usize = 0,
     read_deadline: ?u64 = null,
+    proposal_deadline: ?u64 = null,
     fn read(ptr: *anyopaque, _: std.mem.Allocator, context: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.reads += 1;
@@ -1566,9 +1575,10 @@ const ConnectionCompareHost = struct {
     fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
         return 1;
     }
-    fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+    fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, context: local.api_operation.RequestContext) !bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         self.proposals += 1;
+        self.proposal_deadline = context.deadline_ns;
         if (self.refuse_next) |err| {
             self.refuse_next = null;
             return err;
@@ -1651,22 +1661,43 @@ test "HTTP connection pgwire notification identity recovers only the exact PID a
         }
     };
     var native: Native = .{ .snapshot = .{ .group = 7, .incarnation = registration.lease.backend.incarnation, .standalone = false, .head = 0, .scope = .{ .registration = registration }, .owner = .{ .lease = registration.lease }, .next_work = null } };
-    const port: commands.Port = .{ .ptr = &native, .call = Native.read };
-    try commands.create(&store, value.principal, registration, .{ .session_user = .bootstrap, .credential = "" }, instance, 0, @splat(5), now, 0);
+    var canceled: std.atomic.Value(bool) = .init(false);
+    const admission: RoutingContext = .{ .deadline_ns = std.math.maxInt(u64), .cancellation = .fromAtomic(&canceled) };
+    const port: commands.Port = .{ .ptr = &native, .call = Native.read, .journal_context = &admission };
+    try commands.createControlled(&store, value.principal, registration, .{ .session_user = .bootstrap, .credential = "" }, instance, 0, @splat(5), now, 0, admission);
+    try std.testing.expectEqual(admission.deadline_ns, host.proposal_deadline);
     var registering = (try commands.load(&store, a, value.id)).?;
     defer registering.deinit();
     try commands.advance(&store, a, value.principal, registering.value, instance, now, @splat(6), port);
     var idle = (try commands.load(&store, a, value.id)).?;
     defer idle.deinit();
-    const ticket = try commands.begin(&store, value.principal, idle.value, instance, .{ .sequence = 1, .executor = instance, .nonce = @splat(7) }, @splat(8), 0, @splat(9), now);
+    // A proved compare rejection normally retries. If the socket was
+    // canceled, the original request must not claim the next ticket.
+    const before_begin = host.proposals;
+    host.reject_next = 1;
+    host.cancel_on_rejection = &canceled;
+    try std.testing.expectError(error.Canceled, commands.beginObserved(&store, a, value.principal, idle.value, instance, .{ .sequence = 1, .executor = instance, .nonce = @splat(21) }, @splat(22), @splat(23), now, port));
+    try std.testing.expectEqual(before_begin + 1, host.proposals);
+    try std.testing.expectEqual(admission.deadline_ns, host.proposal_deadline);
+    host.cancel_on_rejection = null;
+    canceled.store(false, .release);
+    const ticket = try commands.beginObserved(&store, a, value.principal, idle.value, instance, .{ .sequence = 1, .executor = instance, .nonce = @splat(7) }, @splat(8), @splat(9), now, port);
+    try std.testing.expectEqual(admission.deadline_ns, host.proposal_deadline);
     native.snapshot.scope.?.command = ticket.command;
     var beginning = (try commands.load(&store, a, value.id)).?;
     defer beginning.deinit();
     try commands.advance(&store, a, value.principal, beginning.value, instance, now, @splat(10), port);
     var ready = (try commands.load(&store, a, value.id)).?;
     defer ready.deinit();
-    const fence = try commands.take(&store, value.principal, ready.value, instance, ticket, now);
-    const context: RoutingContext = .{ .sql_command_fence = &fence, .deadline_ns = std.math.maxInt(u64) };
+    const fence = try commands.takeForDelivery(&store, value.principal, ready.value, instance, ticket, null, now, admission);
+    try std.testing.expectEqual(admission.deadline_ns, host.proposal_deadline);
+    var context = admission;
+    context.sql_command_fence = &fence;
+    host.read_deadline = null;
+    var active = try loadControlled(&store, a, value.id, value.principal, 7, now, &fence, context);
+    defer active.deinit();
+    try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+
     const frame: @import("advisory_execution.zig").Frame = .{
         .connection = value.id,
         .source = &store,
@@ -1802,6 +1833,12 @@ test "HTTP connection recovers only an exact committed pgwire startup after a lo
         try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
     }
     {
+        const held = store.mutationMutex();
+        try std.testing.expect(held.tryLock());
+        defer held.unlock();
+        try std.testing.expectError(error.DeadlineExceeded, lockMutation(&store, .{ .deadline_ns = 0 }));
+    }
+    {
         var txn = try logical.beginWrite();
         defer txn.abort();
         try std.testing.expect(try confirmWireCreation(&txn, a, value));
@@ -1817,6 +1854,12 @@ test "HTTP connection recovers only an exact committed pgwire startup after a lo
         try txn.put(directory_key, "{}");
         try std.testing.expect(!try confirmWireCreation(&txn, a, value));
     }
+    host.lose_before_apply = false;
+    host.lose_reply = false;
+    try keepWireAliveControlled(&store, a, value.id, value.principal, 7, value.wire_epoch.?, now + record.ttl_ms / 2, null, context);
+    try std.testing.expectEqual(@as(usize, 3), host.proposals);
+    try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    try std.testing.expectEqual(context.deadline_ns, host.proposal_deadline);
 }
 
 test "HTTP connection recovers BEGIN count contention without replaying lost replies" {

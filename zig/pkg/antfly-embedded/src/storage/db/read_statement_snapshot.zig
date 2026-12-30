@@ -26,6 +26,11 @@ pub const Graph = struct {
     }
 };
 pub const Implementation = struct {
+    /// A delayed scan must use the physical owner of this local cut. A
+    /// restored copy can have the same logical frontier and schema.
+    pub fn requireOwner(self: *const @This(), store: *Source.store.DocStore) !void {
+        if (!self.read.belongsTo(store)) return error.PreparedGenerationChanged;
+    }
     read_at_ns: u64 = 0,
     graphs: []Graph = &.{},
     text: ?Source.text_rows.Projection = null,

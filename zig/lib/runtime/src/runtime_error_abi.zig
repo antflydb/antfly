@@ -46,6 +46,14 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
     for ([_]anyerror{ error.IdentifiedReceiptAbsent, error.SyncPolicyUnsatisfied }) |err|
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    // A durable acknowledgement lost its publisher. It is distinct from
+    // a request rejected by the primary before dispatch.
+    const fenced = statusFromError(error.PrimaryFenced);
+    try std.testing.expectEqual(@backingInt(Code.conflict), fenced.code);
+    try std.testing.expectEqual(@as(c_int, 1398), fenced.detail);
+    try std.testing.expectEqual(error.PrimaryFenced, errorFromStatus(fenced));
+    try std.testing.expectEqual(error.PrimaryFenced, errorFromStableName("PrimaryFenced").?);
+    try std.testing.expectEqual(error.HAFencedPrimary, errorFromStatus(statusFromError(error.HAFencedPrimary)));
 }
 
 test "windowed batch rejections preserve terminal retry semantics across callbacks" {
@@ -1528,9 +1536,17 @@ pub const Detail = enum(c_int) {
     // 1395 retired. Applied reservations travel with their receipt.
     identified_receipt_absent = 1396,
     sync_policy_unsatisfied = 1397,
-    timeline_topology_busy = 1398,
-    no_space_left = 1399,
-    disk_quota = 1400,
+    primary_fenced = 1398,
+    statement_store_root_enrollment_required = 1399,
+    timeline_row_policy_denied = 1400,
+    timeline_row_policy_authentication_required = 1401,
+    timeline_row_policy_catalog_changed = 1402,
+    timeline_row_policy_forbidden = 1403,
+    timeline_row_policy_mutation_unsupported = 1404,
+    timeline_row_policy_unsupported = 1405,
+    timeline_topology_busy = 1406,
+    no_space_left = 1407,
+    disk_quota = 1408,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2088,6 +2104,12 @@ pub fn statusFromError(err: anyerror) Status {
         error.TimelineDagBusy => status(.conflict, .timeline_dag_busy),
         error.TimelineDagAttemptConflict => status(.conflict, .timeline_dag_attempt_conflict),
         error.TimelineDagInvalidMutation => status(.conflict, .timeline_dag_invalid_mutation),
+        error.TimelineRowPolicyDenied => status(.conflict, .timeline_row_policy_denied),
+        error.TimelineRowPolicyAuthenticationRequired => status(.conflict, .timeline_row_policy_authentication_required),
+        error.TimelineRowPolicyCatalogChanged => status(.conflict, .timeline_row_policy_catalog_changed),
+        error.TimelineRowPolicyForbidden => status(.conflict, .timeline_row_policy_forbidden),
+        error.TimelineRowPolicyMutationUnsupported => status(.conflict, .timeline_row_policy_mutation_unsupported),
+        error.TimelineRowPolicyUnsupported => status(.conflict, .timeline_row_policy_unsupported),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
         error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
@@ -2502,6 +2524,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.HAReadOnlyStandby => status(.unavailable, .ha_read_only_standby),
         error.HAPromotedStandbyRequiresPrimaryOpen => status(.unavailable, .ha_promoted_standby_requires_primary_open),
         error.HAFencedPrimary => status(.conflict, .ha_fenced_primary),
+        error.PrimaryFenced => status(.conflict, .primary_fenced),
         error.HASyncCommitWouldBlock => status(.unavailable, .ha_sync_commit_would_block),
         error.HASyncCommitWaitLimitExceeded => status(.unavailable, .ha_sync_commit_wait_limit_exceeded),
         error.HASyncCommitWaitMissingContext => status(.unavailable, .ha_sync_commit_wait_missing_context),
@@ -2994,6 +3017,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.PublishedOwnerDisplaced => status(.retryable, .published_owner_displaced),
         error.InvalidTableTransitionFence => status(.conflict, .invalid_table_transition_fence),
         error.StatementPlacementChanged => status(.conflict, .statement_placement_changed),
+        error.StatementStoreRootEnrollmentRequired => status(.unavailable, .statement_store_root_enrollment_required),
         error.NativeSnapshotRequired => status(.unavailable, .native_snapshot_required),
         error.MissingStatementPreparation => status(.not_found, .missing_statement_preparation),
         error.MissingMetadataApi => status(.unavailable, .missing_metadata_api),
@@ -3524,6 +3548,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .published_owner_displaced => "PublishedOwnerDisplaced",
         .invalid_table_transition_fence => "InvalidTableTransitionFence",
         .statement_placement_changed => "StatementPlacementChanged",
+        .statement_store_root_enrollment_required => "StatementStoreRootEnrollmentRequired",
         .native_snapshot_required => "NativeSnapshotRequired",
         .missing_statement_preparation => "MissingStatementPreparation",
         .missing_metadata_api => "MissingMetadataApi",
@@ -3644,6 +3669,12 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .timeline_dag_busy => "TimelineDagBusy",
         .timeline_dag_attempt_conflict => "TimelineDagAttemptConflict",
         .timeline_dag_invalid_mutation => "TimelineDagInvalidMutation",
+        .timeline_row_policy_denied => "TimelineRowPolicyDenied",
+        .timeline_row_policy_authentication_required => "TimelineRowPolicyAuthenticationRequired",
+        .timeline_row_policy_catalog_changed => "TimelineRowPolicyCatalogChanged",
+        .timeline_row_policy_forbidden => "TimelineRowPolicyForbidden",
+        .timeline_row_policy_mutation_unsupported => "TimelineRowPolicyMutationUnsupported",
+        .timeline_row_policy_unsupported => "TimelineRowPolicyUnsupported",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
         .upstream_response_truncated => "UpstreamResponseTruncated",
@@ -3929,6 +3960,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .ha_read_only_standby => "HAReadOnlyStandby",
         .ha_promoted_standby_requires_primary_open => "HAPromotedStandbyRequiresPrimaryOpen",
         .ha_fenced_primary => "HAFencedPrimary",
+        .primary_fenced => "PrimaryFenced",
         .internal_failure => "InternalFailure",
         .not_leader => "NotLeader",
         .topology_changed => "TopologyChanged",
@@ -4489,6 +4521,24 @@ test "transaction capacity rejection retains a permanent public status" {
     const value = statusFromError(error.TransactionTooLarge);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), value.code);
     try std.testing.expectEqual(error.TransactionTooLarge, errorFromStatus(value));
+}
+
+test "durable policy rejections remain distinct from unrecorded errors" {
+    const errors = [_]anyerror{
+        error.TimelineRowPolicyDenied,
+        error.TimelineRowPolicyAuthenticationRequired,
+        error.TimelineRowPolicyCatalogChanged,
+        error.TimelineRowPolicyForbidden,
+        error.TimelineRowPolicyMutationUnsupported,
+        error.TimelineRowPolicyUnsupported,
+    };
+    for (errors, 1400..) |err, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+    }
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
@@ -5603,6 +5653,19 @@ test "storage capacity and resolver namespace errors survive compiled callbacks"
     inline for (.{ error.CapacityUnavailable, error.ResolverMergeNamespaceChange }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }
+}
+
+test "statement owner inspection preserves the missing store root enrollment prerequisite" {
+    const err = error.StatementStoreRootEnrollmentRequired;
+    const wire = statusFromError(err);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1399), wire.detail);
+    try std.testing.expectEqual(err, errorFromStatus(wire));
+    try std.testing.expectEqual(err, errorFromStableName("StatementStoreRootEnrollmentRequired").?);
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.retryable),
+        .detail = wire.detail,
+    }));
 }
 
 test "ranked and timeline callbacks retain typed owner failures" {

@@ -35,16 +35,46 @@ pub const Format = enum { raw, native };
 
 pub const Application = struct {
     format: Format = .raw,
+    protected_native: bool = false,
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        verify: *const fn (*anyopaque, u64, u64, [32]u8, u64) anyerror!void,
+        verify: *const fn (*anyopaque, u64, u64, [32]u8, u64, ?[32]u8) anyerror!void,
+        verify_checkpoint: ?*const fn (*anyopaque, u64, u64, [32]u8, u64, u64, u64, []const u8, *std.Io.Reader, [32]u8) anyerror!void = null,
+        verify_staged: ?*const fn (*anyopaque, u64, u64, u64, [32]u8, @import("../replication/return_image.zig").Image, [32]u8) anyerror!void = null,
         lookup: *const fn (*anyopaque, std.mem.Allocator, u64, [32]u8, u128, Invocation) anyerror!?ReturnedRequest,
     };
 
+    /// A usable protected mount can verify both the cut and every
+    /// subsequent checkpoint, including a received follower snapshot.
+    pub fn requireProtection(self: Application, protected: bool) !void {
+        if (protected != self.protected_native or
+            (protected and (self.format != .native or self.vtable.verify_staged == null or self.vtable.verify_checkpoint == null)))
+            return error.UnsupportedRaftReturnHost;
+    }
+
+    pub fn verifyReturnCheckpoint(self: Application, group: u64, cut: u64, plan: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+        if (!self.protected_native or self.format != .native or index <= cut) return error.UnsupportedRaftReturnHost;
+        const verify = self.vtable.verify_checkpoint orelse return error.UnsupportedRaftReturnHost;
+        try verify(self.ptr, group, cut, plan, index, term, size, manifest, input, expected_receipts);
+    }
+
+    pub fn verifyStagedNativeReturn(self: Application, group: u64, cut: u64, term: u64, digest: [32]u8, image: @import("../replication/return_image.zig").Image, expected_receipts: [32]u8) !void {
+        if (!self.protected_native or self.format != .native) return error.UnsupportedRaftReturnHost;
+        const verify = self.vtable.verify_staged orelse return error.UnsupportedRaftReturnHost;
+        try verify(self.ptr, group, cut, term, digest, image, expected_receipts);
+    }
+
     pub fn verifyRaftReturn(self: Application, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
-        try self.vtable.verify(self.ptr, group, cut, plan, applied);
+        if (self.protected_native or self.format != .raw) return error.UnsupportedRaftReturnHost;
+        try self.vtable.verify(self.ptr, group, cut, plan, applied, null);
+    }
+
+    pub fn verifyNativeRaftReturn(self: Application, group: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
+        if (self.format != .native or self.protected_native != (expected_receipts != null))
+            return error.UnsupportedRaftReturnHost;
+        try self.vtable.verify(self.ptr, group, cut, plan, applied, expected_receipts);
     }
 };
 
@@ -90,11 +120,17 @@ pub const Binding = struct {
     plan: handoff.ReturnPlan,
     authorized: [32]u8,
     application: Application,
+
+    pub fn find(items: []const Binding, group: u64) ?*const Binding {
+        for (items) |*item| if (item.plan.target_group == group) return item;
+        return null;
+    }
 };
 
 pub fn validateBindings(bindings: []const Binding) !void {
     for (bindings, 0..) |binding, i| {
         if (binding.plan.identified_rows and binding.application.format != .native) return error.WrongHandoffApplication;
+        try binding.application.requireProtection(binding.plan.protected_native);
         if (!std.mem.eql(u8, &try binding.plan.digest(), &binding.authorized)) return error.ConflictingHandoff;
         for (bindings[0..i]) |previous| {
             if (previous.plan.target_group == binding.plan.target_group) return error.ConflictingHandoff;
@@ -102,11 +138,50 @@ pub fn validateBindings(bindings: []const Binding) !void {
     }
 }
 
+/// The WAL owns a copy of the approved voter order. A checkpoint can
+/// advance the applied index, but cannot supply a replacement roster.
+pub const FixedRoster = struct {
+    group: u64,
+    voters: []const u64,
+
+    pub fn matches(self: FixedRoster, group: u64, conf: raft.core.ConfState) bool {
+        return group == self.group and self.voters.len != 0 and
+            std.mem.eql(u64, conf.voters, self.voters) and !conf.auto_leave and
+            conf.voters_outgoing.len == 0 and conf.learners.len == 0 and conf.learners_next.len == 0;
+    }
+
+    pub fn normal(entries: []const raft.core.Entry) bool {
+        for (entries) |entry| if (entry.entry_type != .normal) return false;
+        return true;
+    }
+
+    /// Check the live log just before Raft.step. Let Raft answer a stale
+    /// message or a mismatched prefix probe without consuming its entries.
+    pub fn admitsInbound(self: FixedRoster, engine: *const raft.core.raft.Raft, msg: raft.core.Message) bool {
+        if (msg.term < engine.hard_state.current_term) return true;
+        return switch (msg.msg_type) {
+            .append_entries => normal(msg.entries) or !engine.log.matchTerm(msg.log_index, msg.log_term),
+            .snapshot => if (msg.snapshot) |snapshot|
+                snapshot.metadata.index <= engine.log.committed or self.matches(engine.cfg.group_id, snapshot.metadata.conf_state)
+            else
+                false,
+            else => true,
+        };
+    }
+
+    pub fn requireReady(self: FixedRoster, group: u64, ready: raft.core.Ready) !void {
+        if (group != self.group or !normal(ready.entries) or !normal(ready.committed_entries))
+            return error.ConflictingHandoff;
+        if (ready.conf_state) |conf| if (!self.matches(group, conf)) return error.ConflictingHandoff;
+        if (ready.snapshot) |snapshot| if (!self.matches(group, snapshot.metadata.conf_state)) return error.ConflictingHandoff;
+    }
+};
+
 /// Holds the lifetime of the mounted WAL. Inspecting a preloaded projection
 /// never grants authority to mount a different or ordinary replica root.
 pub const Guard = struct {
     alloc: std.mem.Allocator,
-    group: u64,
+    roster: *const FixedRoster,
     plan: [32]u8,
     application: Application,
     downstream: ?raft.core.ProposalAdmission,
@@ -128,19 +203,16 @@ pub const Guard = struct {
     }
 
     pub fn lookup(self: *const Guard, request_id: u128, invocation: Invocation) !?ReturnedRequest {
-        return self.application.vtable.lookup(self.application.ptr, self.alloc, self.group, self.plan, request_id, invocation);
+        return self.application.vtable.lookup(self.application.ptr, self.alloc, self.roster.group, self.plan, request_id, invocation);
     }
 
     fn check(ptr: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {
         const self: *Guard = @ptrCast(@alignCast(ptr));
-        if (context.group_id != self.group) return error.ConflictingHandoff;
+        if (context.group_id != self.roster.group) return error.ConflictingHandoff;
+        // Only the voters staged by the authorized plan have a durable guard.
+        if (!FixedRoster.normal(context.proposed_entries)) return error.MembershipChangeFenced;
         for (context.proposed_entries) |entry| {
-            switch (entry.entry_type) {
-                // A new member must have a durable guard before it can vote.
-                // Only the voters staged by the authorized plan have one.
-                .conf_change, .conf_change_v2 => return error.MembershipChangeFenced,
-                .normal => if (entry.data.len == 0) continue,
-            }
+            if (entry.data.len == 0) continue;
             if (self.application.format == .native and context.origin != .local)
                 return error.ReturnRequestIdentityRequired;
             if (try request_identity.RaftRequest.decode(entry.data)) |request| {
@@ -191,7 +263,7 @@ test "returned statements require a local matching identity, unused key and exac
             pub fn deinit(_: @This(), _: std.mem.Allocator) void {}
         };
 
-        pub fn verifyNativeRaftReturn(_: *@This(), _: u64, _: u64, _: [32]u8, _: u64) !void {}
+        pub fn verifyNativeRaftReturn(_: *@This(), _: u64, _: u64, _: [32]u8, _: u64, _: ?[32]u8) !void {}
 
         pub fn raftReturnReceiptMatching(self: *@This(), _: std.mem.Allocator, group: u64, plan: [32]u8, id: u128, match: @import("../storage/data_raft_projection_wire.zig").ReturnReceiptMatch) !?Receipt {
             if (group != 2 or id != 11 or !std.mem.allEqual(u8, &plan, 8)) return error.ConflictingHandoff;
@@ -228,7 +300,7 @@ test "returned statements require a local matching identity, unused key and exac
     var fixture: Fixture = .{};
     var guard: Guard = .{
         .alloc = a,
-        .group = 2,
+        .roster = &.{ .group = 2, .voters = &.{ 1, 2, 3 } },
         .plan = @splat(8),
         .application = @import("../data/raft_return_writer.zig").nativeApplication(&fixture),
         .downstream = null,

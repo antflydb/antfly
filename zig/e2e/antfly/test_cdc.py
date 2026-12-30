@@ -41,7 +41,7 @@ from conftest import (
     wait_for_server,
     with_api_root,
 )
-from helpers import wait_until
+from helpers import precommit_batch_retry_delay, wait_until
 from port_reservations import find_free_port
 from test_hourly_statement import exact_hourly_total, fresh_roster, hourly_query_result
 
@@ -4593,7 +4593,8 @@ def _pressure_row_observation(client, table, index, timeout_s):
         return str(row.status_code)
     row.raise_for_status()
     assert row.status_code == 200
-    assert row.json().get("ordinal") == index, f"Wrong marker for row {index}"
+    marker = row.json().get("ordinal")
+    assert type(marker) is int and marker == index, f"Wrong marker for row {index}"
     return None
 
 
@@ -4630,7 +4631,9 @@ def _exercise_changefeed_pressure(
     cold_restart=None,
     write_group=None,
     observation_apis=(),
+    raft_writer=None,
 ):
+    assert raft_writer is None or write_group is None
     table = f"{api}/tables/{name}"
     observations = (table, *(f"{url}/tables/{name}" for url in observation_apis))
     feeds = f"{api}/changefeeds"
@@ -4643,11 +4646,12 @@ def _exercise_changefeed_pressure(
     ).json()
     path = f"{feeds}/{stalled['id']}"
     payload = "x" * (9 * 1024**2)
+    submitted = {}
 
     def write(index):
         def reconcile(reason):
             return _reconcile_pressure_write(
-                client, observations, index, reason, debug_logs
+                client, observations, index, f"{reason}, gateway={gateway}", debug_logs
             )
 
         body = {
@@ -4663,17 +4667,34 @@ def _exercise_changefeed_pressure(
         while True:
             remaining = deadline - time.monotonic()
             assert remaining > 0, f"Write {index} remained uncertain\n{debug_logs()}"
+            # A follower would have to forward another 9 MiB inside the
+            # Raft hop budget. Discovery is a routing hint, never permission
+            # to replay a request that might already have been admitted.
+            gateway = 0 if raft_writer is None else raft_writer(remaining)
+            assert type(gateway) is int and 0 <= gateway < len(observations)
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"Write {index} routing timed out\n{debug_logs()}"
+            submitted[index] = gateway
             try:
                 response = client.post(
-                    f"{table}/batch",
+                    f"{observations[gateway]}/batch",
                     headers=headers,
                     json=body,
+                    allow_redirects=False,
                     timeout=remaining,
                 )
             except (requests.ConnectionError, requests.Timeout) as error:
                 if headers is None:
                     return reconcile(error)
             else:
+                # Only a proven precommit refusal or abort permits another
+                # anonymous POST. In particular 404 reads never do.
+                if (
+                    headers is None
+                    and (delay := precommit_batch_retry_delay(response)) is not None
+                ):
+                    time.sleep(min(delay, max(0, deadline - time.monotonic())))
+                    continue
                 if (
                     response.status_code == 409
                     and headers is not None
@@ -4698,10 +4719,19 @@ def _exercise_changefeed_pressure(
             time.sleep(0.2)
         if response.status_code == 429:
             assert response.headers.get("Retry-After")
+            refusal = response.json()
+            assert (
+                isinstance(refusal, dict)
+                and refusal.get("code") == "table_backpressured"
+                and refusal.get("retryable") is True
+                and refusal.keys() <= {"code", "message", "retryable", "retry_after_ms"}
+            ), f"Unrecognized write backpressure for row {index}"
             return False
         if response.status_code == 409 and response.text == "write outcome unknown":
             return reconcile(response.text)
-        assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
+        assert 200 <= response.status_code < 300, (
+            f"Write {index}: HTTP {response.status_code} {response.text}\n{debug_logs()}"
+        )
         if headers is not None:
             assert response.json()["status"] == "committed", response.text
         return True
@@ -4746,11 +4776,14 @@ def _exercise_changefeed_pressure(
     if cold_restart is not None:
         # Reopen the entire retained prefix and its tail without a warm donor.
         # Verify markers through a different gateway without rewriting a row.
-        recovered = f"{cold_restart()}/tables/{name}"
+        recovery_apis = cold_restart()
+        assert len(recovery_apis) == len(observations) > 1
         deadline = time.monotonic() + 90
         for index in range(29):
+            other = (submitted[index] + 1) % len(recovery_apis)
+            recovered = f"{recovery_apis[other]}/tables/{name}"
             assert wait_until(
-                lambda index=index: (
+                lambda index=index, recovered=recovered: (
                     _pressure_row_observation(client, recovered, index, 5) is None
                 ),
                 timeout_s=max(0, deadline - time.monotonic()),

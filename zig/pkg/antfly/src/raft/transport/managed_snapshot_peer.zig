@@ -308,7 +308,9 @@ pub const Access = struct {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         if (self.directory_namespace) |namespace| {
             if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
-            hash.update("antfly/raft/directory-snapshot-peer/v1");
+            // A v1 directory peer persisted only the body. Require explicit
+            // agreement on carrying its sealed materialization witness too.
+            hash.update("antfly/raft/directory-snapshot-peer/v2");
             hash.update(&namespace);
         } else hash.update("antfly/raft/managed-snapshot-peer/nrsp4/v1");
         var fields: [10]u8 = undefined;
@@ -776,6 +778,14 @@ const Placement = @import("../reconciler.zig").PlacementIntent;
 /// Accept only a complete, single-slot handoff. The catalog stores all
 /// peers in each row and derives the learner from the replaying state.
 pub fn directoryReplacement(intents: []const Placement, group: u64) !?Replacement {
+    return directoryReplacementAt(intents, group, .replay);
+}
+
+pub const ReplacementStage = enum { replay, promotion };
+
+/// Only append admission may check promotion. A directory transfer still
+/// requires the original replaying learner, never a cutover-ready recipient.
+pub fn directoryReplacementAt(intents: []const Placement, group: u64, stage: ReplacementStage) !?Replacement {
     var source: ?Placement = null;
     var target: ?Placement = null;
     for (intents) |item| {
@@ -785,7 +795,8 @@ pub fn directoryReplacement(intents: []const Placement, group: u64) !?Replacemen
             .draining => if (source != null) return error.InvalidPrimaryKeyPolicyBinding else {
                 source = item;
             },
-            .replaying => if (target != null) return error.InvalidPrimaryKeyPolicyBinding else {
+            .replaying, .cutover_ready => {
+                if (target != null or (item.serving_state == .cutover_ready) != (stage == .promotion)) return error.InvalidPrimaryKeyPolicyBinding;
                 target = item;
             },
             else => return error.InvalidPrimaryKeyPolicyBinding,
@@ -1250,7 +1261,13 @@ test "directory replacement grants bind one replaying learner to the incumbent v
     rows[3].relocation_generation = 17;
     rows[3].relocation_source_node_id = 3;
     rows[3].relocation_source_store_id = 13;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryReplacementAt(&rows, 31, .promotion));
+    rows[3].serving_state = .cutover_ready;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryReplacement(&rows, 31));
+    const promoted_slot = (try directoryReplacementAt(&rows, 31, .promotion)).?;
+    rows[3].serving_state = .replaying;
     const change = (try directoryReplacement(&rows, 31)).?;
+    try t.expectEqualDeep(change, promoted_slot);
     const transfer: Transfer = .{ .group = 31, .from = 1, .to = 4, .generation = @splat(7) };
     var voters = [_]u64{ 3, 1, 2 };
     var learner = [_]u64{4};

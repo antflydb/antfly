@@ -36,7 +36,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 import test_cdc as cdc
-from helpers import PhaseTimings, wait_until
+from helpers import PhaseTimings, precommit_batch_retry_delay, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 pg_cdc_source = cdc.pg_cdc_source
@@ -298,6 +298,14 @@ def parse_owner_control(body, path):
     return control
 
 
+_INITIAL_FK_BARRIERS = {
+    "initial_fk_child_receipt": "child_provisioned",
+    "initial_fk_parent_receipt": "parent_staged",
+    "initial_fk_activated": "parent_acknowledged",
+    "initial_fk_released": "publish_child",
+}
+
+
 class ResolutionEvidence:
     """Correlate owner attempts without logging request data or raw replies."""
 
@@ -488,6 +496,9 @@ class ResolutionEvidence:
 class OwnerLinkFault:
     def __init__(self, window):
         self.window = window
+        self.index_routes = ()
+        self.index_validation = None
+        self.index_budget = None
         self.lock = threading.Lock()
         self.healed = False
         self.data_procs_after_heal = ()
@@ -849,7 +860,57 @@ class OwnerLinkFault:
             ):
                 self.committed_decisions.add(txn_id)
 
+    def hold_index_claims(self, groups, physical):
+        assert self.window == "index_source"
+        with self.lock:
+            self.index_routes = tuple(
+                f"/internal/v1/groups/{g}/tables/{quote(physical, safe='')}/relational-index-claims"
+                for g in groups
+            )
+
+    def advance_to_validation(self, table_id, physical, group, publication):
+        # Atomically resume claim delivery while withholding the worker's
+        # validation only for one owner of this exact pending publication.
+        path = f"/internal/v1/groups/{group}/tables/{quote(physical, safe='')}/relational-index-control"
+        with self.lock:
+            assert self.index_routes and not self.healed
+            self.index_routes = ()
+            self.hits.clear()
+            self.index_validation = (path, table_id, group, publication)
+
+    def index_control(self, path, body):
+        # Never decode claims, source batches or unrelated requests. The
+        # validation envelope has a hard 4 KiB control-protocol bound.
+        with self.lock:
+            expected = self.index_validation
+            if self.healed or expected is None or path != expected[0]:
+                return {"_fault_path": path}
+        if len(body) > 4096:
+            return {}
+        try:
+            request = json.loads(body)
+            if request["operation"] != "validate":
+                return {}
+            plan = request["id"]
+            if not isinstance(plan, (str, list)):
+                return {}
+            raw = plan.encode() if isinstance(plan, str) else bytes(plan)
+            scope = (path, request["table_id"], request["group_id"], raw)
+            if scope != expected:
+                return {}
+            return {"_index_validation": scope, "_budget": request["build_budget"]}
+        except (TypeError, KeyError, ValueError):
+            return {}
+
+    def validation_budget(self):
+        with self.lock:
+            return self.index_budget
+
     def matches(self, body):
+        if self.window == "index_source":
+            if self.index_validation is not None:
+                return body.get("_index_validation") == self.index_validation
+            return body.get("_fault_path") in self.index_routes
         if self.window == "identified_graph_admission":
             if not body.get("_fault_path", "").endswith("/system-catalog"):
                 return False
@@ -863,12 +924,8 @@ class OwnerLinkFault:
             return body.get("_fault_path", "").endswith(
                 "/restore-parent-activation"
             ) and not body.get("acknowledge", False)
-        if self.window in ("initial_fk_parent_receipt", "initial_fk_child_receipt"):
-            action = (
-                "parent_staged"
-                if self.window == "initial_fk_parent_receipt"
-                else "child_provisioned"
-            )
+        if self.window in _INITIAL_FK_BARRIERS:
+            action = _INITIAL_FK_BARRIERS[self.window]
             return (
                 body.get("_fault_path", "").endswith("/system-catalog")
                 and body.get("fk_initial_create_mutate", {}).get("action") == action
@@ -980,6 +1037,8 @@ class OwnerLinkFault:
                 return False
             if self.healed or not self.matches(body):
                 return False
+            if self.window == "index_source" and self.index_validation is not None:
+                self.index_budget = body["_budget"]
             self.hits.add(index)
             return True
 
@@ -2465,7 +2524,7 @@ def dag_work_links(request, monkeypatch):
     ):
         yield None
         return
-    yield from _proxy_links(request, monkeypatch, DagWorkProbe(), peers_only=True)
+    yield from _proxy_links(params, monkeypatch, DagWorkProbe(), peers_only=True)
 
 
 class StatementMergeFault(OwnerLinkFault):
@@ -2606,7 +2665,14 @@ def test_statement_merge_interruption_tracks_remote_pages_or_colocated_receiver_
 
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
-    if request.param in (
+    yield from inject_owner_link_fault(
+        request.param, request.node.callspec.params, monkeypatch
+    )
+
+
+def inject_owner_link_fault(window, params, monkeypatch):
+    """Install the same transport gate for fixed and parameterized fault cases."""
+    if window in (
         "backup_shard_reply",
         "backup_pin_reply",
         "backup_release_reply",
@@ -2615,41 +2681,38 @@ def owner_link_fault(request, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
-    elif request.param == "partition_child_receipt":
+    elif window == "partition_child_receipt":
         fault_type = PartitionBirthFault
-    elif request.param in ("ocr_decoder", "ocr_stage"):
+    elif window in ("ocr_decoder", "ocr_stage"):
         fault_type = OcrPublicationFault
-    elif request.param.startswith("cdc_"):
+    elif window.startswith("cdc_"):
         fault_type = CdcUploadFault
-    elif request.param == "guarded_adoption":
+    elif window == "guarded_adoption":
         fault_type = GuardedAdoptionFault
-    elif request.param in ("merge_page", "successor"):
+    elif window in ("merge_page", "successor"):
         fault_type = StatementMergeFault
-    elif request.param == "dag_activation_source_fences":
+    elif window == "dag_activation_source_fences":
         fault_type = DagActivationFenceProbe
     else:
         fault_type = OwnerLinkFault
-    yield from _proxy_links(request, monkeypatch, fault_type(request.param))
+    yield from _proxy_links(params, monkeypatch, fault_type(window))
 
 
-def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
-    params = request.node.callspec.params
+def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
+    window = fault.window
     proxy_raft = (
         peers_only
         or params.get("crash") == "raft_quorum"
-        or fault.window
-        in (
-            "initial_fk_child_provision",
-            "ocr_decoder",
-            "ocr_stage",
-        )
+        or window in ("initial_fk_child_provision", "ocr_decoder", "ocr_stage")
     )
-    proxy_catalog = fault.window in (
-        "identified_graph_admission",
-        "partition_child_receipt",
-        "initial_fk_parent_receipt",
-        "initial_fk_child_provision",
-        "initial_fk_child_receipt",
+    proxy_catalog = (
+        window
+        in (
+            "identified_graph_admission",
+            "initial_fk_child_provision",
+            "partition_child_receipt",
+        )
+        or window in _INITIAL_FK_BARRIERS
     )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
@@ -2699,7 +2762,11 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
                 if is_owner and self.command == "POST" and "/internal/" in self.path:
                     # Test-only metadata: the original wire bytes below
                     # are forwarded unchanged to the actual owner.
-                    control = parse_owner_control(body, self.path)
+                    control = (
+                        fault.index_control(self.path, body)
+                        if fault.window == "index_source"
+                        else parse_owner_control(body, self.path)
+                    )
                     if isinstance(fault, CdcUploadFault) and fault.upload(control):
                         control["_replay_target"] = (
                             index,
@@ -2794,7 +2861,7 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
                     with send(body) as response:
                         if isinstance(fault, DagActivationFenceProbe) and response.ok:
                             fault.probe(control, body, send, before=False)
-                        if is_owner:
+                        if is_owner and fault.window != "index_source":
                             fault.observe_response(index, control, response)
                             if (
                                 response.status_code == 200
@@ -2938,6 +3005,9 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
             return result
 
         monkeypatch.setattr(backups.ThreeByThreeBackupCluster, "_data_command", command)
+        if fault.window == "index_source":
+            yield fault
+            return
         try:
             yield fault
         finally:
@@ -2993,6 +3063,112 @@ def test_backup_checkpoint_dispatch(
     _exercise_backup_owner_reply(
         faulted_merge_cluster, owner_link_fault, "native", coordinator_role
     )
+
+
+def _backup_freeze_retry_at(response):
+    delay = precommit_batch_retry_delay(response)
+    assert (
+        delay is not None
+        and "X-Antfly-Raft-Batch-Outcome" not in response.headers
+        and "X-Antfly-Raft-Mutation-Outcome" not in response.headers
+    ), (response.status_code, response.text)
+    return time.monotonic() + delay
+
+
+def _backup_freeze_batch(session, apis, table, mutation, *, timeout_s, ready_at=0):
+    # Only a definite precommit refusal permits another probe. A 409 is
+    # the freeze observation itself and must reach the caller immediately.
+    deadline = time.monotonic() + timeout_s
+    attempt = 0
+    while True:
+        assert ready_at < deadline, "backup freeze retry exceeds submission deadline"
+        if (delay := ready_at - time.monotonic()) > 0:
+            time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "backup freeze submission timed out"
+        api = apis[attempt % len(apis)]
+        response = session.post(
+            f"{api}/tables/{table}/batch",
+            json=mutation,
+            timeout=min(15, remaining),
+            allow_redirects=False,
+        )
+        if response.status_code != 503:
+            return api, response
+        ready_at = _backup_freeze_retry_at(response)
+        attempt += 1
+
+
+def test_backup_freeze_batch_respects_backoff_and_reuses_frozen_gateway(monkeypatch):
+    from unittest.mock import Mock
+
+    now = 0.0
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+    refused = requests.Response()
+    refused.status_code = 503
+    refused._content = (
+        b'{"code":"transaction_precommit_read_unavailable",'
+        b'"retryable":true,"retry_after_ms":1250}'
+    )
+    frozen = requests.Response()
+    frozen.status_code = 409
+    frozen._content = b'{"code":"integrity_topology_busy","retryable":true}'
+    committed = requests.Response()
+    committed.status_code = 201
+    session = Mock(spec_set=["post"])
+    session.post.side_effect = [refused, frozen, refused, committed]
+    mutation = {"inserts": {"doc:2": {"title": "after cancellation"}}}
+    apis = ("http://a", "http://b")
+    api, blocked = _backup_freeze_batch(session, apis, "t", mutation, timeout_s=30)
+    assert api == apis[1] and blocked is frozen and now == 1.25
+    resume_at = _backup_freeze_retry_at(blocked)
+    advance(0.25)  # Simulate cleanup consuming part of the backoff.
+    _, resumed = _backup_freeze_batch(
+        session, (api,), "t", mutation, timeout_s=15, ready_at=resume_at
+    )
+    assert resumed is committed and now == 3.5
+    calls = session.post.call_args_list
+    assert [c.args[0] for c in calls] == [
+        f"{url}/tables/t/batch" for url in (apis[0], api, api, api)
+    ]
+    assert [c.kwargs["timeout"] for c in calls] == [15, 15, 14.25, 13]
+    assert all(
+        c.kwargs["json"] == mutation and not c.kwargs["allow_redirects"] for c in calls
+    )
+
+
+def test_backup_freeze_batch_never_replays_uncertain_or_expired_attempts(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    refusal = {"code": "transaction_precommit_read_unavailable", "retryable": True}
+    for body in (
+        b"write unavailable",
+        {"retryable": True},
+        refusal | {"transaction_id": "t"},
+        refusal | {"mutation_outcome": "unknown"},
+        refusal | {"catalog_receipt": {}},
+        refusal | {"retry_after_ms": 30000},
+    ):
+        response = requests.Response()
+        response.status_code = 503
+        response._content = (
+            body if isinstance(body, bytes) else json.dumps(body).encode()
+        )
+        session = Mock(spec_set=["post"])
+        session.post.return_value = response
+        with pytest.raises(AssertionError):
+            _backup_freeze_batch(
+                session, ("http://a", "http://b"), "t", {}, timeout_s=30
+            )
+        session.post.assert_called_once()
 
 
 def _exercise_backup_owner_reply(
@@ -3085,35 +3261,12 @@ def _exercise_backup_owner_reply(
                 assert not list(cluster.root.rglob("cohort-pin-*"))
                 doc = {"title": "after cancellation"}
                 mutation = {"inserts": {"doc:2": doc}, "sync_level": "write"}
-                responses = {}
-
-                def frozen_gateway():
-                    # A gateway without a usable route during failover can
-                    # reject before admission. Require an explicit freeze
-                    # and retry the write on the same gateway after cleanup.
-                    for api in cluster.data_api_urls:
-                        blocked = session.post(
-                            f"{api}/tables/{table}/batch", json=mutation, timeout=15
-                        )
-                        responses[api] = (blocked.status_code, blocked.text)
-                        if (
-                            blocked.status_code == 503
-                            and blocked.text.strip() == "write unavailable"
-                        ):
-                            continue
-                        assert blocked.status_code == 409, responses
-                        assert blocked.headers.get("content-type", "").startswith(
-                            "application/json"
-                        ), responses
-                        assert blocked.json()["code"] == "integrity_topology_busy", (
-                            responses
-                        )
-                        return api
-                    return None
-
-                api = wait_until(frozen_gateway, timeout_s=30)
-                assert api, (responses, cluster.debug_logs())
-                batch = f"{api}/tables/{table}/batch"
+                api, blocked = _backup_freeze_batch(
+                    session, cluster.data_api_urls, table, mutation, timeout_s=30
+                )
+                assert blocked.status_code == 409, blocked.text
+                assert blocked.json()["code"] == "integrity_topology_busy"
+                resume_at = _backup_freeze_retry_at(blocked)
                 owner_link_fault.heal()
                 expire(reservation)
                 node_id = cluster.data_node_ids[index]
@@ -3130,7 +3283,10 @@ def _exercise_backup_owner_reply(
                 assert wait_until(cancelled, timeout_s=30), cluster.debug_logs()
                 assert not aggregate_path.exists()
                 assert not reservation.exists()
-                resumed = session.post(batch, json=mutation, timeout=15)
+                # Reuse only the gateway that demonstrated the freeze.
+                _, resumed = _backup_freeze_batch(
+                    session, (api,), table, mutation, timeout_s=15, ready_at=resume_at
+                )
                 assert resumed.status_code == 201, resumed.text
                 assert resumed.json()["status"] == "committed"
                 assert resumed.json()["inserted"] == 1

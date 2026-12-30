@@ -210,6 +210,10 @@ pub const Primary = struct {
         while (true) {
             var entry = (try self.log.entryAt(self.alloc, lsn)) orelse return error.WalNoLongerRetained;
             defer entry.deinit(self.alloc);
+            // A previous publisher can have the same payload at the same
+            // LSN. Never append or acknowledge across a foreign WAL prefix.
+            if (entry.record.cluster_id != self.identity.cluster_id or entry.record.timeline_id != self.identity.timeline_id or
+                entry.record.epoch != self.identity.epoch) return error.PrimaryFenced;
             if (entry.record.kind == kind and (codec == null or entry.record.payload_codec == codec.?) and
                 entry.record.shard_id == shard_id and
                 entry.record.table_id == table_id and

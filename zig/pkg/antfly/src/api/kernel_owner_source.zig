@@ -431,7 +431,29 @@ test "retained read client search cohort drains a statement owner after the last
     try std.testing.expectEqual(1, source.entries.items.len);
     try std.testing.expectEqual(1, right.entry.active_users);
     try std.testing.expectEqualStrings("docs", name);
-    right.deinit();
+
+    // The remaining cursor belongs to the remote registry. Closing it must
+    // signal cancellation immediately, but an in-flight page still needs the
+    // exact physical generation until it discards its result and returns.
+    const reads = @import("../storage/retained_read_registry.zig");
+    const Close = struct {
+        fn release(raw: *anyopaque) void {
+            const owner: *Source.Lease = @ptrCast(@alignCast(raw));
+            owner.deinit();
+        }
+    };
+    var cancelled = std.atomic.Value(bool).init(false);
+    var registry = try reads.Registry.init(a, std.testing.io, 1, 1, 1, 100);
+    defer registry.deinit();
+    const scope = reads.Scope{ .principal = @splat(2), .authorization_revision = 3, .table_id = 1, .group_id = 1, .topology_revision = 2, .schema_version = 0 };
+    const token = try registry.insert(scope, 9, 1, 50, .{ .ptr = &right, .kind = .cursor, .close = Close.release, .cancellation = &cancelled });
+    var page = try registry.borrow(token, scope, .cursor, 2);
+    defer page.deinit();
+    try registry.close(token, scope);
+    try std.testing.expect(cancelled.load(.acquire));
+    try std.testing.expectError(error.RetainedReadExpired, page.validate(3));
+    try std.testing.expectEqual(1, source.entries.items.len);
+    page.deinit();
     right.deinit();
     try std.testing.expectEqual(0, source.entries.items.len);
 }
@@ -3095,6 +3117,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.readers) |readers| {
                 if (readers.refs.fetchSub(1, .acq_rel) != 1) return;
                 const a = self.source.alloc;
+                // Native views own their storage through final destruction.
+                // Release only the logical admission after the last borrow.
                 if (readers.table.ptr != self.entry.table_name.ptr) a.free(readers.table);
                 a.destroy(readers);
             }
@@ -5351,6 +5375,16 @@ pub const ProvisionedKernelOwnerSource = struct {
                 },
                 else => {},
             };
+            if (decoded.participant_effect == .frozen_prepare and !decoded.registry) {
+                // Raw principal errors can precede persistence. Only the
+                // storage owner's ordered denial completes this slot.
+                const Rejection = @import("antfly_local_sources").storage_db_apply_receipts.visibility.Rejection;
+                if (Rejection.recordedPolicyFailure(err)) |denied| {
+                    decoded.control_rejection = denied;
+                    lease.entry.apply_handoff_until_ns.store(0, .release);
+                    return;
+                }
+            }
             if (decoded.registry or (decoded.rows != null and decoded.rows.?.req.dag_source_fence != null)) {
                 // Only the storage owner can attest that this exact slot
                 // and its rejected outcome have been persisted together.
@@ -12281,6 +12315,18 @@ pub const ProvisionedKernelOwnerSource = struct {
             .begin, .cancel, .stage_parent_retirement, .activate_parent_retirement, .acknowledge_parent_retirement => {},
             else => return error.InvalidBatchRequest,
         }
+        return self.applyNativeRestoreControl(alloc, group, table, expected, command, context);
+    }
+
+    /// The receiver has rejoined this exact fence to a live schema-only
+    /// overwrite. Construct its isolated command here, never from batch JSON.
+    pub fn applyNativeSnapshotFence(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence, cancel: bool, context: request_operation.RequestContext) !void {
+        if (expected.kind != .unlogged or fence.role != .backup_snapshot or fence.owner_group_id != group or fence.peer_group_id != group)
+            return error.RestoreStagingScopeChanged;
+        return self.applyNativeRestoreControl(alloc, group, table, expected, .{ .fence = fence, .action = if (cancel) .cancel else .begin }, context);
+    }
+
+    fn applyNativeRestoreControl(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, command: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command, context: request_operation.RequestContext) !void {
         const normalized = try platformDeadlineContext(context);
         if (self.replication_write_gate) |gate| try gate.check();
         var lease = try self.acquireControlWithControls(group, table, .{ .allow_deferred_catalog = true, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });

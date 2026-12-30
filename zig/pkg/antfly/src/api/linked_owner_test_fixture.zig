@@ -23,6 +23,54 @@ const services = @import("../storage/kernel_runtime_services.zig");
 const test_allocator = std.testing.allocator;
 const read_gate = @import("../raft/read_gate.zig");
 
+/// The fixture is the cluster administrator for this disposable deployment.
+/// Registration only advertises a key; it must not silently approve a root.
+/// Use the real signed enrollment and Raft apply path before campaigns need it.
+pub fn enrollOwnedTestRoot(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    metadata: *@import("../metadata/runtime.zig").Server,
+    data: *@import("../data/runtime.zig").DataServer,
+    root_dir: []const u8,
+) !void {
+    const local = @import("antfly_local_sources");
+    const enrollment = @import("../metadata/store_root_enrollment.zig");
+    const keys = local.storage_db_root_signing_identity;
+    var root = try keys.load(alloc, io, root_dir);
+    defer std.crypto.secureZero(u8, &root.seed);
+    const registration = data.store_registration orelse return error.StoreRegistrationUnavailable;
+    const identity: enrollment.Identity = .{
+        .metadata_incarnation = try metadata.server.svc.metadataIncarnation() orelse return error.MetadataIncarnationUnavailable,
+        .node_id = registration.node_id,
+        .store_id = registration.store_id,
+        .root_incarnation = root.root_incarnation,
+        .public_key = root.public_key,
+    };
+
+    const enrollment_http = @import("store_root_enrollment_http.zig");
+    var pq = try keys.preparePqIdentity(alloc, io, root_dir);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const encoded = try enrollment_http.encodePqEnrollmentAlloc(alloc, identity, root, pq);
+    defer alloc.free(encoded);
+    const envelope = try std.json.parseFromSlice(enrollment_http.Request, alloc, encoded, .{});
+    defer envelope.deinit();
+    const approval = try envelope.value.toDomain();
+    const source = @import("http_server.zig").StatusSource.fromMetadataHttpService(metadata.server.svc);
+    const platform = @import("antfly_platform");
+    const context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform.time.monotonicNs() +| 15 * std.time.ns_per_s };
+    const response = source.systemCatalog(alloc, context, .{ .store_root_enroll = approval }) catch |err| switch (err) {
+        error.MetadataMutationOutcomeUnknown => null,
+        else => return err,
+    };
+    if (response) |bytes| alloc.free(bytes);
+    // Unknown admission is observed, not replayed or assumed successful.
+    const observed = try source.systemCatalog(alloc, context, .{ .store_root_enrollment_status = approval.identity });
+    defer alloc.free(observed);
+    var confirmed = try std.json.parseFromSlice(enrollment.Identity, alloc, observed, .{});
+    defer confirmed.deinit();
+    try std.testing.expectEqualDeep(approval.identity, confirmed.value);
+}
+
 pub const Bound = struct {
     context: client.Context,
     source: *table_writes.ProvisionedTableWriteSource,

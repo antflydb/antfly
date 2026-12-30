@@ -955,6 +955,9 @@ pub const Client = struct {
         });
         defer response.deinit(alloc);
         if (response.status != 200 and response.status != 206) return statusError(&response);
+        if (opts.if_match_etag) |expected| {
+            if (!types.sameEntityTag(expected, response.etag)) return error.PreconditionFailed;
+        }
         var metadata = try metadataAlloc(alloc, bucket, key, opts.version_id, &response, response.body.len);
         errdefer metadata.deinit(alloc);
         const body = response.body;
@@ -1703,6 +1706,25 @@ test "azure conditional writes map every lost race to a precondition failure" {
     try client.deleteObject("box", "dir/a b", .{ .if_match_etag = "0x1" });
     try std.testing.expectError(error.FileNotFound, client.deleteObject("box", "dir/a b", .{}));
     try std.testing.expectError(error.InvalidArgument, client.putObject("box", "k", "v", .{ .if_match_etag = "*" }));
+    try std.testing.expectEqual(fake.steps.len, fake.next);
+}
+
+test "azure rejects a successful conditional read without matching response evidence" {
+    const url = "https://acct.blob.core.windows.net/box/k";
+    var fake = FakeTransport{ .steps = &.{
+        .{ .method = .GET, .url = url, .status = 200, .response_body = "current", .etag = "\"another\"" },
+        .{ .method = .GET, .url = url, .status = 206, .response_body = "x", .etag = "W/\"pinned\"" },
+        .{ .method = .GET, .url = url, .status = 206, .response_body = "x" },
+    } };
+    var azure = try testClient(std.testing.allocator, &fake);
+    defer azure.deinit();
+    var client = azure.client();
+    for (fake.steps, 0..) |_, index| {
+        try std.testing.expectError(error.PreconditionFailed, client.getObject("box", "k", .{
+            .if_match_etag = "pinned",
+            .range = if (index == 0) null else .{ .offset = 1, .length = 1 },
+        }));
+    }
     try std.testing.expectEqual(fake.steps.len, fake.next);
 }
 

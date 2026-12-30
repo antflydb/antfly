@@ -725,7 +725,10 @@ antfly_error_code antfly_db_graph_write_status_json(antfly_db *db, antfly_slice 
  * Dropped table IDs are never reused. The root document table is "default". */
 /* Install trusted, process-local authority on a directory database. Options
  * carry database, issuer, file_keyring, optional field_keyring, auth_revision
- * and catalog_epoch. Keep the signer secret outside ordinary request data.
+ * and catalog_epoch. Optional document_limits sets memory_bytes and
+ * decryption_bytes for point reads. sql_limits bounds relational SELECTs.
+ * Disk spill requires sql_limits.encrypted_spill with directory and max_bytes.
+ * Keep the signer secret outside ordinary request data.
  * Publish credential revocations before admitting a new statement. */
 antfly_error_code antfly_db_set_protected_table_authority(antfly_db *db, antfly_slice options_json, antfly_slice signing_secret);
 antfly_error_code antfly_db_set_protected_table_revisions(antfly_db *db, uint64_t auth_revision, uint64_t catalog_epoch);
@@ -772,18 +775,47 @@ antfly_error_code antfly_db_protected_verify_retired_file(antfly_db *db, antfly_
  * an empty digest and the authenticated reservation fence. The JSON result
  * is true if the file was removed and false if the path was already absent. */
 antfly_error_code antfly_db_protected_reclaim_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix, antfly_slice envelope_sha256, antfly_buffer *out_removed_json);
+/* Bound a predecessor action by a positive uint32 timeout_ms. Supply
+ * action "verify", "dependencies" or "reclaim" and version (null for the
+ * original file or 32 lowercase hex digits). Only reclaim accepts the
+ * 64-digit lowercase envelope_sha256. Returns true, dependency JSON or
+ * the usual removal boolean. Release the response with antfly_buffer_free. */
+antfly_error_code antfly_db_protected_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_json);
 /* Operator-only rotation. request_json specifies scope "file" or "field"
  * and a staged key_id in the corresponding mounted keyring. Retry a file
  * rotation with the same key ID, or pass cancel=true before catalog
- * cutover. Returns a JSON boolean indicating a change. */
+ * cutover. Optional timeout_ms is a positive uint32 checked at safe
+ * boundaries. Returns a JSON boolean indicating a change. */
 antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_changed_json);
-/* Advance a bounded, restartable managed field data-key replacement. */
+/* Advance a bounded, restartable managed field data-key replacement.
+ * With stage_only=true, use after_rows=0 on the first copy, then the last
+ * acknowledged rows_copied. Keep max_rows (1..256) fixed across retries.
+ * A completed stage reports staged_file_id without publishing. To verify
+ * the sealed copy or publish it, replace after_rows with verified_successor
+ * containing that file_id and rows_copied. Omit stage_only to publish.
+ * Outside cancellation, copy_limits can bound one call as documented
+ * for antfly_db_protected_stage_plaintext_page. */
 antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_progress_json);
 /* Offline import from a detached single-table Lite file. Requires the operator
  * secret, a new protected table name and the source SHA-256 in hexadecimal. */
 antfly_error_code antfly_db_protected_migrate_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
 /* Verify and reserve the same import without publishing it. */
 antfly_error_code antfly_db_protected_stage_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_buffer *out_receipt_json);
+/* Pass a fresh 32-character lowercase hex operation_id per bounded import.
+ * Copy up to max_rows (1..256) after the last acknowledged after_rows.
+ * An exact retry observes the already durable cursor. Only verified=true
+ * identifies a closed, checked candidate eligible for publication.
+ * Optional copy_limits accepts timeout_ms (1..4294967295, cooperative)
+ * and max_batch_bytes (1..2097152 key and ciphertext bytes per batch).
+ * Limits may vary on retry, independently of the durable copy window. */
+antfly_error_code antfly_db_protected_stage_plaintext_page(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice source_path, antfly_slice source_sha256, antfly_slice window_json, antfly_buffer *out_receipt_json);
+/* Recheck a verified reservation without opening any plaintext source.
+ * Pass table_id, file_id, stage_id, operation_id (nullable), source_sha256,
+ * file_sha256 and rows from the pending reservation plus a publish boolean.
+ * IDs and digests use lowercase hexadecimal, table_id and rows are integers.
+ * Optional timeout_ms bounds the work before atomic publication begins.
+ * A missing, incomplete or replaced reservation can never initiate a copy. */
+antfly_error_code antfly_db_protected_finish_plaintext(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice schema_json, antfly_slice request_json, antfly_buffer *out_receipt_json);
 /* Authenticated migration reservations, including entries awaiting keys. */
 antfly_error_code antfly_db_protected_pending_migrations(antfly_db *db, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Cancel an incomplete copy by the 32-character hexadecimal candidate ID. Verified jobs cannot be cancelled. */

@@ -39,7 +39,7 @@ pub fn add(
     vopr: *std.Build.Module,
     artifacts: runtime.RuntimeArtifacts,
 ) Result {
-    const owner_filter = b.option([]const u8, "storage-owner-test-filter", "Compile and run one matching storage owner test subset");
+    const owner_filter = b.option([]const []const u8, "storage-owner-test-filter", "Compile and run matching storage owner tests (repeatable)");
     const source_filter = b.option([]const []const u8, "storage-owner-source-test-filter", "Compile and run matching provisioned storage owner tests");
     const test_metadata = @import("../../../lib/build_info/build_support.zig").create(b, .{
         .root = b.path("lib/build_info"),
@@ -73,7 +73,7 @@ pub fn add(
                 .name = if (index == 0) "storage-owner-tests" else if (index == 1) "storage-owner-source-tests" else "storage-owner-enrichment-tests",
                 .root_module = module,
                 .filters = if (index == 0 and owner_filter != null)
-                    &.{owner_filter.?}
+                    owner_filter.?
                 else if (index == 1 and source_filter != null)
                     source_filter.?
                 else if (index == 1)
@@ -250,7 +250,7 @@ pub fn add(
     const handoff_tests = @import("linked_tests.zig").add(b, .{
         .name = "storage-owner-handoff-reopen-tests",
         .root_module = physical_module,
-        .filters = &.{ "storage owner QuePaxa enrollment", "storage owner synced WAL append survives", "storage owner handoff receipt survives shared-context hidden to public reopen", "storage owner Raft schema controls cross the checked archive", "storage owner native schema controls cross the checked archive", "storage owner durable catalog cold open", "storage owner legacy terminal resolution" },
+        .filters = &.{ "frozen read pins serving and archive generations", "storage owner QuePaxa enrollment", "storage owner synced WAL append survives", "storage owner handoff receipt survives shared-context hidden to public reopen", "storage owner Raft schema controls cross the checked archive", "storage owner native schema controls cross the checked archive", "storage owner durable catalog cold open", "storage owner legacy terminal resolution" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     handoff_tests.executable.root_module.addObject(test_metadata.object);

@@ -303,6 +303,10 @@ pub const native_reporter_restart_version: u16 = 145;
 pub const native_owner_binding_version: u16 = 145;
 pub const sql_column_transform_version: u16 = 143;
 pub const fk_generation_column_addition_version: u16 = 142;
+/// The first mainline cohort with the SQL catalog lifecycle decoders
+/// advertised 250. Their wire revisions overlap unrelated released
+/// protocols through 100 and cannot serve as voter capability evidence.
+pub const sql_catalog_lifecycle_decoder_version: u16 = 250;
 pub const sql_row_policy_intent_version: u16 = 141;
 pub const sql_deferred_check_validation_version: u16 = 140;
 pub const initial_fk_checks_catalog_version: u16 = 140;
@@ -317,13 +321,20 @@ pub const index_publication_head_version: u16 = 154;
 pub const index_delivery_version: u16 = 218;
 /// Metadata replicas must validate ASCH/reader profile 34 before admitting it.
 pub const clock_defaults_reader_version: u16 = 148;
+/// Raise new registrations, publications and active reader floors to
+/// the same SQL reader cohort used by current heartbeat reports. Released
+/// v100 catalogs do not understand ASCH, even the earlier profiles. Keep
+/// the historical activation thresholds for reading committed metadata.
+pub const schema_reader_admission_version: u16 = clock_defaults_reader_version;
 pub const schema_reader_publication_version: u16 = 84;
 pub const schema_reader_floor_version: u16 = 83;
 pub const schema_reader_capability_version: u16 = 82;
 pub const index_publication_admission_version: u16 = 154;
 pub const checks_catalog_identity_version: u16 = 80;
-/// Decoder floor for occupancy-capable reconciliation and name admission.
+/// Fixed AFRI01 occupancy proof revision, also used to replay existing entries.
 pub const constraint_occupancy_version: u16 = 79;
+/// New proposals need the actual occupancy decoder on every protected voter.
+pub const constraint_occupancy_decoder_version: u16 = sql_catalog_lifecycle_decoder_version;
 pub const resolver_namespaces_version: u16 = 166;
 /// Published SQL completion ownership from main; do not renumber these floors.
 pub const index_aliases_version: u16 = 90;
@@ -411,8 +422,6 @@ pub const fenced_initial_create_version: u16 = 265;
 pub const agent_placement_version: u16 = 266;
 /// Hosts require the destination's committed source binding before dispatch.
 pub const bound_agent_placement_version: u16 = 267;
-/// All voters must decode the atomic native return placement command.
-pub const native_return_cutover_version: u16 = consensus_proof_version;
 /// Reserves one physical successor plan per QuePaxa predecessor epoch.
 pub const quepaxa_successor_plan_version: u16 = 270;
 // QuePaxa's restore admission uses decoder versions 271 through 273.
@@ -638,14 +647,20 @@ pub const index_command_fence_version: u16 = 393;
 /// A superseding native boot can record lost native work before its old
 /// owner is retired. Every metadata voter must understand the loss record.
 pub const lost_native_settlement_version: u16 = 394;
-/// Earlier pre-release decoders lack the complete two-parent cut or
-/// the prepared registry's indivisible visibility decision.
-pub const statement_version: u16 = 399;
+/// New native returns require every voter to understand the protected cut
+/// and its retained receipt. Historical clear entries keep their decoder.
+pub const native_return_cutover_version: u16 = 400;
+/// Private UNLOGGED foreign keys register the child's initial binding in
+/// the boot lifetime directory before acquiring parent generations.
+pub const native_fk_lifetime_version: u16 = 401;
+/// Require every new statement voter to understand dual-pin proofs and
+/// their paged witnesses, including the two-parent publication decision.
+pub const statement_version: u16 = 402;
 /// Scoped CDC checkpoints retain the provider commit time and the
 /// observation of destination completion in the same catalog transition.
 pub const stream_progress_version: u16 = @import("source_control.zig").stream_progress_protocol_version;
 /// Stateless prepared decisions spanning activated and ordinary ranges.
-pub const mixed_statement_version: u16 = 401;
+pub const mixed_statement_version: u16 = 404;
 pub const current_version: u16 = mixed_statement_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
@@ -946,6 +961,14 @@ test "metadata raft apply store statement frontier mounted split requires statem
     }, .{});
     defer a.free(old);
     try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, old));
+    // A named vote from a pre-proof decoder is not reusable, even if
+    // every voter and the numeric floor for another feature match.
+    for ([_]u16{ 399, native_return_cutover_version, native_fk_lifetime_version }) |former| {
+        var legacy = statement;
+        legacy.version = former;
+        try std.testing.expect(!legacy.satisfies(statement));
+        try std.testing.expect(!legacy.validStatementVotes());
+    }
     var obsolete = statement;
     obsolete.version = statement_version - 1;
     try std.testing.expect(!obsolete.satisfies(obsolete));

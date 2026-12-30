@@ -124,7 +124,7 @@ pub fn stage(raw: *anyopaque, a: std.mem.Allocator, command: local.sql_ast.notif
     if (try bindIdentity(root, a) == null) return error.TableTopologyProtocolUpgradeRequired;
     const frame = try root.lockingFrame();
     if (command == .unlisten or command == .unlisten_all) {
-        var connection = try @import("../session/connections.zig").loadWithCommand(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence);
+        var connection = try @import("../session/connections.zig").loadControlled(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence, root.context);
         defer connection.deinit();
         if (!connection.value.notification_listen_seen) {
             var has_registration = false;

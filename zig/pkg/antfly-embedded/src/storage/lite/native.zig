@@ -21084,6 +21084,7 @@ pub const NativeFile = struct {
         defer image.deinit();
         try image.prepared.bindPrivateEpochNamespace(dest_path);
         try image.prepared.file.sync(io);
+        if (cancel) |token| try token.check();
         try publishSnapshotFile(io, image.prepared.path, dest_path, replace);
         try fs_paths.syncDirPortable(io, std.fs.path.dirname(dest_path) orelse ".");
         return .{

@@ -245,7 +245,8 @@ inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
 `raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
-`raft_managed_primary`, `native_primary_afe` or `native_repository`), and the lowercase
+`raft_managed_primary`, `native_return_bundle`, `native_primary_afe` or
+`native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -549,6 +550,66 @@ Keep the raw reports and both digests with the recovery record. The verifier
 checks agreement and coverage. The collector must authenticate the hosts,
 bind the capture to the intended cluster and establish freshness. Never
 derive observations from the desired catalog placement.
+
+### Account for retained experimental transfer artifacts
+
+Raft and QuePaxa do not support transitions between them. If a development
+run left an offline source bundle, donor disks or restored voters, inventory
+each in a separate scope. The source copies still require their original
+keys. The [return inventory procedure](../../zig/ENCRYPTION.md#inventory-of-retained-experimental-transfer-artifacts)
+shows how to collect the bundle and verify its transfer keys.
+
+For a retained donor scope, record the original catalog incarnation,
+the approved source roster and the register of surviving directory
+envelopes. Run [the data collector](../../scripts/collect_quepaxa_data_inventory.py)
+with `--retained-only`, one `--approved-return FILE GROUP SHA256` per
+group and `--replica-envelopes FILE SHA256`. List all donors under
+`--retired-members`. Pass each physical donor separately with
+`--retained NODE DIRECTORY ROOT_ID WAL_PROFILE DATA_PROFILE PRIMARY_PROFILE`.
+For an unchanged roster use the original shard assignments.
+
+If a full-history repair replaced one voter before return, include the
+departing voter and its replacement. Supply `--disk-shard ROOT GROUP APPLICATION EPOCH`
+for each placement. List both epochs on a survivor that still holds both
+journals. Include each sealed history with `--history ROOT APPLICATION PROFILE PIN_FILE`.
+Keep the original activation and cutover files and their independently
+approved SHA-256 digests. A replacement cannot vouch for the predecessor's
+retained disk.
+
+For each such group, add the following arguments to
+[`verify_retained_backup_keys.py`](../../scripts/verify_retained_backup_keys.py).
+
+```sh
+--retained-return-lineage "$APPROVED_RETURN_SHA256" \
+  "$ACTIVATION_FILE" "$ACTIVATION_SHA256" "$CUTOVER_FILE" "$CUTOVER_SHA256"
+```
+
+Provide `ANTFLY_QUEPAXA_PEER_KEY` through the verification process's
+protected environment. Keep it out of the report and command line.
+The audit calls `antfly storage verify-native-return-lineage` to verify
+the retained journals against the approved records and physical roots.
+Resolve pending journal reclamation and incomplete archive publication
+before retrying. Each donor's key dependency still blocks retirement.
+A donor audit can also return `voter_recovery_required` when the candidate
+key is absent.
+
+The fleet plan needs `require_audit_pins` and the pinned register and
+audit report for the donor scope. Map the donor scope ID to the approved
+plan digests in `voter_recovery.retained_quepaxa_returns` and list its
+directory references in `voter_recovery.retained_directories`.
+For repaired groups also set `voter_recovery.retained_quepaxa_successors`.
+Key this map by approved return digest. Each entry contains
+`activation_sha256` and `cutover_sha256` from the approved files.
+Verify the live Raft members under the original catalog incarnation.
+Use an authenticated snapshot transfer check for each active WAL.
+The `native_return` field in the snapshot report binds the cut,
+approved plan digest and the count and digest of imported Raft receipt
+records. Compare `receipt_set_sha256` with the approved source plan's
+`receipts_sha256` on every voter. The count must agree across the roster
+and cannot exceed 4,096. Later local receipts stay outside this digest.
+A copy under
+`snapshots/retained` keeps its key dependencies and supplies no evidence
+that a voter can reopen an active checkpoint.
 
 ### Verify a QuePaxa handoff
 
@@ -1004,9 +1065,11 @@ reports the current inventory ref and `copied_blob_bytes` for this call.
 No refs are published while pending. Staging verifies signatures and
 archive contents only once all selected blobs have been copied. A pending
 result therefore supplies no evidence of successful authentication.
-Resuming checks the source metadata again and opens only the source
-blobs with missing bytes. The final invocation needs enough time to
-verify the complete staged selection.
+On resume, donor blobs may be offline for objects already copied in
+full, even before the refs rename. A missing or partial copy still
+requires its donor. The staged length determines which bytes to copy.
+Staging rechecks donor metadata and any approved plan, then authenticates
+the entire selection before publication. Allow time for that final pass.
 
 Set `--timeout` to a positive number of seconds for each generation's
 authentication. The default is 900 seconds. If authentication times out
@@ -1028,11 +1091,11 @@ trust in the copied bytes. The command copies missing blob tails, checks
 metadata against the source and reauthenticates every staged object and
 signature. It rejects unexpected entries, links and mismatched metadata.
 If publication was interrupted after the refs rename and the marker is
-still present, retrying verifies the published files in place. At this
-point the donor blobs may be offline. Keep the donor metadata, detached
-signatures and recovery configuration available. Supply the same plan
-digest if one was approved. The retry checks the installed blob lengths
-against that plan and authenticates every installed object again.
+still present, retrying verifies the published files in place.
+Keep the donor metadata, detached signatures and recovery configuration
+available. Supply the same plan digest if one was approved. The retry
+checks the installed blob lengths against that plan and authenticates
+every installed object again.
 
 To cancel an **unpublished** selection, stop the active copy or wait
 until it returns `pending`. Supply the original ordered references,
@@ -1201,6 +1264,22 @@ python3 scripts/verify_retained_backup_keys.py retention.json \
   --directory-envelope-root /mnt/recovery/voter-4 \
   --directory-envelope-root /mnt/recovery/voter-5
 ```
+
+For QuePaxa, prefer a single walk from the disk or `group-<id>`. If the
+table and log are audited separately, repeat `--directory-envelope-root`
+for every voter and retained epoch in that physical group, including
+`node-<id>` and `node-<id>-quepaxa-epoch-<epoch>` when both exist.
+Start at the voter directory so the walk includes the selector and
+staged transfers. A learner package can appear beside these directories
+before it has a WAL. An unlisted package or sibling WAL leaves the audit
+unverified. After the transfer settles, take a new snapshot and audit it
+again.
+
+These narrower walks each report the same `quepaxa_siblings_sha256`
+for their group. Pin the inventory and audit report in the retirement
+plan. The verifier reconstructs this digest from the declared WAL
+paths and their envelope, package and selector digests. A separate disk
+needs its own inventory even when the voter identifiers match.
 
 To audit copies across repository rotations, set `recovery_profile` on each
 copy that needs its own credentials. Keep `signature_set` in the inventory and
@@ -1797,6 +1876,39 @@ missing store or witness has a null entry. The audit authenticates the
 transfer and each run footer in one pass. It does not replay the inner
 tables or independently decrypt every sorted-run page. Regenerate old
 receipts before running a cipher audit.
+
+A stopped, separately retained checkpoint can have a checksummed
+`AFRSPAY` v2 outer file and a protected directory transfer. Use the
+[transfer collector](../../scripts/collect_raft_transfer_inventory.py) for
+these copies. Get the group, index, term, transfer scope, logical digest
+and file SHA-256 from trusted records for the retention event. The file
+hash covers the entire stored object. The logical digest identifies its
+payload. Repeat `--checkpoint` for each copy.
+
+```sh
+python3 scripts/collect_raft_transfer_inventory.py \
+  --checkpoint "$REF" "$SNAPSHOT" "$GROUP" "$INDEX" "$TERM" \
+  "$TRANSFER_SCOPE" "$LOGICAL_DIGEST" "$FILE_SHA256" > retained-transfers.json
+python3 scripts/verify_retained_backup_keys.py retained-transfers.json \
+  --antfly "$ANTFLY" --snapshot-transfer-keyring "$TRANSFER_RING" \
+  --require-key-descriptors --retiring-key "$RETIRING_KEY" > transfer-audit.json
+```
+
+The collector checks the framing and file identity. The audit runs
+`storage verify-raft-snapshot --inner-only` and checks keys for the
+payload, witness, primary and any frozen history. A `raft_snapshot_transfer`
+report has no outer WAL key. In the fleet plan, independently pin the
+inventory and report digests and list the expected
+`raft_snapshot_transfer_scopes`. Keep these copies separate from the live
+voter inventories.
+
+A path directly in `snapshots/` or `snapshots/retained/` requires a
+complete inventory of both directories. List each active and retained
+file, including every hard link, with a separate reference. The auditor
+records `raft_transfer_coverage` for each such tree. Repeat collection and
+audit after any change or if an older report lacks this evidence. Files
+retained elsewhere are checked individually. Reconcile other locations
+against an independent list before retiring keys.
 
 When any live Raft WAL has snapshots, pin the deployment's
 `raft_snapshot_transfer_scopes` in its local scope before planning rolling

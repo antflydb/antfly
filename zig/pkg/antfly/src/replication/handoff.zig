@@ -283,6 +283,8 @@ pub const ReturnPlan = struct {
     target_voters: []const u64,
     /// Includes any application manifest using the return image hash contract.
     snapshot_sha256: [32]u8,
+    /// Protected native plans bind the Raft checkpoint receipt stream.
+    /// Clear plans retain the QuePaxa source-order digest.
     receipts_sha256: [32]u8,
     /// Executed slot-bound and windowed requests have durable outcomes, but
     /// their IDs cannot be reserved in the destination's opaque namespace.
@@ -292,8 +294,12 @@ pub const ReturnPlan = struct {
     image_source: ?u64 = null,
     /// The operator stages this same capability-bound plan on every target voter.
     identified_rows: bool = false,
+    /// Only a designated producer may bind a randomized native transfer.
+    /// Its pin travels with the plan through approval and cold recovery.
+    protected_native: bool = false,
+    capture_pin: ?[32]u8 = null,
 
-    pub fn digest(self: ReturnPlan) ![32]u8 {
+    fn fieldsHash(self: ReturnPlan) !std.crypto.hash.sha2.Sha256 {
         if (self.migration == 0 or self.source_group == 0 or self.source_epoch == 0 or
             self.source_epoch == std.math.maxInt(u64) or self.source_application == 0 or
             self.cut == 0 or self.cut == std.math.maxInt(u64) or self.target_group == 0 or
@@ -304,19 +310,23 @@ pub const ReturnPlan = struct {
         try validateReturnRoster(self.target_voters, true);
 
         if (self.identified_rows and self.image_source == null) return error.InvalidHandoffPlan;
+        if (self.protected_native and (!self.identified_rows or self.cut <= 1)) return error.InvalidHandoffPlan;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         // Old nonempty exports have no lifetime proof in their stored rows.
         // Bind the projection rule in the plan itself, including on remount.
-        // A legacy empty export had no executed commands and remains valid.
+        // Only a legacy empty clear export can omit the replay domain.
+        // Protected captures always bind the projection, even with zero rows.
         if (self.scoped_outcomes_sha256) |results| {
             hash.update("Antfly opaque replay with scoped outcomes v1");
             hash.update(&results);
-        } else if (!std.mem.eql(u8, &self.receipts_sha256, &try replayReceiptHash(&.{}, self.cut))) {
+        } else if (self.protected_native or !std.mem.eql(u8, &self.receipts_sha256, &try replayReceiptHash(&.{}, self.cut))) {
             hash.update("Antfly opaque replay v1");
         }
         if (self.image_source) |node| {
             if (std.mem.indexOfScalar(u64, self.source_voters, node) == null) return error.InvalidHandoffPlan;
-            hash.update(if (self.identified_rows)
+            hash.update(if (self.protected_native)
+                "Antfly QuePaxa to Raft cold handoff v4"
+            else if (self.identified_rows)
                 "Antfly QuePaxa to Raft cold handoff v3"
             else
                 "Antfly QuePaxa to Raft cold handoff v2");
@@ -337,7 +347,39 @@ pub const ReturnPlan = struct {
             hashInt(&hash, @as(u8, @intCast(members.len)));
             for (members) |member| hashInt(&hash, member);
         }
+        return hash;
+    }
+
+    /// Validate the roster and identities before capturing any table data.
+    pub fn validateDraft(self: ReturnPlan) !void {
+        if (self.capture_pin != null) return error.InvalidHandoffPlan;
+        _ = try self.fieldsHash();
+    }
+
+    pub fn digest(self: ReturnPlan) ![32]u8 {
+        if (self.protected_native != (self.capture_pin != null)) return error.InvalidHandoffPlan;
+        var hash = try self.fieldsHash();
+        if (self.capture_pin) |pin| hash.update(&pin);
         return hash.finalResult();
+    }
+
+    /// The pin covers the exact payload and application witness, receipt
+    /// history, identities and destination. It grants no voting authority.
+    /// The terminal decision, source attestations and readiness proofs bind
+    /// the final digest, which also commits to the pin itself.
+    pub fn captureAuthenticator(self: ReturnPlan, key: [32]u8) ![32]u8 {
+        if (!self.protected_native) return error.InvalidHandoffPlan;
+        var fields = try self.fieldsHash();
+        var mac = Mac.init(&key);
+        mac.update("Antfly QuePaxa protected native return capture v1");
+        mac.update(&fields.finalResult());
+        return mac.finalResult();
+    }
+
+    pub fn requireCapture(self: ReturnPlan, key: [32]u8) !void {
+        const pin = self.capture_pin orelse return error.InvalidHandoffPlan;
+        if (!std.crypto.timing_safe.eql([32]u8, pin, try self.captureAuthenticator(key)))
+            return error.InvalidHandoffReceipt;
     }
 
     /// The caller pins the local application and committed history.
@@ -358,13 +400,17 @@ pub const ReturnPlan = struct {
             if (node != log.config.node) return error.MissingImageSourceAttestation;
         }
         const hash = try self.digest();
-        if (!std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256)) return error.ConflictingHandoff;
+        if (!std.mem.eql(u8, &try self.receiptHash(rows), &self.receipts_sha256)) return error.ConflictingHandoff;
         return self.attestLocalImage(a, log, application, rows, hash, key, true);
     }
 
     fn attestLocalImage(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, rows: []const ReplayReceipt, hash: [32]u8, key: [32]u8, comptime allow_verified_record: bool) !Receipt {
         const applied = try self.verifyLocalHistory(a, log, application, rows, hash);
-        if (!allow_verified_record or !try application.hasVerifiedRaftReturnImage(hash)) {
+        if (self.protected_native) {
+            // Never trust a clear image marker or re-encrypt a randomized
+            // capture. The current producer must verify the original pin.
+            try self.requireCapture(key);
+        } else if (!allow_verified_record or !try application.hasVerifiedRaftReturnImage(hash)) {
             const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, applied.index);
             if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
         }
@@ -377,12 +423,19 @@ pub const ReturnPlan = struct {
         const node = self.image_source orelse return error.InvalidHandoffPlan;
         if (node == log.config.node) return error.InvalidHandoffReceipt;
         const hash = try self.digest();
-        if (!std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256)) return error.ConflictingHandoff;
+        if (!std.mem.eql(u8, &try self.receiptHash(rows), &self.receipts_sha256)) return error.ConflictingHandoff;
         _ = try self.verifyLocalHistory(a, log, application, rows, hash);
         return Receipt.signReturnWitness(log.config.node, hash, key);
     }
 
     fn verifyLocalHistory(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, rows: []const ReplayReceipt, hash: [32]u8) !AppliedCut {
+        const Application = switch (@typeInfo(@TypeOf(application))) {
+            .pointer => |ptr| ptr.child,
+            else => @TypeOf(application),
+        };
+        if (comptime @hasDecl(Application, "raftReturnProtected")) {
+            if (self.protected_native != try application.raftReturnProtected()) return error.WrongHandoffApplication;
+        } else if (self.protected_native) return error.WrongHandoffApplication;
         // The physical image embeds the pre-seal index. Witnesses can check
         // the journal after applying the terminal entry as well.
         const before_seal = self.cut - 1;
@@ -435,7 +488,19 @@ pub const ReturnPlan = struct {
 
     pub fn verifyImage(self: ReturnPlan, authorization: Authorization, seals: []const Receipt, snapshot: return_image.Image, rows: []const ReplayReceipt) !void {
         const hash = try self.verifyImageDigest(snapshot, rows);
+        try self.requireSeals(hash, authorization, seals);
+    }
+
+    /// Only checks the approved source decision. An offline lineage audit
+    /// must also authenticate the independently retained image and rows.
+    pub fn verifySeals(self: ReturnPlan, authorization: Authorization, seals: []const Receipt) !void {
+        try self.requireSeals(try self.digest(), authorization, seals);
+    }
+
+    fn requireSeals(self: ReturnPlan, hash: [32]u8, authorization: Authorization, seals: []const Receipt) !void {
         if (!std.mem.eql(u8, &hash, &authorization.plan_digest)) return error.ConflictingHandoff;
+        if (self.protected_native)
+            try self.requireCapture(voterKey(authorization.verification_root, self.source_group, self.image_source.?));
         if (seals.len <= self.source_voters.len / 2 or seals.len > self.source_voters.len) return error.IncompleteHandoff;
         var seen: [255]bool = @splat(false);
         for (seals) |record| {
@@ -460,13 +525,23 @@ pub const ReturnPlan = struct {
         if (!std.crypto.timing_safe.eql([32]u8, expected.authenticator, record.authenticator)) return error.InvalidHandoffReceipt;
     }
 
+    pub fn requireImageClass(self: ReturnPlan, snapshot: return_image.Image) !void {
+        if (!self.identified_rows) return;
+        const native = @import("native_snapshot_delegate.zig");
+        native.Image.requireNative(self.protected_native, snapshot.manifest, snapshot.bytes) catch return error.WrongHandoffApplication;
+    }
+
+    pub fn receiptHash(self: ReturnPlan, rows: []const ReplayReceipt) ![32]u8 {
+        if (self.protected_native) return protectedReceiptHash(rows, self.cut);
+        return replayReceiptHash(rows, self.cut);
+    }
+
     fn verifyImageDigest(self: ReturnPlan, snapshot: return_image.Image, rows: []const ReplayReceipt) ![32]u8 {
-        if (self.identified_rows and !@import("native_snapshot_delegate.zig").isNative(snapshot.bytes))
-            return error.WrongHandoffApplication;
+        try self.requireImageClass(snapshot);
         const hash = try self.digest();
         const image_hash = try snapshot.digest();
         if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256) or
-            !std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256))
+            !std.mem.eql(u8, &try self.receiptHash(rows), &self.receipts_sha256))
             return error.ConflictingHandoff;
         return hash;
     }
@@ -523,6 +598,74 @@ pub fn hasRequestDigests(rows: []const ReplayReceipt) bool {
     return false;
 }
 
+pub const max_protected_receipts = 4096;
+
+/// Keep source rows in decision order for witness replay. Only the row
+/// indices need sorting for Raft's request-ordered manifest. The caller
+/// owns both slices and must keep them immutable through serialization.
+pub const OrderedReceipts = struct {
+    const codec = @import("return_receipts.zig");
+
+    rows: []const ReplayReceipt,
+    slots: []const u32,
+    cut: u64,
+    digest: [32]u8,
+    identified: bool,
+
+    pub fn forProtectedReturn(rows: []const ReplayReceipt, cut: u64, storage: *[max_protected_receipts]u32) !OrderedReceipts {
+        if (cut <= 1 or cut == std.math.maxInt(u64)) return error.InvalidHandoffPlan;
+        if (rows.len > storage.len) return error.HandoffEntryLimitExceeded;
+        return init(rows, cut, storage[0..rows.len]) catch return error.InvalidHandoffPlan;
+    }
+
+    pub fn init(rows: []const ReplayReceipt, cut: u64, slots: []u32) !OrderedReceipts {
+        if (slots.len != rows.len or rows.len > std.math.maxInt(u32)) return error.HandoffEntryLimitExceeded;
+        var previous: u64 = 0;
+        for (rows, slots, 0..) |row, *slot, i| {
+            if (row.index <= previous or row.index >= cut) return error.InvalidHandoffPlan;
+            if (row.outcome.len != 4) return error.UnsupportedReturnOutcome;
+            previous = row.index;
+            slot.* = @intCast(i);
+        }
+        std.mem.sortUnstable(u32, slots, rows, struct {
+            fn lessThan(source: []const ReplayReceipt, left: u32, right: u32) bool {
+                return source[left].request < source[right].request;
+            }
+        }.lessThan);
+        var stream = codec.Stream.init();
+        var raw: [codec.max_record_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw);
+        for (slots) |slot| {
+            const row = rows[slot];
+            const key = codec.keyFor(row.request);
+            // Stream.add rejects duplicate IDs for both new and stored data.
+            try stream.add(cut, &key, encode(row, &raw));
+        }
+        return .{ .rows = rows, .slots = slots, .cut = cut, .digest = stream.finish(), .identified = stream.identified };
+    }
+
+    fn encode(row: ReplayReceipt, raw: *[codec.max_record_len]u8) []const u8 {
+        return codec.encodeRecord(raw, row.index, row.value, row.outcome[0..4].*, row.request_digest);
+    }
+
+    /// One fixed record of scratch. Never allocate a second plaintext
+    /// copy of the replay log while projecting an authenticated transfer.
+    pub fn write(self: OrderedReceipts, writer: *std.Io.Writer, comptime writeControl: anytype) !void {
+        var raw: [codec.max_record_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw);
+        for (self.slots) |slot| {
+            const row = self.rows[slot];
+            const key = codec.keyFor(row.request);
+            try writeControl(writer, &key, encode(row, &raw));
+        }
+    }
+};
+
+pub fn protectedReceiptHash(rows: []const ReplayReceipt, cut: u64) ![32]u8 {
+    var storage: [max_protected_receipts]u32 = undefined;
+    return (try OrderedReceipts.forProtectedReturn(rows, cut, &storage)).digest;
+}
+
 pub fn replayReceiptHash(rows: []const ReplayReceipt, cut: u64) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     const identified = hasRequestDigests(rows);
@@ -568,6 +711,152 @@ fn validIncarnation(incarnation: [32]u8) bool {
         for (incarnation) |byte| {
             if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) break false;
         } else true;
+}
+
+test "QuePaxa protected native return commits source-ordered receipts in Raft request order" {
+    const t = std.testing;
+    var rows = [_]ReplayReceipt{
+        .{ .index = 2, .request = 257, .value = 0x1234, .outcome = &.{ 0, 0, 0, 0 }, .request_digest = @splat(0xa5) },
+        .{ .index = 4, .request = 2, .value = 0x5678, .outcome = &.{ 1, 2, 3, 4 } },
+    };
+    const wire = @import("return_receipts.zig");
+    const Copy = struct {
+        fn control(w: *std.Io.Writer, key: []const u8, record: []const u8) !void {
+            try w.writeAll(key);
+            try w.writeAll(record);
+        }
+    };
+    var slots: [max_protected_receipts]u32 = undefined;
+    const ordered = try OrderedReceipts.forProtectedReturn(&rows, 5, &slots);
+    try t.expectEqualSlices(u32, &.{ 1, 0 }, ordered.slots);
+    try t.expect(ordered.identified);
+    const first_size = @sizeOf(wire.Key) + wire.max_record_len - @sizeOf(request_envelope.Digest);
+    var sink: [first_size + @sizeOf(wire.Key) + wire.max_record_len]u8 = undefined;
+    var short = std.Io.Writer.fixed(sink[0 .. sink.len - 1]);
+    try t.expectError(error.WriteFailed, ordered.write(&short, Copy.control));
+    var complete = std.Io.Writer.fixed(&sink);
+    try ordered.write(&complete, Copy.control);
+    try t.expectEqual(sink.len, complete.end);
+    var replay = wire.Stream.init();
+    try replay.add(5, sink[0..@sizeOf(wire.Key)], sink[@sizeOf(wire.Key)..first_size]);
+    try replay.add(5, sink[first_size..][0..@sizeOf(wire.Key)], sink[first_size + @sizeOf(wire.Key) ..]);
+    try t.expectEqual(ordered.digest, replay.finish());
+    // Raft hashes request 2 before 257 and includes the optional fingerprint
+    // in the record length. Clear history preserves both source-order domains.
+    try t.expectEqualStrings("9fb37253d2d5df27d915118c935aef02b26b4dc9841c114ec3131cae362e8251", &std.fmt.bytesToHex(try protectedReceiptHash(&.{}, 2), .lower));
+    try t.expectEqualStrings("559a203fbbeed5bd55ee97a53414dcc68ebb23dc9f00f3e64168fd28722d55a1", &std.fmt.bytesToHex(try protectedReceiptHash(&rows, 5), .lower));
+    try t.expectEqualStrings("4f5e48662b29c73780f7249ec05e223bf8150c202a385fe243688b3e024d8be2", &std.fmt.bytesToHex(try replayReceiptHash(&rows, 5), .lower));
+    rows[0].request_digest = null;
+    try t.expectEqualStrings("714781ceef3d724fd95a32ec7d6818b2e21bf516cd841f3a247e6d8d5ac984d2", &std.fmt.bytesToHex(try protectedReceiptHash(&rows, 5), .lower));
+    try t.expectEqualStrings("94d46129ba2dbb62799d3868f39d315b5135a0bd73a9c5edec657476f606b9a8", &std.fmt.bytesToHex(try replayReceiptHash(&rows, 5), .lower));
+}
+
+test "QuePaxa protected native return validates source order and outcome width before projection" {
+    const t = std.testing;
+    var rows = [_]ReplayReceipt{
+        .{ .index = 2, .request = 8, .value = 1, .outcome = &.{ 0, 0, 0, 0 } },
+        .{ .index = 3, .request = 4, .value = 2, .outcome = &.{ 1, 0, 0, 0 } },
+    };
+    try t.expectError(error.InvalidHandoffPlan, protectedReceiptHash(&.{}, 1));
+    try t.expectError(error.InvalidHandoffPlan, protectedReceiptHash(&rows, 3));
+    for ([_]u64{ 0, 3, 4 }) |index| {
+        rows[0].index = index;
+        try t.expectError(error.InvalidHandoffPlan, protectedReceiptHash(&rows, 5));
+    }
+    rows[0].index = 2;
+    for ([_][]const u8{ "abc", "abcde" }) |outcome| {
+        rows[0].outcome = outcome;
+        try t.expectError(error.InvalidHandoffPlan, protectedReceiptHash(&rows, 5));
+        _ = try replayReceiptHash(&rows, 5);
+    }
+}
+
+test "QuePaxa protected native return bounds receipt sorting and rejects duplicate request IDs" {
+    const t = std.testing;
+    const rows = try t.allocator.alloc(ReplayReceipt, max_protected_receipts + 1);
+    defer t.allocator.free(rows);
+    // A high snapshot base does not consume the protected suffix budget.
+    const base = 9000;
+    const cut = base + max_protected_receipts + 2;
+    for (rows, 0..) |*row, i| {
+        row.* = .{ .index = base + i + 1, .request = rows.len - i, .value = i, .outcome = &.{ 0, 0, 0, 0 } };
+    }
+    const full = rows[0..max_protected_receipts];
+    try t.expectEqualStrings("db83e568e2a7cd2774e8f5bd14776575a50526e67af44a4dff104f5acde28367", &std.fmt.bytesToHex(try protectedReceiptHash(full, cut), .lower));
+    try t.expectEqual(@as(u128, rows.len), full[0].request);
+    try t.expectError(error.HandoffEntryLimitExceeded, protectedReceiptHash(rows, cut));
+    full[full.len - 1].request = full[0].request;
+    try t.expectError(error.InvalidHandoffPlan, protectedReceiptHash(full, cut));
+}
+
+test "QuePaxa protected native return pins cannot change modes, source identity or approved history" {
+    const a = std.testing.allocator;
+    const clear = try std.json.parseFromSlice(ReturnPlan, a,
+        \\{"migration":89,"source_group":2,"source_epoch":1,"source_application":4,
+        \\"source_incarnation":"11111111111111111111111111111111","cut":3,
+        \\"prefix_hash":"pppppppppppppppppppppppppppppppp","target_group":2,
+        \\"target_incarnation":"22222222222222222222222222222222",
+        \\"source_voters":[3,1,2],"target_voters":[4,5,6],"image_source":3,"identified_rows":true,
+        \\"snapshot_sha256":"ssssssssssssssssssssssssssssssss","receipts_sha256":"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"}
+    , .{});
+    defer clear.deinit();
+    var plan = clear.value;
+    plan.protected_native = false;
+    plan.capture_pin = null;
+    const original = try clear.value.digest();
+    try std.testing.expectEqual(original, try plan.digest());
+    try std.testing.expectEqualStrings("04ba01fca2c93266833a2978da0e1af81c9c5961722bacaaed79220d869e38f8", &std.fmt.bytesToHex(original, .lower));
+    plan.protected_native = true;
+    try std.testing.expectError(error.InvalidHandoffPlan, plan.digest());
+    const key = voterKey(@splat(7), 2, 3);
+    plan.capture_pin = try plan.captureAuthenticator(key);
+    const approved = try plan.digest();
+    try std.testing.expectEqualStrings("3a62274ed13b1e8fc2f6d1dc47f483a21bcc7c90570d2970080514a0736fcb1c", &std.fmt.bytesToHex(plan.capture_pin.?, .lower));
+    try std.testing.expectEqualStrings("f5977e59b120bbd6333cf0e78def7983151b2573662b9a802436ae17e2abf44f", &std.fmt.bytesToHex(approved, .lower));
+    try std.testing.expect(!std.mem.eql(u8, &original, &approved));
+    try plan.requireCapture(key);
+
+    // Also consumed by scripts/test_native_return_inventory.py. A plan with
+    // the same imported receipts cannot add or drop scoped outcomes.
+    var scoped = plan;
+    scoped.scoped_outcomes_sha256 = @as([32]u8, @splat('o'));
+    try std.testing.expectError(error.InvalidHandoffReceipt, scoped.requireCapture(key));
+    scoped.capture_pin = try scoped.captureAuthenticator(key);
+    try std.testing.expectEqualStrings("0391ae7b43ddfb4dc022e595a622b27f08fd025cd2022a7c7e5c1fa5934dfa28", &std.fmt.bytesToHex(scoped.capture_pin.?, .lower));
+    try std.testing.expectEqualStrings("7fcc4cad657d7f0ee17e43017d3a1e5efa0c8e3791de201148bf1274413d0ca8", &std.fmt.bytesToHex(try scoped.digest(), .lower));
+    try scoped.requireCapture(key);
+    scoped.scoped_outcomes_sha256 = null;
+    try std.testing.expectError(error.InvalidHandoffReceipt, scoped.requireCapture(key));
+
+    var crossed = plan;
+    crossed.protected_native = false;
+    try std.testing.expectError(error.InvalidHandoffPlan, crossed.digest());
+    crossed = plan;
+    crossed.identified_rows = false;
+    try std.testing.expectError(error.InvalidHandoffPlan, crossed.digest());
+    crossed = plan;
+    crossed.image_source = null;
+    try std.testing.expectError(error.InvalidHandoffPlan, crossed.digest());
+    crossed = plan;
+    crossed.image_source = 1;
+    try std.testing.expectError(error.InvalidHandoffReceipt, crossed.requireCapture(key));
+    crossed = plan;
+    crossed.source_voters = &.{ 1, 3, 2 };
+    try std.testing.expectError(error.InvalidHandoffReceipt, crossed.requireCapture(key));
+    inline for (.{ "migration", "source_group", "source_epoch", "source_application", "cut", "target_group" }) |field| {
+        crossed = plan;
+        @field(crossed, field) += 1;
+        try std.testing.expectError(error.InvalidHandoffReceipt, crossed.requireCapture(key));
+    }
+    inline for (.{ "source_incarnation", "target_incarnation", "prefix_hash", "snapshot_sha256", "receipts_sha256" }) |field| {
+        crossed = plan;
+        @field(crossed, field)[0] = 'a';
+        try std.testing.expectError(error.InvalidHandoffReceipt, crossed.requireCapture(key));
+    }
+    crossed = plan;
+    crossed.capture_pin.?[0] ^= 1;
+    try std.testing.expect(!std.mem.eql(u8, &approved, &try crossed.digest()));
+    try std.testing.expectError(error.InvalidHandoffReceipt, crossed.requireCapture(key));
 }
 
 test "QuePaxa return authenticates the target, snapshot and complete original command receipts" {
@@ -736,7 +1025,14 @@ test "QuePaxa return keeps only opaque IDs but witnesses every scoped outcome" {
             return if (index == 4) rejection else [4]u8{ 0, 0, 0, 0 };
         }
 
-        pub fn prepareRaftReturnSnapshot(self: *@This(), _: u64, _: u64) !checkpoint.Pin {
+        pub fn raftReturnProtected(_: *const @This()) !bool {
+            return false;
+        }
+
+        pub fn prepareReturnSource(self: *@This(), group: u64, index: u64, protected: bool) !checkpoint.Pin {
+            try std.testing.expectEqual(41, group);
+            try std.testing.expectEqual(self.applied, index);
+            try std.testing.expect(!protected);
             return .{ .ptr = self, .vtable = &.{ .materialize = materialize, .deinit = deinit } };
         }
 

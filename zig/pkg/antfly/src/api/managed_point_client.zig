@@ -35,31 +35,7 @@ pub const OwnedRow = struct {
     }
 };
 
-/// Only a starting ordinal in the current metadata cut. A collision or
-/// leadership change costs an extra probe. Never retain grants or URLs.
-pub const VoterHints = struct {
-    const Slot = std.atomic.Value(u64);
-    slots: [64]Slot = @splat(.init(0)),
-
-    fn tag(route: birth.PointRoute) u64 {
-        const cluster = std.hash.Wyhash.hash(route.range.group_id, &route.range.metadata_incarnation);
-        return std.hash.Wyhash.hash(cluster, &route.cohort_digest) << 8;
-    }
-
-    fn slot(self: *VoterHints, route: birth.PointRoute) *Slot {
-        return &self.slots[@intCast(route.range.group_id % self.slots.len)];
-    }
-
-    fn first(self: *VoterHints, route: birth.PointRoute) usize {
-        const value = self.slot(route).load(.monotonic);
-        const ordinal = value & 0xff;
-        return if (value == (tag(route) | ordinal) and ordinal < route.data_urls.len) @intCast(ordinal) else 0;
-    }
-
-    fn remember(self: *VoterHints, route: birth.PointRoute, index: usize) void {
-        if (index <= 0xff) self.slot(route).store(tag(route) | index, .monotonic);
-    }
-};
+pub const VoterHints = @import("managed_voter_hints.zig").VoterHints;
 
 pub const Client = struct {
     voters: ?*VoterHints = null,

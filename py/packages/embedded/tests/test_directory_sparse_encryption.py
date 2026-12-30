@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_file_encryption import write_ring
+from test_file_encryption import DirectoryOptions, write_ring
 
 import antfly_embedded as af
 
@@ -40,7 +40,7 @@ def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path
     archive_ring = write_ring(tmp_path / "archive.json")
 
     def options(name, protected):
-        opts = {"storage": af.Storage.DIRECTORY}
+        opts: DirectoryOptions = {"storage": af.Storage.DIRECTORY}
         if protected:
             ring = tmp_path / f"{name}.json"
             if not ring.exists():
@@ -116,10 +116,10 @@ def test_cli_exports_stopped_directory_for_protected_restore(require_native, tmp
     wrapping = write_ring(tmp_path / "archive.json")
     recipient = write_ring(tmp_path / "recipient.json")
     row = "migration-" + secrets.token_hex(16)
-    options = {"storage": af.Storage.DIRECTORY}
+    options: DirectoryOptions = {"storage": af.Storage.DIRECTORY}
     credentials = []
-    if protected:
-        source_ring = write_ring(tmp_path / "source.json")
+    source_ring = write_ring(tmp_path / "source.json") if protected else None
+    if source_ring is not None:
         options.update(directory_owner="source", directory_keyring=source_ring)
         credentials = ["--source-keyring", "source", source_ring]
     with af.open(source, **options) as root:
@@ -129,7 +129,7 @@ def test_cli_exports_stopped_directory_for_protected_restore(require_native, tmp
 
     command = [binary, "storage", "export-encrypted-directory", source, archive, wrapping]
     monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
-    if protected:
+    if source_ring is not None:
         wrong_owner = subprocess.run(
             [*command, "--source-keyring", "other-owner", source_ring],
             capture_output=True,
@@ -171,7 +171,7 @@ def test_cli_exports_stopped_directory_for_protected_restore(require_native, tmp
     assert restored.returncode == 0, restored.stderr
     archive.unlink()
     wrapping.unlink()
-    if protected:
+    if source_ring is not None:
         source_ring.unlink()
     with (
         af.open(

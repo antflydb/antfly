@@ -111,10 +111,12 @@ const LivePlan = struct {
         return self.raftPrimary() and self.data != null;
     }
 
-    /// The offline return rewrites a clear native image and stages an
-    /// unprotected WAL. Check the destination before creating either root.
+    /// A protected native return spans the primary, projection, transfer
+    /// and Raft journal. Never provision one owner under a partial policy.
     pub fn requireRaftReturnStaging(self: LivePlan) !void {
-        if (self.primary != null or self.data != null) return error.UnsupportedRaftReturnHost;
+        if (self.primary == null and self.data == null) return;
+        if (!self.raftTransfer() or self.data.?.raft_wal == null or self.data.?.apply_keyring == null)
+            return error.UnsupportedRaftReturnHost;
     }
 };
 
@@ -1017,6 +1019,7 @@ test "replica protection binds sessions, tables and apply projections only to th
 test "replica protection validates the live plan before session recovery" {
     const Env = struct {
         fn valid(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_WAL_KEYRING")) return "wal";
             if (std.mem.eql(u8, name, "ANTFLY_RAFT_PRIMARY_KEYRING")) return "primary";
             if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_KEYRING")) return "apply";
             if (std.mem.eql(u8, name, "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE")) return "01010101010101010101010101010101";
@@ -1035,6 +1038,11 @@ test "replica protection validates the live plan before session recovery" {
             return null;
         }
 
+        fn missingWal(name: [:0]const u8) !?[]const u8 {
+            if (std.mem.eql(u8, name, "ANTFLY_RAFT_WAL_KEYRING")) return null;
+            return valid(name);
+        }
+
         fn wrongCheckpoint(name: [:0]const u8) !?[]const u8 {
             if (std.mem.eql(u8, name, "ANTFLY_RAFT_CHECKPOINT_ENTRIES")) return "12";
             return quepaxa(name);
@@ -1042,7 +1050,12 @@ test "replica protection validates the live plan before session recovery" {
     };
     const raft = try Backend.raft.live(Env.valid);
     try std.testing.expect(raft.raftTransfer());
-    try std.testing.expectError(error.UnsupportedRaftReturnHost, raft.requireRaftReturnStaging());
+    try raft.requireRaftReturnStaging();
+    const missing_wal = try Backend.raft.live(Env.missingWal);
+    try std.testing.expectError(error.UnsupportedRaftReturnHost, missing_wal.requireRaftReturnStaging());
+    var incomplete = raft;
+    incomplete.data.?.apply_keyring = null;
+    try std.testing.expectError(error.UnsupportedRaftReturnHost, incomplete.requireRaftReturnStaging());
     inline for (std.meta.tags(Backend)) |backend| {
         var plan: LivePlan = .{ .backend = backend, .primary = null, .data = null };
         try plan.requireRaftReturnStaging();

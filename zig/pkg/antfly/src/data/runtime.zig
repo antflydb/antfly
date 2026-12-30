@@ -97,6 +97,7 @@ const index_manager_mod = @import("antfly_local_sources").storage_db_catalog_ind
 const doc_identity = @import("antfly_local_sources").storage_db_doc_identity;
 const range_state_mod = @import("antfly_local_sources").storage_db_range_state;
 const data_raft_batch = @import("raft_batch.zig");
+const context_reader_admission = @import("context_reader_admission.zig");
 const platform_clock = @import("antfly_platform").clock;
 const process_memory_mod = @import("antfly_platform").process_memory;
 const platform_time = @import("antfly_platform").time;
@@ -587,6 +588,12 @@ const DataRaftBatchRoute = struct {
     restore_control_owner: ?*antfly.db.DB = null,
     /// Captured before local background work reads or plans an effect.
     required_local_work: ?RaftLocalWork = null,
+    /// Only installRowPolicyControl fetched the immutable metadata phase.
+    /// A forwarded batch or ordinary maintenance lease cannot install it.
+    policy_install: bool = false,
+    /// Expected retirement receipt from an initial-parent metadata decision.
+    /// Local to this leader and never reconstructed from a forwarded command.
+    initial_parent_loss: ?[32]u8 = null,
     allow_remote_forward: bool = true,
     fail_on_remote_leader: bool = false,
     /// Borrowed only by local publication jobs. Once Raft assigns an index,
@@ -2117,6 +2124,7 @@ pub const RaftTableApplyStateMachine = struct {
     statement_server: ?*DataServer = null,
     incoming_members: []const @import("merge_membership_admission.zig").IncomingMembers = &.{},
     // Borrowed only for one synchronous leader append under data_raft_mutex.
+    statement_additions: []const DataServer.StatementAddition = &.{},
     statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null, successor: ?@import("merge_membership_admission.zig").Successor = null, history: ?@import("merge_membership_admission.zig").StatementHead = null } = null,
 
     applied_mutex: std.atomic.Mutex = .unlocked,
@@ -2181,7 +2189,13 @@ pub const RaftTableApplyStateMachine = struct {
             break :blk p.bytes;
         } else null;
         phase = .authorize;
-        try admission.checkStatementPermit(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null, if (self.statement_permit) |p| p.history else null, self.incoming_members);
+        const addition: ?*const admission.Addition = for (self.statement_additions) |*item| {
+            if (item.permit.group != context.group_id) continue;
+            const server = self.statement_server orelse break null;
+            if (!item.current(server)) break null;
+            break &item.permit;
+        } else null;
+        try admission.checkMembership(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null, if (self.statement_permit) |p| p.history else null, self.incoming_members, addition);
     }
 
     pub fn init(
@@ -2242,7 +2256,7 @@ pub const RaftTableApplyStateMachine = struct {
         if (store.no_sync) return error.WrongHandoffApplication;
         if (!store.native_source_delegate) return error.NativeSnapshotRequired;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        if (store.snapshot_transfer_configured or owner.raft_directory_keys) return error.UnsupportedRaftReturnHost;
+        if (store.snapshot_transfer_configured != owner.raft_directory_keys) return error.UnsupportedRaftReturnHost;
         return store;
     }
 
@@ -2259,6 +2273,7 @@ pub const RaftTableApplyStateMachine = struct {
         seals: []const @import("../replication/handoff.zig").Receipt,
         source: @import("../replication/return_image.zig").Image,
         receipts: []const @import("../replication/handoff.zig").ReplayReceipt,
+        authenticated: ?*?@import("native_raft_return.zig").Prepared,
     ) !void {
         if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
         if (plan.source_application != try binding.applicationId()) return error.WrongHandoffApplication;
@@ -2272,11 +2287,36 @@ pub const RaftTableApplyStateMachine = struct {
         const table = @import("../metadata/domain.zig").findAdminTable(&snapshot, range.table_id) orelse return error.TableNotFound;
         if (table.table_id != binding.table_id or !std.mem.eql(u8, table.name, binding.table)) return error.WrongHandoffApplication;
         const store = try self.nativeRaftReturnProjection();
+        if (plan.protected_native != store.snapshot_transfer_configured or
+            (plan.protected_native and journal.wal.directory_keyring == null))
+            return error.UnsupportedRaftReturnHost;
         const Installer = struct {
             table: *RaftTableApplyStateMachine,
             projection: *DataRaftApplyStore,
+            prepared: ?*?@import("native_raft_return.zig").Prepared,
 
-            pub const deriveRaftReturnImage = @import("native_raft_return.zig").derive;
+            pub fn deriveRaftReturnImage(
+                installer: @This(),
+                alloc: std.mem.Allocator,
+                approved: @import("../replication/handoff.zig").ReturnPlan,
+                digest: [32]u8,
+                image: @import("../replication/return_image.zig").Image,
+                rows: []const @import("../replication/handoff.zig").ReplayReceipt,
+            ) !@import("native_raft_return.zig").Prepared {
+                if (!approved.protected_native) return @import("native_raft_return.zig").derive(alloc, approved, digest, image, rows);
+                // The offline controller authenticates before provisioning
+                // the WAL. Move its result exactly once into the installer.
+                if (installer.prepared) |owned| {
+                    const prepared = owned.* orelse return error.IncompleteHandoff;
+                    owned.* = null;
+                    return prepared;
+                }
+                return installer.projection.prepareNativeReturn(alloc, .{ .plan = approved, .approved = digest, .rows = rows }, image);
+            }
+
+            pub fn verifyStagedNativeReturn(installer: @This(), group: u64, cut: u64, term: u64, digest: [32]u8, image: @import("../replication/return_image.zig").Image, expected_receipts: [32]u8) !void {
+                try installer.projection.verifyStagedNativeReturn(group, cut, term, digest, image, expected_receipts);
+            }
 
             pub fn validateFreshRaftReturn(installer: @This(), alloc: std.mem.Allocator, group: u64) !void {
                 if (try installer.projection.latestBatch(group) != null) return error.ConflictingHandoff;
@@ -2315,7 +2355,7 @@ pub const RaftTableApplyStateMachine = struct {
             seals,
             source,
             receipts,
-            Installer{ .table = self, .projection = store },
+            Installer{ .table = self, .projection = store, .prepared = authenticated },
         );
     }
 
@@ -2391,14 +2431,23 @@ pub const RaftTableApplyStateMachine = struct {
         // Drain all volatile group preparation before waiting for publication;
         // uncovered committed entries reprepare against the replacement root.
         if (self.kernel_owner_source) |owner| owner.discardSchemaApplyForRootReplacement(group_id);
+        var installed = true;
         if (allow_missing_bounds) {
             try self.write_source.installNativeQuePaxaSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
         } else {
-            try self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
+            // Only the linked kernel can report a superseded snapshot.
+            // The in-process source has a narrower inferred error set.
+            self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded) catch |err| switch (@as(anyerror, err)) {
+                // The receiver verified the exact installed cut and the
+                // newer native effects retained by the projection. Replay
+                // the WAL suffix normally without republishing the old cut.
+                error.NativeSnapshotSuperseded => installed = false,
+                else => return err,
+            };
         }
         lockAtomic(&self.applied_mutex);
         self.retry_apply_checkpoints.getPtr(group_id).?.native_snapshot_installed = applied_index;
-        if (!allow_missing_bounds and @import("../replication/native_snapshot_delegate.zig").Image.matchesProtection(encoded, true))
+        if (installed and !allow_missing_bounds and @import("../replication/native_snapshot_delegate.zig").Image.matchesProtection(encoded, true))
             _ = self.directory_checkpoint_installs.fetchAdd(1, .monotonic);
         self.applied_mutex.unlock();
     }
@@ -2793,14 +2842,11 @@ pub const RaftTableApplyStateMachine = struct {
         const projected_entry = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
         var record = projected_entry.route;
         defer record.deinit();
-        const checkpoint_member = switch (driver) {
+        const checkpoint = switch (driver) {
             .raft => null,
-            .quepaxa => |binding| blk: {
-                const mounted = binding orelse return error.InvalidTimelineOwner;
-                try mounted.requireReplayPosition(entry.term, entry.index);
-                break :blk try mounted.placementFor(group_id, mounted.configuration, record.value.fence);
-            },
+            .quepaxa => |binding| binding orelse return error.InvalidTimelineOwner,
         };
+        if (checkpoint) |mounted| try mounted.requireStatementReplay(group_id, entry, record.value.fence);
         if (projected_entry.predecessor) |prior| {
             try owner.verifyStatementPredecessor(self.alloc, &record.value, prior);
             return .covered;
@@ -2814,7 +2860,10 @@ pub const RaftTableApplyStateMachine = struct {
             const projected = try record.value.encode(self.alloc, group_id);
             defer self.alloc.free(projected);
             if (!std.mem.eql(u8, expected, projected)) return error.InvalidTimelineOwner;
-            const member = checkpoint_member orelse try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
+            const member = if (checkpoint) |mounted|
+                try mounted.placementFor(group_id, mounted.configuration, record.value.fence)
+            else
+                try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
             const config = switch (driver) {
                 .raft => null,
                 .quepaxa => |binding| try binding.?.installationConfig(entry.term, install.intent),
@@ -3457,10 +3506,18 @@ pub const RaftTableApplyStateMachine = struct {
             return .forTransfer(projection.snapshot_transfer_configured);
         }
 
+        fn nativeReturnProtected(raw: *anyopaque) bool {
+            if (comptime !linked_storage) return false;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const projection = self.table.topology_apply_store orelse return false;
+            return projection.snapshot_transfer_configured;
+        }
+
         pub fn observer(self: *@This()) QuePaxaCheckpoint.Observer {
             return .{
                 .ptr = self,
                 .native_policy = nativePolicy(self.table),
+                .native_return_protected = nativeReturnProtected,
                 .native_first_application = if (self.native_first) |profile| profile.application else null,
                 .apply = observe,
                 .rejection = rejection,
@@ -3576,7 +3633,14 @@ pub const RaftTableApplyStateMachine = struct {
         configuration: u64,
         statement_config: ?Activation.QuePaxaConfig = null,
         member: antfly.raft.ReadSafetyBarrier.Placement,
-        inherited: ?Inherited = null,
+        // Set only while catching up a private successor to the certified
+        // predecessor cut. It never authorizes serving reads or proposals.
+        inherited: ?struct {
+            ptr: *const anyopaque,
+            require: *const fn (*const anyopaque, *const CheckpointBinding, u64, u64, []const u8) anyerror!void,
+        } = null,
+
+        predecessor_history: ?Inherited = null,
 
         const Activation = @import("../metadata/storage/statement_activation.zig");
 
@@ -3592,7 +3656,7 @@ pub const RaftTableApplyStateMachine = struct {
 
         pub fn requireReplayPosition(binding: *const @This(), epoch: u64, index: u64) !void {
             if (epoch == 0 or index == 0) return error.InvalidTimelinePosition;
-            if (binding.inherited) |history| {
+            if (binding.predecessor_history) |history| {
                 if (index <= history.seal) {
                     if (epoch >= binding.configuration or try history.epochAt(history.log, index) != epoch)
                         return error.InvalidTimelineOwner;
@@ -3608,7 +3672,7 @@ pub const RaftTableApplyStateMachine = struct {
         pub fn installationConfig(binding: *const @This(), epoch: u64, intent: Activation.Intent) !Activation.QuePaxaConfig {
             const active = binding.statement_config orelse return error.InvalidTimelineOwner;
             if (epoch == active.epoch) return active;
-            const history = binding.inherited orelse return error.InvalidTimelineOwner;
+            const history = binding.predecessor_history orelse return error.InvalidTimelineOwner;
             if (epoch == history.predecessor.epoch) return history.predecessor;
             if (epoch == 0 or epoch > history.predecessor.epoch) return error.InvalidTimelineOwner;
             for (intent.ranges) |range| {
@@ -3620,11 +3684,33 @@ pub const RaftTableApplyStateMachine = struct {
             return error.InvalidTimelineOwner;
         }
 
-        pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {
-            if (group == 0 or configuration == 0 or binding.group != group or binding.configuration != configuration or
+        fn requireScope(binding: *const @This(), group: u64, fence: antfly.metadata_api.CatalogRouteFence) !void {
+            if (group == 0 or binding.group != group or binding.configuration == 0 or
                 fence.route.group_id != group or fence.table_id != binding.table or fence.metadata_group_id != binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?[32]u8, binding.incarnation))) return error.InvalidTimelineOwner;
+        }
+
+        pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {
+            try binding.requireScope(group, fence);
+            if (binding.configuration != configuration) return error.InvalidTimelineOwner;
             return binding.member;
+        }
+
+        pub fn requireStatementReplay(binding: *const @This(), group: u64, entry: raft_engine.core.Entry, fence: antfly.metadata_api.CatalogRouteFence) !void {
+            try binding.requireScope(group, fence);
+            const inherited = binding.inherited orelse {
+                if (entry.term != binding.configuration or entry.index == 0) return error.InvalidTimelineOwner;
+                return;
+            };
+            if (entry.term == 0 or entry.term >= binding.configuration or entry.index == 0 or entry.entry_type != .normal)
+                return error.InvalidTimelineOwner;
+            // A historical installation needs the exact configuration from
+            // the certified handoff as well as the original command bytes.
+            if (binding.predecessor_history != null) try binding.requireReplayPosition(entry.term, entry.index);
+            if (@import("statement_route.zig").changesRoute(entry.data)) {
+                if (binding.predecessor_history == null) return error.InvalidTimelineOwner;
+            } else if (!@import("statement_entry.zig").looksLikeEntry(entry.data)) return error.InvalidTimelineOwner;
+            try inherited.require(inherited.ptr, binding, entry.term, entry.index, entry.data);
         }
 
         pub fn stateMachine(binding: *@This()) raft_engine.runtime.storage_iface.StateMachine {
@@ -5741,6 +5827,7 @@ const DataRaftProtocolActivationEntry = struct {
 };
 
 const DataRaftBatchProtocolPreflight = struct {
+    statement_pin: ?context_reader_admission.Pin = null,
     conf_state_fingerprint: u64 = 0,
     activatable_version: u16 = 0,
     /// Unknown capability is retryable, not confirmed decoder incompatibility.
@@ -5766,6 +5853,7 @@ const DataRaftProtocolPeer = struct {
 };
 
 const DataRaftProtocolProbePlan = struct {
+    statement_scope: ?context_reader_admission.Scope = null,
     // Local and remote voters must agree on the transport as well as the
     // ordered command language. Neither numeric version implies the other.
     statement_carrier: u16 = @import("../common/data_raft_protocol.zig").batch_protocol_version,
@@ -8815,9 +8903,14 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn pollRead(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, key: []const u8, decrypt: bool) !ReadResult {
+        return self.pollReadControlled(a, request, grant, key, decrypt, &.{});
+    }
+
+    pub fn pollReadControlled(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, context: *const antfly.public_api.operation.RequestContext) !ReadResult {
+        try context.ensureActive();
         const retained = (try self.acquireQualifiedRead(request, key)) orelse return .pending;
         defer self.releaseQualifiedRead(retained);
-        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt, request.versioned) };
+        return .{ .complete = try retained.file.readRowControlled(a, grant, key, decrypt, request.versioned, context) };
     }
 
     const ManagedRangeFile = @import("managed_replica.zig").ManagedFileOwnerRef;
@@ -9242,42 +9335,50 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
-        return self.waitRead(a, try self.beginRead(group, minimum_index, key), grant, key, decrypt, controls);
+        const caller: antfly.public_api.operation.RequestContext = .{ .cancellation = controls.cancellation };
+        const budget = @import("../replication/read_admission.zig").LookupBudget.start(controls.timeout_ms orelse @import("../api/managed_point_operations.zig").read_timeout_ms);
+        const context = try budget.bind(caller);
+        return self.waitRead(a, try self.beginRead(group, minimum_index, key), grant, key, decrypt, &context) catch |err| return budget.failure(caller, err);
     }
 
-    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, versioned: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, versioned: bool, context: *const antfly.public_api.operation.RequestContext) !?ReadRow {
+        try context.ensureActive();
         var pending = try self.beginPointRead(route, minimum_index, key);
         pending.versioned = versioned;
-        return self.waitRead(a, pending, grant, key, decrypt, controls);
+        return self.waitRead(a, pending, grant, key, decrypt, context);
     }
 
-    fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
-        const retained = try self.waitQualifiedRead(pending, key, controls);
+    fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, context: *const antfly.public_api.operation.RequestContext) !?ReadRow {
+        const retained = try self.waitQualifiedRead(pending, key, context);
         defer self.releaseQualifiedRead(retained);
-        return retained.file.readRow(a, grant, key, decrypt, pending.versioned);
+        return retained.file.readRowControlled(a, grant, key, decrypt, pending.versioned, context);
     }
 
-    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, controls: antfly.raft.ReadSafetyBarrier.Controls) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
+    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, context: *const antfly.public_api.operation.RequestContext) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
+        try context.ensureActive();
         const pending = try self.beginPointRead(route, @max(minimum_index, operation.observed_index), key);
-        const retained = try self.waitQualifiedRead(pending, key, controls);
+        const retained = try self.waitQualifiedRead(pending, key, context);
         defer self.releaseQualifiedRead(retained);
+        try context.ensureActive();
+        const observation = try retained.file.readOperation(grant, operation, retained.applied_index);
+        try context.ensureActive();
         return .{
-            .observation = try retained.file.readOperation(grant, operation, retained.applied_index),
+            .observation = observation,
             .applied_index = retained.applied_index,
         };
     }
 
-    fn waitQualifiedRead(self: *ManagedRaftRanges, pending: ReadRequest, key: []const u8, controls: antfly.raft.ReadSafetyBarrier.Controls) !QualifiedRead {
-        const timeout = controls.timeout_ms orelse 1000;
-        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout) * std.time.ns_per_ms;
+    fn waitQualifiedRead(self: *ManagedRaftRanges, pending: ReadRequest, key: []const u8, context: *const antfly.public_api.operation.RequestContext) !QualifiedRead {
         var request = pending;
         defer self.cancelRead(request);
-        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
-            if (controls.cancellation.isCancelled()) return error.Cancelled;
+        // Begin, ReadIndex, storage lookup and decryption share one cutoff.
+        // Never restart a relative timeout after acquiring a file reference.
+        if (context.deadline_ns == null) return error.ReadUnavailable;
+        while (true) {
+            try context.ensureActive();
             if (try self.acquireQualifiedRead(&request, key)) |retained| return retained;
             try self.io.sleep(.fromMilliseconds(2), .awake);
         }
-        return error.ReadUnavailable;
     }
 
     fn takeDonorCheckpoint(self: *ManagedRaftRanges) !?Donor {
@@ -13144,9 +13245,9 @@ pub const DataServer = struct {
         _ = try raft.host.http_host.host.commitReplicaCatalog(point.token, &.{}, &.{ticket.replica.group_id});
     }
 
-    // Snapshot, page discovery and acknowledgments share the metadata
-    // transport's awake clock. Reading a different clock between RPCs
-    // would change both the remaining wire budget and the worker cutoff.
+    // Discovery, authenticated replay and acknowledgments share the metadata
+    // transport's awake clock. An ACK can cross a Raft read barrier and
+    // wait for apply, so it gets the remainder of the original round.
     fn initialFkRetirementContext(self: *DataServer, remote: *RemoteMetadataSource) antfly.public_api.operation.RequestContext {
         return .{
             .cancellation = .fromAtomic(&self.background_jobs_shutdown),
@@ -13160,9 +13261,7 @@ pub const DataServer = struct {
         const remote = self.remote_metadata orelse return error.MetadataUnavailable;
         const wire = @import("../metadata/fk_initial_retirement_wire.zig");
         const request: wire.AckRequest = .{ .signed = signed };
-        var context = self.initialFkRetirementContext(remote);
-        context.deadline_ns = @min(self.initial_fk_retirement_deadline_ns, remote.awakeNs() +| 100 * std.time.ns_per_ms);
-        const bytes = try RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, context, .{ .fk_initial_retirement_ack = request });
+        const bytes = try RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, self.initialFkRetirementContext(remote), .{ .fk_initial_retirement_ack = request });
         defer self.alloc.free(bytes);
         var response = try std.json.parseFromSlice(wire.AckResponse, self.alloc, bytes, .{});
         defer response.deinit();
@@ -14234,7 +14333,7 @@ pub const DataServer = struct {
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, context);
         defer desc.deinit(alloc);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const at = try owner.residentRowTime(group, table, desc, timeline.lineage, context);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
@@ -15259,7 +15358,7 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.statementView() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, fence, desc.view());
         const digest = try target.catalogDigest(alloc);
         const route_digest = try target.admissionDigest(alloc);
         if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
@@ -15499,7 +15598,7 @@ pub const DataServer = struct {
         }
         const before = raft_proof orelse return error.ReadUnavailable;
         const commands = @import("statement_entry.zig");
-        const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
+        const target = commands.Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const remaining = deadline -| self.dataRaftMonotonicNs();
         visit.enter(.observe, self.dataRaftMonotonicNs());
@@ -15871,7 +15970,7 @@ pub const DataServer = struct {
                     alloc: std.mem.Allocator,
                     marker: @import("native_initial_fk_retirement.zig").Marker,
                     owner: *antfly.public_api.ProvisionedKernelOwnerSource,
-                    deadline_ns: ?u64,
+                    request: antfly.public_api.operation.RequestContext,
                     initialized_root: ?u128,
 
                     fn verify(raw: *anyopaque) !void {
@@ -15890,7 +15989,7 @@ pub const DataServer = struct {
                             .raft => {},
                             .mounted, .unavailable => return error.InitialChildPublicationChanged,
                         };
-                        const observed = try server.write_source.catalog.sqlRelationBinding(check.alloc, .{ .retired_group = check.marker.group_id }, check.deadline_ns);
+                        const observed = try server.write_source.catalog.sqlRelationBindingForRequest(check.alloc, .{ .retired_group = check.marker.group_id }, check.request);
                         const retired = observed.native_retired_image orelse return error.InitialChildPublicationChanged;
                         if (observed.native_group_active or !std.mem.eql(u8, &retired.metadata_incarnation, &check.marker.metadata_incarnation) or
                             !retired.namespace.eql(check.marker.namespace) or
@@ -15905,7 +16004,7 @@ pub const DataServer = struct {
                     .alloc = a,
                     .marker = marker,
                     .owner = owner,
-                    .deadline_ns = self.write_source.catalog.requestBudget(context).deadline_ns,
+                    .request = context,
                     .initialized_root = if (state.value.native_child_binding) |receipt| receipt.binding.physical_root_incarnation else null,
                 };
                 try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
@@ -16227,7 +16326,7 @@ pub const DataServer = struct {
                     if (work.target != .parent or work.target.parent.action != .cancel) return pending;
                     const parent = work.native_owner orelse return pending;
                     const table = work.target.parent.table_id;
-                    const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = parent.owner_node_id, .binding_table = table }, context.deadline_ns);
+                    const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = parent.owner_node_id, .binding_table = table }, context);
                     const stamp = observed.record orelse return pending;
                     const prior = observed.initialized orelse return pending;
                     if (!observed.registration_current or stamp.phase != .recovering or !stamp.unclean_restart or stamp.generation <= prior.boot_generation or
@@ -16263,7 +16362,10 @@ pub const DataServer = struct {
                     .initial_fk_proof = .{ .child_table_id = hidden.table, .plan_id = job.plan.id, .plan_digest = job.plan_digest },
                 }});
                 defer prepared.deinit();
-                const result = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &command });
+                const result = self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &command }) catch |err| {
+                    self.liveRuntimeWriteSource().deferPreparedReplicaRetirements(&prepared);
+                    return err;
+                };
                 defer a.free(result);
                 try self.liveRuntimeWriteSource().completePreparedReplicaRetirements(&prepared);
                 // The next lifetime sweep observes the committed removal.
@@ -16625,10 +16727,20 @@ pub const DataServer = struct {
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
         // Queue admission is provisional. The publishing path checks the
         // current term, committed assignment or initialized native image.
-        if (!job.discovery and !server.mayScheduleSchemaRecovery(job.group, job.native_owner)) {
-            job.continue_audit = false;
-            return;
-        }
+        if (!job.discovery) switch (server.schemaRecoveryScheduling(job.group, job.native_owner)) {
+            .eligible => {},
+            .ineligible => {
+                job.continue_audit = false;
+                return;
+            },
+            .busy => {
+                // No leadership observation was possible. Keep this exact
+                // audit and any pending adoption at the tail of the FIFO.
+                job.continue_audit = true;
+                _ = server.schema_recovery_deferred.fetchAdd(1, .monotonic);
+                return;
+            },
+        };
         if (!job.discovery) _ = server.schema_recovery_attempts.fetchAdd(1, .monotonic);
         const result = if (job.discovery) server.discoverSchemaRecoveryWork() else server.recoverSchemaOwnerAtGroup(job);
         job.continue_audit = result catch |err| {
@@ -16745,18 +16857,23 @@ pub const DataServer = struct {
         return true;
     }
 
-    fn mayScheduleSchemaRecovery(self: *DataServer, group: u64, native: ?SchemaNativeOwner) bool {
+    const SchemaRecoveryScheduling = enum { eligible, ineligible, busy };
+
+    fn schemaRecoveryScheduling(self: *DataServer, group: u64, native: ?SchemaNativeOwner) SchemaRecoveryScheduling {
         if (native) |descriptor| {
             const local = self.store_registration orelse
-                return self.data_raft == null and self.remote_metadata == null and self.api_server_cfg.deployment_mode == .standalone;
-            return descriptor.owner_node_id == local.node_id and descriptor.owner_store_id == local.store_id;
+                return if (self.data_raft == null and self.remote_metadata == null and self.api_server_cfg.deployment_mode == .standalone) .eligible else .ineligible;
+            return if (descriptor.owner_node_id == local.node_id and descriptor.owner_store_id == local.store_id) .eligible else .ineligible;
         }
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
-            .mounted => return true,
-            .unavailable => return false,
+            .mounted => return .eligible,
+            .unavailable => return .ineligible,
             .raft => {},
         };
-        return self.data_raft == null or self.localDataRaftLeaderReady(group);
+        const raft = self.data_raft orelse return .eligible;
+        if (!self.data_raft_mutex.tryLock()) return .busy;
+        defer self.data_raft_mutex.unlock();
+        return if (raft.host.http_host.host.isLocalLeader(group)) .eligible else .ineligible;
     }
 
     fn schemaQuePaxaHost(self: *DataServer, group: u64) !?*@import("quepaxa_table.zig").TableHost {
@@ -16840,7 +16957,16 @@ pub const DataServer = struct {
             if (snapshot.ranges[range_index].table_id != physical_table) continue;
             const table_index = indexed.table_id_indexes.get(physical_table) orelse continue;
             const native = snapshot.tables[table_index].sql_persistence;
-            if (!self.mayScheduleSchemaRecovery(task.group_id, native)) continue;
+            switch (self.schemaRecoveryScheduling(task.group_id, native)) {
+                .eligible => {},
+                .ineligible => continue,
+                .busy => {
+                    // Keep scanning the rest of this bounded page. A busy
+                    // leader probe must not put discovery on the idle delay.
+                    self.schema_recovery_pass_had_local_work = true;
+                    continue;
+                },
+            }
             self.schema_recovery_pass_had_local_work = true;
             if (self.schema_recovery_queue.contains(task.group_id, physical_table)) continue;
             if (self.schema_recovery_queue.len == self.schema_recovery_queue.slots.len) {
@@ -17883,9 +18009,8 @@ pub const DataServer = struct {
         const raft = self.data_raft orelse return self.standaloneContextReady(format);
         const floor = protocol.batch_context_inherited_rows_protocol_version;
         if (protocol.batch_protocol_version < floor or protocol.artifact_reader_protocol < protocol.statement_audience_protocol) return false;
-        // Unchanged subscriptions have no registration proposal to activate
-        // the batch floor. Check both decoders on this exact membership now.
-        // The intent proposal still has to establish its own durable barrier.
+        // Unchanged subscriptions may have no new registration proposal.
+        // Probe this roster before the provider call and again on the intent.
         // Never wait on local apply from a storage callback.
         const deadline = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s;
         var term: u64 = undefined;
@@ -17896,25 +18021,22 @@ pub const DataServer = struct {
             const status = host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
             if (!host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
             term = status.hard.current_term;
-            break :blk try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, status.conf_state, host.cfg.local_node_id);
+            var captured = try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, status.conf_state, host.cfg.local_node_id);
+            captured.statement_scope = statementReaderScope(host, group_id);
+            break :blk captured;
         };
         defer plan.deinit(a);
-        // The exact mounted profile checked every reader before its barrier.
-        // Rebuilding a context after a cold election must not require a second
-        // live response from every voter. A legacy group still needs the probe.
-        const durable = if (raft.host.owned_data_store != null) try self.durableDataRaftBatchProtocolVersion(group_id) else 0;
-        if (!protocol.isMountedStatementFloor(durable)) {
-            _ = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
-                error.TableTopologyProtocolUpgradeRequired => return false,
-                else => return err,
-            };
-        }
+        const checked = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return false,
+            else => return err,
+        };
         try cancellation.token().check();
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const current = raft.host.http_host.host;
         const status = current.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
         try validateHistoryProposalAuthority(term, status.hard.current_term, plan.conf_state_fingerprint, dataRaftConfStateFingerprint(status.conf_state), current.isLocalLeader(group_id));
+        if (checked.statement_pin) |pin| if (!pin.current(current)) return error.TopologyChanged;
         return true;
     }
 
@@ -19055,34 +19177,37 @@ pub const DataServer = struct {
         const route = selected.value.?;
         try confirmManagedDocument(server, a, route, request, context);
         const fence: ManagedRaftRanges.PointFence = .{ .source = source, .alloc = a, .lookup = request.lookup };
-        try context.ensureActive();
-        const remaining = try context.remainingTimeoutMs();
         const ops = @import("../api/managed_point_operations.zig");
         const read_limit = if (request.operation != null) ops.max_receipt_read_ms else ops.read_timeout_ms;
-        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{
-            .timeout_ms = @min(remaining orelse read_limit, read_limit),
-            .cancellation = context.cancellation,
-        };
+        const budget = @import("../replication/read_admission.zig").LookupBudget.start(read_limit);
+        const bounded = try budget.bind(context);
         if (request.operation) |operation| {
             const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
-            const observation = try ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, controls);
+            const observation = ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, &bounded) catch |err| return budget.failure(context, err);
             try fence.check(route, context);
             try confirmManagedDocument(server, a, route, request, context);
             const bytes = try a.alloc(u8, Observation.wire_len);
             observation.encode(bytes[0..Observation.wire_len]);
             return bytes;
         }
-        var result = try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, controls);
+        var result = ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, &bounded) catch |err| return budget.failure(context, err);
         defer if (result) |*value| value.deinit(a);
         try fence.check(route, context);
         try confirmManagedDocument(server, a, route, request, context);
+        try context.ensureActive();
         const row = result orelse return null;
         const reply: @import("../api/managed_point_operations.zig").Row = .{
             .json = row.json.bytes,
             .private_value = if (row.private_value) |private| private.bytes else null,
             .version = row.version,
         };
-        return try reply.encode(a);
+        const bytes = try reply.encode(a);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            a.free(bytes);
+        }
+        try context.ensureActive();
+        return bytes;
     }
 
     const managed_range = @import("../api/managed_range_operations.zig");
@@ -19090,7 +19215,7 @@ pub const DataServer = struct {
     fn managedRangeReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        try streamManagedRange(ranges, self.status_source, a, request, context, sink);
+        try streamManagedRange(ranges, &self.provisioned_storage.resource_manager, self.status_source, a, request, context, sink);
     }
 
     const RangeCursorPage = ManagedRaftRanges.ManagedRangeFile.RangeCursor.Page;
@@ -19098,6 +19223,7 @@ pub const DataServer = struct {
 
     const RangeLease = struct {
         alloc: std.mem.Allocator,
+        charge: resource_manager_mod.Reservation,
         cursor: ManagedRaftRanges.RelationalRangeRead,
         proof: managed_range.Prefix,
         next_sequence: u64 = 0,
@@ -19105,6 +19231,7 @@ pub const DataServer = struct {
         fn close(raw: *anyopaque) void {
             const self: *RangeLease = @ptrCast(@alignCast(raw));
             self.cursor.close();
+            self.charge.release();
             self.alloc.destroy(self);
         }
     };
@@ -19179,7 +19306,7 @@ pub const DataServer = struct {
         try output.finish();
     }
 
-    fn streamRetainedManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, operation: managed_range.Request.Retained, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+    fn streamRetainedManagedRange(ranges: *ManagedRaftRanges, resources: *resource_manager_mod.ResourceManager, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, operation: managed_range.Request.Retained, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
         const registry = try ranges.rangeLeaseRegistry();
         const scope = managedRangeScope(request);
         const time = @import("antfly_platform").time;
@@ -19189,11 +19316,16 @@ pub const DataServer = struct {
         defer std.crypto.secureZero(u8, &output.buffer);
         switch (operation) {
             .open => {
-                const lease = try registry.alloc.create(RangeLease);
+                // Charge before constructing selection buffers. Transfer
+                // the charge together with the cursor to registry ownership.
+                var charge = try resources.reserve(.sql_execution_working_set, @sizeOf(RangeLease) +| request.retainedInputBytes());
                 var registered: ?RangeRegistry.Token = null;
+                errdefer if (registered == null) charge.release();
+                const lease = try registry.alloc.create(RangeLease);
                 errdefer if (registered) |token| registry.close(token, scope) catch {} else registry.alloc.destroy(lease);
                 lease.* = .{
                     .alloc = registry.alloc,
+                    .charge = charge,
                     .cursor = try captureManagedRange(ranges, source, a, request, context, controls),
                     .proof = undefined,
                 };
@@ -19226,11 +19358,16 @@ pub const DataServer = struct {
                 // Allow enough scan time to fill the existing row and byte budgets.
                 var page = try lease.cursor.next(a, request.grant, .{
                     .rows = request_page.rows,
+                    .records = request_page.records,
+                    .output_bytes = managed_range.PageWork.max_projected_bytes,
                     .time_ns = 20 * std.time.ns_per_ms,
                 }, controls);
                 defer page.deinit(a);
                 var proof = try managedRangeProof(&lease.cursor, request.expected.group_id, controls);
                 proof.more = page.more;
+                proof.work = page.work;
+                if (!proof.work.valid(request_page.records, managed_range.PageWork.max_projected_bytes, page.rows.len))
+                    return error.InvalidManagedReadResult;
                 // A failed terminal check cannot retract bytes already sent.
                 // Revalidate after materialization, before starting the response.
                 try checkManagedRangeRoute(source, a, request, context);
@@ -19261,11 +19398,17 @@ pub const DataServer = struct {
         }
     }
 
-    pub fn streamManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+    pub fn streamManagedRange(ranges: *ManagedRaftRanges, resources: *resource_manager_mod.ResourceManager, source: antfly.public_api.http_server.StatusSource, backing: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
         try request.validate();
-        if (request.retained) |op| return streamRetainedManagedRange(ranges, source, a, request, op, context, sink) catch |err| switch (err) {
+        // Request scratch and decrypted response buffers have a shorter
+        // lifetime than the cursor. Do not retain this allocator in a lease.
+        var working = resource_manager_mod.BudgetedAllocator.init(resources, .sql_execution_working_set, backing, 1);
+        defer working.deinit();
+        const a = working.allocator();
+        if (request.retained) |op| return streamRetainedManagedRange(ranges, resources, source, a, request, op, context, sink) catch |err| switch (err) {
             error.RetainedReadNotFound, error.RetainedReadExpired, error.RetainedReadScopeChanged, error.RetainedReadSequenceMismatch => error.RetainedReadRestartRequired,
-            error.RetainedReadAdmissionExceeded, error.RetainedReadBusy => error.ReadUnavailable,
+            error.RetainedReadAdmissionExceeded, error.RetainedReadBusy, error.ResourceBudgetExceeded => error.ReadUnavailable,
+            error.OutOfMemory => if (working.denied()) error.ReadUnavailable else err,
             else => err,
         };
         const controls: antfly.raft.ReadSafetyBarrier.Controls = .{ .cancellation = context.cancellation };
@@ -19467,14 +19610,10 @@ pub const DataServer = struct {
         defer target.ticket.deinit();
         const entry = target.ticket.value.file.entry;
         const plan = entry.plan;
-        const template = try entry.localCaptureIntent(a, input, target.request.reporter);
-        if (template.cut_index != 0) {
-            const state = entry.rotation.?;
-            return .{
-                .file_id = plan.expected.file_id,
-                .phase = if (state.completion == .selected) .rotation_selected else if (state.cutover != null) .rotation_committed else .rotation_authorized,
-            };
-        }
+        const admission = try entry.localRotationAdmission(a, input, target.request.reporter);
+        const template = admission.intent;
+        try context.ensureActive();
+        if (input.inspect_only or template.cut_index != 0) return admission.status;
         var resolved = try target.node.snapshot_registry.resolve(a, target.ranges.io, .{ .bytes = plan.primary_policy }, plan.group);
         defer resolved.deinit(a);
         var capture = try target.ranges.pinRotationCapture(plan, target.request.reporter);
@@ -27098,7 +27237,11 @@ pub const DataServer = struct {
     // A drain publishes its reallocation barrier before the learner can
     // catch up. Bind the exact active barrier on both sides of the grant.
     fn directoryTransition(catalog: anytype, group: u64, incarnation: [32]u8) !?ManagedPeer.Replacement {
-        var transition = try ManagedPeer.directoryReplacement(catalog.placement_intents, group);
+        return directoryTransitionAt(catalog, group, incarnation, .replay);
+    }
+
+    fn directoryTransitionAt(catalog: anytype, group: u64, incarnation: [32]u8, stage: ManagedPeer.ReplacementStage) !?ManagedPeer.Replacement {
+        var transition = try ManagedPeer.directoryReplacementAt(catalog.placement_intents, group, stage);
         if (catalog.reallocation_request) |request| {
             const change = if (transition) |*value| value else return error.InvalidPrimaryKeyPolicyBinding;
             const scope = request.metadata_incarnation orelse return error.InvalidPrimaryKeyPolicyBinding;
@@ -27570,6 +27713,19 @@ pub const DataServer = struct {
         name: []const u8,
         digest: [32]u8,
 
+        fn read(self: *const @This(), client: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, table: u64, cached: ?*RemoteMetadataSource.StatementPlan, budget: antfly.metadata_http_client.RequestBudget) !?std.json.Parsed(ActivationControl.Intent) {
+            if (cached) |plan| {
+                try client.confirmStatementPreparation(uri, .{
+                    .table = table,
+                    .name = self.name,
+                    .digest = self.digest,
+                    .confirm = .{ .metadata_group = plan.intent.metadata_group, .incarnation = plan.intent.incarnation },
+                }, budget);
+                return null;
+            }
+            return try client.fetchStatementPreparation(uri, table, self.name, self.digest, budget);
+        }
+
         fn load(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, caller: StatementBudget) anyerror!ActivationControl.Intent {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const request = statementInstallRequest(caller);
@@ -27577,27 +27733,34 @@ pub const DataServer = struct {
             const local_deadline = try RemoteMetadataSource.requestDeadlineOnClock(request, remote.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(caller.cancellation);
             const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = local_deadline, .io = remote.io, .cancellation = &cancellation };
+            const cached = try remote.retainStatementPlan(table_id, self.digest, budget);
+            defer if (cached) |plan| plan.release();
             var last_error: anyerror = error.MissingMetadataApi;
             const endpoints = remote.metadataAuthorityOrder();
             for (0..endpoints.count) |attempt| {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = remote.metadataClient(alloc);
-                var response = client.fetchStatementPreparation(remote.base_uris[index], table_id, self.name, self.digest, budget) catch |err| switch (err) {
+                var response = self.read(&client, remote.base_uris[index], table_id, cached, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
                     else => {
                         last_error = err;
                         continue;
                     },
                 };
-                defer response.deinit();
-                const intent = response.value;
-                if (intent.table != table_id or !std.meta.eql(try intent.digest(alloc), self.digest)) return error.InvalidTableTransitionFence;
+                defer if (response) |*full| full.deinit();
+                // A compact response is useful only after a successful
+                // confirmation of this exact immutable vector. A rejection
+                // or timeout must never admit an installation from cache.
+                const intent = if (response) |full| full.value else cached.?.intent;
                 try remote.acceptMetadataIdentityWithBudget(intent.metadata_group, intent.incarnation, budget);
                 try request.ensureActive();
                 remote.noteMetadataAuthoritySuccess(index);
+                if (cached == null) remote.rememberStatementPlan(self.digest, intent);
                 var owned = intent;
                 owned.ranges = try alloc.dupe(ActivationControl.Range, intent.ranges);
+                errdefer alloc.free(owned.ranges);
+                try request.ensureActive();
                 return owned;
             }
             return last_error;
@@ -27749,7 +27912,8 @@ pub const DataServer = struct {
                 var desc = try owner.loadDescriptorWithContext(a, group, table, statementInstallRequest(budget));
                 defer desc.deinit(a);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-                const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, runtime_io, self.write_source.replica_root_dir);
+                var identity = try ActivationControl.StatementSigner.load(a, runtime_io, self.write_source.replica_root_dir);
+                defer identity.deinit();
                 var read = @import("quepaxa_table.zig").TableHost.StatementRead{
                     .owner = owner,
                     .table = table,
@@ -27767,19 +27931,19 @@ pub const DataServer = struct {
                         .authorize = authorizeMountedBarrier,
                         .mode = if (barrier) .order else .inspect,
                         .round = digest,
-                        .signer = identity,
+                        .signer = &identity,
                     });
                 } else if (stage == .uninstalled and !drain)
-                    try mounted.inspectInitialOwner(read, digest, identity)
+                    try mounted.inspectInitialOwner(read, digest, &identity)
                 else blk: {
                     const prepared = try self.loadDrainPreparation(a, table, table_id, digest, budget);
                     if (prepared.table != table_id) return error.InvalidTimelineOwner;
                     switch (stage) {
-                        .uninstalled => break :blk try mounted.prepareDrain(read, prepared, digest, identity),
-                        .drained => break :blk try mounted.proveDrainedOwner(read, prepared, digest, identity),
+                        .uninstalled => break :blk try mounted.prepareDrain(read, prepared, digest, &identity),
+                        .drained => break :blk try mounted.proveDrainedOwner(read, prepared, digest, &identity),
                         .installed => {
                             read.fence = try self.projectStatementGroupFence(a, table, group, budget, try prepared.timeline());
-                            break :blk try mounted.proveInstalledOwner(read, prepared, digest, identity);
+                            break :blk try mounted.proveInstalledOwner(read, prepared, digest, &identity);
                         },
                     }
                 };
@@ -27827,7 +27991,7 @@ pub const DataServer = struct {
                 if (!barrier) _ = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
                 break :installed fence;
             } else try self.projectStatementGroupFence(a, table, group, budget, record.value.fence.statement_timeline);
-            const target = @import("statement_entry.zig").Target{ .table = table, .fence = &prepared, .descriptor = descriptor.statementView() };
+            const target = @import("statement_entry.zig").Target.fromMount(table, &prepared, descriptor.view());
             const previous = try record.value.target().admissionDigest(a);
             if (!std.meta.eql(previous, try target.admissionDigest(a))) return error.InvalidTimelineOwner;
             if (barrier) {
@@ -27857,11 +28021,12 @@ pub const DataServer = struct {
             _ = try verifier.predecessor();
         }
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         if (budget.nowNs() >= until_ns) return error.Timeout;
-        return ActivationControl.OwnerProof.signPhase(challenge, table_id, group, placement, binding.root, before.term, signer, ready);
+        return ActivationControl.OwnerProof.signPhase(challenge, table_id, group, placement, binding.root, before.term, &signer, ready);
     }
 
     fn receiveStatementSuccessor(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, caller: StatementBudget) anyerror!ActivationControl.Split.Installed {
@@ -27885,8 +28050,11 @@ pub const DataServer = struct {
         local: struct { svc: *antfly.metadata_service.MetadataHttpService, term: u64 },
         remote: *RemoteMetadataSource,
 
-        fn load(self: @This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, expected: [32]u8, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Delivery {
-            if (self == .local) return self.local.svc.loadStatementSplitDelivery(a, self.local.term, table_id, group, expected, request);
+        fn load(self: @This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, expected: [32]u8, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Delivery.Checked {
+            if (self == .local) {
+                const delivery = try self.local.svc.loadStatementSplitDelivery(a, self.local.term, table_id, group, expected, request);
+                return delivery.checkInArena(a, table_id, group, expected);
+            }
             const source = self.remote;
             const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
@@ -27897,7 +28065,7 @@ pub const DataServer = struct {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
-                const delivery = client.fetchStatementSplitDelivery(source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
+                const checked = client.fetchStatementSplitDeliveryInArena(a, source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence, error.InvalidTimelineOwner, error.InvalidTimelineRecord => return err,
                     else => {
                         // A follower cannot explain a failed authority read.
@@ -27905,13 +28073,11 @@ pub const DataServer = struct {
                         continue;
                     },
                 };
-                if (!std.meta.eql(ActivationControl.Split.Publication.identity(delivery.decision), expected)) return error.InvalidTableTransitionFence;
-                const cut = try ActivationControl.Split.Decision.read(a, delivery.decision);
-                if (cut.prior.table != table_id) return error.InvalidTableTransitionFence;
-                try source.acceptMetadataIdentityWithBudget(cut.prior.metadata_group, cut.prior.incarnation, budget);
+                const prior = checked.decision.prior;
+                try source.acceptMetadataIdentityWithBudget(prior.metadata_group, prior.incarnation, budget);
                 try request.ensureActive();
                 source.noteMetadataAuthoritySuccess(index);
-                return delivery;
+                return checked;
             }
             return last_error;
         }
@@ -28002,12 +28168,12 @@ pub const DataServer = struct {
         var verifier = owner.statementVerifier(group, table, desc, caller);
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         stage = "signer";
-        var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        defer std.crypto.secureZero(u8, &signer.seed);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         if (child) verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
         if (mount) |host| {
             stage = "mounted copy";
-            return host.inspectSplitCopy(a, group, row, nonce, verifier, signer, request);
+            return host.inspectSplitCopy(a, group, row, nonce, verifier, &signer, request);
         }
         var cut = raft_cut orelse return error.InvalidTimelineOwner;
         const protocol = @import("../common/data_raft_protocol.zig");
@@ -28051,7 +28217,7 @@ pub const DataServer = struct {
         if (!std.meta.eql(cut.placement, try self.statementPlacement(group, cut.before, caller) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         try request.ensureActive();
-        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, cut.placement, primary, cut.before.term, signer);
+        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, cut.placement, primary, cut.before.term, &signer);
     }
 
     const LocalInstallation = struct {
@@ -28175,7 +28341,8 @@ pub const DataServer = struct {
                 var descriptor = try source.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
                 defer descriptor.deinit(alloc);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-                const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, runtime_io, self.write_source.replica_root_dir);
+                var identity = try ActivationControl.StatementSigner.load(alloc, runtime_io, self.write_source.replica_root_dir);
+                defer identity.deinit();
                 phase = .apply;
                 var read = @import("quepaxa_table.zig").TableHost.StatementRead{
                     .owner = source,
@@ -28190,13 +28357,13 @@ pub const DataServer = struct {
                 // at this voter. A retry resumes from the prefix or receipt.
                 if (try mounted.baselinePhase(group) == .uninstalled) {
                     read.fence = try statementGroupFenceFromSnapshot(&snapshot, table, group, budget, null);
-                    const proof = try mounted.prepareDrain(read, intent, digest, identity);
+                    const proof = try mounted.prepareDrain(read, intent, digest, &identity);
                     if (!proof.drained or proof.replacement or !std.meta.eql(proof.placement, range.placement) or
                         proof.primary_root != range.primary_root) return error.InvalidTimelineOwner;
                     read.fence = prepared;
                 }
                 try checkStatementInstall(budget);
-                const receipt = try mounted.deliverBaseline(read, intent, digest, identity);
+                const receipt = try mounted.deliverBaseline(read, intent, digest, &identity);
                 switch (shards.route(group)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,
                     else => return error.ReadUnavailable,
@@ -28232,13 +28399,14 @@ pub const DataServer = struct {
         phase = .descriptor;
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
         defer desc.deinit(alloc);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const verifier = owner.statementVerifier(group, table, desc, budget);
         if ((try verifier.statementBinding()).root != range.primary_root) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        var signer = try ActivationControl.StatementSigner.load(alloc, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
+        if (signer.root.root_incarnation != placement.root) return error.InvalidTimelineOwner;
 
         // A lost reply is recovered from the compacted applied route and
         // the mounted native receipt. Never infer absence from an RPC error.
@@ -28268,7 +28436,7 @@ pub const DataServer = struct {
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc)))
             return error.InvalidTimelineOwner;
-        const ack = try ActivationControl.Ack.recover(alloc, intent, digest, &record.value, placement, verifier, signer);
+        const ack = try ActivationControl.Ack.recover(alloc, intent, digest, &record.value, placement, verifier, &signer);
         try checkStatementInstall(budget);
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
@@ -28304,7 +28472,11 @@ pub const DataServer = struct {
 
         pub fn refresh(self: @This(), a: std.mem.Allocator, table: []const u8, group: u64) !void {
             try self.request.ensureActive();
-            const latest = try self.authority.load(a, table, self.plan.next.table, group, self.expected, self.request);
+            // Obtain fresh authority after preflight. Never reuse a prior
+            // response or retain the new decoded cover after the comparison.
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const latest = (try self.authority.load(scratch.allocator(), table, self.plan.next.table, group, self.expected, self.request)).delivery;
             if (!std.meta.eql(latest.parent_key, self.delivery.parent_key) or !std.meta.eql(latest.other_parent_key, self.delivery.other_parent_key) or
                 !std.mem.eql(u8, latest.decision, self.delivery.decision)) return error.InvalidTableTransitionFence;
         }
@@ -28340,10 +28512,11 @@ pub const DataServer = struct {
         var phase: enum { decision, descriptor, barrier, binding, mounted, predecessor, proposal, installed, receipt, revalidate } = .decision;
         errdefer if (trace_statement_rounds and phase != .barrier)
             std.log.warn("statement successor deferred group={d} phase={s}", .{ group, @tagName(phase) });
-        const delivery = try authority.load(a, table, table_id, group, expected, request);
-        const decision = try ActivationControl.Split.Decision.read(a, delivery.decision);
+        const checked = try authority.load(a, table, table_id, group, expected, request);
+        const delivery = checked.delivery;
+        const decision = checked.decision;
         const prior = decision.prior;
-        const plan = try decision.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+        const plan = checked.plan;
         const child = plan.kind == .split and group == plan.destination;
         const ordinal = (try plan.predecessors(group)).primary;
         const parent = prior.ranges[ordinal].group;
@@ -28381,7 +28554,7 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         var desc = try owner.loadDescriptorFromRoutingSnapshot(a, group, table, view);
         defer desc.deinit(a);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const selected = for (plan.next.ranges) |range| {
             if (range.group == group) break range;
@@ -28396,7 +28569,8 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = fence.route.identity_namespace.shard_id, .range_id = fence.route.identity_namespace.range_id })) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         const installation = SplitInstallation{
             .authority = authority,
             .delivery = delivery,
@@ -28419,7 +28593,7 @@ pub const DataServer = struct {
                 .participant = null,
                 .deadline_ns = (try request.platformDeadline()).deadline_ns.?,
                 .cancellation = request.cancellation,
-            }, installation, selected, verifier, signer);
+            }, installation, selected, verifier, &signer);
             try installation.refresh(a, table, group);
             return self.deliverSuccessorReceipt(&plan, received);
         }
@@ -28436,7 +28610,7 @@ pub const DataServer = struct {
             .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(projected.start_key, projected.end_key orelse ""),
         };
         _ = try plan.next.validateMountedRange(mounted);
-        if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        if (signer.root.root_incarnation != placement.root) return error.InvalidTimelineOwner;
         phase = .predecessor;
         const previous = try storePriorTarget(a, store, group, &plan);
         if (!previous.installed) {
@@ -28460,7 +28634,7 @@ pub const DataServer = struct {
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
         phase = .receipt;
-        const ack = try parents.recover(a, &plan, mounted, &record.value, verifier, signer, null);
+        const ack = try parents.recover(a, &plan, mounted, &record.value, verifier, &signer, null);
         phase = .revalidate;
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
         try request.ensureActive();
@@ -28642,7 +28816,7 @@ pub const DataServer = struct {
         const entries = @import("statement_entry.zig");
         var desc = try owner.loadDescriptorWithContext(a, group, table, request);
         defer desc.deinit(a);
-        const current = entries.Target{ .table = table, .fence = &fence, .descriptor = desc.statementView() };
+        const current = entries.Target.fromMount(table, &fence, desc.view());
         const digest = try target.admissionDigest(a);
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const bytes = try prepareStatementSourceStep(a, store, owner, desc, target, record.value.bounds, budget, before.term, before.applied_index, grant, step, boundary, sequence, null);
@@ -28800,9 +28974,9 @@ pub const DataServer = struct {
 
         if (try self.quepaxaSplitSource(group)) |host| {
             const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-            var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-            defer std.crypto.secureZero(u8, &signer.seed);
-            return host.orderSplitParent(a, group, self, input, signer, request);
+            var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+            defer signer.deinit();
+            return host.orderSplitParent(a, group, self, input, &signer, request);
         }
 
         // Prefix first. A stale metadata check cannot consume a slot
@@ -28835,13 +29009,20 @@ pub const DataServer = struct {
 
         const record = try store.installedStatementRoute(a, group);
         defer record.deinit();
-        try record.value.verifyPreparation(a, prior, try prior.digest(a));
+        const early = authorization == .aborting;
+        if (early and !retire) return error.InvalidTableTransitionFence;
+        const plan = if (early) null else try authorization.frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+        if (plan) |*prepared| {
+            try record.value.verifySplitSide(a, prepared, .prior);
+        } else {
+            try record.value.verifyPreparation(a, prior, try prior.digest(a));
+        }
         const installed = record.value.target();
         if (!std.mem.eql(u8, table, installed.table)) return error.InvalidTimelineOwner;
         var desc = try owner.loadDescriptorWithContext(a, group, table, request);
         defer desc.deinit(a);
         const entries = @import("statement_entry.zig");
-        const current = entries.Target{ .table = table, .fence = installed.fence, .descriptor = desc.statementView() };
+        const current = entries.Target.fromMount(table, installed.fence, desc.view());
         const handoff = try installed.forHandoff(a, current);
         const target = handoff.target;
         const digest = handoff.digest;
@@ -28849,17 +29030,13 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        defer std.crypto.secureZero(u8, &signer.seed);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         const Retirement = ActivationControl.Split.Retirement;
         var mounted = route;
         mounted.placement = placement;
         mounted.primary_root = binding.root;
-        const early = authorization == .aborting;
-        if (early and !retire) return error.InvalidTableTransitionFence;
         if (early and !std.meta.eql(mounted, route)) return error.StatementPlacementChanged;
-        const plan = if (early) null else try authorization.frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
-        if (plan) |*prepared| try record.value.verifySplitSide(a, prepared, .prior);
         if (!retire and !std.meta.eql(mounted, route)) {
             if (readback != null) return error.TopologyChanged;
             // Never reinterpret a seal against a replacement plan. A
@@ -28868,7 +29045,7 @@ pub const DataServer = struct {
                 !std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelineOwner;
             try request.ensureActive();
-            return .{ .moved = try ActivationControl.OwnerProof.sign(request_id, table_id, group, placement, binding.root, before.term, signer) };
+            return .{ .moved = try ActivationControl.OwnerProof.sign(request_id, table_id, group, placement, binding.root, before.term, &signer) };
         }
         const lineage = (try prior.timeline()).lineage;
         const observed = try store.observeMergeMembership(a, group);
@@ -28915,7 +29092,7 @@ pub const DataServer = struct {
                 !std.meta.eql(placement, try self.raftMountPlacement(group, before, budget, use) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelinePosition;
             try request.ensureActive();
-            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, head, sequence, signer) };
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, head, sequence, &signer) };
         }
         const sealing = !retire;
         // An early abort has no authority to release any seal.
@@ -28935,7 +29112,7 @@ pub const DataServer = struct {
                 if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                     return error.InvalidTimelineOwner;
                 try request.ensureActive();
-                return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, signer) };
+                return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, &signer) };
             }
         }
         const step = if (plan) |*change| transfer.prepare(a, store, .{ .term = before.term, .index = before.applied_index + 1, .publication = .progressive }, self, input, grant, verifier, target, point, change, route, request) catch |err| {
@@ -28943,7 +29120,7 @@ pub const DataServer = struct {
             if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelineOwner;
             try request.ensureActive();
-            return .{ .ineligible = try ActivationControl.Split.CopyProof.sign(.ineligible, 0, request_id, table_id, group, placement, binding.root, before.term, signer) };
+            return .{ .ineligible = try ActivationControl.Split.CopyProof.sign(.ineligible, 0, request_id, table_id, group, placement, binding.root, before.term, &signer) };
         } else transfer.Step{};
         if (step.stage) |bytes| {
             const still = try input.load(self, a, group, request);
@@ -28992,7 +29169,7 @@ pub const DataServer = struct {
             const still = (try input.load(self, a, group, request)).descriptor;
             if (!std.mem.eql(u8, try still.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
             try request.ensureActive();
-            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, step.sequence, signer) };
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, step.sequence, &signer) };
         }
         // A later close or write can overtake readback. Resample only
         // the two heads under the original deadline. Never propose twice.
@@ -29018,7 +29195,7 @@ pub const DataServer = struct {
             const mounts = try a.dupe(ActivationControl.Range, prior.ranges);
             mounts[ordinal] = mounted;
             current_prior.ranges = mounts;
-            const ack = try Retirement.sign(challenge, current_prior, ordinal, placement, before.applied_index, native, after.statement_head.?, signer);
+            const ack = try Retirement.sign(challenge, current_prior, ordinal, placement, before.applied_index, native, after.statement_head.?, &signer);
             return .{ .retired = .{ .ack = ack, .placement = placement, .primary_root = binding.root } };
         }
     }
@@ -30495,6 +30672,12 @@ pub const DataServer = struct {
             const request: staging.AuthorityRequest = .{ .node_id = owner_node, .plan_id = input.plan_id, .include_plan = true, .owner_group = group_id };
             var authority = try self.status_source.getRestoreStagingAuthority(alloc, request, context);
             defer authority.deinit(alloc);
+            if (input.fence.role == .backup_snapshot) {
+                const digest = try authority.nativeSnapshotControl(scratch, request, table_name, input.native_owner.?, input.fence, if (action == .stage) .cutover else .canceling);
+                try context.ensureActive();
+                try native.?.applyNativeSnapshotFence(alloc, group_id, table_name, input.native_owner.?, input.fence, action == .cancel, context);
+                return .{ .receipt = digest };
+            }
             var control = try authority.parentControl(scratch, request, input.fence, if (action == .stage) .cutover else .canceling);
             defer control.job.deinit();
             const job = control.job.value;
@@ -30626,7 +30809,7 @@ pub const DataServer = struct {
         try context.ensureActive();
         const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
         const signed_boot = receipt.native_boot orelse return error.InvalidGenerationPublication;
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = proof.identity.node_id }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = proof.identity.node_id }, context);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
         if (!observed.registration_current or boot.reporter_incarnation != proof.reporter_incarnation or
             !std.meta.eql(boot.identity, proof.identity)) return error.SqlRelationOwnerChanged;
@@ -30696,6 +30879,13 @@ pub const DataServer = struct {
     }
 
     fn applyFkGenerationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext) !void {
+        return self.applyFkGenerationDecision(a, group, table, req, target, context, null);
+    }
+
+    fn applyFkGenerationDecision(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext, initial_parent_loss: ?[32]u8) !void {
+        if (initial_parent_loss != null and (context.retirement_work_token != null or (target != .raft and target != .quepaxa)))
+            return error.InvalidBatchRequest;
+        if (initial_parent_loss != null and target == .quepaxa) try self.requireArtifactJournalStandbys(req);
         const WorkToken = @import("quepaxa_table.zig").WorkToken;
         const token = if (context.retirement_work_token) |bytes| decoded: {
             if (bytes.len != @sizeOf(WorkToken.Encoded)) return error.GenerationAdmissionPending;
@@ -30715,7 +30905,11 @@ pub const DataServer = struct {
             }
         } else null;
         switch (target) {
-            .raft => |work| return self.proposeRaftBatchGroup(a, group, table, req, try self.raftMaintenanceRoute(work, context)),
+            .raft => |work| {
+                var route = try self.raftMaintenanceRoute(work, context);
+                route.initial_parent_loss = initial_parent_loss;
+                return self.proposeRaftBatchGroup(a, group, table, req, route);
+            },
             .native => return (self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable).applyFkGenerationNative(a, group, table, req),
             .native_retirement => |retirement| return retirement.apply(a, req, context),
             .quepaxa => |mounted| {
@@ -30739,7 +30933,7 @@ pub const DataServer = struct {
                     return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
                 }
                 if (token != null) return error.GenerationAdmissionPending;
-                return mounted.applyGenerationControl(a, fence, table, command, context.cancellation);
+                return mounted.applyGenerationControl(a, fence, table, command, initial_parent_loss, context.cancellation);
             },
         }
     }
@@ -30828,8 +31022,12 @@ pub const DataServer = struct {
             .child_table_name = request.child_table_name,
             .action = request.action,
         };
+        var initial_decision = false;
         const decision_bytes = self.status_source.systemCatalog(scratch, authority_context, .{ .fk_generation_publication_decision = decision_request }) catch |err| switch (err) {
-            error.GenerationPublicationNotFound, error.CatalogNotFound => try self.status_source.systemCatalog(scratch, authority_context, .{ .fk_initial_parent_decision = decision_request }),
+            error.GenerationPublicationNotFound, error.CatalogNotFound => initial: {
+                initial_decision = true;
+                break :initial try self.status_source.systemCatalog(scratch, authority_context, .{ .fk_initial_parent_decision = decision_request });
+            },
             else => return err,
         };
         // Both metadata plans return the same exact owner cut and transition
@@ -30837,6 +31035,7 @@ pub const DataServer = struct {
         // authenticates the requested action against its durable phase.
         const ParentDecision = struct {
             remote_parent_loss: bool = false,
+            replicated_parent_loss: bool = false,
             sql_drop_control: bool = false,
             historical_reference_coverage: bool = false,
             reference_coverage_ready: bool = false,
@@ -30849,7 +31048,12 @@ pub const DataServer = struct {
         };
         const decision = try std.json.parseFromSliceLeaky(ParentDecision, scratch, decision_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         const native_lane = decision.parent_table.sql_persistence != null;
-        if (decision.remote_parent_loss and (!native_lane or request.action != .cancel or decision.fence.role != .child_generation_parent)) return error.GenerationPublicationChanged;
+        if (decision.remote_parent_loss or decision.replicated_parent_loss) {
+            if (!initial_decision or decision.remote_parent_loss == decision.replicated_parent_loss or
+                decision.remote_parent_loss != native_lane or request.action != .cancel or
+                decision.fence.role != .child_generation_parent or decision.sql_drop_control or
+                decision.reference_coverage_ready) return error.GenerationPublicationChanged;
+        }
         const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, null, context);
         if (decision.parent_table.table_id != request.parent_table_id or
             !std.mem.eql(u8, decision.parent_table.name, table_name) or
@@ -30869,6 +31073,9 @@ pub const DataServer = struct {
             .decision_digest = decision.plan_digest,
         };
         const transitions_digest = try admission.transitionsDigest(transitions);
+        if (decision.replicated_parent_loss and ((target != .raft and target != .quepaxa) or
+            transitions[0].child_table_id != request.child_table_id or
+            !std.mem.eql(u8, transitions[0].child_table_name, request.child_table_name))) return error.GenerationPublicationChanged;
         var identity_response = (try self.fkGenerationLookup(scratch, group_id, table_name, native_lane, .identity, context)) orelse return error.GenerationAdmissionPending;
         defer identity_response.deinit(scratch);
         const owner_identity = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, scratch, identity_response.json, .{ .allocate = .alloc_always });
@@ -30933,15 +31140,16 @@ pub const DataServer = struct {
         // Once the metadata activating decision is observed, client
         // cancellation cannot abort the irreversible parent switch. A lost
         // response is recovered from this replicated owner receipt.
-        if (!already_completed or decision.reference_coverage_ready) try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{
+        if (!already_completed or decision.reference_coverage_ready) try self.applyFkGenerationDecision(alloc, group_id, table_name, .{ .relational_topology = .{
             .action = action,
             .fence = decision.fence,
             .child_generations = transitions,
             .remote_parent_loss = decision.remote_parent_loss,
+            .replicated_parent_loss = decision.replicated_parent_loss,
             .child_generation_reference_coverage_required = request.action == .activate and decision.historical_reference_coverage,
             .child_reference_coverage_ready = decision.reference_coverage_ready,
             .sql_drop_control = decision.sql_drop_control,
-        } }, target, apply_context);
+        } }, target, apply_context, if (decision.replicated_parent_loss) expected else null);
         var status_response = (try self.fkGenerationLookup(scratch, group_id, table_name, native_lane, .publication, context)) orelse return error.GenerationAdmissionPending;
         defer status_response.deinit(scratch);
         const status = try std.json.parseFromSliceLeaky(admission.OwnerStatus, scratch, status_response.json, .{ .allocate = .alloc_always });
@@ -31328,7 +31536,7 @@ pub const DataServer = struct {
 
     fn initialChildSigner(self: *DataServer, a: std.mem.Allocator, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, node: u64, context: antfly.public_api.operation.RequestContext) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
         try context.ensureActive();
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = node }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = node }, context);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
         if (!observed.registration_current or boot.identity.root_incarnation != root.root_incarnation or
             !std.mem.eql(u8, &boot.identity.public_key, &root.public_key)) return error.SqlRelationOwnerChanged;
@@ -31490,9 +31698,34 @@ pub const DataServer = struct {
             .public_schema_json_digest = public_digest,
             .catalog_digest = catalog_digest,
         };
-        if (decision.child.sql_persistence != null)
+        if (decision.child.sql_persistence != null and !decision.track_native_lifetime)
             return self.nativeFkInitialChildControl(scratch, table_name, group_id, request, decision, private_bootstrap, context);
-        const quepaxa_host = self.quepaxa_shards;
+        if (decision.track_native_lifetime) {
+            const native = request.native_owner orelse return error.SqlRelationOwnerChanged;
+            const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
+            if (registration.node_id != native.owner_node_id or registration.store_id != native.owner_store_id)
+                return error.SqlRelationOwnerChanged;
+            const scope = @import("../metadata/sql/relation_lifecycle/initial_child.zig").scopeFor(request.plan_id, decision.plan_digest);
+            const observed = try self.write_source.catalog.sqlRelationBindingForRequest(scratch, .{
+                .node = native.owner_node_id,
+                .binding_table = request.child_table_id,
+                .creation_scope = scope,
+            }, context);
+            const boot = try nativeInitializationBoot(observed, false);
+            if (observed.initialized == null and request.action != .provision) return error.SqlRelationRecoveryIncomplete;
+            const descriptor = try self.nativeInitialFkDescriptor(scratch, decision.child, decision.range, private_bootstrap);
+            const path = try std.fmt.allocPrint(scratch, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, group_id });
+            try self.initializeNativeDescriptorFromObservation(scratch, decision.metadata_group_id, boot, group_id, table_name, path, descriptor, scope, observed, context);
+            // A crash here leaves a signed empty binding but no private stamp.
+            if (comptime @import("builtin").mode == .debug) {
+                if (request.action == .provision and @import("antfly_platform").env.getenvBool("ANTFLY_TEST_HOLD_FK_BEFORE_STAMP"))
+                    return error.SqlRelationRecoveryIncomplete;
+            }
+            try (try self.ensureKernelOwnerSource()).primeInitialChildOwner(group_id, table_name, descriptor);
+        }
+        // A lifetime-owned image has exactly one local native writer. It
+        // never enters a consensus group, including on a QuePaxa host.
+        const quepaxa_host = if (native_child) null else self.quepaxa_shards;
         const quepaxa = if (quepaxa_host) |host| switch (host.route(group_id)) {
             .raft => null,
             .unavailable => return error.GenerationAdmissionPending,
@@ -31502,7 +31735,7 @@ pub const DataServer = struct {
             quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
         else
             0;
-        const local_work: ?RaftLocalWork = if (quepaxa != null) null else blk: {
+        const local_work: ?RaftLocalWork = if (native_child or quepaxa != null) null else blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             if (self.data_raft == null) break :blk null;
@@ -31510,7 +31743,7 @@ pub const DataServer = struct {
         };
         if (local_work != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
-        } else if (quepaxa == null) {
+        } else if (!native_child and quepaxa == null) {
             if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
             if (self.api_server_cfg.deployment_mode != .standalone or
                 self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
@@ -31651,7 +31884,15 @@ pub const DataServer = struct {
             .applied_term = if (request.action == .provision) status.provision_term else status.phase_term,
             .applied_index = if (request.action == .provision) status.provision_index else status.phase_index,
         };
-        if (local_work != null or quepaxa != null) attest: {
+        if (native_child) {
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var root = try signing.load(scratch, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            receipt = try (try self.ensureKernelOwnerSource()).attestNativeInitialChildReceipt(scratch, group_id, table_name, private_bootstrap, receipt, root, context);
+            try self.countersignFkGenerationReceipt(scratch, io, &receipt, context);
+        } else if (local_work != null or quepaxa != null) attest: {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const replica_id, const root_generation = if (quepaxa_host != null and quepaxa != null) .{
                 try quepaxa_host.?.initialChildReplicaId(group_id, mount_generation),
@@ -31689,6 +31930,27 @@ pub const DataServer = struct {
             }).signHybrid(root, &pq, logical_digest);
         }
         try receipt.validate(request);
+        if (decision.remote_parent_loss) {
+            // Drain the signed private owner before binding the cold stamp.
+            // Persist the intent before handing the cancellation ACK to a
+            // supervisor. Cleanup waits for a terminal metadata decision,
+            // including across an unknown reply or a concurrent child loss.
+            const source = try self.ensureKernelOwnerSource();
+            var exclusion = try source.snapshotSource().beginPublication(.{
+                .group_id = group_id,
+                .table_name = table_name,
+                .io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable,
+                .cancellation = context.cancellation,
+            });
+            defer exclusion.deinit();
+            var prepared = try self.liveRuntimeWriteSource().prepareReplicaRetirements(scratch, &.{.{
+                .group_id = group_id,
+                .table_name = table_name,
+                .initial_fk_proof = .{ .child_table_id = request.child_table_id, .plan_id = request.plan_id, .plan_digest = decision.plan_digest },
+            }});
+            defer prepared.deinit();
+            try self.liveRuntimeWriteSource().completePreparedReplicaRetirements(&prepared);
+        }
         return receipt;
     }
 
@@ -32794,18 +33056,14 @@ pub const DataServer = struct {
             try fence.requireStatementReady();
             if (fence.table_id != request.table_id or fence.route.group_id != request.owner_group_id)
                 return error.TopologyChanged;
-            const batch: antfly.db.types.BatchRequest = .{
-                .row_policy_publication = request,
-                .row_policy_install_bundle = snapshot,
-            };
+            const install: antfly.db.types.BatchRequest = .{ .row_policy_publication = request, .row_policy_install_bundle = snapshot };
             if (quepaxa) |mount| {
-                if (fence.statement_timeline != null) {
-                    try self.submitMountedStatementBatch(mount, alloc, fence, table_name, batch, context.cancellation, null, .ordinary);
-                } else try mount.installPolicy(alloc, fence, table_name, batch, context.cancellation);
+                try mount.installPolicy(alloc, fence, table_name, install, context.cancellation);
             } else {
                 var route = try self.raftMaintenanceRoute(leader.?, context);
-                if (fence.statement_timeline != null) route.write_route_fence = fence;
-                try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, route);
+                route.write_route_fence = fence;
+                route.policy_install = true;
+                try self.proposeRaftBatchGroup(alloc, group_id, table_name, install, route);
             }
         } else {
             // Standalone's metadata phase journal and owner LSM are separate
@@ -35513,10 +35771,12 @@ pub const DataServer = struct {
     /// the released row command. The ordinary decoder checks stay strict for
     /// any operation that carries an application identity or additional effects.
     fn releasedRowCandidate(fence: antfly.metadata_api.CatalogRouteFence, req: antfly.db.types.BatchRequest) bool {
-        if (fence.route.execution != .replicated or fence.protocol != antfly.metadata_api.catalog_route_fence_protocol_current or
+        if (fence.protocol != antfly.metadata_api.catalog_route_fence_protocol_current or fence.route.execution != .replicated or
             fence.requires_statement_timeline or fence.statement_timeline != null or fence.native_participant != null or
-            fence.admission_sql_relation_owner != null or fence.admission_trigger_grant.len != 0 or
-            fence.admission_relation_grant.len != 0 or fence.admission_delivered_projection) return false;
+            fence.admission_decision != null or fence.admission_delivered_projection or
+            fence.admission_sql_relation_owner != null or fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
+            fence.admission_trigger_minter != null or fence.admission_trigger_grant.len != 0 or
+            fence.admission_body_digest != null or fence.admission_command_digest != null) return false;
         if (req.source_producer != .ordinary or req.sync_level != .write or req.timestamp_ns != 0 or
             req.document_version_scheme != .admit_current or req.transforms.len != 0 or !RowDispatch.ordinary(req)) return false;
         for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
@@ -36170,7 +36430,7 @@ pub const DataServer = struct {
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
         defer desc.deinit(alloc);
-        const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.statementView() };
+        const target = @import("statement_entry.zig").Target.fromMount(table_name, &fence, desc.view());
         try target.validate();
         // ReadIndex and descriptor loading can overlap an idle close. Start
         // the exact observation interval only after both have completed.
@@ -37785,7 +38045,115 @@ pub const DataServer = struct {
     /// can authenticate a snapshot. Check each donor/recipient pair using the
     /// same pinned catalog read as delivery. Actual transfers recheck the pins.
     fn requireDirectorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, group: u64, conf: raft_engine.core.ConfState, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
-        if (plan.peers.len == 0 and conf.learners.len == 0) return;
+        _ = try self.directorySnapshotPins(a, node, group, conf, plan, deadline, cancellation, null);
+    }
+
+    /// These identities come from a fresh, quorum-fenced placement and
+    /// authenticated directory credentials. Preserve the exact verifier IDs
+    /// and the live process behind the incoming route across decoder probes.
+    const DirectoryHandoff = struct {
+        change: ManagedPeer.Replacement,
+        donor: Retention.Enrollment,
+        recipient: Retention.Enrollment,
+        reporter: u64,
+
+        fn current(self: *const DirectoryHandoff, other: *const DirectoryHandoff) bool {
+            return self.reporter != 0 and self.change.generation != 0 and self.donor.pq_key_id != null and self.recipient.pq_key_id != null and
+                self.change.incoming == self.recipient.node_id and self.change.incoming_store == self.recipient.store_id and
+                std.meta.eql(self.*, other.*);
+        }
+    };
+
+    const StatementAddition = struct {
+        permit: @import("merge_membership_admission.zig").Addition,
+        handoff: DirectoryHandoff,
+        deadline: u64,
+
+        // Called synchronously from the local leader append, under the Raft
+        // owner lock. The remote checks are complete and no result is cached.
+        fn current(self: *const StatementAddition, server: *DataServer) bool {
+            if (self.handoff.recipient.node_id != self.permit.incoming or self.handoff.donor.node_id != self.permit.leader or
+                server.background_jobs_shutdown.load(.acquire) or server.dataRaftMonotonicNs() >= self.deadline) return false;
+            const raft = server.data_raft orelse return false;
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(self.permit.group) orelse return false;
+            const incarnation = host.runtime_host.group_incarnations.get(self.permit.group) orelse return false;
+            return self.permit.current(status, incarnation);
+        }
+    };
+
+    fn prepareStatementAddition(
+        self: *DataServer,
+        raft: *antfly.raft.ManagedHttpHostService,
+        intent: antfly.raft.PlacementIntent,
+        deadline: u64,
+    ) !StatementAddition {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const group = intent.record.group_id;
+        const promotion = intent.serving_state == .cutover_ready;
+        const incoming = intent.record.local_node_id;
+        const stage: ManagedPeer.ReplacementStage = if (promotion) .promotion else .replay;
+        const host = raft.host.http_host.host;
+        const server = raft.host.http_host.server;
+        const local = host.cfg.local_node_id;
+        const snapshots = server.snapshot_store orelse return error.SnapshotTransferProtocolUpgradeRequired;
+        if (!server.cfg.raft_directory_transfer or !snapshots.supportsChunkedTransfer() or snapshots.maxChunkBytes(server.cfg.max_request_bytes) == 0)
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        const machine = self.data_raft_apply orelse return error.ReadUnavailable;
+        const projection = machine.topology_apply_store orelse return error.ReadUnavailable;
+        const observed = try projection.observeMergeMembership(self.alloc, group);
+        if (!observed.installed() or observed.isSealed() or observed.statement_drain != null or
+            observed.source_scope != null or observed.receiver != null or
+            !protocol.isMountedStatementFloor(try projection.raftBatchProtocolVersionForRequest(group))) return error.MembershipChangeFenced;
+
+        // Installing the learner and subsequently promoting it both require
+        // the full, live incumbent + learner decoder set. Never substitute
+        // this prospective roster for the actual Raft configuration at append.
+        var learner = [_]u64{incoming};
+        var permit: @import("merge_membership_admission.zig").Addition = undefined;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = host.raftStatus(group) orelse return error.NotLeader;
+            if (status.soft.role != .leader or status.soft.leader_id != local or status.id != local) return error.NotLeader;
+            const conf = status.conf_state;
+            if (status.applied_index != observed.applied_index or conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or
+                std.mem.indexOfScalar(u64, conf.voters, incoming) != null or
+                (if (promotion) !std.mem.eql(u64, conf.learners, &learner) else conf.learners.len != 0)) return error.MembershipChangeFenced;
+            permit = .{
+                .group = group,
+                .leader = local,
+                .incarnation = host.runtime_host.group_incarnations.get(group) orelse return error.UnknownGroup,
+                .term = status.hard.current_term,
+                .applied = observed.applied_index,
+                .target = observed.statement_target orelse return error.InvalidTimelineOwner,
+                .incoming = incoming,
+                .promotion = promotion,
+                .conf = try conf.clone(self.alloc),
+            };
+            errdefer permit.conf.deinit(self.alloc);
+            const expanded = raft_engine.core.ConfState{ .voters = conf.voters, .learners = &learner };
+            break :capture try self.dataRaftProtocolProbePlanLocked(self.alloc, raft, group, expanded, local);
+        };
+        defer plan.deinit(self.alloc);
+        errdefer permit.conf.deinit(self.alloc);
+        if (!plan.routes_complete or !protocol.supportsRaftPortableSnapshotFloor(plan.statement_carrier))
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        const expanded = raft_engine.core.ConfState{ .voters = permit.conf.voters, .learners = &learner };
+        const before = (try self.directorySnapshotPins(self.alloc, local, group, expanded, plan, deadline, null, stage)) orelse return error.StoreRootEnrollmentChanged;
+        if (before.change.incoming_store != intent.store_id or before.change.generation != intent.relocation_generation or
+            before.change.outgoing != intent.relocation_source_node_id or before.change.outgoing_store != intent.relocation_source_store_id)
+            return error.TopologyChanged;
+        const checked = self.dataRaftBatchProtocolPreflight(self.alloc, plan, protocol.statement_version, deadline, null);
+        if (!checked.admitsStatementInstall(dataRaftConfStateFingerprint(expanded))) return error.UnsupportedRaftBatchProtocolVersion;
+        const after = (try self.directorySnapshotPins(self.alloc, local, group, expanded, plan, deadline, null, stage)) orelse return error.StoreRootEnrollmentChanged;
+        if (!before.current(&after)) return error.StoreRootEnrollmentChanged;
+        return .{ .permit = permit, .handoff = after, .deadline = deadline };
+    }
+
+    fn directorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, group: u64, conf: raft_engine.core.ConfState, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation, stage: ?ManagedPeer.ReplacementStage) !?DirectoryHandoff {
+        if (plan.peers.len == 0 and conf.learners.len == 0) return null;
+        var handoff: ?DirectoryHandoff = null;
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
         const context: antfly.public_api.operation.RequestContext = .{
             .setting_admin = true,
@@ -37799,7 +38167,7 @@ pub const DataServer = struct {
         if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_epoch == 0) return error.InvalidPrimaryKeyPolicyBinding;
         const donor = try snapshotVoterIdentity(catalog.stores, incarnation, node);
         if (registration.node_id != node or registration.store_id != donor.store_id) return error.StoreRootEnrollmentChanged;
-        const transition = try directoryTransition(&catalog, group, incarnation);
+        const transition = try directoryTransitionAt(&catalog, group, incarnation, stage orelse .replay);
         if (transition) |change| {
             if (!change.matches(conf.voters, conf.learners) or node == change.outgoing or node == change.incoming)
                 return error.InvalidPrimaryKeyPolicyBinding;
@@ -37842,8 +38210,25 @@ pub const DataServer = struct {
             try ManagedPeer.CheckpointCredentials.requireDistinctSigners(.{ donor, recipient }, &pins);
             if (donor_key) |key| if (!std.mem.eql(u8, &key, &pins[0].key_id)) return error.StoreRootEnrollmentChanged;
             donor_key = pins[0].key_id;
+            if (stage != null) {
+                const change = transition orelse return error.InvalidPrimaryKeyPolicyBinding;
+                if (peer != change.incoming) continue;
+                const address = for (plan.peers) |route| {
+                    if (route.node_id == peer) break route.raft_url;
+                } else return error.StoreRootEnrollmentChanged;
+                const reporter = for (catalog.stores) |store| {
+                    if (store.node_id != peer) continue;
+                    if (address.len == 0 or !std.mem.eql(u8, address, store.raft_url) or store.reporter_incarnation == 0)
+                        return error.StoreRootEnrollmentChanged;
+                    break store.reporter_incarnation;
+                } else return error.StoreRootEnrollmentChanged;
+                handoff = .{ .change = change, .donor = donor, .recipient = recipient, .reporter = reporter };
+                handoff.?.donor.pq_key_id = pins[0].key_id;
+                handoff.?.recipient.pq_key_id = pins[1].key_id;
+            }
         }
         if (!donor_pinned or (transition != null and !incoming_pinned)) return error.InvalidPrimaryKeyPolicyBinding;
+        return handoff;
     }
 
     /// Probe outside the Raft lock. The usual decoder barrier survives a
@@ -37950,7 +38335,7 @@ pub const DataServer = struct {
             if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (mounted and version != 0 and (version != plan.statement_carrier or
-                !protocol.isMountedStatementFloor(capabilities.statement_v1) or
+                !protocol.supportsStatementDecoder(capabilities.statement_v1) or
                 capabilities.artifact_effect_protocol < protocol.statement_audience_protocol))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
@@ -39035,11 +39420,8 @@ pub const DataServer = struct {
         try ordered.requireOwner(alloc, owner.catalog, table_name, fence, descriptor.view(), context);
         const body = try ordered.encode(alloc, table_name, descriptor.view(), required);
         defer alloc.free(body);
-        const encoded = if (stamped) try @import("statement_entry.zig").encodeOwnerControl(alloc, .{
-            .table = table_name,
-            .fence = &fence,
-            .descriptor = descriptor.statementView(),
-        }, body) else body;
+        const entries = @import("statement_entry.zig");
+        const encoded = if (stamped) try entries.encodeOwnerControl(alloc, entries.Target.fromMount(table_name, &fence, descriptor.view()), body) else body;
         defer if (stamped) alloc.free(encoded);
         const durable = try self.durableDataRaftBatchProtocolVersion(group);
         activation.observeDurable(durable);
@@ -39261,6 +39643,13 @@ pub const DataServer = struct {
             (!inbox and !source and (route.allow_remote_forward or route.received_forwarded_request))) return error.ShardWorkChanged;
         if (fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or req.sync_level != .write or
             (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+        if (route.policy_install or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+            if (!route.policy_install) return error.ShardWorkChanged;
+            try @import("antfly_local_sources").api_internal_batch.validateRowPolicyPublicationRequest(req);
+            const publication = req.row_policy_publication orelse return error.InvalidBatchRequest;
+            if (publication.table_id != fence.table_id or publication.owner_group_id != group_id) return error.TopologyChanged;
+            return;
+        }
         if (req.dag_source_fence) |command| {
             if (command.handoff_import != null or command.authority_handoff != null) return error.InvalidOnlineMergeCommand;
             try DagAuthority.SourceFenceCommand.validateRequest(req);
@@ -39288,7 +39677,11 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
-        if (incoming_req.graph_endpoint_cleanup or incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null)
+        if (route.initial_parent_loss != null and (route.required_local_work == null or route.allow_remote_forward or route.received_forwarded_request))
+            return error.InvalidBatchRequest;
+        try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.requireReplicatedParentLossDecision(incoming_req, group_id, route.initial_parent_loss);
+        if (incoming_req.graph_endpoint_cleanup or incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null or
+            route.policy_install or incoming_req.row_policy_publication != null or incoming_req.row_policy_install_bundle.len != 0)
             try requireMaintenanceWork(group_id, incoming_req, route);
         if (incoming_req.dag_source_fence != null) {
             if (route.write_route_fence) |fence| {
@@ -39393,6 +39786,7 @@ pub const DataServer = struct {
         self: *DataServer,
         alloc: std.mem.Allocator,
         group_id: u64,
+        context_intent: bool,
         minimum_version: u16,
         minimum_effect: u16,
         deadline_ns: u64,
@@ -39402,11 +39796,46 @@ pub const DataServer = struct {
         var plan = blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
-            break :blk try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, raft.host.http_host.host.cfg.local_node_id);
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
+            var captured = try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, host.cfg.local_node_id);
+            if (context_intent) captured.statement_scope = statementReaderScope(host, group_id);
+            break :blk captured;
         };
         defer plan.deinit(alloc);
         return self.probeArtifactReaders(alloc, plan, minimum_version, minimum_effect, deadline_ns, cancellation);
+    }
+
+    fn statementReaderScope(host: anytype, group: u64) ?context_reader_admission.Scope {
+        const history = context_reader_admission.History.capture(host, group) orelse return null;
+        return history.scope();
+    }
+
+    // Only an existing decoder obligation on this unchanged roster can
+    // cover an offline reader. The projection and envelope are checked
+    // outside Raft. The caller rechecks the pin before rendering/proposing.
+    fn retainedStatementReader(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        scope: context_reader_admission.Scope,
+    ) !context_reader_admission.Pin {
+        if (comptime !linked_storage) return error.LeaderUnavailable;
+        const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
+        const store = raft.host.owned_data_store orelse return error.LeaderUnavailable;
+        const pin = blk: {
+            if (!self.data_raft_mutex.tryLock()) return error.LeaderUnavailable;
+            defer self.data_raft_mutex.unlock();
+            const history = context_reader_admission.History.capture(raft.host.http_host.host, scope.group) orelse return error.LeaderUnavailable;
+            break :blk history.candidate(scope) orelse return error.LeaderUnavailable;
+        };
+        const durable = try self.durableDataRaftBatchProtocolVersion(scope.group);
+        var retained = store.committedNormalEntry(scope.group, pin.term, pin.index, context_reader_admission.max_intent_bytes) catch |err| switch (err) {
+            error.NotFound => return error.LeaderUnavailable,
+            else => return err,
+        };
+        defer retained.deinit();
+        if (!try pin.verify(alloc, durable, retained.bytes())) return error.LeaderUnavailable;
+        return pin;
     }
 
     fn probeArtifactReaders(
@@ -39418,7 +39847,7 @@ pub const DataServer = struct {
         deadline_ns: u64,
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !DataRaftBatchProtocolPreflight {
-        if (!plan.routes_complete) return error.LeaderUnavailable;
+        if (!plan.routes_complete and plan.statement_scope == null) return error.LeaderUnavailable;
         const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
         var client = antfly.public_api.ApiHttpClient.init(alloc, raft.host.http_host.request_executor);
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
@@ -39426,8 +39855,17 @@ pub const DataServer = struct {
         // for any pending batch barrier, scoped to this exact proposal.
         const protocol = @import("../common/data_raft_protocol.zig");
         var ceiling: u16 = protocol.raft_portable_native_snapshot_protocol_version;
+        var affirmative: usize = 0;
         for (plan.peers) |peer| {
-            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation) catch return error.LeaderUnavailable;
+            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation) catch |err| switch (err) {
+                // Still probe every reachable voter. A negative response,
+                // non-success status or malformed payload cannot be waived.
+                error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream, error.Timeout => {
+                    if (plan.statement_scope == null or !self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+                    continue;
+                },
+                else => return error.LeaderUnavailable,
+            };
             const advertised = caps.data_raft_batch_protocol_version;
             const supported = if (protocol.supportsRaftPortableSnapshotFloor(advertised))
                 advertised
@@ -39435,7 +39873,16 @@ pub const DataServer = struct {
                 @min(advertised, protocol.batch_protocol_version);
             if (supported < minimum_version or caps.artifact_effect_protocol < minimum_effect)
                 return error.TableTopologyProtocolUpgradeRequired;
+            affirmative += 1;
             ceiling = @min(ceiling, supported);
+        }
+        if (!plan.routes_complete or affirmative != plan.peers.len) {
+            const scope = plan.statement_scope orelse return error.LeaderUnavailable;
+            if (!scope.eligible(minimum_version, minimum_effect, affirmative) or
+                !self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+            const pin = try self.retainedStatementReader(alloc, scope);
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+            return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = minimum_version, .statement_pin = pin };
         }
         return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = ceiling };
     }
@@ -39453,6 +39900,7 @@ pub const DataServer = struct {
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
         const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
+        if (req.relational_topology) |command| if (command.replicated_parent_loss) return api.replicated_parent_loss_reader;
         if (antfly.db.types.carriesStatementAudiencePage(req)) return api.statement_audience_page_reader;
         if (req.context_dependency) |command| if (command.carries_statement_audience) return api.context_statement_audience_reader;
         return if (antfly.db.types.requiresOrderedRepairReader(req))
@@ -39995,12 +40443,8 @@ pub const DataServer = struct {
                 }
                 const statement_packet = proposal_fence != null and proposal_fence.?.statement_timeline != null;
                 if (requirements.artifact_reader) |reader| {
-                    // The stamped path below requires the durable statement
-                    // barrier again under the proposal lock. Standby journal
-                    // readiness and non-statement reader gates stay independent.
-                    if (!statement_packet or reader != .statement_audience) {
-                        artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
-                    }
+                    const context_intent = if (req.context_dependency) |command| command.carries_statement_audience else false;
+                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, context_intent, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
@@ -40204,7 +40648,7 @@ pub const DataServer = struct {
                     (route.write_identity != null or (linked_storage and proposal_fence.?.statement_timeline != null and
                         (paired_begin or requirements.packet(req, true) != .none or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                             req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
-                            req.context_dependency != null or req.group_source != null or req.dag_source_fence != null or req.resolver_review != null or req.graph_endpoint_cleanup)));
+                            req.context_dependency != null or req.group_source != null or req.dag_source_fence != null or req.resolver_review != null or req.graph_endpoint_cleanup or route.policy_install)));
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
@@ -40453,7 +40897,7 @@ pub const DataServer = struct {
                 // Staging transforms the request before the per-peer
                 // protocol check. Use the actual pinned packet's floor here.
                 const rows = try statementBatchRequest(req, protocol.statement_version, physical);
-                const target: statement_commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
+                const target = statement_commands.Target.fromMount(table_name, &fence, storage_owner_descriptor.?.view());
                 break :prepare try statement_commands.StagedPrepare.init(alloc, target, input.before, input.probe, .{ .physical = physical, .lineage = fence.statement_timeline.?.lineage }, rows, input.participant orelse return error.ReadUnavailable);
             };
             defer if (vote) |*pending| pending.deinit(alloc);
@@ -40538,6 +40982,7 @@ pub const DataServer = struct {
                         }
                         if (artifact_preflight) |checked| {
                             if (checked.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TopologyChanged;
+                            if (checked.statement_pin) |pin| if (!pin.current(raft.host.http_host.host)) return error.TopologyChanged;
                         }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the
@@ -40678,7 +41123,7 @@ pub const DataServer = struct {
                             const fence = proposal_fence.?;
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
-                            const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
+                            const target = commands.Target.fromMount(table_name, &fence, storage_owner_descriptor.?.view());
                             const current = @import("statement_close.zig").Admission.atRaftBarrier(group_id, timeline, proof, status.hard.commit_index, routed_write_admission != null);
                             const row_clock: @import("antfly_local_sources").storage_db_apply_receipts.visibility.RowClock = .{
                                 .lineage = timeline.lineage,
@@ -50494,28 +50939,50 @@ pub const DataServer = struct {
         if (placement.record.bootstrap_mode != .quepaxa_genesis or placement.record.initial_fk_root_generation != 0 or
             placement.serving_state != .serving or placement.learner_node_ids.len != 0)
             return error.WrongReplicaPlacement;
-        const targets = switch (command) {
+        const targets: []const u64 = switch (command) {
+            .prepare_protected_compaction => |request| blk: {
+                if (request.group != group or !std.mem.eql(u8, request.table, table_name) or
+                    !std.mem.eql(u8, &request.incarnation, &incarnation) or
+                    !std.mem.eql(u64, request.voters, placement.peer_node_ids)) return error.WrongReplicaPlacement;
+                break :blk &.{};
+            },
             .draft => |draft| blk: {
                 if (draft.destination.group != group) return error.WrongReplicaPlacement;
                 break :blk draft.destination.voters;
             },
-            .seal, .attest => blk: {
-                const plan = switch (command) {
-                    .seal => |approval| approval.plan,
-                    .attest => |request| request.approval.plan,
-                    else => unreachable,
-                };
-                const identity = @import("../replication/quepaxa_table_identity.zig");
-                if (plan.source_group != group or plan.target_group != group or
-                    !std.mem.eql(u8, &plan.source_incarnation, &incarnation) or
-                    !std.mem.eql(u64, plan.source_voters, placement.peer_node_ids) or
-                    plan.source_application != try identity.routed(snapshot.status.metadata_group_id, incarnation, table.table_id, table_name))
-                    return error.WrongReplicaPlacement;
-                break :blk plan.target_voters;
-            },
+            .seal => |approval| approval.plan.target_voters,
+            .attest => |request| request.approval.plan.target_voters,
         };
-        for (targets) |target| {
-            if (std.mem.indexOfScalar(u64, placement.peer_node_ids, target) != null) return error.WrongReplicaPlacement;
+        const approved: ?@import("../replication/handoff.zig").ReturnPlan = switch (command) {
+            .seal => |approval| approval.plan,
+            .attest => |request| request.approval.plan,
+            else => null,
+        };
+        const membership = try @import("native_raft_return.zig").sourceMembership(a, remote, context, &snapshot, table, group, placement.peer_node_ids, targets, approved);
+        if (command == .seal or command == .draft) {
+            // Read compatibility at the same catalog identity before the
+            // irreversible seal. A legacy 'no plan' response is insufficient.
+            const catalog: antfly.metadata_api.CatalogIdentity = .{
+                .metadata_group_id = snapshot.status.metadata_group_id,
+                .metadata_incarnation = incarnation,
+            };
+            const required = if (approved) |plan|
+                if (plan.protected_native) try @import("../metadata/native_return_cutover.zig").reservationDigest(plan, table.table_id, catalog.metadata_group_id) else null
+            else
+                null;
+            const probe = try remote.readSystemCatalogAtIdentity(a, context, .{ .quepaxa_successor_plan = .{
+                .group = group,
+                .predecessor_epoch = membership.epoch,
+                .check_native_return_decoder = true,
+                .required_native_return = required,
+            } }, catalog);
+            defer a.free(probe);
+            const Preflight = @import("../metadata/quepaxa_successor_plan.zig").NativeReturnPreflight;
+            if (required) |intent| {
+                try Preflight.requireReservation(a, probe, group, membership.epoch, catalog.metadata_group_id, catalog.metadata_incarnation, intent);
+            } else {
+                try Preflight.require(a, probe, group, membership.epoch, catalog.metadata_group_id, catalog.metadata_incarnation);
+            }
         }
         const mounted = switch (host.route(group)) {
             .mounted => |current| current,
@@ -50523,7 +50990,7 @@ pub const DataServer = struct {
         };
         if (mounted.metadata_group != snapshot.status.metadata_group_id or
             !std.mem.eql(u8, &mounted.metadata_incarnation, &incarnation)) return error.WrongReplicaPlacement;
-        return mounted.controlReturnSource(a, group, table_name, command, context);
+        return mounted.controlReturnSource(a, group, table_name, membership, command, context);
     }
 
     /// Stage a local destination before starting request listeners or progress.
@@ -50575,7 +51042,7 @@ pub const DataServer = struct {
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         var pending: ?struct { store: *const antfly.metadata.StoreRecord, physical: signing.State } = if (!local_placement) blk: {
             const staging = @import("native_raft_return.zig");
-            const store = try staging.prepublicationStore(&snapshot, table, plan, registration.node_id, registration.store_id);
+            const store = try staging.prepublicationStore(self.alloc, remote, &snapshot, table, plan, registration.node_id, registration.store_id);
             if (store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0))
                 return error.WrongReplicaRoot;
             const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -50591,6 +51058,14 @@ pub const DataServer = struct {
         _ = try self.ensureKernelOwnerSource();
         const apply = self.data_raft_apply orelse return error.StorageKernelSnapshotUnavailable;
         const projection = try apply.nativeRaftReturnProjection();
+        if (projection.snapshot_transfer_configured != plan.protected_native) return error.UnsupportedRaftReturnHost;
+        // Authenticating the source and its witness must precede any journal
+        // enrollment, including an attempted retry with a different keyring.
+        var authenticated: ?@import("native_raft_return.zig").Prepared = if (plan.protected_native)
+            try projection.prepareNativeReturn(self.alloc, .{ .plan = plan, .approved = authorization.authorized, .rows = bundle.metadata.receipts }, bundle.image)
+        else
+            null;
+        defer if (authenticated) |prepared| prepared.deinit(self.alloc);
         const raft = self.data_raft orelse return error.UnsupportedRaftReturnHost;
         const provider = raft.host.owned_wal_replica_provider orelse return error.UnsupportedRaftReturnHost;
         var owner: @import("../storage/replica_protection.zig").OwnerBuffer = undefined;
@@ -50599,7 +51074,7 @@ pub const DataServer = struct {
         const application = @import("raft_return_writer.zig").nativeApplication(projection);
         var state = WAL.probeNativeReturnStaging(self.alloc, self.write_source.replica_root_dir, registration.node_id, journal, plan, authorization.authorized, application) catch |err| switch (err) {
             error.IncompleteHandoff => blk: {
-                try apply.stageNativeRaftReturn(registration.node_id, journal, binding, plan, auth, bundle.metadata.seals, bundle.image, bundle.metadata.receipts);
+                try apply.stageNativeRaftReturn(registration.node_id, journal, binding, plan, auth, bundle.metadata.seals, bundle.image, bundle.metadata.receipts, &authenticated);
                 break :blk try WAL.initReturningImage(self.alloc, self.write_source.replica_root_dir, registration.node_id, journal, plan, authorization.authorized, application);
             },
             else => return err,
@@ -50796,7 +51271,12 @@ pub const DataServer = struct {
             // Reserve the second half of the validity window for rechecking
             // the mount and appending even if the last probe timed out.
             const probe_deadline = self.dataRaftMonotonicNs() +| std.time.ns_per_s;
-            const proofs = try self.probeIncomingMembers(scratch.allocator(), raft, local_intents, probe_deadline);
+            // Directory-backed cohorts require the authenticated replacement
+            // permit below. A plain decoder probe cannot authorize that move.
+            const proofs: []IncomingMembers = if (self.raft_directory_transfer != null or raft.host.http_host.server.cfg.raft_directory_transfer)
+                &.{}
+            else
+                try self.probeIncomingMembers(scratch.allocator(), raft, local_intents, probe_deadline);
             var live = live: {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
@@ -50807,14 +51287,44 @@ pub const DataServer = struct {
             // owner lock. The immutable plan is published below only after
             // re-entering the serialized runtime phase.
             try live.prepare();
+            // Only a stable plan may lend a single-use membership permit.
+            // Probe outside data_raft_mutex and lend it solely for the
+            // synchronous reconciliation call below. Failed probes keep the
+            // original fence while unrelated groups continue to converge.
+            var additions: std.ArrayListUnmanaged(StatementAddition) = .empty;
+            defer {
+                for (additions.items) |*item| item.permit.conf.deinit(self.alloc);
+                additions.deinit(self.alloc);
+            }
+            if (linked_storage and self.raft_directory_transfer != null and self.data_raft_apply != null) {
+                const deadline = self.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
+                for (snapshot.placement_intents) |intent| {
+                    if ((intent.serving_state != .replaying and intent.serving_state != .cutover_ready) or
+                        intent.relocation_generation == 0 or intent.relocation_source_node_id == 0 or
+                        intent.record.local_node_id == registration.node_id or intent.relocation_source_node_id == registration.node_id) continue;
+                    if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) break;
+                    var item = self.prepareStatementAddition(raft, intent, deadline) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.NotLeader, error.MembershipChangeFenced => continue,
+                        else => {
+                            std.log.debug("statement membership deferred group={} err={s}", .{ intent.record.group_id, @errorName(err) });
+                            continue;
+                        },
+                    };
+                    errdefer item.permit.conf.deinit(self.alloc);
+                    try additions.append(self.alloc, item);
+                }
+            }
             var result: antfly.raft.ReconcileResult = .{};
             {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
                 try live.commit(&result);
                 if (self.data_raft_apply) |sm| sm.incoming_members = self.currentIncomingMembersLocked(raft, proofs, probe_deadline +| std.time.ns_per_s);
-                defer if (self.data_raft_apply) |sm| {
-                    sm.incoming_members = &.{};
+                if (self.data_raft_apply) |machine| machine.statement_additions = additions.items;
+                defer if (self.data_raft_apply) |machine| {
+                    machine.statement_additions = &.{};
+                    machine.incoming_members = &.{};
                 };
                 try raft.host.reconcileMembershipInto(local_intents, &result);
                 if (result.membership_waiting_for_replica == 0)
@@ -52252,7 +52762,9 @@ pub const DataServer = struct {
         // reservations, then require the existing terminal journal's exact
         // group proof and compare it against the real cold primary stamp.
         if (comptime linked_storage and @import("../metadata/topology_protocol.zig").current_version >= @import("../metadata/topology_protocol.zig").sql_relation_persistence_version) {
-            const observed = try self.write_source.catalog.sqlRelationBinding(self.alloc, .{ .retired_group = group_id }, self.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s);
+            const observed = try self.write_source.catalog.sqlRelationBindingForRequest(self.alloc, .{ .retired_group = group_id }, .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+            });
             if (observed.native_group_active) return .retained;
             if (observed.retired_group != null or observed.native_retired_image != null or (observed.unpublished_retirement != null and observed.unpublished_retirement_committed)) {
                 const source = try self.ensureKernelOwnerSource();
@@ -52310,8 +52822,13 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        const raw = try self.status_source.systemCatalog(a, .{ .fk_generation_publication_authority = true, .deadline_ns = deadline }, .{ .fk_initial_create_status = proof.child_table_id });
+        // Classification shares a single request budget. The catalog may use
+        // a different clock, including after a cold restart on Darwin.
+        const context: antfly.public_api.operation.RequestContext = .{
+            .fk_generation_publication_authority = true,
+            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+        };
+        const raw = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_status = proof.child_table_id });
         const job = try std.json.parseFromSliceLeaky(@import("../metadata/fk_generation_publication.zig").InitialPublication, a, raw, .{});
         try job.validateState(a);
         if (job.plan.child.table_id != proof.child_table_id or job.plan.child_ranges.len != 1 or job.plan.child_ranges[0].group_id != group or
@@ -52325,18 +52842,31 @@ pub const DataServer = struct {
                 return error.InitialChildPublicationChanged;
             break :blk before.binding.physical_root_incarnation;
         } else blk: {
-            const loss = job.lost_native_boot orelse return .retained;
+            // The caller may have lost the proposal reply before the cancel
+            // reached this catalog cut. A live signed reservation can still
+            // transition to cancellation, so keep its exact journal pending.
+            if (job.native_initialized != null and @import("../metadata/fk_generation_publication.zig").InitialLoss.eligible(job.phase))
+                return .retiring;
+            const incarnation = if (job.lost_native_boot) |loss|
+                loss.physical_root_incarnation
+            else if (job.parent_retirement) |origin|
+                origin.physical_root_incarnation
+            else
+                return .retained;
             // Keep the durable cleanup intent across remote cancellation and
             // owner restart. A retained classification would discard the journal.
             if (job.phase == .canceling) return .retiring;
             if (job.phase != .canceled or job.native_initialized != null) return error.InitialChildPublicationChanged;
-            const current = try self.write_source.catalog.sqlRelationBinding(a, .{ .retired_group = group }, deadline);
+            const current = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .retired_group = group }, context);
             if (current.native_group_active) return .retained;
-            break :blk loss.physical_root_incarnation;
+            break :blk incarnation;
         };
         const source = try self.ensureKernelOwnerSource();
         const image = try source.inspectUnpublishedNativeImage(a, group, descriptor);
-        if (!image.root_present) return if (preparing) .retained else .retired;
+        if (!image.root_present) {
+            if (preparing and job.parent_retirement != null and job.lost_native_boot == null) return error.InitialChildPublicationChanged;
+            return if (preparing) .retained else .retired;
+        }
         const ns = image.namespace orelse return error.IdentityNamespaceMismatch;
         if (!image.primary_present or image.physical_root_incarnation != root or
             image.descriptor == null or !image.descriptor.?.eql(descriptor) or ns.table_id != proof.child_table_id or
@@ -56397,6 +56927,13 @@ pub const DataServer = struct {
         const settings = @import("../storage/wal_runtime.zig");
         const replica_plan = try protection_backend.live(settings.keyringPath);
         if (cfg.stage_native_raft_return) try replica_plan.requireRaftReturnStaging();
+        if (cfg.native_raft_returns.len != 0) {
+            try replica_plan.requireRaftReturnStaging();
+            for (cfg.native_raft_returns) |approved| {
+                if (approved.plan.protected_native != replica_plan.raftTransfer())
+                    return error.UnsupportedRaftReturnHost;
+            }
+        }
         if (replica_plan.primary) |keyring| {
             if (!linked_storage or !cfg.enable_data_raft or cfg.store_registration == null)
                 return error.InvalidConfiguration;
@@ -56408,6 +56945,7 @@ pub const DataServer = struct {
             }
         }
         const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (replica_plan.data) |plan| .{
+            .raft_directory = replica_plan.raftTransfer(),
             .node_wal = if (plan.raft_wal) |path| blk_wal: {
                 const io = backend_runtime.?.apiIo() orelse return error.BackendRuntimeUnavailable;
                 const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, io, cfg.replica_root_dir);
@@ -56587,6 +57125,23 @@ pub const DataServer = struct {
         return server;
     }
 };
+
+test "data runtime initial FK retirement ACK keeps the original round deadline and shutdown fence" {
+    const server = try std.testing.allocator.create(DataServer);
+    defer std.testing.allocator.destroy(server);
+    server.background_jobs_shutdown = .init(false);
+    server.initial_fk_retirement_deadline_ns = std.math.maxInt(u64);
+    var remote: RemoteMetadataSource = undefined;
+    remote.io = std.testing.io;
+    const active = server.initialFkRetirementContext(&remote);
+    try std.testing.expectEqual(server.initial_fk_retirement_deadline_ns, active.deadline_ns.?);
+    try active.ensureActive();
+    server.background_jobs_shutdown.store(true, .release);
+    try std.testing.expectError(error.Canceled, active.ensureActive());
+    server.background_jobs_shutdown.store(false, .release);
+    server.initial_fk_retirement_deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, server.initialFkRetirementContext(&remote).ensureActive());
+}
 
 fn checkManagedSourceWorkerGrant() !void {
     const outbox = @import("../metadata/schema_validation/source_outbox.zig");
@@ -56869,6 +57424,36 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try std.testing.expectError(error.InitialFkOwnerAuthorityUnavailable, DataServer.requireInitialOwnerAuthority(&snapshot, &.{hidden}, &.{}, &.{}));
         try std.testing.expect(isRetryableMetadataBootstrapError(error.InitialFkOwnerAuthorityUnavailable));
         try std.testing.expect(!isRetryableMetadataBootstrapError(error.InvalidGenerationPublication));
+    }
+
+    test "Raft rejects unapproved or forwarded replicated initial parent loss before dispatch" {
+        var fixture = RaftAdmissionFixture{};
+        var server = fixture.server();
+        defer server.deinit();
+        const req: antfly.db.types.BatchRequest = .{ .relational_topology = .{
+            .action = .cancel,
+            .replicated_parent_loss = true,
+            .fence = .{
+                .role = .child_generation_parent,
+                .transition_id = 1,
+                .attempt = 1,
+                .owner_group_id = 2,
+                .peer_group_id = 2,
+                .namespace = .{ .table_id = 4, .shard_id = 2, .range_id = 2 },
+                .catalog_digest = @splat(3),
+            },
+        } };
+        const journal = @import("../replication/hot_standby/replication_api.zig");
+        try std.testing.expectEqual(journal.replicated_parent_loss_reader, DataServer.requiredArtifactJournalReader(req).?);
+        var ordinary = req;
+        ordinary.relational_topology.?.replicated_parent_loss = false;
+        try std.testing.expectEqual(null, DataServer.requiredArtifactJournalReader(ordinary));
+        try std.testing.expectError(error.InvalidBatchRequest, server.proposeRaftBatchGroup(std.testing.allocator, 2, "parent", req, .{ .discovery = .cached }));
+        try std.testing.expectError(error.InvalidBatchRequest, server.proposeRaftBatchGroup(std.testing.allocator, 2, "parent", req, .{
+            .discovery = .cached,
+            .received_forwarded_request = true,
+            .initial_parent_loss = @splat(3),
+        }));
     }
 
     test "distributed online merge admission declines both owners and direct source proposals" {
@@ -57865,7 +58450,7 @@ const RemoteMetadataSource = struct {
     const remoteValidateCatalogTablePublication = Catalog.remoteValidateCatalogTablePublication;
     const remoteValidateCatalogGroupRetirement = Catalog.remoteValidateCatalogGroupRetirement;
     const readSystemCatalog = Catalog.readSystemCatalog;
-    const readSystemCatalogAtIdentity = Catalog.readSystemCatalogAtIdentity;
+    pub const readSystemCatalogAtIdentity = Catalog.readSystemCatalogAtIdentity;
     const readWriteValidation = Catalog.readWriteValidation;
     const isSystemCatalogMutation = Catalog.isSystemCatalogMutation;
     const systemCatalogInvalidatesCatalog = Catalog.systemCatalogInvalidatesCatalog;
@@ -57884,6 +58469,51 @@ const RemoteMetadataSource = struct {
     // owns one reference, and readers retain under cache_mutex before using
     // its indexes or copying out a wire snapshot outside the refresh lock.
     const RoutingGeneration = antfly.public_api.table_catalog.RoutingGeneration;
+
+    // Keep one validated vector per remote source, independent of the
+    // table count. The cache holds immutable data only. Every reader still
+    // needs its own linearizable confirmation from the metadata leader.
+    const StatementPlan = struct {
+        alloc: std.mem.Allocator,
+        digest: [32]u8,
+        intent: DataServer.ActivationControl.Intent,
+        references: std.atomic.Value(usize) = .init(1),
+
+        fn release(self: *@This()) void {
+            if (self.references.fetchSub(1, .acq_rel) != 1) return;
+            self.alloc.free(self.intent.ranges);
+            self.alloc.destroy(self);
+        }
+    };
+
+    fn retainStatementPlan(self: *RemoteMetadataSource, table: u64, digest: [32]u8, budget: antfly.metadata_http_client.RequestBudget) !?*StatementPlan {
+        try self.lockWithBudget(&self.cache_mutex, budget);
+        defer self.cache_mutex.unlock();
+        const pending = self.statement_plan orelse return null;
+        if (pending.intent.table != table or !std.meta.eql(pending.digest, digest)) return null;
+        if (self.metadata_group_id != pending.intent.metadata_group or
+            !std.meta.eql(self.metadata_incarnation orelse return error.MetadataIncarnationUnavailable, pending.intent.incarnation))
+            return error.InvalidTableTransitionFence;
+        _ = pending.references.fetchAdd(1, .monotonic);
+        return pending;
+    }
+
+    fn rememberStatementPlan(self: *RemoteMetadataSource, digest: [32]u8, intent: DataServer.ActivationControl.Intent) void {
+        // Single-range installations do not share the vector across groups.
+        if (intent.ranges.len < 2 or intent.ranges.len > DataServer.ActivationControl.evidence_pages.max_ranges) return;
+        const fresh = self.alloc.create(StatementPlan) catch return;
+        fresh.* = .{ .alloc = self.alloc, .digest = digest, .intent = intent };
+        fresh.intent.ranges = self.alloc.dupe(DataServer.ActivationControl.Range, intent.ranges) catch {
+            self.alloc.destroy(fresh);
+            return;
+        };
+        // Neither allocation nor release can block another catalog user.
+        if (!self.cache_mutex.tryLock()) return fresh.release();
+        const retired = self.statement_plan;
+        self.statement_plan = fresh;
+        self.cache_mutex.unlock();
+        if (retired) |old| old.release();
+    }
 
     const ControlSnapshotOwner = struct {
         alloc: std.mem.Allocator,
@@ -57934,6 +58564,7 @@ const RemoteMetadataSource = struct {
     // Endpoint order is a hint. It carries no authority and must not wait
     // for catalog publication. Validate each response under its own budget.
     preferred_read_uri_index: std.atomic.Value(usize) = .init(0),
+    statement_plan: ?*StatementPlan = null,
     // Bounded, table-keyed immutable wire projections. Stripe admission
     // coalesces same-table misses without serializing unrelated tables.
     validation_slots: [128]ValidationSlot = @splat(.{}),
@@ -58133,6 +58764,7 @@ const RemoteMetadataSource = struct {
     }
 
     pub fn deinit(self: *RemoteMetadataSource) void {
+        if (self.statement_plan) |plan| plan.release();
         for (&self.validation_slots) |*slot| slot.clear(self.alloc);
         for (&self.table_routing_slots) |*slot| {
             if (slot.entry) |*entry| entry.deinit(self.alloc);
@@ -59229,6 +59861,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             const head = metadata_client.fetchHeadWithBudget(self.base_uris[index], attempt_budget) catch |err| {
+                if (err == error.Forbidden) return err;
                 last_err = err;
                 continue;
             };
@@ -59237,6 +59870,7 @@ const RemoteMetadataSource = struct {
                 continue;
             };
             const result = callFn(self, &metadata_client, self.base_uris[index], ctx, attempt_budget) catch |err| {
+                if (T == antfly.metadata_api.AdminSnapshot and @as(anyerror, err) == error.Forbidden) return err;
                 // These are authoritative report rejections, including the
                 // instruction to repair an obsolete delta base. A follower's
                 // later NotLeader must never hide that recovery signal.
@@ -59327,6 +59961,7 @@ const RemoteMetadataSource = struct {
                 defer arena.deinit();
                 var metadata_client = self.metadataClient(arena.allocator());
                 var parsed = metadata_client.fetchPagedSnapshot(self.base_uris[index], true, true, budget) catch |err| {
+                    if (err == error.Forbidden) return err;
                     if (err == error.UnsupportedOperation) {
                         self.noteLinearizableSnapshotUnsupported(index, self.awakeNs());
                         unsupported_count += 1;
@@ -59401,7 +60036,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             const head = metadata_client.fetchHeadWithBudget(self.base_uris[index], budget) catch |err| {
-                if (err == error.Cancelled or err == error.Timeout) return err;
+                if (err == error.Forbidden or err == error.Cancelled or err == error.Timeout) return err;
                 last_err = err;
                 continue;
             };
@@ -59549,7 +60184,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             var parsed = self.fetchControlView(&metadata_client, index, budget, view) catch |err| {
-                if (err == error.Cancelled or err == error.Timeout) return err;
+                if (err == error.Forbidden or err == error.Cancelled or err == error.Timeout) return err;
                 last_err = err;
                 continue;
             };
@@ -60237,7 +60872,9 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         try routing_budget.checkpoint();
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
-        const deadline_ns = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
+        // Raft policy discovery supplies a platform deadline. Divide only
+        // the remaining time between peers on the client's own awake clock.
+        const deadline_ns = self.catalogSource().deadlineFrom(routing_budget) orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
         const outer_budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = &signal };
         const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         var last_err: anyerror = error.MissingMetadataApi;
@@ -60259,6 +60896,7 @@ const RemoteMetadataSource = struct {
             }) catch |err| {
                 try routing_budget.checkpoint();
                 if (err == error.Cancelled or err == error.Canceled) return error.Canceled;
+                if (Result == antfly.metadata_api.RaftSnapshotPolicy and err == error.Forbidden) return err;
                 if (comptime Result == antfly.metadata_api.DecisionAdmission or Result == antfly.metadata_api.RaftSnapshotPolicy) {
                     if (err == error.UnsupportedOperation) {
                         unsupported += 1;
@@ -60626,6 +61264,7 @@ const RemoteMetadataSource = struct {
                 metadata_client.fetchLinearizableTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)
             else
                 metadata_client.fetchTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)) catch |err| {
+                if (err == error.Forbidden) return err;
                 if (err == error.UnsupportedOperation) {
                     if (minimum != null) {
                         last_err = error.StorageReadTemporarilyUnavailable;
@@ -60674,6 +61313,7 @@ const RemoteMetadataSource = struct {
             defer arena.deinit();
             var metadata_client = self.metadataClient(arena.allocator());
             var legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
+                if (err == error.Forbidden) return err;
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
@@ -60768,6 +61408,7 @@ const RemoteMetadataSource = struct {
                     else
                         metadata_client.fetchRoutingSnapshotWithBudget(self.base_uris[index], attempt_budget)) catch |err| {
                         try routing_budget.checkpoint();
+                        if (err == error.Forbidden) return err;
                         if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                         if (err == error.UnsupportedOperation) {
                             // Capability advertisements can outlive a rolling
@@ -60783,6 +61424,7 @@ const RemoteMetadataSource = struct {
                                 routing_budget,
                             ) catch |legacy_err| {
                                 try routing_budget.checkpoint();
+                                if (legacy_err == error.Forbidden) return legacy_err;
                                 if (legacy_err == error.Canceled or legacy_err == error.Cancelled) return error.Canceled;
                                 if (isCatalogRoutingTimeout(legacy_err)) {
                                     last_err = error.CatalogRoutingSnapshotTimeout;
@@ -60827,6 +61469,7 @@ const RemoteMetadataSource = struct {
                         routing_budget,
                     ) catch |err| {
                         try routing_budget.checkpoint();
+                        if (err == error.Forbidden) return err;
                         if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                         if (isCatalogRoutingTimeout(err)) {
                             last_err = error.CatalogRoutingSnapshotTimeout;
@@ -62234,7 +62877,9 @@ fn storeCapabilitiesForMetadata(topology_version: u16) RegistrationCapabilities 
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
         .relational = manager.relational_topology_protocol_version,
-        .native_restore = if (topology_version >= topology.native_initial_child_version)
+        .native_restore = if (topology_version >= topology.native_fk_lifetime_version)
+            manager.native_fk_lifetime_protocol_version
+        else if (topology_version >= topology.native_initial_child_version)
             manager.native_initial_child_protocol_version
         else if (topology_version >= topology.fk_generation_pq_version)
             manager.native_fk_generation_pq_version
@@ -64241,7 +64886,7 @@ pub fn runFromIterator(
         }
     }
     if (cli.stage_raft_return) |directory| {
-        var bundle = try @import("native_raft_return.zig").Bundle.open(alloc, setup_io.io(), directory);
+        var bundle = try @import("native_raft_return.zig").Bundle.open(alloc, setup_io.io(), directory, return_authorizations.?.entries);
         defer bundle.deinit();
         if (try data_server.stageNativeReturnBundle(bundle, return_authorizations.?.entries, quepaxa_peer_key.?)) |ready| {
             var buffer: [1024]u8 = undefined;
@@ -72239,7 +72884,7 @@ fn consumerTests() type {
             server.store_registration = .{ .node_id = 4, .store_id = 8 };
             const native: DataServer.SchemaNativeOwner = .{ .kind = .unlogged, .owner_node_id = 4, .owner_store_id = 8, .generation_instance = @splat(1), .data_generation = 1 };
             const job: DataServer.SchemaRecoveryJob = .{ .server = &server, .group = 7, .table = &.{}, .table_id = 9, .native_owner = native };
-            try std.testing.expect(server.mayScheduleSchemaRecovery(job.group, job.native_owner));
+            try std.testing.expectEqual(.eligible, server.schemaRecoveryScheduling(job.group, job.native_owner));
             var binding: @import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding = .{
                 .descriptor = native,
                 .table_id = 9,
@@ -72254,13 +72899,13 @@ fn consumerTests() type {
             };
             try job.requireNativeImage(binding);
             binding.descriptor.owner_node_id = 5;
-            try std.testing.expect(!server.mayScheduleSchemaRecovery(job.group, binding.descriptor));
+            try std.testing.expectEqual(.ineligible, server.schemaRecoveryScheduling(job.group, binding.descriptor));
             binding.descriptor.owner_node_id = 4;
             binding.descriptor.owner_store_id = 10;
-            try std.testing.expect(!server.mayScheduleSchemaRecovery(job.group, binding.descriptor));
+            try std.testing.expectEqual(.ineligible, server.schemaRecoveryScheduling(job.group, binding.descriptor));
             binding.descriptor = native;
             binding.descriptor.data_generation += 1;
-            try std.testing.expect(server.mayScheduleSchemaRecovery(job.group, binding.descriptor));
+            try std.testing.expectEqual(.eligible, server.schemaRecoveryScheduling(job.group, binding.descriptor));
             try std.testing.expectError(error.SchemaValidationJobChanged, job.requireNativeImage(binding));
             binding.descriptor = native;
             binding.table_id += 1;
@@ -72367,6 +73012,23 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), server.schema_recovery_queue.len);
             try std.testing.expect(server.schema_recovery_discovery_at_ns > server.backgroundMonotonicNs() +| std.time.ns_per_s);
             provider.no_tasks = false;
+            {
+                // An active page whose only leadership probe contends is
+                // retried promptly, without queueing an unverified owner.
+                var managed: antfly.raft.ManagedHttpHostService = undefined;
+                server.data_raft = &managed;
+                defer server.data_raft = null;
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                provider.group = 8888;
+                try std.testing.expect(!try server.discoverSchemaRecoveryWork());
+                try std.testing.expectEqualDeep(work.Cursor{ .scan = 7 }, server.schema_recovery_cursor);
+                try std.testing.expect(server.schema_recovery_pass_had_local_work);
+                try std.testing.expect(!server.schema_recovery_queue.contains(8888, 7));
+                try std.testing.expect(!try server.discoverSchemaRecoveryWork());
+                try std.testing.expect(server.schema_recovery_discovery_at_ns <= server.backgroundMonotonicNs() +| 100 * std.time.ns_per_ms);
+                try std.testing.expect(!server.schema_recovery_pass_had_local_work);
+            }
             for (1..32) |group| {
                 const job = try a.create(DataServer.SchemaRecoveryJob);
                 job.* = .{ .server = server, .group = group, .table_id = 7, .table = try a.dupe(u8, "facts") };
@@ -72404,6 +73066,51 @@ fn consumerTests() type {
             }
             try std.testing.expect(server.kernel_owner_source == null);
             try std.testing.expectEqual(@as(usize, 1), generation.refs.load(.acquire));
+        }
+
+        test "data runtime schema recovery retains work on contention and drops it on observed leadership loss" {
+            const a = std.testing.allocator;
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = std.testing.io });
+            defer host.deinit();
+            var http: antfly.raft.HttpHost = undefined;
+            http.host = &host;
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            const server = try a.create(DataServer);
+            defer a.destroy(server);
+            server.alloc = a;
+            server.data_raft = &managed;
+            server.data_raft_mutex = .unlocked;
+            server.quepaxa_shards = null;
+            server.hot_standby_cfg = .{};
+            server.background_jobs_shutdown = .init(false);
+            server.schema_recovery_queue = .{};
+            server.schema_recovery_running = .init(true);
+            server.schema_recovery_deferred = .init(0);
+            server.schema_recovery_attempts = .init(0);
+            defer server.schema_recovery_queue.deinit(a);
+            const job = try a.create(DataServer.SchemaRecoveryJob);
+            job.* = .{ .server = server, .group = 11, .table_id = 7, .table = try a.dupe(u8, "facts") };
+            {
+                defer DataServer.deinitSchemaRecoveryJob(job);
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                try DataServer.runSchemaRecoveryJob(job);
+                try std.testing.expect(job.continue_audit);
+            }
+            try std.testing.expectEqual(@as(u64, 1), server.schema_recovery_deferred.load(.acquire));
+            try std.testing.expect(!server.schema_recovery_running.swap(true, .acq_rel));
+            {
+                const retained = server.schema_recovery_queue.pop() orelse return error.TestUnexpectedResult;
+                defer DataServer.deinitSchemaRecoveryJob(retained);
+                try std.testing.expect(retained == job);
+                // This host has no group 11. The next probe can safely
+                // reject the work before any physical or metadata access.
+                try DataServer.runSchemaRecoveryJob(retained);
+                try std.testing.expect(!retained.continue_audit);
+            }
+            try std.testing.expectEqual(@as(usize, 0), server.schema_recovery_queue.len);
+            try std.testing.expectEqual(@as(u64, 0), server.schema_recovery_attempts.load(.acquire));
         }
 
         test "data runtime schema recovery proposal refuses old decoders expired calls and invalid roots before owner access" {
@@ -72527,6 +73234,8 @@ fn consumerTests() type {
                 .{ 89, 2, 1, 2 },
                 .{ 91, 2, 1, 4 },
                 .{ topology.split_vector_bootstrap_version, manager.relational_topology_protocol_version, manager.native_initial_child_protocol_version, manager.split_vector_protocol_version },
+                .{ topology.native_fk_lifetime_version - 1, manager.relational_topology_protocol_version, manager.native_initial_child_protocol_version, manager.split_vector_protocol_version },
+                .{ topology.native_fk_lifetime_version, manager.relational_topology_protocol_version, manager.native_fk_lifetime_protocol_version, manager.split_vector_protocol_version },
                 .{ 100, 2, 2, 4 },
                 .{
                     topology.restore_single_audience_binding_version,
@@ -83404,6 +84113,27 @@ fn consumerTests() type {
             primary.slots.observeArtifactJournalFormat("late", api.context_statement_audience_reader);
             try server.requireArtifactJournalStandbys(covered);
             try mounted.requireProposalJournalReaders(covered);
+
+            const retirement: antfly.db.types.BatchRequest = .{ .relational_topology = .{
+                .action = .cancel,
+                .replicated_parent_loss = true,
+                .fence = .{
+                    .role = .child_generation_parent,
+                    .transition_id = 1,
+                    .attempt = 1,
+                    .owner_group_id = 77,
+                    .peer_group_id = 77,
+                    .namespace = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
+                    .catalog_digest = @splat(3),
+                },
+            } };
+            primary.slots.observeArtifactJournalFormat("backup", api.replicated_parent_loss_reader);
+            primary.slots.observeArtifactJournalFormat("late", api.statement_audience_page_reader);
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, server.requireArtifactJournalStandbys(retirement));
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(retirement));
+            primary.slots.observeArtifactJournalFormat("late", api.replicated_parent_loss_reader);
+            try server.requireArtifactJournalStandbys(retirement);
+            try mounted.requireProposalJournalReaders(retirement);
         }
 
         test "raft model protocol preflight checks the artifact reader independently of the batch floor" {
@@ -83415,10 +84145,14 @@ fn consumerTests() type {
                 mixed: bool = false,
                 statement: bool = false,
                 lower_batch: bool = false,
+                missing: bool = false,
+                unavailable_status: bool = false,
                 probes: usize = 0,
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.probes += 1;
+                    if (self.unavailable_status) return .{ .status = 503, .body = try allocator.dupe(u8, "unavailable") };
+                    if (self.missing and std.mem.startsWith(u8, request.uri, "http://peer-2/")) return error.ConnectionRefused;
                     const old = !self.upgraded and std.mem.startsWith(u8, request.uri, "http://peer-3/");
                     const response = if (self.mixed and std.mem.startsWith(u8, request.uri, "http://peer-3/"))
                         \\{"data_raft_batch_protocol_version":129,"artifact_effect_protocol":30}
@@ -83498,13 +84232,57 @@ fn consumerTests() type {
             const admitted = try server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null);
             try std.testing.expectEqual(plan.conf_state_fingerprint, admitted.conf_state_fingerprint);
             try std.testing.expectEqual(@as(u16, 123), admitted.activatable_version);
+
+            // Stopping one voter cannot hide a later live rejection or
+            // waive a malformed or unsuccessful response from that voter.
+            fake.missing = true;
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            plan.statement_scope = .{ .group = 7, .leader_term = 4, .incarnation = 2, .voters = 3, .roster = @splat(1) };
+            fake.lower_batch = true;
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            fake.lower_batch = false;
+            fake.statement = false;
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            fake.unavailable_status = true;
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+        }
+
+        test "statement handoff requires the same approved physical root and PQ authority across decoder probes" {
+            const before: DataServer.DirectoryHandoff = .{
+                .change = .{ .incoming = 7, .incoming_store = 17, .outgoing = 6, .outgoing_store = 16, .generation = 4, .voters_digest = @splat(1), .barrier = @splat(9) },
+                .donor = .{ .metadata_incarnation = @splat(1), .node_id = 4, .store_id = 14, .root_incarnation = 10, .public_key = @splat(2), .pq_key_id = @as([32]u8, @splat(3)) },
+                .recipient = .{ .metadata_incarnation = @splat(1), .node_id = 7, .store_id = 17, .root_incarnation = 11, .public_key = @splat(5), .pq_key_id = @as([32]u8, @splat(6)) },
+                .reporter = 42,
+            };
+            try std.testing.expect(before.current(&before));
+            var after = before;
+            after.recipient.root_incarnation += 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.donor.pq_key_id = null;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.recipient.pq_key_id = @as([32]u8, @splat(8));
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.reporter += 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.change.barrier[0] ^= 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.change.generation += 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.recipient.pq_key_id = null;
+            try std.testing.expect(!after.current(&after));
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {
             const alloc = std.testing.allocator;
             const cleanup = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
             const Fake = struct {
-                const profile = @import("../common/data_raft_protocol.zig").statement_version;
+                const profile = @import("../common/data_raft_protocol.zig").statement_decoder_version;
                 versions: [3]u16 = .{ cleanup, cleanup - 1, cleanup },
                 decoders: [3]u16 = .{ profile, profile, 0 },
                 readers: [3]u16 = @splat(@import("../common/data_raft_protocol.zig").statement_audience_protocol),
@@ -83574,7 +84352,7 @@ fn consumerTests() type {
             fake.decoders[2] = Fake.profile;
             const partial = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
             try std.testing.expect(!partial.admitsStatementInstall(plan.conf_state_fingerprint));
-            const floor = Fake.profile;
+            const floor = @import("../common/data_raft_protocol.zig").statement_version;
             const batch = @import("../common/data_raft_protocol.zig").batch_protocol_version;
             fake.versions = @splat(batch);
             fake.versions[2] -= 1;
@@ -83583,7 +84361,7 @@ fn consumerTests() type {
             fake.versions[2] = batch;
             // Neither an obsolete statement decoder nor an unknown future
             // protocol can authorize this binary's ordered handoff.
-            for ([_]u16{ 6, 7, 20, 21, Fake.profile - 1, Fake.profile + 1 }) |incompatible| {
+            for ([_]u16{ 6, 7, 20, 21, floor - 1, floor, Fake.profile + 1 }) |incompatible| {
                 fake.decoders[2] = incompatible;
                 const mismatch = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
                 try std.testing.expect(!mismatch.admitsStatementInstall(plan.conf_state_fingerprint));
@@ -83613,6 +84391,13 @@ fn consumerTests() type {
                 var protected = plan;
                 protected.statement_carrier = checkpoint;
                 try std.testing.expectEqual(mounted, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
+                try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, protected, Fake.profile, deadline, null).activatable_version);
+                // A voter can install the protected checkpoint without
+                // understanding the newer statement proof encoding.
+                fake.decoders[2] = mounted;
+                try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
+                try std.testing.expectEqual(checkpoint, server.dataRaftBatchProtocolPreflight(alloc, protected, checkpoint, deadline, null).activatable_version);
+                fake.decoders[2] = Fake.profile;
                 try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);
                 for ([_]u16{ protocol.batch_protocol_version, protocol.quepaxa_portable_native_snapshot_protocol_version, mounted }) |other| {
                     fake.versions[2] = other;
@@ -84149,6 +84934,43 @@ fn consumerTests() type {
             }
         }
 
+        test "data raft row protocol preflight limits released ingress to unactivated anonymous rows" {
+            const t = std.testing;
+            const a = t.allocator;
+            const incarnation: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = incarnation,
+                .catalog_revision = 2,
+                .table_id = 3,
+                .topology_epoch = 4,
+                .route = .{ .group_id = 5, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 } },
+            };
+            const row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "plain", .value = "{}" }} };
+            try t.expect(DataServer.releasedRowCandidate(fence, row));
+            try t.expect(DataServer.releasedRowCandidate(fence, .{ .source_producer = .ordinary, .deletes = &.{"old"} }));
+            var other = row;
+            other.source_producer = .legacy_cdc;
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.row_policy_principal_proof = "bound";
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.writes = &.{.{ .key = "typed", .value = "{\"j\":null}", .json_null_fields = &.{"j"} }};
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.timestamp_ns = 1;
+            try t.expect(!DataServer.releasedRowCandidate(fence, other));
+            other = row;
+            other.writes = &.{.{ .key = "seed", .value = "{\"_artifacts\":{}}" }};
+            try t.expect(try DataServer.hasExplicitSeedMembers(a, other));
+            fence.requires_statement_timeline = true;
+            try t.expect(!DataServer.releasedRowCandidate(fence, row));
+            fence.requires_statement_timeline = false;
+            fence.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(incarnation, fence.table_id, 7);
+            try t.expect(!DataServer.releasedRowCandidate(fence, row));
+        }
+
         test "data raft row protocol preflight never strips producer identity to satisfy an older decoder" {
             const a = std.testing.allocator;
             const protocol = @import("../common/data_raft_protocol.zig");
@@ -84209,6 +85031,26 @@ fn consumerTests() type {
                 while (entries.next()) |entry| entry.*.checked_at_ns = 0;
                 const ceiling: ?u16 = if (version == 31 or version == 34) version else null;
                 try std.testing.expectEqual(ceiling, server.releasedRowPeers(a, plan, server.dataRaftMonotonicNs() + std.time.ns_per_s, null));
+            }
+            // Independently negotiate the released stateless codec. These
+            // same peers cannot authorize the labelled protocol above.
+            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
+            var incomplete = plan;
+            incomplete.routes_complete = false;
+            try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, incomplete, deadline, null));
+            executor.second_version = row_version;
+            for ([_]u16{ 31, 34 }) |version| {
+                executor.third_version = version;
+                try std.testing.expectEqual(@as(?u16, version), server.releasedRowPeers(a, plan, deadline, null));
+            }
+            executor.third_version = row_version;
+            try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, plan, deadline, null));
+            executor.third_version = 34;
+            executor.second_version = 31;
+            try std.testing.expectEqual(@as(?u16, 31), server.releasedRowPeers(a, plan, deadline, null));
+            for ([_]u16{ 32, 33, 0 }) |version| {
+                executor.second_version = version;
+                try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, plan, deadline, null));
             }
             var request: antfly.db.types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }}, .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
             try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
@@ -87994,6 +88836,104 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 8), result.status.metadata_epoch);
         }
 
+        test "remote metadata deadline cannot turn a refused snapshot into a peer retry" {
+            const Fake = struct {
+                const Http = antfly.common.http;
+                status: u16,
+                legacy: bool = false,
+                grant_head: bool = false,
+                probes: usize = 0,
+                refusals: usize = 0,
+
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.grant_head and std.mem.endsWith(u8, req.uri, @import("../metadata/http_routes.zig").Routes.head)) {
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, RemoteMetadataSource.snapshotHead(&SnapshotDeadlineTest.snapshot(8)), .{}) };
+                    }
+                    if (self.legacy and std.mem.endsWith(u8, req.uri, @import("../metadata/snapshot_transfer.zig").path)) {
+                        self.probes += 1;
+                        return .{ .status = 404 };
+                    }
+                    self.refusals += 1;
+                    return .{ .status = self.status };
+                }
+            };
+            for ([_]u16{ 401, 403 }) |status| {
+                var fake = Fake{ .status = status };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+                defer source.deinit();
+                try std.testing.expectError(error.Forbidden, source.fetchRemoteHead(null));
+                try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                fake.grant_head = true;
+                const head = RemoteMetadataSource.snapshotHead(&SnapshotDeadlineTest.snapshot(8));
+                for (std.enums.values(RemoteMetadataSource.ControlView)) |view| {
+                    fake.refusals = 0;
+                    try std.testing.expectError(error.Forbidden, source.fetchSnapshotRemoteViewWithBudget(head, null, view));
+                    try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                }
+                fake.refusals = 0;
+                const budget = source.catalogSource().budget(source.awakeNs() + std.time.ns_per_s);
+                try std.testing.expectError(error.Forbidden, RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, false));
+                try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                for ([_]bool{ false, true }) |legacy| {
+                    fake = .{ .status = status, .grant_head = true, .legacy = legacy };
+                    try std.testing.expectError(error.Forbidden, RemoteMetadataSource.remoteLinearizableSnapshot(&source, .{}));
+                    try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                    try std.testing.expectError(error.Forbidden, RemoteMetadataSource.remoteAdminSnapshot(&source));
+                    try std.testing.expectEqual(@as(usize, 2), fake.refusals);
+                    try std.testing.expectEqual(@as(usize, if (legacy) 2 else 0), fake.probes);
+                    try std.testing.expect(source.cached_snapshot == null and source.diagnostic_snapshot == null);
+                }
+            }
+        }
+
+        test "remote metadata deadline preserves Raft snapshot policy refusals and remaining budget" {
+            const Policy = antfly.metadata_api.RaftSnapshotPolicy;
+            const routes = @import("../metadata/http_routes.zig");
+            const Probe = struct {
+                clock: *SnapshotDeadlineTest.VoprIo,
+                first: u16,
+                calls: usize = 0,
+
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_raft_snapshot_policy));
+                    // Two peers share 100 ms. The first attempt costs 10 ms.
+                    const expected: u32 = if (self.calls == 0) 50 else 90;
+                    try std.testing.expectEqual(@as(?u32, expected), req.timeout_ms);
+                    try std.testing.expectEqual(expected, try std.fmt.parseUnsigned(u32, req.header(routes.routing_remaining_ms_header).?, 10));
+                    self.calls += 1;
+                    if (self.calls == 1) {
+                        try self.clock.advance(10 * std.time.ns_per_ms);
+                        return .{ .status = self.first };
+                    }
+                    if (self.first == 404) return .{ .status = 405 };
+                    const decision = Policy{ .metadata_group_id = 9, .metadata_incarnation = @splat('1'), .group_id = 77, .table_id = 12, .format = .managed };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, decision, .{}) };
+                }
+            };
+            for ([_]u64{ 2, 62 }) |seconds| {
+                var caller = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = 32 * std.time.ns_per_s });
+                defer caller.deinit();
+                const budget = antfly.public_api.table_catalog.RoutingBudget.initIo(32 * std.time.ns_per_s + 100 * std.time.ns_per_ms, caller.io());
+                for ([_]u16{ 401, 403, 404, 503 }) |status| {
+                    var clock = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = @intCast(seconds * std.time.ns_per_s) });
+                    defer clock.deinit();
+                    var probe: Probe = .{ .clock = &clock, .first = status };
+                    var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } }}, clock.io());
+                    defer source.deinit();
+                    const result = RemoteMetadataSource.remoteAdmission(Policy, &source, @as(u64, 77), budget);
+                    switch (status) {
+                        401, 403 => try std.testing.expectError(error.Forbidden, result),
+                        404 => try std.testing.expectError(error.UnsupportedOperation, result),
+                        503 => try std.testing.expect((try result).format == .managed),
+                        else => unreachable,
+                    }
+                    try std.testing.expectEqual(@as(usize, if (status == 401 or status == 403) 1 else 2), probe.calls);
+                }
+            }
+        }
+
         test "remote metadata deadline expires in the caller clock during the response" {
             var source_clock = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = 2 * std.time.ns_per_s });
             defer source_clock.deinit();
@@ -88316,6 +89256,93 @@ fn consumerTests() type {
             clock.monotonic_ns += 200 * std.time.ns_per_ms;
             try std.testing.expectError(error.DeadlineExceeded, port.authority(a, request));
             try std.testing.expectEqual(@as(usize, 3), probe.reads);
+        }
+
+        test "remote metadata source statement preparation downloads one full plan and rechecks every read" {
+            const t = std.testing;
+            const a = t.allocator;
+            const Plan = DataServer.ActivationControl;
+            const Grant = antfly.metadata_http_routes.StatementPreparationGrant;
+            const Failure = enum { none, changed, group, incarnation, table, digest, oversized };
+            const Stub = struct {
+                source: *RemoteMetadataSource = undefined,
+                plan: Plan.Intent,
+                full: usize = 0,
+                checks: usize = 0,
+                failure: Failure = .none,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try t.expect(self.source.cache_mutex.tryLock());
+                    self.source.cache_mutex.unlock();
+                    try t.expectEqual(.POST, req.method);
+                    try t.expect(std.mem.endsWith(u8, req.uri, antfly.metadata_http_routes.Routes.internal_statement_preparation));
+                    var parsed = try std.json.parseFromSlice(antfly.metadata_http_routes.StatementPreparationRequest, alloc, req.body, .{});
+                    defer parsed.deinit();
+                    const input = parsed.value;
+                    try input.validate();
+                    try t.expectEqualStrings("docs", input.name);
+                    if (input.confirm == null) {
+                        self.full += 1;
+                        try t.expectEqual(@as(?usize, 4 * 1024 * 1024), req.max_response_bytes);
+                        const bytes = try std.json.Stringify.valueAlloc(alloc, self.plan, .{});
+                        errdefer alloc.free(bytes);
+                        try t.expect(bytes.len > Grant.wire_limit and bytes.len <= req.max_response_bytes.?);
+                        return .{ .status = 200, .body = bytes };
+                    }
+                    self.checks += 1;
+                    try t.expectEqual(@as(?usize, Grant.wire_limit), req.max_response_bytes);
+                    try t.expectEqual(self.plan.metadata_group, input.confirm.?.metadata_group);
+                    try t.expectEqual(self.plan.incarnation, input.confirm.?.incarnation);
+                    var grant = Grant{ .metadata_group = self.plan.metadata_group, .incarnation = self.plan.incarnation, .table = self.plan.table, .prepared_digest = input.digest };
+                    switch (self.failure) {
+                        .none => {},
+                        .changed => return .{ .status = 409, .body = try alloc.dupe(u8, "statement preparation changed") },
+                        .group => grant.metadata_group += 1,
+                        .incarnation => grant.incarnation = @splat('2'),
+                        .table => grant.table += 1,
+                        .digest => grant.prepared_digest[0] ^= 1,
+                        .oversized => return .{ .status = 200, .body = try alloc.dupe(u8, &@as([Grant.wire_limit + 1]u8, @splat(' '))) },
+                    }
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, grant, .{}) };
+                }
+            };
+            const ranges = try a.alloc(Plan.Range, 4096);
+            defer a.free(ranges);
+            for (ranges, 1..) |*range, i| {
+                const n: u64 = @intCast(i);
+                range.* = .{ .group = n, .shard = n, .range = n, .primary_root = n, .bounds = @splat(1), .placement = .{ .node = 2, .store = 3, .replica = n, .version = 1, .root = 4 } };
+            }
+            var stub: Stub = .{ .plan = .{ .metadata_group = 17, .incarnation = @splat('1'), .table = 7, .generation = 1, .definition = @splat(2), .baseline = 1, .ranges = ranges } };
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.invalid"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, clock.io());
+            defer source.deinit();
+            stub.source = &source;
+            _ = source.withInternalServiceAuth("test-secret", "test-issuer");
+            var reader = DataServer.RemoteInstallation{ .source = &source, .name = "docs", .digest = try stub.plan.digest(a) };
+            const load = DataServer.RemoteInstallation.load;
+            const budget = StatementBudget.initIo(std.time.ns_per_s, clock.io());
+            for (0..3) |i| {
+                const plan = try load(&reader, a, 7, budget);
+                defer a.free(plan.ranges);
+                try t.expectEqual(4096, plan.ranges.len);
+                try t.expectEqualDeep(ranges[4095], plan.ranges[4095]);
+                try t.expectEqual(1, stub.full);
+                try t.expectEqual(i, stub.checks);
+            }
+            for ([_]Failure{ .changed, .group, .incarnation, .table, .digest, .oversized }) |failure| {
+                stub.failure = failure;
+                try t.expectError(error.InvalidTableTransitionFence, load(&reader, a, 7, budget));
+            }
+            var stopped: std.atomic.Value(bool) = .init(true);
+            var canceled = budget;
+            canceled.cancellation = .fromAtomic(&stopped);
+            try t.expectError(error.Canceled, load(&reader, a, 7, canceled));
+            clock.monotonic_ns += std.time.ns_per_s;
+            try t.expectError(error.DeadlineExceeded, load(&reader, a, 7, budget));
+            try t.expectEqual(1, stub.full);
+            try t.expectEqual(8, stub.checks);
         }
 
         test "remote metadata source pins one cluster incarnation across cache invalidation" {

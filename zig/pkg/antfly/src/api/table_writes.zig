@@ -9742,6 +9742,21 @@ pub const ProvisionedTableWriteSource = struct {
         if (recovery_required and self.backend_runtime != null) self.scheduleDroppedTableRecovery();
     }
 
+    /// The catalog proposal may still commit. Leave its durable intent in
+    /// place, but release this holder so recovery and retries can make progress.
+    /// The ownership callback must return .retiring while the outcome is open.
+    pub fn deferPreparedReplicaRetirements(
+        self: *ProvisionedTableWriteSource,
+        prepared: *const PreparedReplicaRetirements,
+    ) void {
+        const path = prepared.batch_path orelse return; // Empty batch.
+        const journal_lock = self.replicaRetirementJournalLock(path);
+        lockAtomic(journal_lock);
+        const any_active = self.releaseActiveReplicaRetirementIntents(prepared.intents);
+        journal_lock.unlock();
+        if (!any_active) self.scheduleDroppedTableRecovery();
+    }
+
     pub fn completePreparedReplicaRetirements(
         self: *ProvisionedTableWriteSource,
         prepared: *const PreparedReplicaRetirements,
@@ -26939,6 +26954,13 @@ fn forwardedTableBackupRequestAlloc(
     }, .{})});
 }
 
+fn allowsHostedBackupFanout(control: backups_api.BackupOperationControl) bool {
+    // A check-only parent must stay on the request owner. The serial loop
+    // runs its fallible checkpoint at every range and before each dispatch.
+    const parent = control.cancellation;
+    return parent.ptr == null or parent.check_fn == null or parent.is_cancelled_fn != null;
+}
+
 fn selectHostedBackupFanoutError(result_slots: anytype, workers: anytype, await_err: ?anyerror) ?anyerror {
     // A may-have-committed sibling must dominate a deterministic pre-send
     // failure, otherwise the coordinator could delete an attempt whose remote
@@ -28856,7 +28878,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         defer table_router.freeGroupRoutes(alloc, routes);
 
         const io_impl = if (self.backend_runtime) |runtime| runtime.apiIoImpl() else null;
-        if (io_impl == null or ranges.len <= 1) {
+        if (io_impl == null or ranges.len <= 1 or !allowsHostedBackupFanout(control)) {
             for (ranges, routes, 0..) |range, route, i| {
                 shards[i] = try self.fetchHostedBackupRangeFromRoute(alloc, route, range, table_name, body, fence, control);
                 initialized += 1;
@@ -28876,8 +28898,9 @@ pub const HostedProvisionedTableWriteSource = struct {
 
                 fn isCancelled(raw: *const anyopaque) bool {
                     const queue: *const @This() = @ptrCast(@alignCast(raw));
+                    const parent = queue.parent_control.cancellation;
                     return queue.stopped.load(.acquire) or
-                        queue.parent_control.cancellation.isCancelled();
+                        (parent.is_cancelled_fn != null and parent.isCancelled());
                 }
 
                 fn childControl(queue: *@This()) backups_api.BackupOperationControl {
@@ -36716,6 +36739,40 @@ fn consumerTests() type {
             try std.testing.expectError(error.CatalogChanged, resolveFencedBackupGroup(catalog.iface(), "docs", fence, null));
         }
 
+        test "hosted backup fanout keeps check-only range admission on the owner" {
+            const Owner = struct {
+                checks: usize = 0,
+                stopped: bool = false,
+
+                fn renew(raw: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                    self.checks += 1;
+                    if (self.checks > 1) return error.Forbidden;
+                }
+
+                fn probe(raw: *const anyopaque) bool {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    return self.stopped;
+                }
+            };
+            const t = std.testing;
+            var owner = Owner{};
+            var control = backups_api.BackupOperationControl{ .deadline_ns = std.math.maxInt(u64) };
+            try t.expect(allowsHostedBackupFanout(control));
+            control.cancellation = .{ .ptr = &owner, .check_fn = Owner.renew };
+            try t.expect(!allowsHostedBackupFanout(control));
+            try t.expectEqual(@as(usize, 0), owner.checks);
+            try control.ensureActive();
+            try t.expectError(error.Forbidden, control.ensureActive());
+
+            control.cancellation.is_cancelled_fn = Owner.probe;
+            try t.expect(allowsHostedBackupFanout(control));
+            try t.expect(!control.token().isCancelled());
+            owner.stopped = true;
+            try t.expect(control.token().isCancelled());
+            try t.expectEqual(@as(usize, 2), owner.checks);
+        }
+
         test "hosted backup fanout makes ambiguous publication dominate ordered failures" {
             const Slot = struct { err: ?anyerror = null };
             const slots = [_]Slot{
@@ -42689,8 +42746,17 @@ fn consumerTests() type {
             try std.Io.Dir.cwd().access(io_impl.io(), raft_path, .{});
             try std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{});
 
+            // An unknown reply must neither discard the intent nor leave an
+            // active holder suppressing every subsequent recovery pass.
             ownership.state = .retiring;
-            try source.completePreparedReplicaRetirements(&prepared);
+            source.deferPreparedReplicaRetirements(&prepared);
+            try std.testing.expect(try source.recoverReplicaRetirementIntents(alloc));
+            try std.Io.Dir.cwd().access(io_impl.io(), db_path, .{});
+            try std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{});
+            var retry = try source.prepareReplicaRetirements(alloc, &.{.{ .group_id = 7001, .table_name = "docs" }});
+            defer retry.deinit();
+            try std.testing.expect(!retry.batch_created);
+            try source.completePreparedReplicaRetirements(&retry);
             var committed_intent = try loadReplicaRetirementBatch(alloc, io_impl.io(), prepared.batch_path.?);
             defer committed_intent.deinit(alloc);
             try std.testing.expectEqual(ReplicaRetirementIntentPhase.committed, committed_intent.phase);
@@ -44758,7 +44824,7 @@ fn implementationTests() type {
                     return 0;
                 }
                 fn identity(_: *anyopaque) contract.Publisher.Identity {
-                    return .{ .table_id = 0, .shard_id = 0, .timeline_id = 0, .epoch = 0 };
+                    return .{ .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 0, .epoch = 0 };
                 }
                 fn publish(_: contract.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: Namespace) !u64 {
                     return error.UnexpectedPublication;

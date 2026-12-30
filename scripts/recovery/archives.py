@@ -20,11 +20,10 @@ import re
 import stat
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 from .authority import managed_inputs
-from .evidence import canonical_json_sha256
+from .evidence import canonical_json_sha256, remaining_seconds
 from .native import native_report
 from .tenant_restore import validate_probe as validate_tenant_probe
 
@@ -33,8 +32,10 @@ from .key_dependency import (
     MANAGED_CIPHERS,
     PRIMARY_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
+    TABLE_KEY_FIELDS,
     EnvelopeDependency,
     ManagedGeneration,
+    check_nested_key_claims,
     descriptor_fields,
     evidence_rows,
     managed_descriptors,
@@ -487,7 +488,7 @@ def lite_scan_bindings(lite, archive_digest=None):
     )
 
 
-def reconcile_archive_restores(copies, pins, *, provider, identity, verify):
+def reconcile_archive_restores(copies, pins, *, provider, identity, verify, admit=None):
     """Verify a one-to-one match and preserve evidence from independent copies.
 
     A duplicate inventory identity is ambiguous even when both rows agree.
@@ -509,8 +510,12 @@ def reconcile_archive_restores(copies, pins, *, provider, identity, verify):
         if copy is None:
             errors.append(f"unexpected or duplicate {provider} restore")
             continue
+        if admit is not None:
+            admit()
         try:
             verify(pin, copy)
+        except InterruptedError:
+            raise
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
         else:
@@ -533,11 +538,15 @@ def repository_member_digest(path, info):
 
 def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
     """Return inventory rows, or the worker's verified recovery proof when probing."""
+    remaining_seconds(deadline)
     options, operator, observed = managed_inputs(profile)
     tables, ordinary_tables = managed_table_inventory(copy)
     request = [options, tables, ordinary_tables]
     if checks is not None:
         request.append(checks)
+    # Charge even large probe inventories before sampling the worker's budget.
+    payload = json.dumps(request).encode()
+    remaining_seconds(deadline)
     with tempfile.TemporaryDirectory(
         prefix="retained-managed-", dir=staging_dir
     ) as scratch:
@@ -552,12 +561,15 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
                 operator,
                 copy["sha256"],
             ],
-            deadline - time.monotonic(),
-            request=json.dumps(request).encode(),
+            remaining_seconds(deadline),
+            request=payload,
             scratch=scratch,
         )
+        del payload
+    remaining_seconds(deadline)
     if checks is not None:
         require_directory_checks(dependencies)
+        check_nested_key_claims(dependencies, {"tables"})
         if not valid_cipher_count(dependencies["verified_probe_count"]) or dependencies[
             "verified_probe_count"
         ] != len(checks["probes"]):
@@ -568,6 +580,8 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
         raise ValueError("incomplete managed dependency report")
     results = []
     for name, table in zip(tables, dependencies):
+        # Validate the worker's claims before selecting the public fields.
+        check_nested_key_claims(table, TABLE_KEY_FIELDS)
         file_id = table["file_id"]
         policy_id = table["policy_id"]
         file_key = table["file_wrapping_key_id"]
@@ -595,6 +609,7 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             entry["key_dependencies"] = table["key_dependencies"]
         results.append(entry)
     managed_descriptors(results, required=checks is not None)
+    remaining_seconds(deadline)
     if checks is not None:
         return {
             "directory_key_required": proof["directory_key_required"],

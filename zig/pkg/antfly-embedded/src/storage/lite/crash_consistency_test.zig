@@ -2133,6 +2133,81 @@ test "WS4 phase 2 round 2: a synchronous full_text write lands in one native com
     }
 }
 
+test "statement repair native graph cut certifies unrelated replay and refuses pending graph work" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testAflitePath(a, tmp);
+    defer a.free(path);
+    var owner = try backend.Handle.createWithOptions(a, path, .{ .exclusive = true, .io = std.testing.io });
+    defer owner.deinit();
+    const identity = connection.identityOpenOptions(true);
+    var opts: db_mod.OpenOptions = .{
+        .open_mode = .writer,
+        .identity_namespace = identity.identity_namespace,
+        .prefer_existing_identity_namespace = identity.prefer_existing_identity_namespace,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+        .start_optional_runtimes = false,
+    };
+    try owner.configureDbOpenOptions(&opts);
+    var db = try db_mod.DB.open(a, path, opts);
+    defer db.close();
+    try std.testing.expect(db.core.store.sharedReplayLane());
+    const Snapshot = struct {
+        fn capture(database: *db_mod.DB) !db_mod.DB.RelationalStatementSnapshot {
+            var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+            defer fence.release();
+            return database.captureRelationalStatementSnapshotWithGraphs(&.{"gr_idx"});
+        }
+    };
+    try db.addIndex(.{ .name = "gr_idx", .kind = .graph, .config_json = "{}" });
+    try db.addIndex(.{ .name = "body_text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "seed", .value = "{\"body\":\"seed\"}" },
+        .{ .key = "one", .value = "{\"body\":\"one\"}" },
+        .{ .key = "two", .value = "{\"body\":\"two\"}" },
+    }, .sync_level = .full_index });
+    try db.batch(.{ .graph_writes = &.{
+        .{ .index_name = "gr_idx", .source = "seed", .target = "one", .edge_type = "links" },
+    }, .sync_level = .full_index });
+    const prior = try db.core.loadAppliedSequence(a, "gr_idx");
+    try std.testing.expect(prior > 0);
+
+    // Lite has only a producer head. This text-only suffix must not
+    // require a graph replay or turn the graph proof into a zero head.
+    try db.batch(.{ .writes = &.{.{ .key = "other", .value = "{\"body\":\"unrelated\"}" }}, .sync_level = .write });
+    const text_head = db.core.nextDerivedSequence();
+    try std.testing.expect(text_head > prior);
+    try std.testing.expectEqual(prior, try db.core.loadAppliedSequence(a, "gr_idx"));
+    {
+        var cut = try Snapshot.capture(&db);
+        defer cut.deinit();
+        var graph = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "gr_idx", .key = "seed", .edge_types = &.{"links"} });
+        defer graph.deinit(a);
+        try graph.proof.validate();
+        try std.testing.expectEqual(text_head, graph.proof.source_sequence);
+        try std.testing.expectEqual(prior, graph.proof.source_graph_sequence);
+        try std.testing.expectEqual(@as(usize, 1), graph.page.edges.len);
+    }
+
+    try db.batch(.{ .graph_writes = &.{
+        .{ .index_name = "gr_idx", .source = "seed", .target = "two", .edge_type = "links" },
+    }, .sync_level = .write });
+    const gap = db.core.nextDerivedSequence();
+    try std.testing.expect(gap > text_head);
+    try std.testing.expect(try db.core.loadAppliedSequence(a, "gr_idx") < gap);
+    try std.testing.expectError(error.ReadUnavailable, Snapshot.capture(&db));
+    try db.catchUpPendingDerivedReplay();
+    var cut = try Snapshot.capture(&db);
+    defer cut.deinit();
+    var graph = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "gr_idx", .key = "seed", .edge_types = &.{"links"} });
+    defer graph.deinit(a);
+    try graph.proof.validate();
+    try std.testing.expectEqual(gap, graph.proof.source_graph_sequence);
+    try std.testing.expectEqual(@as(usize, 2), graph.page.edges.len);
+}
+
 test "statement repair native graph publication cannot acknowledge a paused worker's older edge" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;

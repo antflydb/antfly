@@ -88,7 +88,7 @@ pub const Graph = struct {
         if (depth >= 128) return error.SqlProgramLimitExceeded;
         // Without an explicit leakproof-expression proof, no caller predicate
         // or dynamic join filter may cross a security-barrier view.
-        if (node.security_barrier or node.row_filter != null) return null;
+        if (node.restrictsPushdown()) return null;
         const ordinal = columnOrdinal(node.columns, name) orelse return null;
         const result: ?Lineage = switch (node.operation) {
             .scan => |scan| .{ .scan = scan.index, .column = scan.source_columns[ordinal] },
@@ -219,16 +219,38 @@ pub fn prepareGraph(a: A, root: *const Node, scans: []const catalog.StatementSca
 /// All facts are prepared before opening any physical cursor. No bound program
 /// or shared scan is mutated, and the complete logical predicate is retained.
 pub fn prepareScans(output: A, temporary: A, backend: catalog.Backend, bound: *const @import("describe.zig").BoundStatement, parameters: []const std.json.Value) ![]const catalog.StatementScan {
+    return (try preparePlan(output, temporary, backend, bound, parameters)).scans;
+}
+
+/// Ephemeral access evidence. An exact filter refers only to the owned
+/// invocation which bound it. Neither a plan-cache hit nor a second alias
+/// can transfer this property to a different set of conditions.
+pub const PreparedPlan = struct {
+    scans: []const catalog.StatementScan,
+    exact_filter: bool = false,
+
+    /// Only the immutable, prepared input has this proof. A later rewrite
+    /// may change conditions or interval endpoints independently.
+    pub fn covers(self: PreparedPlan, scans: []const catalog.StatementScan) bool {
+        return self.exact_filter and scans.len == 1 and self.scans.len == 1 and self.scans.ptr == scans.ptr;
+    }
+};
+
+pub fn preparePlan(output: A, temporary: A, backend: catalog.Backend, bound: *const @import("describe.zig").BoundStatement, parameters: []const std.json.Value) !PreparedPlan {
     const relation = bound.relation orelse return error.InvalidSqlBackendResponse;
-    if (!backend.supports_expression_access_hints or !eligible(relation.scans)) return relation.scans;
+    if (!backend.supports_expression_access_hints or !eligible(relation.scans)) return .{ .scans = relation.scans };
     const Budget = @import("memory_budget.zig");
     var memory: Budget = .{ .backing = temporary, .limit = @min(4 * 1024 * 1024, if (Budget.headroom(temporary)) |available| available / 4 else 4 * 1024 * 1024) };
     var arena = std.heap.ArenaAllocator.init(memory.allocator());
     defer arena.deinit();
     var state: State = .{ .a = arena.allocator(), .backing = temporary, .backend = backend, .relation = relation, .parameters = parameters, .graph = undefined };
-    return state.run(output, bound) catch |err| {
-        if (err == error.OutOfMemory and !state.publishing and memory.isExhausted()) return relation.scans;
+    const scans = state.run(output, bound) catch |err| {
+        if (err == error.OutOfMemory and !state.publishing and memory.isExhausted()) return .{ .scans = relation.scans };
         return err;
+    };
+    return .{
+        .scans = scans,
+        .exact_filter = scans.len == 1 and state.exactFilter(scans[0].request),
     };
 }
 
@@ -240,10 +262,116 @@ const State = struct {
     parameters: []const std.json.Value,
     graph: *const Graph,
     publishing: bool = false,
+    exact_predicate: ?struct { conditions: usize, interval: bool } = null,
     conditions: [64]std.ArrayList(catalog.Condition) = @splat(.empty),
     hints: [64]std.ArrayList(@import("../storage/relational_index.zig").ExpressionEqualityHint) = @splat(.empty),
     primary_keys: [64]?[]const u8 = @splat(null),
     join_inputs: []JoinInput = &.{},
+    public_key_count: usize = 0,
+
+    // One node per (scan, public scalar column), in statement scratch. Only
+    // direct INNER equalities join classes. A skipped edge leaves a broader
+    // scan, with the original SQL still deciding every match.
+    const max_public_keys = 256;
+    const PublicKey = struct {
+        parent: ?*PublicKey = null,
+        size: u16 = 1,
+        managed_ids: u64 = 0,
+        // Nullable leaves receive bounds but never join the equality class.
+        nullable_targets: u64 = 0,
+        preserved: ?*PublicKey = null,
+        facts: PublicFacts = .{},
+
+        fn root(self: *PublicKey) *PublicKey {
+            // Joining smaller classes to larger ones doubles the class on
+            // every added level. At most eight links with 256 public keys.
+            var key = self;
+            while (key.parent) |next| key = next;
+            return key;
+        }
+
+        fn connect(left: *PublicKey, right: *PublicKey) void {
+            var first = left.root();
+            var second = right.root();
+            if (first == second) return;
+            if (first.size < second.size) std.mem.swap(*PublicKey, &first, &second);
+            second.parent = first;
+            first.size += second.size;
+            first.managed_ids |= second.managed_ids;
+            first.nullable_targets |= second.nullable_targets;
+        }
+    };
+
+    // Operands originate in public_operands_only access preparation. Keep
+    // one exact fact or up to two directional bounds per equality class.
+    // The original filters and joins remain in SQL, including contradictions.
+    const PublicFacts = struct {
+        const Comparison = struct { op: catalog.Condition.Op, value: std.json.Value };
+        lower: ?Comparison = null,
+        upper: ?Comparison = null,
+
+        fn observe(self: *PublicFacts, condition: catalog.Condition) void {
+            if (self.lower != null and self.lower.?.op == .eq) return;
+            if (condition.operand != null) return;
+            switch (condition.value) {
+                .integer, .bool => {},
+                .string => |text| if (text.len > 1024) return,
+                else => return,
+            }
+            const fact: Comparison = .{ .op = condition.op, .value = condition.value };
+            switch (condition.op) {
+                .eq => self.* = .{ .lower = fact },
+                .gt, .gte => self.lower = fact,
+                .lt, .lte => self.upper = fact,
+                .neq, .is_null, .is_not_null => {},
+            }
+        }
+
+        fn apply(self: PublicFacts, state: *State, index: usize, column: []const u8, remaining: *usize) !void {
+            const scan = state.relation.scans[index];
+            if (scan.table.managed_relational == null or column.len == 0 or column[0] == '_') return;
+            const conditions = &state.conditions[index];
+            for ([_]?Comparison{ self.lower, self.upper }) |maybe| {
+                const fact = maybe orelse continue;
+                if (scan.request.conditions.len + conditions.items.len >= 256) return;
+                // Do not duplicate existing predicates or send a second
+                // bound in the same direction. Keep publishing bounded
+                // across the entire join, independently of alias count.
+                for (conditions.items) |prior| {
+                    if (std.mem.eql(u8, prior.column, column) and (prior.op == .eq or prior.op == fact.op)) break;
+                } else {
+                    const bytes = @sizeOf(catalog.Condition) +| column.len +| if (fact.value == .string) fact.value.string.len else @as(usize, 0);
+                    if (bytes > remaining.*) return;
+                    remaining.* -= bytes;
+                    try conditions.append(state.a, .{ .column = column, .op = fact.op, .value = fact.value });
+                }
+            }
+        }
+    };
+
+    fn propagatePublicConditions(self: *State) !void {
+        // Collect before publishing, so a condition inferred for a nullable
+        // leaf can never seed an edge back to the preserved input.
+        for (self.join_inputs, 0..) |*input, i| {
+            if (input.public_keys.count() == 0) continue;
+            try checkpoint(self);
+            for (self.conditions[i].items) |condition| {
+                const key = input.public_keys.get(condition.column) orelse continue;
+                key.root().facts.observe(condition);
+            }
+        }
+        var remaining: usize = catalog.Scan.max_managed_key_bytes;
+        for (self.join_inputs, 0..) |*input, i| {
+            if (self.relation.scans[i].table.managed_relational == null or input.public_keys.count() == 0) continue;
+            try checkpoint(self);
+            var it = input.public_keys.iterator();
+            while (it.next()) |entry| {
+                const key = entry.value_ptr.*;
+                const source = if (key.preserved) |preserved| preserved.root() else key.root();
+                try source.facts.apply(self, i, entry.key_ptr.*, &remaining);
+            }
+        }
+    }
 
     const JoinInput = struct {
         terms: std.ArrayList(access.JoinTerm) = .empty,
@@ -251,8 +379,25 @@ const State = struct {
         // edge. Never relay primary_keys, which can contain evaluated hints.
         point: ?[]const u8 = null,
         id_targets: u64 = 0,
+        public_keys: std.StringHashMapUnmanaged(*PublicKey) = .empty,
         bounds: catalog.Scan.ManagedPrimaryBounds = .{},
+
+        fn narrow(self: *JoinInput, term: access.JoinTerm) void {
+            if (self.point != null) return;
+            self.bounds.restrict(term.alternatives);
+            if (term.op == .eq) {
+                self.point = term.key;
+            } else self.bounds.narrow(term.op, term.key);
+        }
     };
+
+    fn exactFilter(self: *const @This(), request: catalog.Scan) bool {
+        const proof = self.exact_predicate orelse return false;
+        const bounds = request.managed_primary_bounds;
+        return request.primary_key == null and bounds.alternatives.len == 0 and
+            proof.conditions == request.conditions.len and
+            proof.interval == (bounds.lower != null or bounds.upper != null);
+    }
 
     fn changed(self: *const @This(), index: usize) bool {
         if (self.conditions[index].items.len != 0 or self.hints[index].items.len != 0 or self.primary_keys[index] != null) return true;
@@ -268,13 +413,15 @@ const State = struct {
     fn run(self: *@This(), output: A, bound: *const @import("describe.zig").BoundStatement) ![]const catalog.StatementScan {
         const control: access.Control = .{ .ptr = self, .checkpoint = checkpoint, .clock_values = self.backend.clock_values };
         self.graph = self.relation.access_graph orelse try Graph.createLeaky(self.a, self.relation.root, control);
-        if (self.relation.scans.len > 1) for (self.relation.scans) |scan| {
+        // A single aliased source needs the same public primary-key
+        // interval analysis as a join. Only joins propagate terms.
+        for (self.relation.scans) |scan| {
             if (scan.table.managed_relational != null) {
                 self.join_inputs = try self.a.alloc(JoinInput, self.relation.scans.len);
                 @memset(self.join_inputs, .{});
                 break;
             }
-        };
+        }
         if (bound.scalars.predicate) |*program| try self.prepareProgram(self.relation.root, null, null, program, bound.scalars.columns);
         for (self.graph.entries, 0..) |entry, index| {
             try checkpoint(self);
@@ -289,8 +436,8 @@ const State = struct {
                 else => {},
             }
         }
-        for (self.join_inputs) |input| {
-            if (input.terms.items.len != 0) {
+        for (self.join_inputs, 0..) |input, i| {
+            if (input.terms.items.len != 0 or self.conditions[i].items.len != 0) {
                 try self.prepareJoinBounds();
                 break;
             }
@@ -313,6 +460,19 @@ const State = struct {
                         if (@field(bounds, side)) |endpoint| {
                             @field(scan.request.managed_primary_bounds, side) = .{ .key = try output.dupe(u8, endpoint.key), .inclusive = endpoint.inclusive };
                         }
+                    }
+                    if (bounds.alternatives.len != 0) {
+                        // An equality class can reach every alias. Publish one
+                        // immutable copy per list, never one per destination.
+                        scan.request.managed_primary_bounds.alternatives = for (self.join_inputs[0..index], scans[0..index]) |prior, published| {
+                            if (prior.bounds.alternatives.ptr == bounds.alternatives.ptr and published.request.managed_primary_bounds.alternatives.len != 0)
+                                break published.request.managed_primary_bounds.alternatives;
+                        } else copy: {
+                            try checkpoint(self);
+                            const keys = try output.alloc([]const u8, bounds.alternatives.len);
+                            for (keys, bounds.alternatives) |*slot, key| slot.* = try output.dupe(u8, key);
+                            break :copy keys;
+                        };
                     }
                 }
             }
@@ -352,33 +512,99 @@ const State = struct {
             const own: Graph.Lineage = .{ .scan = index, .column = "_id" };
             self.bindJoinBounds(own, own);
         }
+        if (self.relation.scans.len == 1) return;
         for (self.graph.entries, 0..) |entry, owner| {
-            if (entry.node.operation != .join or entry.node.security_barrier or entry.node.row_filter != null) continue;
+            if (entry.node.operation != .join or entry.node.restrictsPushdown()) continue;
             const join = entry.node.operation.join;
             if (join.correlation or join.membership != null or join.condition == null) continue;
             if (join.kind == .full or join.kind == .cross) continue;
-            // A nested join may relay equality only through inner inputs.
-            // Keep the existing one-way outer join optimization leaf-local.
-            if (join.kind != .inner and (join.left.operation != .scan or join.right.operation != .scan)) continue;
+            // The preserved key may come through inner joins. joinColumn
+            // checks every step of that lineage. Narrow only a nullable
+            // leaf, never a subtree with its own preservation rules.
+            if ((join.kind == .left and join.right.operation != .scan) or
+                (join.kind == .right and join.left.operation != .scan)) continue;
             if (join.left_keys.len != join.right_keys.len) return error.InvalidSqlBackendResponse;
             for (join.left_keys, join.right_keys) |left_key, right_key| {
                 try checkpoint(self);
                 const left = self.joinColumn(@intCast(owner), join.left, left_key) orelse continue;
                 const right = self.joinColumn(@intCast(owner), join.right, right_key) orelse continue;
                 if (left.scan == right.scan) continue;
+                const left_column = try self.relation.scans[left.scan].table.column(left.column);
+                const right_column = try self.relation.scans[right.scan].table.column(right.column);
+                if (!sameDomain(left_column, right_column)) continue;
                 // No ON restriction on the nullable input can discard rows
                 // from the preserved input. Leave the full residual in SQL.
                 if (join.kind != .right) self.bindJoinBounds(left, right);
                 if (join.kind != .left) self.bindJoinBounds(right, left);
+                if (join.kind != .inner) {
+                    // Children precede parents. A preserved mapping column
+                    // can already have equivalent public keys in its inner
+                    // subtree. Export that class in one direction only.
+                    const from = if (join.kind == .left) left else right;
+                    const to = if (join.kind == .left) right else left;
+                    const key = (try self.publicKey(from)) orelse continue;
+                    if (self.canNarrowId(to)) {
+                        key.root().nullable_targets |= @as(u64, 1) << @intCast(to.scan);
+                    } else if (self.relation.scans[to.scan].table.managed_relational != null) {
+                        const leaf = (try self.publicKey(to)) orelse continue;
+                        leaf.preserved = key;
+                    }
+                    continue;
+                }
+                // Direct primary-key edges already use the scan bitmap.
+                if (self.canNarrowId(left) and self.canNarrowId(right)) continue;
+                const first = (try self.publicKey(left)) orelse continue;
+                const second = (try self.publicKey(right)) orelse continue;
+                first.connect(second);
             }
         }
-        if (self.join_inputs.len > 2) try self.propagateIdBounds();
+        if (self.join_inputs.len > 2 or self.public_key_count != 0) try self.propagateIdBounds();
+        if (self.public_key_count != 0) try self.propagatePublicConditions();
         for (self.join_inputs, 0..) |input, i| {
             if (self.primary_keys[i] == null) self.primary_keys[i] = input.point;
         }
     }
 
+    fn publicKey(self: *@This(), column: Graph.Lineage) !?*PublicKey {
+        const keys = &self.join_inputs[column.scan].public_keys;
+        if (keys.get(column.column)) |known| return known;
+        if (self.public_key_count == max_public_keys) return null;
+        const key = try self.a.create(PublicKey);
+        key.* = .{};
+        if (self.canNarrowId(column)) key.managed_ids = @as(u64, 1) << @intCast(column.scan);
+        try keys.put(self.a, column.column, key);
+        self.public_key_count += 1;
+        return key;
+    }
+
     fn propagateIdBounds(self: *@This()) !void {
+        // A public mapping column may belong to a native or managed scan.
+        // Only the managed primary keys in its class receive inferred facts.
+        // A single seed suffices because those keys are mutually reachable.
+        for (self.join_inputs, 0..) |*input, index| {
+            if (input.public_keys.count() == 0) continue;
+            try checkpoint(self);
+            if (input.public_keys.get("_id")) |key| {
+                const root = key.root();
+                if (root.managed_ids & (@as(u64, 1) << @intCast(index)) != 0) {
+                    input.id_targets |= root.managed_ids | root.nullable_targets;
+                }
+            }
+            for (input.terms.items) |term| {
+                const key = input.public_keys.get(term.column) orelse continue;
+                const root = key.root();
+                if (root.managed_ids != 0) {
+                    self.join_inputs[@ctz(root.managed_ids)].narrow(term);
+                } else {
+                    // A class of mapping columns alone has no managed ID
+                    // to relay this term. Never use a mapping row's own ID.
+                    var targets = root.nullable_targets;
+                    while (targets != 0) : (targets &= targets - 1) {
+                        self.join_inputs[@ctz(targets)].narrow(term);
+                    }
+                }
+            }
+        }
         // The relation graph caps physical scans at 64. Close the _id edges
         // in a word per alias so join reordering cannot change which aliases
         // get a bound. No per-key buffers or copies of private projections.
@@ -399,6 +625,7 @@ const State = struct {
                 const dest = &self.join_inputs[@ctz(targets)];
                 if (dest.point != null) continue;
                 dest.point = input.point;
+                dest.bounds.restrict(input.bounds.alternatives);
                 if (input.bounds.lower) |lower| dest.bounds.narrow(if (lower.inclusive) .gte else .gt, lower.key);
                 if (input.bounds.upper) |upper| dest.bounds.narrow(if (upper.inclusive) .lte else .lt, upper.key);
             }
@@ -412,7 +639,7 @@ const State = struct {
         var ordinal: usize = op.column;
         var parent = owner;
         while (true) {
-            if (source.security_barrier or source.row_filter != null) return null;
+            if (source.restrictsPushdown()) return null;
             const index = self.graph.nodeIndex(source) orelse return null;
             if (!self.graph.dominates(parent, index)) return null;
             if (source.operation == .scan) break;
@@ -435,28 +662,35 @@ const State = struct {
         const entry = self.relation.scans[scan.index];
         if (!eligibleScan(entry) or entry.table.virtual_columns_override != null) return null;
         const column = entry.table.column(scan.source_columns[ordinal]) catch return null;
-        if (column.type != .string or column.domain_view != null or access.canonicalElement(column.type, column.element_type) != .text or
+        if (column.domain_view != null or column.enum_view != null or
             !sameDomain(source.columns[ordinal], column) or entry.table.isManagedPrivateColumn(column)) return null;
+        if (std.mem.startsWith(u8, column.name, "_") and !std.mem.eql(u8, column.name, "_id")) return null;
+        switch (column.type) {
+            .string => if (access.canonicalElement(column.type, column.element_type) != .text) return null,
+            .integer, .boolean => {},
+            else => return null,
+        }
         return .{ .scan = scan.index, .column = column.name };
     }
 
-    fn bindJoinBounds(self: *@This(), from: Graph.Lineage, to: Graph.Lineage) void {
+    fn canNarrowId(self: *const @This(), to: Graph.Lineage) bool {
         const entry = self.relation.scans[to.scan];
-        if (entry.table.managed_relational == null or !std.mem.eql(u8, to.column, "_id")) return;
+        if (entry.table.managed_relational == null or !std.mem.eql(u8, to.column, "_id")) return false;
         const bounds = entry.request.managed_primary_bounds;
-        if (entry.request.primary_key != null or bounds.lower != null or bounds.upper != null) return;
+        return entry.request.primary_key == null and bounds.alternatives.len == 0 and bounds.lower == null and bounds.upper == null;
+    }
+
+    fn bindJoinBounds(self: *@This(), from: Graph.Lineage, to: Graph.Lineage) void {
+        if (!self.canNarrowId(to)) return;
         const source = &self.join_inputs[from.scan];
-        if (from.scan != to.scan and self.relation.scans[from.scan].table.managed_relational != null and std.mem.eql(u8, from.column, "_id"))
-            source.id_targets |= @as(u64, 1) << @intCast(to.scan);
         const dest = &self.join_inputs[to.scan];
-        if (dest.point != null) return;
+        const managed_source = self.relation.scans[from.scan].table.managed_relational != null;
+        if (from.scan != to.scan and managed_source and std.mem.eql(u8, from.column, "_id")) {
+            source.id_targets |= @as(u64, 1) << @intCast(to.scan);
+        }
         for (source.terms.items) |term| {
-            if (!std.mem.eql(u8, term.column, from.column)) continue;
-            if (term.op == .eq) {
-                dest.point = term.key;
-                return;
-            }
-            dest.bounds.narrow(term.op, term.key);
+            if (dest.point != null) return;
+            if (std.mem.eql(u8, term.column, from.column)) dest.narrow(term);
         }
     }
 
@@ -496,12 +730,19 @@ const State = struct {
             }
             const facts = try access.prepareAccess(self.a, self.backing, scan.table, program_, canonical, self.parameters, .{
                 .include_conditions = true,
+                .public_operands_only = self.join_inputs.len != 0 or scan.table.managed_relational != null,
                 .join_terms = if (self.join_inputs.len != 0) &self.join_inputs[index].terms else null,
                 .null_extended_columns = nullable,
                 .ptr = self,
                 .checkpoint = checkpoint,
                 .clock_values = self.backend.clock_values,
             });
+            if (owner == null and on == null and self.relation.scans.len == 1 and
+                facts.complete_public_conditions and scan.request.conditions.len == 0 and
+                self.conditions[index].items.len == 0 and self.canNarrowId(.{ .scan = index, .column = "_id" }))
+            {
+                self.exact_predicate = .{ .conditions = facts.conditions.len, .interval = facts.primary_interval };
+            }
             if (self.primary_keys[index] == null) self.primary_keys[index] = facts.primary_key;
             for (facts.conditions) |condition| if (self.conditions[index].items.len < 256) try self.conditions[index].append(self.a, condition);
             for (facts.equalities) |hint| if (self.hints[index].items.len < 256) try self.hints[index].append(self.a, hint);
@@ -671,7 +912,12 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
                 .id = 2,
                 .physical_name = name.table,
                 .schema_version = 1,
-                .columns = &.{.{ .name = "item", .path = "item", .type = .string }},
+                .columns = &.{
+                    .{ .name = "item", .path = "item", .type = .string },
+                    .{ .name = "other_item", .path = "other_item", .type = .string },
+                    .{ .name = "score", .path = "score", .type = .integer, .nullable = false },
+                    .{ .name = "enabled", .path = "enabled", .type = .boolean, .nullable = false },
+                },
             };
             return .{
                 .id = 1,
@@ -679,6 +925,7 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
                 .schema_version = 1,
                 .storage_mode = .document,
                 .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .requires_join_equality = std.mem.eql(u8, name.table, "bounded_records"),
                 // Simulate a typed private field. Planning must honor policy
                 // independently of the SQL type and projected name list.
                 .managed_private_columns = &.{ "notes", "balance", "private_tag" },
@@ -688,6 +935,8 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
                     .{ .name = "balance", .path = "balance", .type = .integer, .nullable = false },
                     .{ .name = "private_tag", .path = "private_tag", .type = .string, .nullable = false },
                     .{ .name = "notes", .path = "notes", .type = .bytea, .nullable = false },
+                    .{ .name = "public_ref", .path = "public_ref", .type = .string, .nullable = false },
+                    .{ .name = "active", .path = "active", .type = .boolean, .nullable = false },
                 },
             };
         }
@@ -819,7 +1068,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
         try std.testing.expect(upper.inclusive);
     }
 
-    // IN and equality disjunctions use a closed interval or one point for duplicate keys.
+    // Bounded alternatives retain exact public keys in addition to the interval.
     // A NULL alternative cannot add a match. An invalid key or computed
     // alternative disables the entire optimization, never just that item.
     var listed = try @import("compiler.zig").compile(a,
@@ -832,8 +1081,16 @@ test "SQL relation access filters managed joins before decryption and preserves 
         \\ON s.item=m._id WHERE s.item=$1 OR $2=s.item OR s.item=$3
     , .{});
     defer either.deinit();
+    // Private guards can appear on either side of the equality. Keep
+    // their grants and the complete predicate, including nullable rows.
+    var guarded = try @import("compiler.zig").compile(a,
+        \\SELECT s.item FROM scores s LEFT JOIN records m ON s.item=m._id
+        \\WHERE (s.item=$1 AND m.notes IS NOT NULL) OR (m.visits=7 AND $2=s.item)
+        \\OR ((m.notes IS NULL OR m.visits>0) AND s.item=$3)
+    , .{});
+    defer guarded.deinit();
     const ListCase = struct { keys: [3]?[]const u8, point: ?[]const u8 = null, span: ?[2][]const u8 = null };
-    for ([_]*const @TypeOf(listed){ &listed, &either }) |statement| for ([_]ListCase{
+    for ([_]*const @TypeOf(listed){ &listed, &either, &guarded }) |statement| for ([_]ListCase{
         .{ .keys = .{ "z", "Z", "a" }, .span = .{ "Z", "z" } },
         .{ .keys = .{ "c", null, "a" }, .span = .{ "a", "c" } },
         .{ .keys = .{ "other", "other", null }, .point = "other" },
@@ -860,6 +1117,8 @@ test "SQL relation access filters managed joins before decryption and preserves 
         } else try std.testing.expect(managed.request.primary_key == null);
         const bounds = managed.request.managed_primary_bounds;
         if (case.span) |span| {
+            const expected: []const []const u8 = if (case.keys[1] != null) &.{ "Z", "a", "z" } else &.{ "a", "c" };
+            try std.testing.expectEqualDeep(expected, bounds.alternatives);
             const low = bounds.lower orelse return error.MissingManagedLowerBound;
             const high = bounds.upper orelse return error.MissingManagedUpperBound;
             try std.testing.expect(low.inclusive and high.inclusive);
@@ -950,6 +1209,12 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND (s.item='a' OR s.item='z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=lower('Z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=7::text", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE (s.item='a' AND m.notes IS NOT NULL) OR m.visits=5", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE (s.item='a' AND m.visits=5) OR (s.other_item='z' AND m.visits=6)", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE (s.item='a' AND m.visits=5) OR (s.item=lower('Z') AND m.visits=6)", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR ((s.item='z' OR m.visits=5) AND m.notes IS NOT NULL)", .lower = .{ null, null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE (l.private_tag='a' AND l.visits=1) OR (l.private_tag='z' AND l.visits=2)", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND ((s.item='a' AND m.visits=1) OR (s.item='z' AND m.visits=2))", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND s.item LIKE 'a%'", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item ILIKE 'A%'", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item ILIKE 'A%' ESCAPE '!'", .lower = .{ null, null } },
@@ -983,10 +1248,12 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND r._id LIKE 'b'", .expected = .{ null, "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON r._id=l._id WHERE l._id='a' OR 'a'::text=l._id", .expected = .{ "a", "a" } },
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND (r._id='b' OR 'b'=r._id)", .expected = .{ null, "b" } },
+        .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND ((r._id='b' AND r.visits=1) OR (r.notes IS NULL AND 'b'=r._id))", .expected = .{ null, "b" } },
         .{ .sql = "SELECT r.notes FROM records l FULL JOIN records r ON l._id=r._id AND l._id='a'", .expected = .{ null, null } },
         .{ .sql = "SELECT r.notes FROM records l JOIN records r ON l._id=r._id WHERE l._id='a' AND r._id='b'", .expected = .{ "a", "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON lower(l._id)=r._id WHERE l._id='A'", .expected = .{ "A", null } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag='a'", .expected = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE split_part(s.item,'',1)='abc'", .expected = .{ null, "abc" } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=lower('A')", .expected = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=lower('A')::text", .expected = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=7::text", .expected = .{ null, null } },
@@ -1003,6 +1270,569 @@ test "SQL relation access filters managed joins before decryption and preserves 
             } else try std.testing.expect(scan.request.primary_key == null);
         }
     }
+}
+
+test "SQL relation access narrows managed joins from explicit public prefix functions" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+
+    // The bound text and width belong to this invocation. The native
+    // predicate remains local, while both managed aliases can use it.
+    const chain = "SELECT l.notes, r.notes FROM scores s JOIN records l ON s.item=l._id " ++
+        "LEFT JOIN records r ON l._id=r._id AND r.notes IS NOT NULL WHERE ";
+    const Slice = struct {
+        width: ?i64,
+        text: ?[]const u8,
+        point: ?[]const u8 = null,
+        span: ?[2][]const u8 = null,
+    };
+    const long_key: [1025]u8 = @splat('x');
+    for ([_][]const u8{ chain ++ "left(s.item, $1)=$2", chain ++ "$2=substr(s.item, 1, $1)" }) |sql| {
+        var query = try @import("compiler.zig").compile(a, sql, .{});
+        defer query.deinit();
+        for ([_]Slice{
+            .{ .width = 2, .text = "ab", .span = .{ "ab", "ac" } },
+            .{ .width = 3, .text = "ab", .point = "ab" },
+            .{ .width = 2, .text = "雪%", .span = .{ "雪%", "雪&" } },
+            .{ .width = 1, .text = "ÿ", .span = .{ "ÿ", "\xc3\xc0" } },
+            .{ .width = 1, .text = "ab" },
+            .{ .width = 0, .text = "" },
+            .{ .width = -1, .text = "ab" },
+            .{ .width = null, .text = "ab" },
+            .{ .width = 2, .text = null },
+            .{ .width = 1025, .text = &long_key },
+        }) |case| {
+            const bound = try @import("describe.zig").bind(owned, backend, &query, &.{ .integer, .string });
+            const invocation = bound.parameter_invocation.?;
+            const scans = blk: {
+                try invocation.prepareJson(a, &.{
+                    if (case.width) |width| .{ .integer = width } else .null,
+                    if (case.text) |text| .{ .string = text } else .null,
+                }, .{});
+                defer invocation.deinitFrame();
+                break :blk try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+            };
+            try std.testing.expectEqual(3, scans.len);
+            try std.testing.expect(scans[0].request.conditions.len == 0 and scans[0].request.primary_key == null);
+            for (scans[1..], bound.relation.?.scans[1..]) |scan, original| {
+                try std.testing.expect(original.request.primary_key == null and original.request.managed_primary_bounds.lower == null);
+                try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+                try std.testing.expectEqual(0, scan.request.conditions.len);
+                if (case.point) |point| {
+                    try std.testing.expectEqualStrings(point, scan.request.primary_key orelse return error.MissingManagedPrimaryKey);
+                } else try std.testing.expect(scan.request.primary_key == null);
+                const bounds = scan.request.managed_primary_bounds;
+                if (case.span) |span| {
+                    const low = bounds.lower orelse return error.MissingManagedLowerBound;
+                    const high = bounds.upper orelse return error.MissingManagedUpperBound;
+                    try std.testing.expect(low.inclusive and !high.inclusive);
+                    try std.testing.expectEqualStrings(span[0], low.key);
+                    try std.testing.expectEqualStrings(span[1], high.key);
+                } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
+            }
+        }
+    }
+
+    const mixed = "SELECT s.item, m.notes FROM scores s LEFT JOIN records m ON s.item=m._id ";
+    const Case = struct {
+        sql: []const u8,
+        low: ?[]const u8 = null,
+        high: ?[]const u8 = null,
+        low_inclusive: bool = true,
+        high_inclusive: bool = false,
+    };
+    for ([_]Case{
+        .{ .sql = mixed ++ "WHERE 'ab'<left(s.item,2) AND substring(s.item,1,2)<='xy'", .low = "ac", .high = "xz" },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)>'a' AND 'x'>=substr(s.item,1,2)", .low = "a", .high = "x", .low_inclusive = false, .high_inclusive = true },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)>='ab' AND left(s.item,2)<'xy'", .low = "ab", .high = "xy" },
+        .{ .sql = mixed ++ "WHERE 1=strpos(s.item,'a%')", .low = "a%", .high = "a&" },
+        .{ .sql = mixed ++ "WHERE split_part(s.item,'-',1)='ab'", .low = "ab", .high = "ac" },
+        .{ .sql = mixed ++ "AND left(m._id,2)='ab' AND m.notes IS NOT NULL", .low = "ab", .high = "ac" },
+        .{ .sql = mixed ++ "AND left(s.item,2)='ab'" },
+        .{ .sql = mixed ++ "WHERE split_part(s.item,'-',2)='ab'" },
+        .{ .sql = mixed ++ "WHERE strpos(s.item,'ab')=2" },
+        .{ .sql = mixed ++ "WHERE substring(s.item,2,2)='ab'" },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)<> 'ab'" },
+        .{ .sql = mixed ++ "WHERE left(s.item,m.balance)='ab'" },
+        .{ .sql = mixed ++ "WHERE left(m.private_tag,2)='ab'" },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)=lower('AB')" },
+        .{ .sql = mixed ++ "WHERE strpos(s.item,m.private_tag)=1" },
+        .{ .sql = mixed ++ "WHERE split_part(s.item,m.private_tag,1)='ab'" },
+    }) |case| {
+        errdefer std.debug.print("failed joined prefix case {s}\n", .{case.sql});
+        var query = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer query.deinit();
+        const bound = try @import("describe.zig").bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &bound, &.{});
+        try std.testing.expect(scans[1].request.primary_key == null);
+        const bounds = scans[1].request.managed_primary_bounds;
+        if (case.low) |key| {
+            const low = bounds.lower orelse return error.MissingManagedLowerBound;
+            try std.testing.expectEqualStrings(key, low.key);
+            try std.testing.expectEqual(case.low_inclusive, low.inclusive);
+        } else try std.testing.expect(bounds.lower == null);
+        if (case.high) |key| {
+            const high = bounds.upper orelse return error.MissingManagedUpperBound;
+            try std.testing.expectEqualStrings(key, high.key);
+            try std.testing.expectEqual(case.high_inclusive, high.inclusive);
+        } else try std.testing.expect(bounds.upper == null);
+    }
+}
+
+test "SQL relation access narrows managed joins through the same native column only" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var prepared = try @import("compiler.zig").compile(a,
+        \\SELECT s.item, l.notes FROM scores s JOIN records l ON s.item=l._id
+        \\JOIN records r ON r._id=s.item WHERE l._id=$1 AND r.notes IS NOT NULL
+    , .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try @import("describe.zig").bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(3, scans.len);
+        try std.testing.expect(scans[0].request.primary_key == null and scans[0].request.conditions.len == 0);
+        for (scans[1..], 1..) |scan, index| {
+            try std.testing.expect(bound.relation.?.scans[index].request.primary_key == null);
+            try std.testing.expectEqualDeep(key, scan.request.primary_key);
+            try std.testing.expectEqual(1, scan.table.managed_private_projections.len);
+            try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+            try std.testing.expectEqual(0, scan.request.conditions.len);
+        }
+    }
+
+    // Range terms can start on either protected side. Keep the native
+    // owner's scan free of inferred predicates in both directions.
+    var reverse = try @import("compiler.zig").compile(a,
+        \\SELECT l.notes, r.notes FROM scores s JOIN records l ON l._id=s.item
+        \\JOIN records r ON s.item=r._id WHERE r._id>='a' AND r._id<'d'
+    , .{});
+    defer reverse.deinit();
+    const bound = try @import("describe.zig").bind(owned, backend, &reverse, &.{});
+    const scans = try prepareScans(owned, a, backend, &bound, &.{});
+    try std.testing.expect(scans[0].request.primary_key == null and scans[0].request.conditions.len == 0);
+    for (scans[1..]) |scan| {
+        const bounds = scan.request.managed_primary_bounds;
+        try std.testing.expectEqualStrings("a", (bounds.lower orelse return error.MissingManagedLowerBound).key);
+        try std.testing.expectEqualStrings("d", (bounds.upper orelse return error.MissingManagedUpperBound).key);
+        try std.testing.expect(bounds.lower.?.inclusive and !bounds.upper.?.inclusive);
+    }
+
+    // A key restricted only by the nullable side's ON clause must not
+    // narrow either of the two preserved inputs.
+    var outer = try @import("compiler.zig").compile(a,
+        \\SELECT l.notes, r.notes FROM scores s JOIN records l ON s.item=l._id
+        \\LEFT JOIN records r ON s.item=r._id AND r._id='only'
+    , .{});
+    defer outer.deinit();
+    const outer_plan = try @import("describe.zig").bind(owned, backend, &outer, &.{});
+    const preserved = try prepareScans(owned, a, backend, &outer_plan, &.{});
+    try std.testing.expect(preserved[0].request.conditions.len == 0 and preserved[1].request.primary_key == null);
+    try std.testing.expectEqualStrings("only", preserved[2].request.primary_key orelse return error.MissingManagedPrimaryKey);
+
+    for ([_][]const u8{
+        "JOIN records r ON s.other_item=r._id WHERE l._id='k'",
+        "JOIN scores t ON s.other_item=t.other_item JOIN records r ON t.item=r._id WHERE l._id='k'",
+        "JOIN records r ON lower(s.item)=r._id WHERE l._id='K'",
+        "JOIN records r ON s.item=r._id OR r.visits=5 WHERE l._id='k'",
+        "JOIN records r ON s.item=r._id WHERE l.private_tag='k'",
+        "JOIN records r ON s.item=r._id WHERE l._id=lower('K')",
+    }) |suffix| {
+        const sql = try std.mem.concat(owned, u8, &.{ "SELECT l.notes, r.notes FROM scores s JOIN records l ON l._id=s.item ", suffix });
+        errdefer std.debug.print("failed native join constraint {s}\n", .{sql});
+        var query = try @import("compiler.zig").compile(a, sql, .{});
+        defer query.deinit();
+        const plan = try @import("describe.zig").bind(owned, backend, &query, &.{});
+        const inputs = try prepareScans(owned, a, backend, &plan, &.{});
+        const target = inputs[inputs.len - 1].request;
+        try std.testing.expect(target.primary_key == null);
+        try std.testing.expect(target.managed_primary_bounds.lower == null and target.managed_primary_bounds.upper == null);
+    }
+}
+
+test "SQL relation access narrows a nullable managed leaf from a preserved mixed join" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+    const source =
+        \\SELECT s.item, l.notes, r.visits FROM scores s JOIN records l ON s.item=l._id
+        \\LEFT JOIN records r ON l._id=r._id AND l.notes=r.notes
+    ;
+    var prepared = try compiler.compile(a, source ++ " WHERE s.item=$1", .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(3, scans.len);
+        try std.testing.expect(scans[0].request.primary_key == null);
+        for (scans[1..], 1..) |scan, index| {
+            const original = bound.relation.?.scans[index];
+            try std.testing.expect(original.request.primary_key == null);
+            try std.testing.expectEqualDeep(key, scan.request.primary_key);
+            try std.testing.expectEqualDeep(original.request.fields, scan.request.fields);
+            try std.testing.expectEqual(0, scan.request.conditions.len);
+            for (scan.request.fields) |field| {
+                if (std.mem.eql(u8, field, "notes")) break;
+            } else return error.MissingManagedJoinInput;
+            try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+        }
+    }
+
+    var interval = try compiler.compile(a, source ++ " WHERE s.item>'a' AND s.item<='g'", .{});
+    defer interval.deinit();
+    const bound = try describe.bind(owned, backend, &interval, &.{});
+    const scans = try prepareScans(owned, a, backend, &bound, &.{});
+    for (scans[1..]) |scan| {
+        const range = scan.request.managed_primary_bounds;
+        const lower = range.lower orelse return error.MissingManagedLowerBound;
+        const upper = range.upper orelse return error.MissingManagedUpperBound;
+        try std.testing.expectEqualStrings("a", lower.key);
+        try std.testing.expectEqualStrings("g", upper.key);
+        try std.testing.expect(!lower.inclusive and upper.inclusive);
+    }
+}
+
+test "SQL relation access relays public mapping filters and bounds the nullable ID" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    // Neither preserved operand is a managed ID. Both hidden inputs are
+    // still needed to decide if SQL emits the match or a null extension.
+    var query = try @import("compiler.zig").compile(a,
+        \\SELECT m.visits, r.visits FROM scores s JOIN records m ON s.item=m.public_ref
+        \\LEFT JOIN records r ON r._id=m.public_ref AND r.notes=m.notes
+        \\WHERE s.item>'a' AND s.item<='g'
+    , .{});
+    defer query.deinit();
+    const bound = try @import("describe.zig").bind(owned, backend, &query, &.{});
+    const scans = try prepareScans(owned, a, backend, &bound, &.{});
+    try std.testing.expectEqual(3, scans.len);
+    for (scans, bound.relation.?.scans, 0..) |scan, original, index| {
+        try std.testing.expect(scan.request.primary_key == null);
+        try std.testing.expectEqualDeep(original.request.fields, scan.request.fields);
+        const range = scan.request.managed_primary_bounds;
+        if (index != 2) {
+            try std.testing.expect(range.lower == null and range.upper == null);
+        } else {
+            const lower = range.lower orelse return error.MissingManagedLowerBound;
+            const upper = range.upper orelse return error.MissingManagedUpperBound;
+            try std.testing.expectEqualStrings("a", lower.key);
+            try std.testing.expectEqualStrings("g", upper.key);
+            try std.testing.expect(!lower.inclusive and upper.inclusive);
+        }
+        if (index == 0) continue;
+        if (index == 1) {
+            try std.testing.expectEqual(2, scan.request.conditions.len);
+            try std.testing.expectEqual(.gt, scan.request.conditions[0].op);
+            try std.testing.expectEqual(.lte, scan.request.conditions[1].op);
+            try std.testing.expectEqualStrings("a", scan.request.conditions[0].value.string);
+            try std.testing.expectEqualStrings("g", scan.request.conditions[1].value.string);
+            for (scan.request.conditions) |condition| try std.testing.expectEqualStrings("public_ref", condition.column);
+        } else try std.testing.expectEqual(0, scan.request.conditions.len);
+        try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+        for (scan.request.fields) |field| {
+            if (std.mem.eql(u8, field, "notes")) break;
+        } else return error.MissingManagedJoinInput;
+    }
+}
+
+test "SQL relation access pushes only explicit public comparisons through compatible managed join keys" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+    // Both managed aliases share the integer class. The boolean class
+    // reaches the first only. Each call must bind its own operands.
+    var prepared = try compiler.compile(a,
+        \\SELECT l.notes,r.notes FROM scores s
+        \\JOIN records l ON l.visits=s.score AND s.enabled=l.active
+        \\JOIN records r ON r.visits=l.visits
+        \\WHERE s.score=$1 AND s.enabled=$2
+    , .{});
+    defer prepared.deinit();
+    for ([_]i64{ 2, 15 }, [_]bool{ true, false }) |minimum, enabled| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{ .integer, .boolean });
+        const invocation = bound.parameter_invocation.?;
+        const args = [_]std.json.Value{ .{ .integer = minimum }, .{ .bool = enabled } };
+        const scans = block: {
+            try invocation.prepareJson(a, &args, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        errdefer {
+            for (scans, 0..) |source, ordinal| {
+                std.debug.print("scan {d} ({s})", .{ ordinal, source.table.physical_name });
+                for (source.request.conditions) |term| std.debug.print(" {s} {s}", .{ term.column, @tagName(term.op) });
+                std.debug.print("\n", .{});
+            }
+        }
+        try std.testing.expectEqual(3, scans.len);
+        for (scans[1..], 1..) |scan, index| {
+            try std.testing.expectEqual(@as(usize, if (index == 1) 2 else 1), scan.request.conditions.len);
+            try std.testing.expectEqual(0, bound.relation.?.scans[index].request.conditions.len);
+            try std.testing.expect(scan.request.primary_key == null);
+            for (scan.request.conditions) |condition| {
+                try std.testing.expectEqual(.eq, condition.op);
+                if (std.mem.eql(u8, condition.column, "visits")) {
+                    try std.testing.expectEqual(minimum, condition.value.integer);
+                } else {
+                    try std.testing.expectEqualStrings("active", condition.column);
+                    try std.testing.expectEqual(enabled, condition.value.bool);
+                }
+            }
+        }
+    }
+    const Case = struct { sql: []const u8, target: usize, predicates: usize = 0 };
+    for ([_]Case{
+        .{ .sql = "SELECT r.notes FROM scores s LEFT JOIN records r ON s.score=r.visits WHERE s.score=8", .target = 1, .predicates = 1 },
+        .{ .sql = "SELECT r.notes FROM records r RIGHT JOIN scores s ON s.score=r.visits WHERE s.score=8", .target = 0, .predicates = 1 },
+        .{ .sql = "SELECT r.notes FROM records r LEFT JOIN scores s ON s.score=r.visits AND s.score=8", .target = 0 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.balance WHERE s.score=8", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits WHERE s.score=4+4", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score+1=r.visits WHERE s.score=8", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits OR s.item=r.public_ref WHERE s.score=8", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits WHERE s.score IS NULL", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits WHERE r.visits=8", .target = 0 },
+    }) |case| {
+        errdefer std.debug.print("public condition propagation failed for {s}\n", .{case.sql});
+        var query = try compiler.compile(a, case.sql, .{});
+        defer query.deinit();
+        const plan = try describe.bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &plan, &.{});
+        try std.testing.expectEqual(case.predicates, scans[case.target].request.conditions.len);
+    }
+}
+
+test "SQL relation access narrows managed joins across public mapping columns only" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+
+    // The mapping table is also enrolled. Its public column is a join
+    // operand, never a reason to request a point read on its own _id.
+    var prepared = try compiler.compile(a,
+        \\SELECT l.notes, r.notes FROM records l JOIN records m ON m.public_ref=l._id
+        \\JOIN records r ON r._id=m.public_ref WHERE l._id=$1
+    , .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(3, scans.len);
+        for (scans, 0..) |scan, index| {
+            const original = bound.relation.?.scans[index];
+            try std.testing.expect(original.request.primary_key == null);
+            try std.testing.expectEqualDeep(original.table.managed_private_projections, scan.table.managed_private_projections);
+            try std.testing.expectEqual(0, scan.request.conditions.len);
+            const expected: ?[]const u8 = if (index == 1) null else key;
+            try std.testing.expectEqualDeep(expected, scan.request.primary_key);
+        }
+    }
+
+    // A chain through two different public columns works in either
+    // direction. Only the protected endpoints receive the range.
+    var mixed = try compiler.compile(a,
+        \\SELECT l.notes, r.notes FROM records l JOIN scores s ON s.item=l._id
+        \\JOIN records m ON m.public_ref=s.item JOIN records r ON r._id=m.public_ref
+        \\WHERE r._id>'a' AND l._id<='z'
+    , .{});
+    defer mixed.deinit();
+    const mixed_plan = try describe.bind(owned, backend, &mixed, &.{});
+    var tiny: @import("memory_budget.zig") = .{ .backing = a, .limit = 256 };
+    var no_output = std.heap.FixedBufferAllocator.init(&.{});
+    const fallback = try prepareScans(no_output.allocator(), tiny.allocator(), backend, &mixed_plan, &.{});
+    try std.testing.expect(fallback.ptr == mixed_plan.relation.?.scans.ptr);
+    try std.testing.expectEqual(@as(usize, 0), tiny.live);
+    const ranges = try prepareScans(owned, a, backend, &mixed_plan, &.{});
+    try std.testing.expectEqual(4, ranges.len);
+    for (ranges, 0..) |scan, i| {
+        try std.testing.expect(scan.request.primary_key == null and scan.request.conditions.len == 0);
+        const bounds = scan.request.managed_primary_bounds;
+        if (i == 1 or i == 2) {
+            try std.testing.expect(bounds.lower == null and bounds.upper == null);
+        } else {
+            try std.testing.expectEqualStrings("a", (bounds.lower orelse return error.MissingManagedLowerBound).key);
+            try std.testing.expectEqualStrings("z", (bounds.upper orelse return error.MissingManagedUpperBound).key);
+            try std.testing.expect(!bounds.lower.?.inclusive and bounds.upper.?.inclusive);
+        }
+    }
+
+    // A literal on a public, non-primary column can also seed a class.
+    // Do not relay another column, a computed constant, or a private field.
+    const Case = struct { predicate: []const u8, point: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .predicate = "s.item='k'", .point = "k" },
+        .{ .predicate = "s.other_item='k'" },
+        .{ .predicate = "s.item=lower('K')" },
+        .{ .predicate = "m.private_tag='k'" },
+    }) |case| {
+        const sql = try std.mem.concat(owned, u8, &.{
+            "SELECT r.notes FROM scores s JOIN records m ON m.public_ref=s.item JOIN records r ON r._id=m.public_ref WHERE ",
+            case.predicate,
+        });
+        var query = try compiler.compile(a, sql, .{});
+        defer query.deinit();
+        const plan = try describe.bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &plan, &.{});
+        try std.testing.expectEqualDeep(case.point, scans[2].request.primary_key);
+        try std.testing.expect(scans[1].request.primary_key == null);
+        if (case.point) |key| {
+            try std.testing.expectEqual(1, scans[1].request.conditions.len);
+            const condition = scans[1].request.conditions[0];
+            try std.testing.expectEqualStrings("public_ref", condition.column);
+            try std.testing.expectEqual(.eq, condition.op);
+            try std.testing.expectEqualStrings(key, condition.value.string);
+        } else try std.testing.expectEqual(0, scans[1].request.conditions.len);
+    }
+}
+
+test "SQL relation access narrows two scans through composite public key pairs" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+
+    // A term on the mapping column reaches the other ID directly. It
+    // reaches the mapping table's own ID only via the second equality.
+    var prepared = try compiler.compile(a,
+        \\SELECT m.notes, r.notes FROM records m JOIN records r
+        \\ON r._id=m.public_ref AND m._id=r._id WHERE m.public_ref=$1
+    , .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(2, scans.len);
+        for (scans, bound.relation.?.scans) |scan, original| {
+            try std.testing.expect(original.request.primary_key == null);
+            try std.testing.expectEqualDeep(key, scan.request.primary_key);
+            try std.testing.expectEqualDeep(original.table.managed_private_projections, scan.table.managed_private_projections);
+        }
+    }
+
+    // A native column may connect two public operands but never receives
+    // an inferred scan filter. Distinct columns and outer joins cannot
+    // establish equality for all rows of the preserved mapping table.
+    const Case = struct { join: []const u8, narrow: bool = false };
+    for ([_]Case{
+        .{ .join = "JOIN scores s ON s.item=m._id AND m.public_ref=s.item", .narrow = true },
+        .{ .join = "JOIN scores s ON m.public_ref=s.item AND m._id=s.other_item" },
+        .{ .join = "JOIN scores s ON m.public_ref=s.item AND m._id=lower(s.item)" },
+        .{ .join = "JOIN scores s ON m.public_ref=s.item AND (m._id=s.item OR m.visits=5)" },
+        .{ .join = "LEFT JOIN scores s ON m.public_ref=s.item AND m._id=s.item" },
+        .{ .join = "FULL JOIN scores s ON m.public_ref=s.item AND m._id=s.item" },
+    }) |case| {
+        const sql = try std.mem.concat(owned, u8, &.{
+            "SELECT m.notes FROM records m ",
+            case.join,
+            " WHERE m.public_ref>'a' AND m.public_ref<='z'",
+        });
+        errdefer std.debug.print("failed composite mapping {s}\n", .{sql});
+        var query = try compiler.compile(a, sql, .{});
+        defer query.deinit();
+        const bound = try describe.bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &bound, &.{});
+        const native = scans[1].request;
+        try std.testing.expect(native.primary_key == null and native.conditions.len == 0);
+        try std.testing.expect(native.managed_primary_bounds.lower == null and native.managed_primary_bounds.upper == null);
+        const bounds = scans[0].request.managed_primary_bounds;
+        try std.testing.expect(scans[0].request.primary_key == null);
+        if (case.narrow) {
+            try std.testing.expectEqualStrings("a", (bounds.lower orelse return error.MissingManagedLowerBound).key);
+            try std.testing.expectEqualStrings("z", (bounds.upper orelse return error.MissingManagedUpperBound).key);
+            try std.testing.expect(!bounds.lower.?.inclusive and bounds.upper.?.inclusive);
+        } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
+    }
+}
+
+test "SQL relation access fences private and nullable mapping keys and ambiguous names" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+    for ([_][]const u8{
+        "JOIN records m ON m.private_tag=l._id JOIN records r ON r._id=m.private_tag WHERE r._id='k'",
+        "JOIN records m ON m.public_ref=l._id JOIN records r ON r._id=lower(m.public_ref) WHERE r._id='k'",
+        "JOIN records m ON m.public_ref=l._id JOIN records r ON r._id=m.public_ref OR r.visits=5 WHERE r._id='k'",
+        "JOIN records m ON m.public_ref=l._id JOIN records n ON m.visits=n.visits JOIN records r ON r._id=n.public_ref WHERE r._id='k'",
+        "JOIN records m ON m.public_ref=l._id LEFT JOIN records r ON r._id=m.public_ref AND r._id='k'",
+    }) |joins| {
+        const sql = try std.mem.concat(owned, u8, &.{ "SELECT l.notes, r.notes FROM records l ", joins });
+        errdefer std.debug.print("failed join mapping fence {s}\n", .{sql});
+        var query = try compiler.compile(a, sql, .{});
+        defer query.deinit();
+        const plan = try describe.bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &plan, &.{});
+        const preserved = scans[0].request;
+        try std.testing.expect(preserved.primary_key == null);
+        try std.testing.expect(preserved.managed_primary_bounds.lower == null and preserved.managed_primary_bounds.upper == null);
+    }
+    var ambiguous = try compiler.compile(a,
+        \\SELECT r.notes FROM records l JOIN records m ON m.public_ref=l._id
+        \\JOIN records r ON r._id=public_ref WHERE l._id='k'
+    , .{});
+    defer ambiguous.deinit();
+    try std.testing.expectError(error.AmbiguousSqlColumn, describe.bind(owned, backend, &ambiguous, &.{}));
+    // Current predicates are bytewise. If COLLATE becomes admissible,
+    // joinColumn must first require compatible bytewise equality.
+    try std.testing.expectError(error.InvalidSqlSyntax, compiler.compileScalar(a, "public_ref=_id COLLATE \"de_DE\"", .{}));
 }
 
 test "SQL relation access bounds managed join chains with explicit public operands only" {
@@ -1064,6 +1894,15 @@ test "SQL relation access bounds managed join chains with explicit public operan
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON lower(l._id)=r._id WHERE s.item='K'", .left = "K", .right = null },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON l._id=r._id OR r.visits=5 WHERE s.item='k'", .left = "k", .right = null },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON l._id=r._id AND r._id='k'", .left = null, .right = "k" },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON l.private_tag=r._id WHERE s.item='k'", .left = "k", .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON s.item=r._id AND l.notes=r.notes WHERE l._id='k'", .left = "k", .right = "k" },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON l.public_ref=r._id WHERE s.item='k'", .left = null, .right = "k" },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON l.public_ref=r._id WHERE s.other_item='k'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON l.public_ref=r._id OR l.visits=5 WHERE s.item='k'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON lower(l.public_ref)=r._id WHERE s.item='K'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.private_tag LEFT JOIN records r ON l.private_tag=r._id WHERE s.item='k'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s LEFT JOIN records l ON s.item=l._id LEFT JOIN records r ON l._id=r._id WHERE s.item='k'", .left = "k", .right = null },
+        .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id RIGHT JOIN records r ON l._id=r._id WHERE r._id='k'", .left = null, .right = "k" },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON l._id=r._id WHERE s.item=lower('K')", .left = null, .right = null },
     }) |case| {
         errdefer std.debug.print("failed managed join chain {s}\n", .{case.sql});
@@ -1093,4 +1932,29 @@ test "SQL relation access bounds managed join chains with explicit public operan
     callbacks.checkpoint = Cancel.checkpoint;
     canceled.vtable = &callbacks;
     try std.testing.expectError(error.SqlQueryCanceled, prepareScans(no_output.allocator(), a, canceled, &bound, &.{}));
+}
+
+test "SQL relation access validates paired equality after bare column resolution" {
+    const a = std.testing.allocator;
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    for ([_]struct { condition: []const u8, accepted: bool }{
+        .{ .condition = "item=public_ref", .accepted = true },
+        .{ .condition = "item=other_item", .accepted = false },
+        .{ .condition = "item=other_item AND visits=1", .accepted = false },
+        .{ .condition = "visits=1 AND m._id=s.item", .accepted = true },
+        .{ .condition = "lower(m.public_ref)=lower(s.item)", .accepted = true },
+        .{ .condition = "m.public_ref=s.item OR visits=1", .accepted = false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const owned = arena.allocator();
+        const sql = try std.mem.concat(owned, u8, &.{ "SELECT m.notes FROM scores s JOIN bounded_records m ON ", case.condition });
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        const bound = @import("describe.zig").bind(owned, backend, &compiled, &.{});
+        if (case.accepted) {
+            _ = try bound;
+        } else try std.testing.expectError(error.UnsupportedSqlExecution, bound);
+    }
 }

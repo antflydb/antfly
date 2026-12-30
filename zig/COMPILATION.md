@@ -500,6 +500,12 @@ the build reported 83 successful steps. The updated values use the same
 20% headroom. The wrapper still enforces its host budget. This profile
 requires at least 26.63 GiB of scheduler capacity with a single worker.
 
+The stripped Apple Silicon ReleaseFast link on the encryption follow-up
+(CLI SHA-256 prefix `ce6f01ba6d78`, `-Dlocal-inference=false -j1`) peaked
+at 1,778,221,056 bytes. Zig reported the overrun of the old link budget
+even though all 99 build steps completed. The executable link now reserves
+2,133,865,472 bytes with the same 20% margin and 256-byte rounding.
+
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original
 reservations took 353 s. A trial with manual overrides for five large

@@ -126,7 +126,7 @@ fn schemaReaderReadinessCall(comptime Service: type) *const fn (*anyopaque, oper
         fn call(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
             const svc: *Service = @ptrCast(@alignCast(ptr));
             try svc.ensureSchemaReaderDecoderReadyWithContext(request);
-            return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").schema_reader_capability_version)(ptr, request);
+            return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").schema_reader_admission_version)(ptr, request);
         }
     }.call;
 }
@@ -255,7 +255,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
         }
         pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: operation.RequestContext, required: u16) !service.TableTopologyProtocolReadiness {
             try std.testing.expect(self.prepared);
-            try std.testing.expectEqual(protocol.schema_reader_capability_version, required);
+            try std.testing.expectEqual(protocol.schema_reader_admission_version, required);
             return self.proof;
         }
         pub fn projectedStore(self: *@This()) ?*@This() {
@@ -271,7 +271,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
     };
     const proof: service.TableTopologyProtocolReadiness = .{
         .term = 7,
-        .required_version = protocol.schema_reader_capability_version,
+        .required_version = protocol.schema_reader_admission_version,
         .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
         .protected_member_count = 2,
         .protected_membership_fingerprint = @splat(3),
@@ -280,8 +280,8 @@ test "system catalog schema reader readiness binds exact durable membership afte
     const call = comptime schemaReaderReadinessCall(Fake);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
     try std.testing.expect(!fake.validated);
-    fake.activation = .{ .version = protocol.schema_reader_capability_version, .incarnation = proof.metadata_incarnation.?, .member_count = 2, .membership_fingerprint = @splat(3) };
-    try std.testing.expectEqual(protocol.schema_reader_capability_version, (try call(&fake, .{})).activated_version);
+    fake.activation = .{ .version = protocol.schema_reader_admission_version, .incarnation = proof.metadata_incarnation.?, .member_count = 2, .membership_fingerprint = @splat(3) };
+    try std.testing.expectEqual(protocol.schema_reader_admission_version, (try call(&fake, .{})).activated_version);
     fake.validated = false;
     fake.activation.?.membership_fingerprint[0] ^= 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
@@ -289,7 +289,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
     fake.activation.?.membership_fingerprint = @splat(3);
     fake.activation.?.version -= 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
-    fake.activation.?.version = protocol.schema_reader_capability_version;
+    fake.activation.?.version = protocol.schema_reader_admission_version;
     fake.fail_validation = true;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
     try std.testing.expect(!fake.validated);
@@ -319,7 +319,7 @@ pub const AdminSource = struct {
         statement_source: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSourceGrant = null,
         statement_parent: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementParentReply = null,
         statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
-        statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!@import("storage/statement_activation.zig").Intent = null,
+        statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementPreparationReply = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
         runtime_topology: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataRuntimeTopology = null,
         status: *const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataStatus,
@@ -1025,8 +1025,7 @@ pub const AdminSource = struct {
         const action = input.parent orelse return error.InvalidTableTransitionFence;
         const term = try svc.statementLeaderTerm(request);
         const grant = try service.MetadataHttpService.statementParentGrant(svc, alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
-        var reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
-        reply.donor = grant.donor;
+        const reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement, grant.donor);
         if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
         return reply;
@@ -1049,7 +1048,7 @@ pub const AdminSource = struct {
         return reply;
     }
 
-    fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+    fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementPreparationReply {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
         const term = try svc.statementLeaderTerm(request);
@@ -1061,13 +1060,28 @@ pub const AdminSource = struct {
         return plan;
     }
 
-    pub fn readStatementPreparation(store: anytype, group: u64, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+    pub fn readStatementPreparation(store: anytype, group: u64, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementPreparationReply {
         const activation = @import("storage/statement_activation.zig");
         const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{
             .deadline_ns = request.deadline_ns orelse return error.InvalidArgument,
             .io = request.deadline_io,
             .cancellation = request.cancellation,
         };
+        if (input.confirm) |cached| {
+            if (cached.metadata_group != group or !try store.statementPreparationMatches(group, .{
+                .table = input.table,
+                .name = input.name,
+                .incarnation = cached.incarnation,
+                .digest = input.digest,
+            }, budget)) return error.InvalidTableTransitionFence;
+            try request.ensureActive();
+            return .{ .confirmed = .{
+                .metadata_group = group,
+                .incarnation = cached.incarnation,
+                .table = input.table,
+                .prepared_digest = input.digest,
+            } };
+        }
         const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
         const plan = try activation.decode(alloc, activation.Intent, bytes);
         if (plan.metadata_group != group or plan.table != input.table or !std.meta.eql(try plan.digest(alloc), input.digest))
@@ -1076,7 +1090,7 @@ pub const AdminSource = struct {
         if (record.table_id != input.table or record.statement_timeline != null or !std.mem.eql(u8, record.name, input.name))
             return error.InvalidTableTransitionFence;
         try request.ensureActive();
-        return plan;
+        return .{ .plan = plan };
     }
 
     fn metadataHttpServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
@@ -2359,7 +2373,15 @@ pub const MetadataHttpServer = struct {
         };
         try ctx.setHeader("Cache-Control", "no-store");
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
-        return ctx.json(plan);
+        // All preparation captures pass through readStatementPreparation,
+        // including a fresh leadership barrier and the full digest, name
+        // and table check. Never answer a confirmation from a routing hint.
+        if (parsed.value.confirm != null) {
+            if (plan != .confirmed) return ctx.status(409).text("statement preparation changed");
+            return ctx.json(plan.confirmed);
+        }
+        if (plan != .plan) return ctx.status(409).text("statement preparation changed");
+        return ctx.json(plan.plan);
     }
 
     fn metadataOwnerReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -3858,10 +3880,23 @@ pub const MetadataHttpServer = struct {
 
     fn metadataRestoreTable(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
-        var parsed = std.json.parseFromSlice(table_operations.RestoreRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
+        // The catalog listener can run without the public deadline middleware.
+        // Start charging the forwarded timeout before reading the manifest and
+        // never replace an earlier ingress deadline with a fresh budget.
+        const limits = @import("antfly_public_limits").Execution;
+        if (ctx.application_deadline_invalid) return ctx.status(400).text("invalid restore deadline");
+        if (ctx.header(limits.timeout_header)) |raw| {
+            const timeout_ms = limits.positive(raw, limits.max_timeout_ms) catch return ctx.status(400).text("invalid restore deadline");
+            @import("../request_deadline.zig").tighten(ctx, timeout_ms);
+        }
+        const request = requestContext(ctx);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const body = (try ctx.body()) orelse "";
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        var parsed = std.json.parseFromSlice(table_operations.RestoreRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
             return ctx.status(400).text("invalid restore request");
         defer parsed.deinit();
-        self.tableOperations().restore(ctx.allocator, requestContext(ctx), table_name, parsed.value) catch |err| {
+        self.tableOperations().restore(ctx.allocator, request, table_name, parsed.value) catch |err| {
             if (backups_api.backupLocationErrorMessage(err)) |msg| return ctx.status(400).text(msg);
             return switch (err) {
                 error.TableAlreadyExists => blk: {
@@ -9753,6 +9788,115 @@ test "metadata node protocol readiness is unavailable without whole-request retr
     try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
 }
 
+test "public execution routing budgets bound metadata table restore admission only" {
+    const Source = struct {
+        stopped: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        checks: usize = 0,
+        observed: ?u64 = null,
+        ambiguous: bool = false,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedStatus;
+        }
+
+        fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnexpectedSnapshot;
+        }
+
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+
+        fn restore(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            request: operation.RequestContext,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: *const backups_api.TableBackupManifest,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try request.ensureActive();
+            try std.testing.expect(request.deadline_io != null);
+            self.observed = request.deadline_ns;
+            // Losing the caller after submission changes neither a known
+            // commit nor an ambiguous outcome into proof of non-admission.
+            self.stopped.store(true, .release);
+            try std.testing.expectError(error.Canceled, request.ensureActive());
+            if (self.ambiguous) return error.MetadataMutationOutcomeUnknown;
+        }
+
+        fn expireAfterValidation(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.checks += 1;
+            if (self.checks > 1) return error.DeadlineExceeded;
+        }
+    };
+    const a = std.testing.allocator;
+    const body = try testInternalTableRestoreRequestBodyAlloc(a, "snap1", "docs", "file:///tmp/out", "test-backups");
+    defer a.free(body);
+    const start = 7 * std.time.ns_per_s;
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = start });
+    defer clock.deinit();
+    var source: Source = .{};
+    var server = MetadataHttpServer.init(a, .{}, .{ .ptr = &source, .vtable = &.{
+        .status = Source.status,
+        .admin_snapshot = Source.snapshot,
+        .free_admin_snapshot = Source.free,
+        .restore_table_with_context = Source.restore,
+    } });
+    defer server.deinit();
+    const Case = struct {
+        header: ?[]const u8 = "250",
+        ingress_ms: ?u64 = null,
+        status: u16 = 202,
+        expected_ms: ?u64 = null,
+        ambiguous: bool = false,
+    };
+    for ([_]Case{
+        .{ .expected_ms = 250 },
+        .{ .ingress_ms = 100, .expected_ms = 100 },
+        .{ .header = null, .ingress_ms = 100, .expected_ms = 100 },
+        .{ .header = "0", .status = 400 },
+        .{ .header = "invalid", .status = 400 },
+        .{ .ingress_ms = 0, .status = 504 },
+        .{ .status = 408 },
+        .{ .expected_ms = 250, .ambiguous = true },
+    }) |scenario| {
+        var request = try httpx.Request.init(a, .POST, "/internal/v1/tables/docs/restore");
+        defer request.deinit();
+        if (scenario.header) |value| try request.setHeader(@import("antfly_public_limits").Execution.timeout_header, value);
+        // Expired and disconnected requests are rejected before JSON parsing.
+        try request.setBody(if (scenario.status == 408 or scenario.status == 504) "{" else body);
+        var ctx = httpx.Context.init(a, clock.io(), &request);
+        defer ctx.deinit();
+        ctx.params = &.{.{ .name = "table_name", .value = "docs" }};
+        if (scenario.ingress_ms) |ms| @import("../request_deadline.zig").tighten(&ctx, ms);
+        source.stopped.store(scenario.status == 408, .release);
+        ctx.cancellation = &source.stopped;
+        source.ambiguous = scenario.ambiguous;
+        const before = source.calls;
+        if (scenario.ambiguous) {
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, server.metadataRestoreTable(&ctx));
+        } else {
+            var response = try server.metadataRestoreTable(&ctx);
+            defer response.deinit();
+            try std.testing.expectEqual(scenario.status, response.status.code);
+        }
+        try std.testing.expectEqual(before + @as(usize, @intFromBool(scenario.expected_ms != null)), source.calls);
+        if (scenario.expected_ms) |ms| try std.testing.expectEqual(@as(?u64, start + ms * std.time.ns_per_ms), source.observed);
+    }
+    var parsed = try std.json.parseFromSlice(table_operations.RestoreRequest, a, body, .{});
+    defer parsed.deinit();
+    const before = source.calls;
+    try std.testing.expectError(error.DeadlineExceeded, server.tableOperations().restore(a, .{
+        .cancellation = .{ .ptr = &source, .check_fn = Source.expireAfterValidation },
+    }, "docs", parsed.value));
+    try std.testing.expectEqual(before, source.calls);
+}
+
 test "public execution routing budgets translate the ingress executor clock" {
     var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
     defer clock.deinit();
@@ -9761,14 +9905,21 @@ test "public execution routing budgets translate the ingress executor clock" {
     var ctx = httpx.Context.init(std.testing.allocator, clock.io(), &request);
     defer ctx.deinit();
     @import("../request_deadline.zig").tighten(&ctx, 100);
+    const admitted = MetadataHttpServer.requestContext(&ctx);
+    try std.testing.expect(admitted.deadline_io != null);
+    try admitted.ensureActive();
     const before = platform_time.monotonicNs();
     try MetadataHttpServer.applyPlatformRoutingBudget(&ctx);
+    const translated = MetadataHttpServer.requestContext(&ctx);
+    try std.testing.expect(translated.deadline_io == null);
     const after = platform_time.monotonicNs();
     try std.testing.expect(ctx.application_deadline_io == null);
     try std.testing.expect(ctx.application_deadline_ns.? >= before + 100 * std.time.ns_per_ms);
     try std.testing.expect(ctx.application_deadline_ns.? <= after + 100 * std.time.ns_per_ms);
     @import("../request_deadline.zig").tighten(&ctx, 50);
+    const tighter = MetadataHttpServer.requestContext(&ctx);
     try clock.advance(50 * std.time.ns_per_ms);
+    try std.testing.expectError(error.DeadlineExceeded, tighter.ensureActive());
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyPlatformRoutingBudget(&ctx));
 
     ctx.application_deadline_ns = null;

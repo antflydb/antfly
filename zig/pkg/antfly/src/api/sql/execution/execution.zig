@@ -758,6 +758,10 @@ pub const Adapter = struct {
     notification_interest: ?*bool = null,
     identity: *?http_server.AuthenticatedIdentity,
     context: operation.RequestContext,
+    /// The stream owns this slot for as long as its linked cursors. Only
+    /// the active, synchronous pull borrows a request. Keep the original
+    /// statement's identity, grants and hard deadline intact on suspension.
+    page_request: ?*const PageRequest = null,
     database: []const u8 = "default",
     namespace: []const u8 = "public",
     /// Borrowed from the pinned connection request, never retained by a plan.
@@ -781,13 +785,7 @@ pub const Adapter = struct {
     revision: ?u64 = null,
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
-    managed_plaintext_projections: []const ast.Projection = &.{},
-    managed_plaintext_order: []const ast.Order = &.{},
-    managed_having: ?*const ast.Scalar = null,
-    managed_group_keys: []const *const ast.Scalar = &.{},
-    managed_distinct_keys: ?[]const *const ast.Scalar = null,
-    managed_plaintext_predicate: ?*const ast.Predicate = null,
-    managed_join: ?*const ast.Relation = null,
+    managed_read: @import("managed_relation.zig").ReadRequirements = .{},
     managed_natural_probe: bool = false,
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
     managed_operation: ?@import("managed_relation.zig").TrackedExecution = null,
@@ -2001,9 +1999,11 @@ pub const Adapter = struct {
                 return error.TableNotFound;
             };
             if (table.managed_relational != null) {
-                const original = self.managed_plaintext_projections;
-                defer self.managed_plaintext_projections = original;
-                if (retained) |projections| self.managed_plaintext_projections = projections[i];
+                const original = self.managed_read;
+                defer self.managed_read = original;
+                // A retained policy already names physical protected inputs.
+                // Never reinterpret them through a prior query's aliases.
+                if (retained) |projections| self.managed_read = .{ .projections = projections[i] };
                 binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
                 continue;
             }
@@ -2736,6 +2736,23 @@ pub const Adapter = struct {
         return scan_request;
     }
 
+    pub const PageRequest = struct {
+        active: ?*const operation.RequestContext = null,
+
+        pub fn current(slot: ?*const PageRequest, base: operation.RequestContext) !operation.RequestContext {
+            const owner = slot orelse return base;
+            const active_pull = owner.active orelse return base;
+            // Individual scans can have narrower policy or deadline than
+            // the root adapter. Only borrow the normalized pull controls.
+            std.debug.assert(active_pull.deadline_io == null);
+            var page = base;
+            page.cancellation = active_pull.cancellation;
+            if (page.deadline_io != null) page = try page.platformDeadline();
+            if (active_pull.deadline_ns) |cutoff| page.deadline_ns = @min(page.deadline_ns orelse cutoff, cutoff);
+            return page;
+        }
+    };
+
     const ReadCursor = struct {
         alloc: std.mem.Allocator,
         adapter: *Adapter,
@@ -2746,6 +2763,7 @@ pub const Adapter = struct {
         frozen_archive: bool = false,
         projection: @import("antfly_local_sources").sql_document_row.Projection,
         view: @import("antfly_local_sources").api_table_read_source.RelationalReadView,
+        failed: bool = false,
         column_page: ?catalog.Page = null,
         statistics_arena: ?std.heap.ArenaAllocator = null,
         fn retireStatistics(self: *@This()) void {
@@ -2758,10 +2776,12 @@ pub const Adapter = struct {
         }
         fn countRows(ptr: *anyopaque) !?u64 {
             const self: *ReadCursor = @ptrCast(@alignCast(ptr));
-            try self.adapter.context.ensureActive();
+            const request = try PageRequest.current(self.adapter.page_request, self.adapter.context);
+            try request.ensureActive();
+            if (self.failed) return error.InvalidSqlCursor;
             if (self.require_primary_digest or self.frozen_archive) return null;
             const count = try self.view.countRows();
-            try self.adapter.context.ensureActive();
+            try request.ensureActive();
             return count;
         }
         fn nextColumns(ptr: *anyopaque, _: std.mem.Allocator, limit: u32) !catalog.ColumnPage {
@@ -2808,8 +2828,12 @@ pub const Adapter = struct {
         fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !catalog.Page {
             const self: *ReadCursor = @ptrCast(@alignCast(ptr));
             self.retireColumns();
-            try self.adapter.context.ensureActive();
-            var page = try self.view.next(alloc, limit);
+            if (self.failed) return error.InvalidSqlCursor;
+            const request = try PageRequest.current(self.adapter.page_request, self.adapter.context);
+            // Foreign callbacks may have advanced even if a late completion
+            // had to be discarded. Never retry a partially consumed cursor.
+            errdefer self.failed = true;
+            var page = try self.view.nextControlled(alloc, limit, &request);
             errdefer page.deinit();
             if (page.rows.len > limit) return error.InvalidSqlBackendResponse;
             const rows = try page.arena.allocator().alloc(catalog.Row, page.rows.len);
@@ -2828,6 +2852,7 @@ pub const Adapter = struct {
                     out.id = try birth.logicalAlloc(page.arena.allocator());
                 }
             }
+            try request.ensureActive();
             return .{ .rows = rows, .after = page.after, .storage_page = page };
         }
 
@@ -3504,7 +3529,7 @@ pub const Adapter = struct {
         statement: catalog.StatementRead,
         fn asCursor(self: *@This()) catalog.Cursor {
             const child = self.statement.cursors[0];
-            return .{
+            return child.wrappedBy(.{
                 .ptr = self,
                 .next = next,
                 .close = close,
@@ -3519,13 +3544,7 @@ pub const Adapter = struct {
                 // The statement therefore pins their shared source until close.
                 .split_scan = if (child.split_scan != null) splitScan else null,
                 .split_ordered = if (child.split_ordered != null) splitOrdered else null,
-                .order_satisfied = child.order_satisfied,
-                .column_statistics = child.column_statistics,
-                .estimated_filtered_rows = child.estimated_filtered_rows,
-                .estimated_rows = child.estimated_rows,
-                .estimated_bytes = child.estimated_bytes,
-                .ordered_split_bytes = child.ordered_split_bytes,
-            };
+            });
         }
         fn countRows(raw: *anyopaque) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -7801,11 +7820,13 @@ test "SQL lake statement wrapper preserves ordering counts estimates and split s
         }
     };
     var fixture: Fixture = .{};
-    const physical: catalog.Cursor = .{ .ptr = &fixture, .next = Fixture.next, .close = Fixture.close, .order_satisfied = true, .estimated_rows = 12345, .estimated_bytes = 98765, .ordered_split_bytes = 64, .count_rows = Fixture.count, .split_scan = Fixture.split, .split_ordered = Fixture.split };
+    const physical: catalog.Cursor = .{ .ptr = &fixture, .next = Fixture.next, .close = Fixture.close, .order_satisfied = true, .row_upper_bound = 20000, .managed_access = .{ .path = .sparse, .public_conditions = 2, .private_cells_per_row = 1 }, .estimated_rows = 12345, .estimated_bytes = 98765, .ordered_split_bytes = 64, .count_rows = Fixture.count, .split_scan = Fixture.split, .split_ordered = Fixture.split };
     const owner = try a.create(Adapter.SingleStatementCursor);
     owner.* = .{ .alloc = a, .statement = .{ .ptr = &fixture, .cursors = &.{physical}, .close = Fixture.close } };
     const wrapped = owner.asCursor();
     try std.testing.expect(wrapped.order_satisfied);
+    try std.testing.expectEqual(physical.managed_access, wrapped.managed_access);
+    try std.testing.expectEqual(physical.row_upper_bound, wrapped.row_upper_bound);
     try std.testing.expectEqual(physical.estimated_rows, wrapped.estimated_rows);
     try std.testing.expectEqual(physical.estimated_bytes, wrapped.estimated_bytes);
     try std.testing.expectEqual(physical.ordered_split_bytes, wrapped.ordered_split_bytes);
@@ -8145,6 +8166,7 @@ test "SQL pgwire native read cursor keeps transported JSON encoded through colum
     var fixture: Fixture = .{ .bytes = encoded_page };
     var adapter: Adapter = undefined;
     adapter.context = .{};
+    adapter.page_request = null;
     const table: catalog.Table = .{ .id = 1, .physical_name = "docs", .schema_version = 3, .columns = &.{.{ .name = "j", .path = "j", .type = .json }} };
     var projection = try Sources.sql_document_row.Projection.init(a, table, &.{"j"});
     defer projection.deinit(a);

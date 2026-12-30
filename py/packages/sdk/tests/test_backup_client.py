@@ -18,7 +18,9 @@ from antfly import (
     ClusterBackupResponseStatus,
     ClusterRestoreRequest,
     ClusterRestoreRequestRestoreMode,
+    RestoreJob,
     RestoreRequest,
+    verify_restore_progress,
 )
 
 
@@ -57,6 +59,14 @@ NATIVE_JOB = {
     "manifest_repository_id": "c" * 64,
     "manifest_mldsa_key_sha256": "d" * 64,
     "manifest_slhdsa_key_sha256": "e" * 64,
+}
+TABLE_PIN = "0123456789abcdef" * 4
+PORTABLE_JOB = {
+    **RESTORE_JOB,
+    "scope": "table",
+    "table_name": "default.public.docs",
+    "idempotency_key": "recover",
+    "table_manifest_sha256": TABLE_PIN,
 }
 AMBIGUOUS = {
     "code": "backup_outcome_ambiguous",
@@ -168,6 +178,143 @@ def test_restore_uses_idempotency_key_and_observes_job(scope):
         assert len(calls) == 1
 
 
+def test_pinned_portable_table_restore_round_trips_admission_and_observation():
+    request = RestoreRequest.from_dict({**ARCHIVE, "table_manifest_sha256": TABLE_PIN})
+    assert request.table_manifest_sha256 == TABLE_PIN
+    with responding(202, PORTABLE_JOB) as (client, calls):
+        admitted = client.restore_table("docs", request, idempotency_key="recover")
+        assert len(calls) == 1
+        assert calls[0].method == "POST"
+        assert calls[0].headers["Idempotency-Key"] == "recover"
+        assert json.loads(calls[0].content) == {**ARCHIVE, "table_manifest_sha256": TABLE_PIN}
+        assert admitted.to_dict() == PORTABLE_JOB
+    with responding(200, PORTABLE_JOB) as (client, _):
+        assert client.get_restore_job(admitted.job_id).table_manifest_sha256 == TABLE_PIN
+
+
+@pytest.mark.parametrize("scope", ["cluster", "table"])
+def test_unpinned_request_rejects_unexpected_table_manifest(scope):
+    with responding(202, PORTABLE_JOB) as (client, calls):
+        with pytest.raises(AntflyResponseError, match="uncertain"):
+            if scope == "cluster":
+                client.restore_cluster(ClusterRestoreRequest(**ARCHIVE))
+            else:
+                client.restore_table("docs", RestoreRequest(**ARCHIVE))
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"scope": "cluster"},
+        {"native_manifest_sha256": TABLE_PIN},
+        {"manifest_policy_generation": 1},
+        {"table_manifest_sha256": TABLE_PIN.upper()},
+    ],
+)
+def test_detached_lookup_rejects_malformed_portable_jobs(change):
+    with responding(200, {**PORTABLE_JOB, **change}) as (client, calls):
+        with pytest.raises(AntflyResponseError, match="manifest"):
+            client.get_restore_job("29")
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("job", [NATIVE_JOB, PORTABLE_JOB, {**RESTORE_JOB, "scope": "cluster"}])
+def test_restore_progress_keeps_original_admission_across_worker_handoff(job):
+    initial = RestoreJob.from_dict(job)
+    completed = {**job, "attempt_id": 2, "phase": "succeeded", "updated_at_ms": 7}
+    with responding(200, completed) as (client, calls):
+        assert client.get_restore_progress(initial).to_dict() == completed
+        assert len(calls) == 1
+        assert calls[0].method == "GET"
+    changed = {
+        "created_at_ms": 2,
+        "backup_id": "other",
+        "job_id": "30",
+        "idempotency_key": "different",
+        "table_name": "other",
+        "scope": "cluster" if job["scope"] == "table" else "table",
+        "table_manifest_sha256": "e" * 64,
+        "destination_primary_key_policy_id": "d" * 32,
+        "manifest_policy_generation": 3,
+        "native_manifest_sha256": "e" * 64,
+        "manifest_repository_id": "e" * 64,
+        "manifest_mldsa_key_sha256": "e" * 64,
+        "manifest_slhdsa_key_sha256": "a" * 64,
+    }
+    for field, value in changed.items():
+        with pytest.raises(AntflyResponseError):
+            verify_restore_progress(initial, RestoreJob.from_dict({**completed, field: value}))
+    with responding(200, {**completed, "created_at_ms": 8}) as (client, calls):
+        with pytest.raises(AntflyResponseError):
+            client.get_restore_progress(initial)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("invalid", ["0", "01", "1/2", "18446744073709551615"])
+def test_invalid_progress_identity_never_sends_a_poll(invalid):
+    job = RestoreJob.from_dict({**PORTABLE_JOB, "job_id": invalid})
+    with responding(200, PORTABLE_JOB) as (client, calls):
+        with pytest.raises(AntflyResponseError):
+            client.get_restore_progress(job)
+        assert not calls
+
+
+def test_portable_receipt_can_omit_target_but_must_keep_the_pin():
+    job = PORTABLE_JOB.copy()
+    del job["table_name"]
+    with responding(202, job) as (client, _):
+        initial = client.restore_table("docs", RestoreRequest(**ARCHIVE, table_manifest_sha256=TABLE_PIN))
+    del job["table_manifest_sha256"]
+    with responding(200, job) as (client, calls):
+        with pytest.raises(AntflyResponseError, match="pins changed"):
+            client.get_restore_progress(initial)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("pin", [None, 1, "", TABLE_PIN[:63], TABLE_PIN + "0", TABLE_PIN.upper(), "g" * 64])
+def test_invalid_table_manifest_pin_cannot_fall_back_to_an_unpinned_restore(pin):
+    with responding(202, PORTABLE_JOB) as (client, calls):
+        with pytest.raises(ValueError, match="table manifest"):
+            client.restore_table("docs", RestoreRequest(**ARCHIVE, table_manifest_sha256=pin))
+        assert not calls
+
+
+def test_portable_manifest_pin_excludes_native_policy_and_preserves_positional_policy():
+    request = RestoreRequest(ARCHIVE["backup_id"], ARCHIVE["location"], ARCHIVE["connection"], "b" * 32)
+    assert request.to_dict() == NATIVE_REQUEST
+    request.table_manifest_sha256 = TABLE_PIN
+    with responding(202, PORTABLE_JOB) as (client, calls):
+        with pytest.raises(ValueError, match="cannot be combined"):
+            client.restore_table("docs", request)
+        assert not calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"table_manifest_sha256": None},
+        {"table_manifest_sha256": "e" * 64},
+        {"table_manifest_sha256": TABLE_PIN, "scope": "cluster"},
+        {"table_manifest_sha256": TABLE_PIN, "idempotency_key": "other"},
+        {"table_manifest_sha256": TABLE_PIN, "backup_id": "other"},
+        {"table_manifest_sha256": TABLE_PIN, "destination_primary_key_policy_id": "b" * 32},
+        {"table_manifest_sha256": TABLE_PIN, "native_manifest_sha256": TABLE_PIN},
+    ],
+)
+def test_uncertain_portable_table_restore_admission_is_not_replayed(change):
+    job = PORTABLE_JOB.copy()
+    del job["table_manifest_sha256"]
+    with responding(202, {**job, **change}) as (client, calls):
+        with pytest.raises(AntflyResponseError, match="uncertain.*original idempotency key") as error:
+            client.restore_table(
+                "docs", RestoreRequest(**ARCHIVE, table_manifest_sha256=TABLE_PIN), idempotency_key="recover"
+            )
+        assert error.value.status_code == 202
+        assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -185,6 +332,7 @@ def test_restore_uses_idempotency_key_and_observes_job(scope):
         {"manifest_repository_id": "0" * 64},
         {"manifest_repository_id": "A" * 64},
         {"native_manifest_sha256": None},
+        {"table_manifest_sha256": TABLE_PIN},
         {"manifest_slhdsa_key_sha256": "0" * 64},
         {"manifest_mldsa_key_sha256": "1" * 63},
         *[

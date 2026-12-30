@@ -31,7 +31,10 @@ const Context = operation.RequestContext;
 // Re-enrollment also advances the proof policy for roots staged during a
 // rolling upgrade. Only a decoder incompatibility permits an older policy.
 fn activateStoreRootProofDecoders(svc: anytype, context: Context) !void {
-    for (ProofPolicy.enrollment_versions) |version| {
+    // A lifetime-aware data owner must register before the first child
+    // reservation. Advertise that capability when the whole membership
+    // understands it, retaining the proof-only floors on an older quorum.
+    for ([_]u16{protocol.native_fk_lifetime_version} ++ ProofPolicy.enrollment_versions) |version| {
         Session.ensureDecoderActivation(svc, context, version) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => continue,
             else => return err,
@@ -46,7 +49,7 @@ test "store root enrollment activates the newest supported proof policy" {
     const Probe = struct {
         ceiling: u16,
         unavailable_at: ?u16 = null,
-        attempts: [ProofPolicy.enrollment_versions.len]u16 = @splat(0),
+        attempts: [1 + ProofPolicy.enrollment_versions.len]u16 = @splat(0),
         count: usize = 0,
 
         pub fn ensureCatalogDecoderActivation(self: *@This(), _: operation.RequestContext, required: u16) !void {
@@ -57,6 +60,7 @@ test "store root enrollment activates the newest supported proof policy" {
         }
     };
     const versions = [_]u16{
+        protocol.native_fk_lifetime_version,
         protocol.native_reporter_pq_version,
         protocol.schema_validation_pq_version,
         protocol.logical_capture_pq_version,
@@ -69,7 +73,7 @@ test "store root enrollment activates the newest supported proof policy" {
         protocol.managed_file_installation_pq_version,
         protocol.native_restore_mldsa87_version,
     };
-    try std.testing.expectEqualSlices(u16, &versions, &ProofPolicy.enrollment_versions);
+    try std.testing.expectEqualSlices(u16, versions[1..], &ProofPolicy.enrollment_versions);
     const context: Context = .{ .deadline_ns = 1 };
     for (versions, 1..) |ceiling, expected| {
         var probe: Probe = .{ .ceiling = ceiling };
@@ -212,6 +216,20 @@ fn submit(
         if (successor and err == error.ReadUnavailable) return error.CheckpointLeaderUnavailable;
         return err;
     };
+    if (check == .preflight_ack) {
+        // A worker can lose the reply after both retirement indexes commit.
+        // The linearizable preflight has authenticated the signed receipt,
+        // current reporter and both indexes. Only that exact prior ACK can
+        // complete the retry without another proposal.
+        errdefer alloc.free(verified);
+        const ack = try std.json.parseFromSlice(wire.AckResponse, alloc, verified, .{});
+        defer ack.deinit();
+        try ack.value.validate(input);
+        if (ack.value.disposition == .already_acked) {
+            try context.ensureActive();
+            return verified;
+        }
+    }
     if (successor) {
         // A lost reply may have left an authenticated terminal receipt.
         // Never submit the next change or repeat it based on the cohort alone.
@@ -287,6 +305,7 @@ test "catalog root control observes the original successor and checkpoint cut af
         proposals: usize = 0,
         lookups: usize = 0,
         installed: bool = false,
+        ack_digest: ?[32]u8 = null,
         preflight: enum { ordinary, missing_leader, higher_term, incomplete_inspection } = .ordinary,
 
         pub fn ensureLinearizableReadWithContext(self: *Self, _: Context) !void {
@@ -311,6 +330,13 @@ test "catalog root control observes the original successor and checkpoint cut af
         pub fn storeRootControlJson(self: *Self, a: A, group: u64, input: wire.Control) ![]u8 {
             try std.testing.expectEqual(self.metadata_group_id, group);
             if (self.locked) {
+                if (input == .preflight_ack) {
+                    try std.testing.expect(input.preflight_ack.signed.mldsa87 != null);
+                    return std.json.Stringify.valueAlloc(a, wire.AckResponse{
+                        .ticket_digest = self.ack_digest.?,
+                        .disposition = if (self.installed) .already_acked else .newly_acked,
+                    }, .{});
+                }
                 if (input == .preflight_checkpoint_change) {
                     try std.testing.expectEqualStrings(payload, input.preflight_checkpoint_change);
                     var progress: change.Progress = .{ .ref = reference, .observed = self.installed };
@@ -338,7 +364,10 @@ test "catalog root control observes the original successor and checkpoint cut af
         }
         pub fn proposeTransitionCommandWithReceipt(self: *Self, command: @import("storage/mod.zig").TransitionCommand) anyerror!u64 {
             try std.testing.expect(self.locked);
-            if (command == .apply_managed_checkpoint_successor) {
+            if (command == .ack_initial_fk_retirement) {
+                try std.testing.expect(self.ack_digest != null);
+                self.installed = true;
+            } else if (command == .apply_managed_checkpoint_successor) {
                 try std.testing.expectEqualStrings(payload, command.apply_managed_checkpoint_successor);
             } else try std.testing.expect(command == .apply_store_root_enrollment or command == .apply_managed_checkpoint_policy);
             self.proposals += 1;
@@ -354,6 +383,61 @@ test "catalog root control observes the original successor and checkpoint cut af
         }
     };
     const a = std.testing.allocator;
+    {
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const contract = @import("fk_initial_retirement_contract.zig");
+        const auth = @import("fk_initial_retirement_auth.zig");
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        defer a.free(path);
+        var root = try signing.loadOrCreate(a, std.testing.io, path);
+        defer std.crypto.secureZero(u8, &root.seed);
+        var signer = try signing.preparePqIdentity(a, std.testing.io, path);
+        defer std.crypto.secureZero(u8, &signer.seed);
+        const ticket: contract.Ticket = .{
+            .metadata_incarnation = replacement.identity.metadata_incarnation,
+            .cancel_revision = 29,
+            .replica = .{
+                .plan_id = @splat(1),
+                .plan_digest = @splat(2),
+                .child_table_id = 3,
+                .group_id = 5,
+                .range_id = 7,
+                .node_id = 11,
+                .store_id = 13,
+                .store_incarnation = 17,
+                .store_root_incarnation = root.root_incarnation,
+                .replica_id = 23,
+                .root_generation = 27,
+                .canceled = true,
+            },
+        };
+        const receipt = try contract.Receipt.fromUnlinkedIntent(.{ .ticket = ticket, .phase = .unlinked }, 31);
+        const ack: wire.AckRequest = .{ .signed = try auth.SignedReceipt.signHybrid(root, &signer, receipt) };
+        const ready = protocol.initial_fk_retirement_pq_version;
+        // The first call committed, but neither the reply nor the follow-up
+        // barrier reached the worker. No successful outcome can be inferred.
+        var replay: Backend = .{ .mode = .unavailable, .ack_digest = try ticket.digest() };
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, submit(&replay, a, .{}, .preflight_ack, ack, ready));
+        try std.testing.expect(replay.installed and !replay.locked);
+        try std.testing.expectEqual(1, replay.proposals);
+        // A successful read of another receipt cannot discharge the intent.
+        replay.ack_digest.?[0] ^= 1;
+        try std.testing.expectError(error.InvalidInitialFkRetirementAck, submit(&replay, a, .{}, .preflight_ack, ack, ready));
+        try std.testing.expect(!replay.locked);
+        replay.ack_digest = try ticket.digest();
+        const confirmed = try submit(&replay, a, .{}, .preflight_ack, ack, ready);
+        defer a.free(confirmed);
+        const response = try std.json.parseFromSlice(wire.AckResponse, a, confirmed, .{});
+        defer response.deinit();
+        try response.value.validate(ack);
+        try std.testing.expectEqual(.already_acked, response.value.disposition);
+        try std.testing.expect(!replay.locked);
+        try std.testing.expectEqual(4, replay.barriers);
+        try std.testing.expectEqual(1, replay.proposals);
+        try std.testing.expectEqual(0, replay.lookups);
+    }
     {
         var replay: Backend = .{ .mode = .applied, .installed = true };
         const confirmed = try submit(&replay, a, .{}, .preflight_checkpoint_change, payload, {});

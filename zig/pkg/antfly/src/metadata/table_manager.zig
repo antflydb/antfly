@@ -631,7 +631,8 @@ pub const native_sql_binding_pq_version: u16 = 5;
 pub const native_fk_generation_pq_version: u16 = 6;
 /// Hidden unlogged FK children use boot-pinned initialization and recovery.
 pub const native_initial_child_protocol_version: u16 = 7;
-pub const native_generation_restore_protocol_version = native_initial_child_protocol_version;
+pub const native_fk_lifetime_protocol_version: u16 = 8;
+pub const native_generation_restore_protocol_version = native_fk_lifetime_protocol_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 

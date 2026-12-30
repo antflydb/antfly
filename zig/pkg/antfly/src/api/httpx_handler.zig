@@ -646,7 +646,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_prepared_enrichments_protocol_version;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
-    try std.testing.expectEqual(protocol.statement_version, parsed.value.statement_v1);
+    try std.testing.expectEqual(protocol.statement_decoder_version, parsed.value.statement_v1);
     try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_reader_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
@@ -1158,10 +1158,11 @@ const AgentQueryRunner = struct {
         try runner.request_context.check();
         var catalog_identity = try http_server_mod.cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
         defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
-        const table_name = try runner.server.resolveCatalogNameAlloc(a, .{
+        const request = @import("antfly_local_sources").api_operation.RequestContext{
             .deadline_ns = runner.request_context.deadline_ns,
             .cancellation = runner.request_context.cancellation orelse .none,
-        }, logical_name, &catalog_identity);
+        };
+        const table_name = try runner.server.resolveCatalogNameAlloc(a, request, logical_name, &catalog_identity);
         defer a.free(table_name);
         if (catalog_identity) |identity| {
             if (!http_server_mod.permissionsAllow(identity.permissions, .table, table_name, .read))
@@ -1176,6 +1177,7 @@ const AgentQueryRunner = struct {
             filter_query_json,
             exclusion_query_json,
             catalog_identity,
+            request,
         );
     }
 
@@ -1209,6 +1211,54 @@ const AgentQueryRunner = struct {
         );
     }
 };
+
+test "artifact graph expansion keeps the agent owner through the structural key scan" {
+    const Fixture = struct {
+        deadline: u64,
+        calls: usize = 0,
+        stopped: bool = false,
+
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.stopped;
+        }
+
+        fn scan(raw: *anyopaque, a: std.mem.Allocator, table: []const u8, from: []const u8, _: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("a", from);
+            try std.testing.expectEqualStrings("{\"match_all\":{}}", opts.filter_query_json);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expectEqual(self.deadline, opts.execution_deadline_ns.?);
+            try std.testing.expect(opts.cancellation.?.ptr == raw);
+            self.calls += 1;
+            if (self.calls == 2) self.stopped = true;
+            return .{ .ndjson = try a.dupe(u8, "{\"_id\":\"b\"}\n") };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture = Fixture{ .deadline = platform_time.monotonicNs() +| 30 * std.time.ns_per_s };
+    var server = ApiHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .table, "docs", .read)};
+    defer permissions[0].deinit(a);
+    const identity = AuthenticatedIdentity{ .username = @constCast("reader"), .permissions = &permissions };
+    var runner = AgentQueryRunner{
+        .server = &server,
+        .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = Fixture.scan, .query = undefined } },
+        .query_embedding_security_scope = ApiHttpServer.queryEmbeddingSecurityScope(identity),
+        .authenticated_identity = identity,
+        .request_context = .{ .io = std.testing.io, .deadline_ns = fixture.deadline, .cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.canceled } },
+    };
+    const query = "{\"match_all\":{}}";
+    var page = try AgentQueryRunner.runScanKeyPage(&runner, a, "docs", "a", 2, query, null);
+    defer page.deinit(a);
+    try std.testing.expect(page.exhausted);
+    try std.testing.expectEqualStrings("b", page.keys[0]);
+    try std.testing.expectError(error.Canceled, AgentQueryRunner.runScanKeyPage(&runner, a, "docs", "a", 2, query, null));
+    try std.testing.expectError(error.Cancelled, AgentQueryRunner.runScanKeyPage(&runner, a, "docs", "a", 2, query, null));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
 
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.
@@ -3679,7 +3729,9 @@ pub const AntflyApiHandler = struct {
             .success => |value| value,
             .failure => |failure| return textResponse(ctx, failure.status, failure.name),
         };
-        _ = ctx.status(if (result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
+        const inspect = if (action == .begin) parsed.value.inspect_only else false;
+        try ctx.setHeader("cache-control", "no-store");
+        _ = ctx.status(if (inspect or result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
         return ctx.json(result);
     }
 
@@ -6553,7 +6605,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
-            .statement_v1 = @import("../common/data_raft_protocol.zig").statement_version,
+            .statement_v1 = @import("../common/data_raft_protocol.zig").statement_decoder_version,
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
             .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_reader_protocol else @as(u16, 0),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
@@ -10249,7 +10301,34 @@ pub const AntflyApiHandler = struct {
         const unknown_message = "The write may have committed. Use the same managed write ticket to observe or retry.";
     };
     const tenant_retrieval = sql_runtime.tenant_retrieval;
+    // HTTP can deliver an already encoded stream or encode the materialized
+    // result after the worker joins. Both release the same admission, including
+    // when a credential is withdrawn and restored during a remote read.
+    const SQLReadRelease = struct {
+        admission: ?ApiHttpServer.ManagedReadFence = null,
+
+        fn init(identity: ?AuthenticatedIdentity, compiled: *const sql_compiler.Compiled, managed_write: bool) SQLReadRelease {
+            // A read denial must never replace a write or an outcome receipt.
+            if (managed_write or compiled.requiresWriteAdmission()) return .{};
+            return switch (compiled.statement) {
+                .select, .explain, .copy_to => .{ .admission = ApiHttpServer.ManagedReadFence.agent(identity) },
+                else => .{},
+            };
+        }
+
+        fn denied(self: SQLReadRelease, ctx: *httpx.Context) !?httpx.Response {
+            if (self.admission) |live| live.checkAgent() catch return try sqlConnectionError(ctx, error.Forbidden);
+            return null;
+        }
+
+        fn send(self: SQLReadRelease, ctx: *httpx.Context, status: u16, encoded: []const u8) !httpx.Response {
+            if (try self.denied(ctx)) |response| return response;
+            return jsonResponse(ctx, status, encoded);
+        }
+    };
+
     const SQLJob = struct {
+        read_release: SQLReadRelease = .{},
         retrieval: ?tenant_retrieval.Request = null,
         indexed: bool = false,
         adapter: sql_execution.Adapter,
@@ -10736,6 +10815,7 @@ pub const AntflyApiHandler = struct {
             }
             var lease = self.cache.acquire(self.cache_io, .{
                 .statement = self.statement,
+                .managed_literals = self.managed_write != null,
                 .principal = self.principal,
                 .database = self.database,
                 .namespace = self.namespace,
@@ -10755,6 +10835,10 @@ pub const AntflyApiHandler = struct {
                 self.adapter.managed_point_write = @import("sql/execution/managed_relation.zig").pointWrite(compiled.statement);
             if (self.prepared_mode == .prepare) {
                 if (self.statement.len > prepared.max_statement_bytes) return error.SqlProgramLimitExceeded;
+                // This resource journals its SQL across connections. Keep
+                // inline cryptographic inputs out of durable prepared state.
+                // Clients can prepare the same shape with bind parameters.
+                try lease.requireDurable();
                 switch (compiled.statement) {
                     .effect_block, .select, .insert, .update, .delete, .merge => {},
                     else => return error.UnsupportedSqlExecution,
@@ -10762,7 +10846,7 @@ pub const AntflyApiHandler = struct {
                 var bindings: std.ArrayListUnmanaged(prepared.Binding) = .empty;
                 self.adapter.collect_prepared_bindings = &bindings;
                 defer self.adapter.collect_prepared_bindings = null;
-                var binding_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 32 << 20 };
+                var binding_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 32 << 20, .erase_on_free = true };
                 var describe_backend = self.adapter.backend();
                 if (compiled.uses_current_setting) describe_backend.setting_capture = self.adapter.settingCapture();
                 var description = @import("antfly_local_sources").sql_describe.describe(binding_budget.allocator(), describe_backend, compiled, &.{}) catch |err| return if (binding_budget.exhausted) error.SqlProgramLimitExceeded else err;
@@ -10871,6 +10955,7 @@ pub const AntflyApiHandler = struct {
             if (self.managed_write) |request| {
                 if (try self.admitManagedWrite(parameter_region.allocator(), compiled, request, if (resource != null) execution_backend.parameter_descriptor_hints else null)) return;
             }
+            self.read_release = SQLReadRelease.init(self.adapter.identity.*, compiled, self.managed_write != null);
             self.execution_entered = true;
             var execution_limits = self.execution_limits;
             execution_limits.result_rows = self.limit;
@@ -11623,7 +11708,7 @@ pub const AntflyApiHandler = struct {
         if (body.len > @import("http_routes.zig").sql_max_request_body_bytes) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL request body exceeds 4 MiB" });
         var preparation = self.api_server.sql_preparation_admission.tryAcquireLease() orelse return sqlOverloadedResponse(ctx);
         defer preparation.release();
-        var preparation_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 8 << 20 };
+        var preparation_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 8 << 20, .erase_on_free = true };
         const preparation_alloc = preparation_budget.allocator();
         const Input = struct {
             read_requirements: ?@import("antfly_local_sources").sql_read_requirements.Requirements = null,
@@ -11931,6 +12016,9 @@ pub const AntflyApiHandler = struct {
         defer if (job.encoded_read) |encoded| job.prepared_response_budget.allocator().free(encoded);
         completion.unknown = job.observation_unavailable;
         if (job.failure) |failure| {
+            // Check after the worker and any fallback have drained. A stale
+            // request cannot receive partial values or diagnostic details.
+            if (try job.read_release.denied(ctx)) |response| return response;
             // A tenant SELECT is fully buffered until the final grant and
             // policy reads succeed. Losing a leader anywhere in that window
             // can safely restart the entire read. Never reclassify a write.
@@ -11995,7 +12083,7 @@ pub const AntflyApiHandler = struct {
             defer if (ddl) |value| ctx.allocator.free(value);
             completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, ddl);
         }
-        if (job.encoded_read) |encoded| return jsonResponse(ctx, 200, encoded);
+        if (job.encoded_read) |encoded| return job.read_release.send(ctx, 200, encoded);
         const unknown_message = if (job.managed_write != null) ManagedSQLWrite.unknown_message else "mutation completed but its acknowledgement could not be encoded; do not replay the statement";
         const columns = ctx.allocator.alloc(sql_wire.SQLColumn, result.output.columns.len) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
@@ -12072,7 +12160,7 @@ pub const AntflyApiHandler = struct {
         const ddl_status: u16 = if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
         const outcome_status: u16 = if (output.mutation_outcome) |outcome| (if (outcome == .committed_pending) 202 else 200) else 200;
         const response_status: u16 = @max(catalog_status, ddl_status, outcome_status);
-        return jsonResponse(ctx, response_status, encoded) catch |err| {
+        return job.read_release.send(ctx, response_status, encoded) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
         };
@@ -14423,6 +14511,11 @@ pub const AntflyApiHandler = struct {
         body: []const u8,
     ) !httpx.Response {
         const a = ctx.allocator;
+        const filter = lookupFilterQuery(a, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidQueryRequest => return jsonErrorResponse(ctx, 400, "invalid filter_query"),
+            else => return err,
+        };
+        if (filter != null) return jsonErrorResponse(ctx, 400, "filter_query requires a managed document lookup");
         const public_batch = @import("antfly_local_sources").api_batch;
         const point = @import("native_point_operations.zig");
         const ops = @import("managed_point_operations.zig");
@@ -14445,6 +14538,7 @@ pub const AntflyApiHandler = struct {
             request.deinit(a);
         }
         const root = parsed.value.object;
+        if (root.contains("filter_query")) return jsonErrorResponse(ctx, 400, "filter_query requires a managed document lookup");
         var options = root.iterator();
         while (options.next()) |field| {
             const key = field.key_ptr.*;
@@ -15503,6 +15597,47 @@ pub const AntflyApiHandler = struct {
         };
     }
 
+    /// Inspect the original query. Generated parameter parsers may retain
+    /// just one occurrence, including when the second name is encoded.
+    fn lookupFilterQuery(a: std.mem.Allocator, query: []const u8) !?[]const u8 {
+        var raw: ?[]const u8 = null;
+        var parts = std.mem.splitScalar(u8, query, '&');
+        while (parts.next()) |part| {
+            const separator = std.mem.indexOfScalar(u8, part, '=') orelse part.len;
+            const name = part[0..separator];
+            if (!std.mem.eql(u8, name, "filter_query")) {
+                if (std.mem.indexOfScalar(u8, name, '%') == null) continue;
+                const decoded = http_route_helpers.decodePercentEncodedPathComponentAlloc(a, name) catch |err| switch (err) {
+                    error.InvalidArgument => return error.InvalidQueryRequest,
+                    else => return err,
+                };
+                defer a.free(decoded);
+                if (!std.mem.eql(u8, decoded, "filter_query")) continue;
+            }
+            if (raw != null or separator + 1 >= part.len) return error.InvalidQueryRequest;
+            raw = part[separator + 1 ..];
+        }
+        return raw;
+    }
+
+    fn decodeManagedFilter(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+        const contract = @import("antfly_public_limits").managed_document;
+        if (raw.len > 3 * contract.max_filter_bytes) return error.InvalidQueryRequest;
+        // A form-encoded plus is a space. Decode %2B only after that step.
+        const form = try a.dupe(u8, raw);
+        defer a.free(form);
+        for (form) |*ch| {
+            if (ch.* == '+') ch.* = ' ';
+        }
+        const json = http_route_helpers.decodePercentEncodedPathComponentAlloc(a, form) catch |err| switch (err) {
+            error.InvalidArgument => return error.InvalidQueryRequest,
+            else => return err,
+        };
+        errdefer a.free(json);
+        try contract.validateFilter(a, json);
+        return json;
+    }
+
     fn lookupKeyImpl(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.LookupKeyParams) !httpx.Response {
         _ = params;
         const alloc = ctx.allocator;
@@ -15510,7 +15645,11 @@ pub const AntflyApiHandler = struct {
             error.InvalidLookupDecrypt => return textResponse(ctx, 400, "decrypt must be a single true or false value"),
             else => return err,
         };
-        if (decrypt) try ctx.setHeader("cache-control", "private, no-store");
+        const filter = lookupFilterQuery(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid or repeated filter_query"),
+            else => return err,
+        };
+        if (decrypt or filter != null) try ctx.setHeader("cache-control", "private, no-store");
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
@@ -15518,11 +15657,12 @@ pub const AntflyApiHandler = struct {
         const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const binding = switch (resolved) {
             .ordinary => |ordinary| ordinary,
-            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt, admission),
-            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt, admission),
+            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt, filter, admission),
+            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt, filter != null, admission),
             .encrypted_batch, .native_drop => unreachable,
         };
         defer binding.deinit(alloc);
+        if (filter != null) return textResponse(ctx, 400, "filter_query requires a managed document lookup");
         if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
         const decoded_table_name = binding.physical;
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
@@ -15669,6 +15809,7 @@ pub const AntflyApiHandler = struct {
         selection: @FieldType(PublicTableSelection, "managed"),
         identity: ?*const AuthenticatedIdentity,
         decrypt: bool,
+        raw_filter: ?[]const u8,
         admission: ?ApiHttpServer.ManagedReadFence,
     ) !httpx.Response {
         const a = ctx.allocator;
@@ -15678,8 +15819,18 @@ pub const AntflyApiHandler = struct {
         defer a.free(selection.key_hex);
         try ctx.setHeader("cache-control", "private, no-store");
         const user = identity orelse return textResponse(ctx, 403, "managed document authentication required");
+        const filter_json = if (raw_filter) |raw| decodeManagedFilter(a, raw) catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid or unsupported managed document filter_query"),
+            else => return err,
+        } else null;
+        defer if (filter_json) |json| {
+            std.crypto.secureZero(u8, json);
+            a.free(json);
+        };
         const query = ctx.request.uri.query orelse "";
-        var options = http_route_helpers.parseLookupView(a, query, decrypt) catch |err| switch (err) {
+        // Both public and decrypting selections now enter the signed grant.
+        // Reject ambiguous or explicitly empty fields in either case.
+        var options = http_route_helpers.parseLookupView(a, query, true) catch |err| switch (err) {
             error.InvalidArgument, error.InvalidLookupProjection => return textResponse(ctx, 400, "invalid or repeated field projection"),
             error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
             else => return err,
@@ -15691,7 +15842,7 @@ pub const AntflyApiHandler = struct {
             .key_hex = selection.key_hex,
             .require_serving = true,
         };
-        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, options.opts.fields, operationContext(ctx, user.*)) catch |err| switch (err) {
+        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, options.opts.fields, filter_json, operationContext(ctx, user.*)) catch |err| switch (err) {
             error.InvalidRowPolicyPrincipal => return textResponse(ctx, 400, "invalid or oversized managed document grant"),
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyNotFound, error.ApiKeyExpired, error.UserNotFound => return textResponse(ctx, 403, "managed document access denied"),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return textResponse(ctx, 409, "managed document routing changed"),
@@ -15702,6 +15853,8 @@ pub const AntflyApiHandler = struct {
         }) orelse return releaseDocumentAbsence(ctx, admission);
         defer owned.deinit();
         const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
+        // Keep the release projection for peers that only narrow decryption.
+        // Managed documents contain objects and scalars, never indexed arrays.
         return if (options.opts.fields.len == 0)
             formatDocumentLookup(ctx, admission, owned.row.json, version)
         else blk: {
@@ -15718,13 +15871,14 @@ pub const AntflyApiHandler = struct {
         };
     }
 
-    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
+    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool, has_filter: bool, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
         const a = ctx.allocator;
         var routing = selection.routing;
         defer routing.deinit();
         defer a.free(selection.logical);
         defer a.free(selection.key);
         defer a.free(selection.key_hex);
+        if (has_filter) return textResponse(ctx, 400, "filter_query requires a managed document lookup");
         if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
         if (self.api_server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
         if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, selection.logical, .read))
@@ -20529,6 +20683,21 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
             if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
             try std.testing.expectEqualStrings("disk-next", input.file_key_id);
             try std.testing.expectEqualStrings("fields-next", input.field_key_id);
+            if (input.inspect_only) {
+                return .{
+                    .file_id = @splat(7),
+                    .phase = .installed,
+                    .rotation = .{
+                        .nonce = input.nonce.?,
+                        .binding = @splat(6),
+                        .cohort = @splat(2),
+                        .reporter = 4,
+                        .cut_term = 0,
+                        .cut_index = 0,
+                        .manifest_sha256 = @splat(0),
+                    },
+                };
+            }
             if (self.recovering) |err| return err;
             self.calls += 1;
             return .{ .file_id = @splat(7), .phase = if (self.calls == 1) .rotation_authorized else .rotation_selected };
@@ -20569,6 +20738,31 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     var rejected = try requestWithRetry(&client, client_io.io(), .POST, url, wrong_target, &headers, 20);
     defer rejected.deinit();
     try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
+
+    var inspect: wire.LocalRotationRequest = .{
+        .store_id = 42,
+        .sequence = 1,
+        .file_key_id = "disk-next",
+        .field_key_id = "fields-next",
+        .inspect_only = true,
+        .nonce = @splat(3),
+    };
+    const query = try std.json.Stringify.valueAlloc(alloc, inspect, .{});
+    defer alloc.free(query);
+    var preview = try requestWithRetry(&client, client_io.io(), .POST, url, query, &headers, 20);
+    defer preview.deinit();
+    try std.testing.expectEqual(@as(u16, 200), preview.status.code);
+    const observed = try std.json.parseFromSlice(wire.Status, alloc, preview.body.?, .{});
+    defer observed.deinit();
+    try std.testing.expectEqual(.installed, observed.value.phase);
+    try std.testing.expectEqualDeep(inspect.nonce.?, observed.value.rotation.?.nonce);
+    inspect.inspect_only = false;
+    const unbound = try std.json.Stringify.valueAlloc(alloc, inspect, .{});
+    defer alloc.free(unbound);
+    var invalid = try requestWithRetry(&client, client_io.io(), .POST, url, unbound, &headers, 20);
+    defer invalid.deinit();
+    try std.testing.expectEqual(@as(u16, 400), invalid.status.code);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     var accepted = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
     defer accepted.deinit();
@@ -21728,6 +21922,69 @@ test "httpx SQL dispatch preserves imported executor authority including unavail
     }
 }
 
+test "httpx SQL read release fences encoded pages and materialized results after regrant" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.store.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.manager.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("viewer", "secret", &.{permission});
+    defer user.deinit(a);
+    var identity: AuthenticatedIdentity = .{
+        .username = @constCast("viewer"),
+        .credential_principal = @constCast("basic:viewer"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+        .admitted_authorization_revision = auth.manager.authorization_revision.load(.acquire),
+    };
+    const Release = AntflyApiHandler.SQLReadRelease;
+    var select = try sql_compiler.compile(a, "SELECT body FROM docs", .{});
+    defer select.deinit();
+    var mutation = try sql_compiler.compile(a, "DELETE FROM docs WHERE id = 1", .{});
+    defer mutation.deinit();
+    const admitted = Release.init(identity, &select, false);
+    try std.testing.expect(admitted.admission != null);
+    try std.testing.expect(Release.init(identity, &mutation, false).admission == null);
+    try std.testing.expect(Release.init(identity, &select, true).admission == null);
+    try std.testing.expect(Release.init(null, &select, false).admission == null);
+
+    const Test = struct {
+        fn check(release: Release, encoded: ?[]const u8, expected: u16) !void {
+            const alloc = std.testing.allocator;
+            var request = try httpx.Request.init(alloc, .POST, "http://localhost/db/v1/sql");
+            defer request.deinit();
+            var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = if (encoded) |bytes|
+                try release.send(&ctx, 200, bytes)
+            else
+                (try release.denied(&ctx)) orelse try AntflyApiHandler.sqlConnectionError(&ctx, error.Canceled);
+            defer response.deinit();
+            try std.testing.expectEqual(expected, response.status.code);
+            if (expected == 200) return std.testing.expectEqualStrings(encoded.?, response.body.?);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "\"rows\"") == null);
+            const diagnostic = try std.json.parseFromSlice(sql_wire.SQLDiagnostic, alloc, response.body.?, .{});
+            defer diagnostic.deinit();
+            try std.testing.expectEqualStrings(if (expected == 403) "42501" else "57014", diagnostic.value.code);
+        }
+    };
+    const page = "{\"rows\":[[\"private-page\"]],\"sql_nulls\":[[false]]}";
+    const materialized = "{\"rows\":[[\"private-result\"]],\"resolved_indexes\":[]}";
+    try Test.check(admitted, page, 200);
+    try Test.check(admitted, null, 400);
+    try auth.manager.removePermissionFromUser("viewer", "docs", .table);
+    try Test.check(admitted, page, 403);
+    try Test.check(admitted, null, 403);
+    try auth.manager.addPermissionToUser("viewer", permission);
+    try Test.check(admitted, materialized, 403);
+    identity.admitted_authorization_revision = auth.manager.authorization_revision.load(.acquire);
+    try Test.check(Release.init(identity, &select, false), materialized, 200);
+}
+
 test "httpx SQL reports definite one-shot write nonadmission when execution is full" {
     const alloc = std.testing.allocator;
     var source = AuthStatusSource{};
@@ -22371,6 +22628,15 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         try std.testing.expectEqualStrings(if (terminal_abort) "ROLLBACK" else "COMMIT", decision.value.command_tag);
     }
 
+    {
+        const body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = "SELECT pgp_sym_encrypt($1::text, 'never-journal-this')", .connection_id = connection_id }, .{});
+        defer alloc.free(body);
+        var rejected = try Route.call(alloc, &handler, alice_auth, .prepare, null, body);
+        defer rejected.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 501), rejected.status);
+        try std.testing.expect(std.mem.indexOf(u8, rejected.body, "never-journal-this") == null);
+        try std.testing.expect(std.mem.indexOf(u8, rejected.body, "prepared_id") == null);
+    }
     const prepare_body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = "SELECT current_setting('app.limit')", .connection_id = connection_id }, .{});
     defer alloc.free(prepare_body);
     var prepared_reply = try Route.call(alloc, &handler, alice_auth, .prepare, null, prepare_body);
@@ -26721,6 +26987,7 @@ test "HTTP managed public document lookup and batch use the published encrypted 
 
         route: birth.PointRoute,
         state: enum { pending, active, missing_row, old_peer, ambiguous_write } = .pending,
+        expected_filter: ?[]const u8 = null,
         calls: usize = 0,
         writes: usize = 0,
         check_lookup: bool = false,
@@ -26773,8 +27040,9 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             try std.testing.expectEqualStrings("clinician", token.value.principal);
             try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
             const expected: []const []const u8 = if (read.decrypt) &.{ "clinical", "reader" } else &.{"reader"};
-            const projection: []const []const u8 = if (read.decrypt) &.{ "title", "details.private" } else &.{};
+            const projection: []const []const u8 = if (self.state == .active) &.{ "title", "details.private" } else &.{};
             try std.testing.expectEqualDeep(projection, token.value.document_projection);
+            try std.testing.expectEqualDeep(self.expected_filter, token.value.document_filter_json);
             if (read.decrypt) {
                 try std.testing.expect(token.value.selectsDocumentPath("details.private"));
                 try std.testing.expect(!token.value.selectsDocumentPath("details.other"));
@@ -26898,6 +27166,10 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
     }
     for ([_][]const u8{
+        "?filter_query",          "?filter_query=",                        "?filter_query=%GG",                           "?filter_query=%7B%7D",
+        "?filter_query=null",     "?filter_query=1",                       "?filter_query=%5B%5D",                        "?filter_query=1&filter%5Fquery=2",
+        "?fields=",               "?fields",                               "?fields=title&fie%6Cds=details",              "?fields=title%2C",
+        "?fields=-",              "?fields=details..private",              "?fields=%GG",                                 "?fields=title%2C%20-details",
         "?decrypt",               "?decrypt=True",                         "?decrypt=%GG",                                "?decrypt=true&decr%79pt=false",
         "?decrypt=true&fields=",  "?decrypt=true&fields",                  "?decrypt=true&fields=title&fie%6Cds=details", "?decrypt=true&fields=title%2C",
         "?decrypt=true&fields=-", "?decrypt=true&fields=details..private", "?decrypt=true&fields=%GG",                    "?decrypt=true&fields=title%2C%20-details",
@@ -26908,7 +27180,13 @@ test "HTTP managed public document lookup and batch use the published encrypted 
     }
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try auth.manager.addRoleToUser("clinician", "clinical");
-    for ([_][]const u8{ "?fields=title%2Cdetails.private", "?fields=title%2Cdetails.private&decrypt=false", "?fie%6Cds=title%2Cdetails.private&decrypt=%74rue" }, 0..) |query, i| {
+    const term = "%7B%22term%22%3A+%7B%22title%22%3A+%22alpha%22%7D%7D";
+    for ([_][]const u8{
+        "?fields=title%2Cdetails.private",
+        "?fields=title%2Cdetails.private&decrypt=false&filter_query=" ++ term,
+        "?fie%6Cds=title%2Cdetails.private&decrypt=%74rue&filter%5Fquery=" ++ term,
+    }, 0..) |query, i| {
+        fixture.expected_filter = if (i == 0) null else "{\"term\": {\"title\": \"alpha\"}}";
         var response = try Fixture.lookup(&handler, authorization, query);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 200), response.status.code);
@@ -26919,6 +27197,12 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             "{\"title\":\"alpha\",\"details\":{\"private\":\"sensitive \\\"note\\\"\"}}"
         else
             "{\"title\":\"alpha\",\"details\":{}}", response.body.?);
+    }
+    fixture.expected_filter = null;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "?filter_query=" ++ term ++ "&filter%5Fquery=" ++ term);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
     }
     try auth.manager.removeRoleFromUser("clinician", "clinical");
     {
@@ -26961,6 +27245,12 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqual(0, fixture.writes);
     }
     fixture.check_lookup = false;
+    {
+        var response = try Fixture.batch(&handler, authorization, "{\"filter_query\":null,\"deletes\":[\"doc:a\"]}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expectEqual(0, fixture.writes);
+    }
     {
         var response = try Fixture.batch(&handler, authorization, "{}");
         defer response.deinit();

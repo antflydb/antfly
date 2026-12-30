@@ -1,0 +1,1264 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Voter orchestration for the shared encryption qualification contract."""
+
+import hashlib
+import json
+import os
+import secrets
+import signal
+import struct
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from urllib.parse import quote
+
+import pytest
+import requests
+
+import test_backup_restore as backup
+from encryption_qualification import (
+    VOTER_TEXT_INDEX,
+    Evidence,
+    Workload,
+    assert_index_rows,
+    range_rows,
+)
+from recovery_files import file_sha256
+from replica_operation import ReplicaOperation
+from retained_root import qualify_directory_inventory
+from detached_operation import operate_detached
+from test_encrypted_volume_recovery import keyring
+
+SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(SCRIPTS))
+    from recovery.operation_voter import (
+        capture_voters,
+        serve_voter_observer,
+        verify_rejoin,
+    )
+
+
+@contextmanager
+def _hold_data_voters(target):
+    """Fence publication before submitting a job, independent of worker speed."""
+    stopped = []
+    try:
+        for process in target.data_procs:
+            process.send_signal(signal.SIGSTOP)
+            stopped.append(process)
+        yield
+    finally:
+        for process in stopped:
+            if process.poll() is None:
+                process.send_signal(signal.SIGCONT)
+
+
+def _job(session, target, job_id, *, cancel=False):
+    for base in target.metadata_public_urls:
+        try:
+            response = session.request(
+                "DELETE" if cancel else "GET",
+                f"{base}/restore/jobs/{job_id}",
+                timeout=5,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            continue
+        if response.status_code == 503 or backup._is_metadata_not_leader_response(
+            response
+        ):
+            continue
+        assert response.status_code == 200, response.status_code
+        job = response.json()
+        assert job["job_id"] == job_id
+        return job
+    return None
+
+
+def _pending(session, target, job_id, *, before_cancel=False):
+    def inspect():
+        job = _job(session, target, job_id)
+        if job is None:
+            return None
+        assert job["phase"] not in ("failed", "succeeded", "cancelled"), job
+        # The catalog may have published the range while its data quorum
+        # is still down. Never count that intermediate state as recovery.
+        cut = (
+            job["published_table_count"],
+            job["completed_table_count"],
+            job["durability_pending_table_count"],
+        )
+        assert cut[1] == 0 and cut[0] in (0, 1) and cut[2] in (0, 1), cut
+        if before_cancel:
+            assert cut[0] == 0, cut
+        return job if job["attempt_id"] > 0 else None
+
+    job = backup.wait_until(inspect, timeout_s=45, interval_s=0.1)
+    assert job is not None, "restore worker did not acquire the migration"
+    return job
+
+
+@dataclass
+class _RollingRewrap:
+    """Exercise the actual controller and its independent CLI reopens."""
+
+    target: object
+    node: int
+    groups: dict
+    cancelled_authority: object
+
+    def observe(self, *, offline=None, rejoin=False):
+        failures = []
+
+        def probe():
+            try:
+                sample = capture_voters(
+                    self.target,
+                    self.groups,
+                    offline=offline,
+                    quepaxa_samples=backup._quepaxa_catalog_samples,
+                    cancelled_authority=self.cancelled_authority,
+                )
+                if rejoin:
+                    verify_rejoin(
+                        self.groups, self.node, self.before, self.during, sample
+                    )
+                return sample
+            except (
+                ValueError,
+                FileNotFoundError,
+                requests.ConnectionError,
+                requests.Timeout,
+            ) as exc:
+                failures.append(
+                    str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                )
+                return None
+
+        observed = backup.wait_until(probe, timeout_s=100, interval_s=0.5)
+        assert observed, ("stale voter observations", self.node, failures[-2:])
+        return observed
+
+    def operate(self, replica, predecessor, successor, stopped_plan, count, inspect):
+        root = self.target.root / f"controller-{self.node}"
+        root.mkdir(mode=0o700)
+        state, mailbox = root / "state", root / "observer"
+        for directory in (state, mailbox):
+            directory.mkdir(mode=0o700)
+        controller_secret, observer_secret = (
+            root / "controller.key",
+            root / "observer.key",
+        )
+        for path in (controller_secret, observer_secret):
+            with os.fdopen(
+                os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+            ) as stream:
+                stream.write(secrets.token_bytes(32))
+        batch = count // 2
+        plan = dict(
+            version=1,
+            operation_id=secrets.token_hex(16),
+            operation="rewrap",
+            backend=self.target.backend,
+            limits=dict(
+                max_rows=batch, max_bytes=16 << 20, memory_bytes=64 << 20, concurrency=1
+            ),
+            spec=dict(
+                antfly=str(Path(self.target.cli_binary).absolute()),
+                root=str(replica),
+                current=str(predecessor),
+                successor=str(successor),
+                plan=str(stopped_plan),
+                plan_sha256=file_sha256(stopped_plan).hex(),
+                groups=self.groups,
+                voter=self.node,
+                before=self.before,
+                observer_dir=str(mailbox),
+                observer_secret=str(observer_secret),
+                observer_sha256=file_sha256(observer_secret).hex(),
+            ),
+        )
+        path = root / "operation.json"
+        path.write_text(json.dumps(plan))
+        command = [
+            sys.executable,
+            "-B",
+            SCRIPTS / "encryption_operation.py",
+            "--plan",
+            path,
+            "--state-dir",
+            state,
+            "--controller-secret-file",
+            controller_secret,
+        ]
+        previous = None
+
+        def run(action):
+            nonlocal previous
+            flags = ["--if-match", previous["checkpoint_sha256"]] if previous else []
+            result = subprocess.run(
+                [*command, action, *flags], capture_output=True, timeout=80
+            )
+            assert result.stdout, (action, result.returncode, result.stderr[:160])
+            report = json.loads(result.stdout)
+            assert report.get("plan", {}).get(
+                "plan_sha256"
+            ) == backup.canonical_json_sha256(plan), (action, report.get("error"))
+            previous = report
+            if result.returncode:
+                assert (
+                    action == "advance"
+                    and report["claimed"]
+                    and report["error"]
+                    in ("rejected", "observation_unavailable", "deadline", "io", "busy")
+                ), (action, report["phase"], report["error"])
+                return None
+            return report
+
+        with serve_voter_observer(
+            self.target,
+            plan,
+            quepaxa_samples=backup._quepaxa_catalog_samples,
+            cancelled_authority=self.cancelled_authority,
+        ):
+            preview = run("plan")
+            assert preview["plan"]["estimated"]["files"] == count
+            observed = 0
+            interrupted = False
+            for _ in range(count + 5):
+                report = backup.wait_until(
+                    lambda: run("advance"), timeout_s=100, interval_s=0.5
+                )
+                assert report is not None, (
+                    "voter operation",
+                    self.node,
+                    previous["phase"],
+                    previous["error"],
+                )
+                completed = report["progress"]["files"]
+                assert 0 <= completed - observed <= batch
+                observed = completed
+                if not interrupted and completed:
+                    assert 0 < completed < count
+                    assert run("pause")["paused"]
+                    # A new process must recover the exact same private
+                    # cursor and the independent reader must agree with it.
+                    paused = previous
+                    assert run("status") == paused
+                    assert len(json.loads(inspect())["pending"]) == count - completed
+                    assert not run("resume")["paused"]
+                    interrupted = True
+                if report["phase"] == "retire":
+                    break
+            assert interrupted and report["phase"] == "retire" and observed == count
+            assert not report["finished"]
+            evidence = report["evidence"]
+            assert evidence["verify"] == evidence["publish"]
+            receipt = evidence["publish"]
+            assert receipt["files"] == count and receipt["pending"] == 0
+            assert (
+                receipt["voter"] == self.node
+                and receipt["plan_sha256"] == file_sha256(stopped_plan).hex()
+            )
+            assert receipt["requires_cold_rejoin"] is True and "retire" not in evidence
+            assert run("status") == report
+            self.published = receipt
+            self.operation = plan
+            self.reopen = run
+            return receipt
+
+    def finish(self):
+        """A separate worker must admit the same operation on the live voter."""
+        with serve_voter_observer(
+            self.target,
+            self.operation,
+            quepaxa_samples=backup._quepaxa_catalog_samples,
+            cancelled_authority=self.cancelled_authority,
+        ):
+            report = backup.wait_until(
+                lambda: self.reopen("advance"), timeout_s=100, interval_s=0.5
+            )
+        assert report is not None, (
+            "unverified voter restart",
+            self.node,
+            self.reopen("status")["error"],
+        )
+        assert report["phase"] == "complete" and report["finished"]
+        assert report == self.reopen("status")
+        assert report["evidence"]["publish"] == self.published
+        recovered = report["evidence"]["retire"]
+        for key in ("stopped_cut_sha256", "rejoin_sha256"):
+            assert len(bytes.fromhex(recovered[key])) == 32
+        assert recovered["stopped_cut_sha256"] != recovered["rejoin_sha256"]
+        assert recovered == dict(
+            self.published,
+            requires_cold_rejoin=False,
+            requires_fleet_reconciliation=True,
+            keys_destroyed=False,
+            stopped_cut_sha256=recovered["stopped_cut_sha256"],
+            rejoin_sha256=recovered["rejoin_sha256"],
+            live_groups=len(self.groups),
+        )
+
+
+def _probe_voter_indexes(
+    session, endpoint, snapshot, topology, table, rows, *, schema_version, absent=()
+):
+    """Compare the public result with the incoming voter's own document index."""
+    deadline = time.monotonic() + 60
+    served = assert_index_rows(
+        session.post,
+        f"{endpoint}/tables/{table}",
+        rows,
+        schema_version=schema_version,
+        text_index=VOTER_TEXT_INDEX,
+        absent=absent,
+        deadline=deadline,
+    )
+    if schema_version is not None:
+        # The relational rows/query endpoint can route to another voter.
+        # Its receipt must never claim a local secondary-index read.
+        return served, 0
+
+    table_id, groups = topology
+    (physical,) = [t["name"] for t in snapshot["tables"] if t["table_id"] == table_id]
+    ranges = [r for r in snapshot["ranges"] if r["table_id"] == table_id]
+    assert len(ranges) == len(groups) and {r["group_id"] for r in ranges} == groups
+    by_group = {group: {} for group in groups}
+    for key, row in rows.items():
+        (owner,) = [
+            r["group_id"]
+            for r in ranges
+            if r["start_key"] <= key and (r["end_key"] is None or key < r["end_key"])
+        ]
+        by_group[owner][key] = row
+    assert all(by_group.values()), "missing incoming index probe for a restored range"
+
+    def local_post(url, **options):
+        response = session.post(
+            url,
+            headers={
+                "Authorization": None,
+                **backup.internal_service_headers(),
+                "X-Antfly-Resolved-Indexes": "1",
+            },
+            allow_redirects=False,
+            **options,
+        )
+        assert not 300 <= response.status_code < 400, (
+            "incoming voter redirected index probe"
+        )
+        return response
+
+    assert endpoint.endswith(backup.ANTFLY_PUBLIC_API_ROOT)
+    base = endpoint.removesuffix(backup.ANTFLY_PUBLIC_API_ROOT)
+    local = []
+    for group, expected in sorted(by_group.items()):
+        local.extend(
+            assert_index_rows(
+                local_post,
+                f"{base}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}",
+                expected,
+                schema_version=None,
+                text_index=VOTER_TEXT_INDEX,
+                absent=absent,
+                deadline=deadline,
+            )
+        )
+    assert sorted(local) == served
+    return served, len(by_group)
+
+
+@dataclass
+class Migration:
+    workload: Workload
+    evidence: Evidence
+
+    def prepare_cancellation(self, source, session, work, source_topology):
+        self.source_topology = source_topology
+        # A Raft portable table restore may publish the table name before
+        # the first data RPC. Native staging requires hidden owner recovery
+        # before publication. Keep the cancelled copy on the encrypted disk.
+        if self.evidence.backend != "raft":
+            return
+        directory = work / "native-cancel"
+        directory.mkdir()
+        self.native = {
+            "connection": backup.BACKUP_CONNECTION,
+            "backup_id": "native-cancel",
+            "location": backup._file_location(directory),
+        }
+        receipt = backup._create_native_archive(
+            source,
+            session,
+            dict(self.native, format="native", table_names=[self.workload.table]),
+        )
+        assert receipt["status"] == "completed"
+
+    def _native_restore(self, target, session):
+        def admit():
+            for base in target.metadata_public_urls:
+                response = session.post(
+                    f"{base}/restore",
+                    json=dict(self.native, restore_mode="fail_if_exists"),
+                    headers={"Idempotency-Key": "cancel-native-migration"},
+                    timeout=10,
+                )
+                if backup._is_metadata_not_leader_response(response):
+                    continue
+                assert response.status_code == 202, response.status_code
+                return response.json()
+            return None
+
+        receipt = backup.wait_until(admit, timeout_s=45)
+        assert receipt
+        return receipt
+
+    def _pin_cancelled_groups(self, target, job):
+        # QuePaxa retains private restore owners after cancellation. Pin the
+        # controller's assignments while the job still exists. A directory
+        # on disk alone can never authorize adding a group to a rotation.
+        self.cancelled_groups = {}
+        if target.backend != "quepaxa":
+            return
+        owner = target.wait_for_metadata_work_owner() + 1
+        for node in target.data_node_ids:
+            seen = []
+
+            def assigned():
+                pin = backup._wait_for_private_restore_plan(
+                    target, owner, job["job_id"], node
+                )
+                seen.append(len(pin["assignments"]))
+                return (
+                    pin
+                    if len(pin["assignments"]) == len(self.source_topology[1])
+                    else None
+                )
+
+            pin = backup.wait_until(assigned, timeout_s=15, interval_s=0.25)
+            assert pin is not None, (node, sorted(set(seen)))
+            assert 0 < pin["staging"][1] <= job["attempt_id"]
+            assert set(pin["targets"]) == {self.source_topology[0]}
+            destination, groups, _, _ = pin["targets"][self.source_topology[0]]
+            assert len(groups) == len(self.source_topology[1])
+            assert pin.pop("assignments") == {(destination, group) for group in groups}
+            if self.cancelled_groups:
+                assert self.cancelled_plan == pin
+            self.cancelled_plan = pin
+            self.cancelled_groups[node] = frozenset(groups)
+
+    def _cancelled_receipts(self, target, session, *, only=None):
+        # After cancellation the provisioning projection vanishes. Each
+        # independently addressed node must still be authorized for each of
+        # its tombstones at the same terminal plan revision.
+        if not self.cancelled_groups:
+            return
+        pin = self.cancelled_plan
+        plan_id = list(struct.pack("<QQ", *pin["staging"]))
+        receipts = {}
+        revisions = set()
+        owner = target.wait_for_metadata_work_owner()
+        for node, groups in self.cancelled_groups.items():
+            if only is not None and node != only:
+                continue
+            for group in sorted(groups):
+
+                def observe():
+                    base = target.metadata_admin_urls[owner]
+                    response = session.post(
+                        base + "/internal/v1/catalog/restore-staging-authority",
+                        headers=backup.internal_service_headers(),
+                        json=dict(
+                            node_id=node,
+                            plan_id=plan_id,
+                            include_plan=True,
+                            receipt=dict(state="canceling", owner_group=group),
+                        ),
+                        timeout=5,
+                        allow_redirects=False,
+                    )
+                    if response.status_code in (502, 503, 504):
+                        return None
+                    assert response.status_code == 200, (
+                        node,
+                        group,
+                        response.status_code,
+                    )
+                    return response.json()
+
+                result = backup.wait_until(observe, timeout_s=30, interval_s=0.25)
+                assert (
+                    result
+                    and result["node_id"] == node
+                    and result["plan_id"] == plan_id
+                )
+                assert (
+                    result["metadata_group_id"],
+                    result["metadata_incarnation"],
+                ) == pin["catalog"]
+                progress = result["progress"]
+                assert progress["state"] == "canceled" and progress["revision"] > 0
+                assert not progress.get("published_owners")
+                revisions.add(progress["revision"])
+                job = json.loads(result["job_json"])
+                assert job["plan"]["id"] == plan_id
+                assert bytes(job["plan_digest"]).hex() == pin["plan_digest"]
+                assert bytes(job["plan"]["cohort_digest"]).hex() == pin["cohort_digest"]
+                encoded = json.dumps(job["plan"], separators=(",", ":")).encode()
+                assert hashlib.sha256(encoded).hexdigest() == pin["projection_sha256"]
+                digest = bytes(result["receipt"])
+                assert len(digest) == 32 and any(digest)
+                assert receipts.setdefault(group, digest) == digest
+        assert len(revisions) == 1 and len(receipts) == len(self.source_topology[1])
+        if only is not None:
+            # Re-read per-owner authority at the terminal revision. These
+            # groups have no voting placement and cannot satisfy a quorum.
+            assert revisions == {
+                self.evidence.observations["cancelled_owners"]["revision"]
+            }
+            assert receipts == self.cancelled_receipts
+            return dict(
+                cluster=pin["catalog"][1],
+                voter=only,
+                plan_blake3=pin["plan_digest"],
+                cohort_blake3=pin["cohort_digest"],
+                projection_sha256=pin["projection_sha256"],
+                revision=revisions.pop(),
+                owners={
+                    str(group): receipt.hex() for group, receipt in receipts.items()
+                },
+            )
+        self.cancelled_receipts = receipts
+        self.evidence.record(
+            "cancelled_owners",
+            plan_blake3=pin["plan_digest"],
+            revision=revisions.pop(),
+            groups=len(receipts),
+            assignments=sum(map(len, self.cancelled_groups.values())),
+        )
+
+    def admit(self, target, session, cli, restore, recovery):
+        # Staging is immutable. Never reuse the cancelled destination prefix.
+        assert restore[-2] == "--idempotency-key"
+
+        def submit(key):
+            args = list(restore[:-1])
+            args[args.index("--location") + 1] += "/" + key
+            return json.loads(
+                cli(
+                    "--output",
+                    "json",
+                    *args,
+                    key,
+                    "--keyring",
+                    recovery,
+                    "--source-sha256",
+                    self.evidence.observations["backup"]["sha256"],
+                ).stdout
+            )
+
+        self.operation = ReplicaOperation(
+            target,
+            session,
+            cli,
+            restore,
+            recovery,
+            self.evidence.observations["backup"]["sha256"],
+            self.workload.table,
+            quepaxa_samples=backup._quepaxa_catalog_samples,
+        )
+        self.operation.prepare()
+        with _hold_data_voters(target):
+            first = (
+                self._native_restore(target, session)
+                if self.evidence.backend == "raft"
+                else submit("cancel-before-encrypted-publication")
+            )
+            cancelled_id = first["job_id"]
+            captured = _pending(session, target, cancelled_id, before_cancel=True)
+            self._pin_cancelled_groups(target, captured)
+            assert (
+                backup.wait_until(
+                    lambda: _job(session, target, cancelled_id, cancel=True),
+                    timeout_s=20,
+                )
+                is not None
+            )
+
+        observations = {}
+
+        def cancelled():
+            for i, base in enumerate(target.metadata_public_urls):
+                try:
+                    response = session.get(
+                        f"{base}/restore/jobs/{cancelled_id}", timeout=3
+                    )
+                except (requests.Timeout, requests.ConnectionError):
+                    continue
+                if (
+                    response.status_code == 503
+                    or backup._is_metadata_not_leader_response(response)
+                ):
+                    observations[i] = response.status_code
+                    continue
+                row = backup._check_response(response)
+                assert row["job_id"] == cancelled_id
+                observations[i] = (
+                    row["phase"],
+                    row["attempt_id"],
+                    row.get("cancel_requested"),
+                    row.get("published_table_count", 0),
+                )
+                assert row["phase"] not in ("failed", "succeeded"), observations
+                if row["phase"] == "cancelled":
+                    return row
+            return None
+
+        terminal = backup.wait_until(cancelled, timeout_s=120, interval_s=0.25)
+        assert terminal and terminal.get("published_table_count", 0) == 0, observations
+        assert not target.refresh_table_identity(self.workload.table)
+        assert (
+            session.get(
+                f"{target.data_api_urls[0]}/tables/{self.workload.table}", timeout=10
+            ).status_code
+            == 404
+        )
+        self.evidence.record("cancellation", job_id=cancelled_id, published_tables=0)
+        self._cancelled_receipts(target, session)
+
+        with _hold_data_voters(target):
+            admitted = self.operation.submit()
+            job_id = admitted["job_id"]
+            assert job_id != cancelled_id
+            running = _pending(session, target, job_id)
+            # Drop the entire data quorum after a durable worker attempt.
+            for process in target.data_procs:
+                process.kill()
+            for process in target.data_procs:
+                process.wait(timeout=10)
+            observed = _pending(session, target, job_id)
+            assert observed["attempt_id"] >= running["attempt_id"]
+            self.evidence.record(
+                "interruption", job_id=job_id, attempt_id=running["attempt_id"]
+            )
+        target.restart_crashed_nodes(metadata=False, indices=range(3))
+        return admitted
+
+    def wait_for_release(self, target, topology):
+        if target.backend != "quepaxa":
+            return
+        # A committed table can become readable before a follower applies
+        # the terminal release. Do not stop it mid-exchange for KEK rotation.
+        pending = set()
+
+        def settled():
+            pending.clear()
+            for node in target.data_node_ids:
+                root = target._data_volume(node) / f"data-{node}-replicas"
+                for group in set(topology[1]) | self.cancelled_groups[node]:
+                    for source in (root / f"group-{group}").glob(
+                        "table-db.restore-source-*"
+                    ):
+                        if not source.is_dir() or ".antfly-generation" in source.name:
+                            continue
+                        scope = source.name.removeprefix(
+                            "table-db.restore-source-"
+                        ).removesuffix(".materializing")
+                        marker = source / "restore-source.released"
+                        try:
+                            released = list(source.iterdir()) == [
+                                marker
+                            ] and marker.read_bytes() == bytes.fromhex(scope)
+                        except FileNotFoundError:
+                            released = False
+                        if not released:
+                            pending.add(
+                                (
+                                    node,
+                                    group,
+                                    group in self.cancelled_groups[node],
+                                    source.suffix == ".materializing",
+                                )
+                            )
+            return not pending
+
+        assert backup.wait_until(settled, timeout_s=30, interval_s=0.25), sorted(
+            pending
+        )
+
+    def completed(self, terminal):
+        before = self.evidence.observations["interruption"]
+        assert terminal["job_id"] == before["job_id"]
+        assert terminal["attempt_id"] >= before["attempt_id"]
+        publication = self.operation.complete_publication()
+        assert terminal["table_manifest_sha256"] == publication["table_manifest_sha256"]
+        self.evidence.record(
+            "resume", job_id=terminal["job_id"], attempt_id=terminal["attempt_id"]
+        )
+
+    def cold_recovery(
+        self,
+        target,
+        session,
+        topology,
+        rows,
+        markers,
+        envelopes,
+        primary_ids,
+        indexes,
+        schema_version,
+    ):
+        assert target.backend == target.data_backend == self.evidence.backend
+        assert len(topology[1]) == len(target.data_node_ids) == 3
+        assert envelopes and all(
+            file_sha256(p) == digest for p, digest in envelopes.items()
+        )
+        assert bool(indexes) == (self.workload.mode == "document")
+        self.operation.confirm_restart()
+        assert len(primary_ids) == len(target.data_node_ids) * (
+            1 + 2 * len(topology[1])
+        )
+        self.evidence.record(
+            "enrollment",
+            method="fresh_restore",
+            scope="session_table_journal",
+            stores=len(primary_ids),
+            voters=len(target.data_node_ids),
+            store_ids_sha256=backup.canonical_json_sha256(sorted(primary_ids)),
+        )
+        # The initial relational schema can be version zero.
+        assert (schema_version is not None) == (self.workload.mode == "relational")
+        self.evidence.record(
+            "restore",
+            rows=len(self.workload.rows),
+            wrong_key_rejected=True,
+            encrypted_volume=True,
+            stores=len(envelopes),
+        )
+        self.evidence.record(
+            "restart", rows=len(rows), voters=len(target.data_node_ids)
+        )
+        self.evidence.record(
+            "indexes",
+            index_name=VOTER_TEXT_INDEX if indexes else "by_body",
+            rows=len(rows),
+        )
+        # These assertions were made on all stopped voters before the cold
+        # open. In particular both Raft and QuePaxa verified the apply and
+        # consensus logs separately from the table envelopes.
+        self.evidence.record(
+            "journals", groups=len(topology[1]), voters=len(target.data_node_ids)
+        )
+        self.evidence.record(
+            "artifacts",
+            groups=len(topology[1]),
+            kind="graph_dense_sparse" if indexes else "relational_secondary",
+        )
+        if target.backend == "raft":
+            # Keep normal retention through restore and cold recovery. The
+            # rolling rewrap restarts every voter before the small learner
+            # workload needs a fresh encrypted checkpoint on each range.
+            target.process_env["ANTFLY_RAFT_CHECKPOINT_ENTRIES"] = "1"
+        original = self._roll(
+            target, session, topology, rows, markers, indexes, primary_ids
+        )
+        if target.backend == "raft":
+            from raft_migration_checkpoints import prime_raft_checkpoints as prime
+        else:
+            from quepaxa_migration_checkpoints import prime_quepaxa_checkpoints as prime
+        restored_rows = len(rows)
+        rows, markers, receipts = prime(
+            target, session, self.workload.table, topology, rows, markers
+        )
+        assert len(receipts) == len(topology[1])
+        assert {receipt["group"] for receipt in receipts} == topology[1]
+        assert all(receipt["index"] > 0 for receipt in receipts)
+        assert len({receipt["sha256"] for receipt in receipts}) == len(receipts)
+        if indexes:
+            indexes.check_graph(target, indexes.redirected)
+        donors = {receipt["node"] for receipt in receipts}
+        assert donors <= set(target.data_node_ids)
+        self.evidence.record(
+            "checkpoints",
+            groups=len(receipts),
+            priming_rows=len(rows) - restored_rows,
+            sha256=backup.canonical_json_sha256(receipts),
+        )
+        departing = max(
+            set(target.data_node_ids) - donors, default=max(target.data_node_ids)
+        )
+        self._replace(
+            target,
+            session,
+            topology,
+            rows,
+            markers,
+            departing,
+            indexes,
+            original,
+            schema_version,
+        )
+
+    def _stop_for_rewrap(self, target, topology, rows, index, indexes, controller):
+        node = target.data_node_ids[index]
+        live = tuple(i for i in range(len(target.data_node_ids)) if i != index)
+        progress = []
+        for attempt in range(4):
+            controller.before = controller.observe()
+            process = target.data_procs[index]
+            assert process.poll() is None, ("voter exited before stop", node)
+            if attempt == 0:
+                # Exercise abrupt loss even when no recovery is needed.
+                process.kill()
+                process.wait(timeout=10)
+            else:
+                # Imported LSM posting sidecars need not own mutation
+                # authority. Their writer can publish the authenticated
+                # extent at drain even when idle publication is ineligible.
+                process.send_signal(signal.SIGTERM)
+                status = process.wait(timeout=30)
+                assert status == 0, ("voter drain failed", node, status)
+            backup._assert_group_local_rows(
+                target, topology, rows, voters=live, consistency="read_index"
+            )
+            if not indexes:
+                return
+            notes = {}
+            pending = indexes.audit(target, topology[1], [node], recovery_notes=notes)
+            if not pending:
+                # A changed CURRENT alone is insufficient. Re-audit the
+                # complete stopped store and every previously pending WAL.
+                assert all(moved() for moved in progress), (
+                    "vector writer did not recover",
+                    node,
+                )
+                return
+            # Only the native writer may recover an authenticated suffix.
+            # Reopen this voter and exercise its index paths before draining.
+            assert attempt < 3, (
+                "uncommitted vector WALs",
+                node,
+                len(pending),
+                [
+                    (
+                        wal.name,
+                        wal.with_name("AUTHORITY").is_file(),
+                        any(p.name.startswith(".repair-shadow-") for p in wal.parents),
+                        notes[wal],
+                    )
+                    for wal in sorted(pending)[:6]
+                ],
+            )
+            progress.append(backup._vector_writer_progress(pending))
+            target.restart_crashed_node(metadata=False, index=index)
+            backup._assert_group_local_rows(
+                target, topology, rows, consistency="read_index"
+            )
+            indexes.check(
+                target,
+                topology[1],
+                indexes.redirected,
+                receiver=(node, target.data_api_urls[index]),
+            )
+
+    def _roll(self, target, session, topology, rows, markers, indexes, primary_ids):
+        import shutil
+
+        setting = f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"
+        predecessor = Path(target.process_env[setting])
+        successor = keyring(target.root / "successor.json", "successor")
+        history = target.root.parent / "retained-voter"
+        voter_ids = tuple(target.data_node_ids)
+        identities = set()
+        private = set()
+        live = {
+            str(group): dict(
+                voters=list(map(str, voter_ids)), quorum=len(voter_ids) // 2 + 1
+            )
+            for group in sorted(topology[1])
+        }
+        for index, node in enumerate(voter_ids):
+            authority = (
+                partial(self._cancelled_receipts, target, session, only=node)
+                if self.cancelled_groups
+                else None
+            )
+            controller = _RollingRewrap(target, node, live, authority)
+            self._stop_for_rewrap(target, topology, rows, index, indexes, controller)
+            replica = target._data_volume(node) / f"data-{node}-replicas"
+            backup.assert_voter_no_cleartext(replica.parent, node, markers)
+            if index == 0:
+                # A complete stopped replica is an independent recovery
+                # obligation even after every serving envelope has changed.
+                shutil.copytree(replica, history, symlinks=True)
+            cancelled = self.cancelled_groups.get(node, frozenset())
+            assert cancelled.isdisjoint(topology[1])
+            groups = sorted(cancelled.union(topology[1]))
+            stores, invoke = backup._rewrap_stopped_groups(
+                target,
+                replica,
+                groups,
+                predecessor,
+                successor,
+                operate=partial(controller.operate, replica, predecessor, successor),
+            )
+            assert len(stores) == 1 + 2 * len(groups)
+            for name, receipt in stores.items():
+                group = name.split("/", 1)[0]
+                active = group not in {f"group-{value}" for value in cancelled}
+                (identities if active else private).add(receipt["store_id"])
+            try:
+                copies, _ = self._audit(target, successor, invoke)
+            except AssertionError as error:
+                raise AssertionError(
+                    ("voter inventory", node, sorted(topology[1]), sorted(cancelled))
+                ) from error
+            if index == 0:
+                donor = replica.resolve(strict=True)
+                history_manifest = copies
+            controller.during = controller.observe(offline=node)
+            target.voter_primary_keyrings[node] = successor
+            target.restart_crashed_node(metadata=False, index=index)
+            backup._assert_group_local_rows(
+                target, topology, rows, consistency="read_index"
+            )
+            controller.observe(rejoin=True)
+            controller.finish()
+
+        assert identities == primary_ids, "rewrap changed the active store identities"
+        assert len(private) == 2 * sum(map(len, self.cancelled_groups.values()))
+        assert private.isdisjoint(identities)
+        target.process_env[setting] = str(successor)
+        self.evidence.record(
+            "rewrap",
+            scope="session_table_journal",
+            stores=len(identities),
+            store_ids_sha256=backup.canonical_json_sha256(sorted(identities)),
+            cancelled_stores=len(private),
+            predecessor="migration",
+            successor="successor",
+        )
+        saved_groups = sorted(
+            set(topology[1]).union(self.cancelled_groups.get(voter_ids[0], ()))
+        )
+        self._retire(
+            target,
+            saved_groups,
+            history.resolve(strict=True),
+            predecessor,
+            successor,
+            identities | private,
+            donor,
+            history_manifest,
+        )
+        return identities | private
+
+    @staticmethod
+    def _audit(target, successor, invoke):
+        copies = json.loads(invoke("--inventory-profile", "rotated"))["copies"]
+        roots = [
+            Path(row["path"]).parent
+            for row in copies
+            if row["format"] == "directory_key"
+            and Path(row["path"]).parent.name != "change_journal"
+        ]
+        assert roots
+        inventory, report = backup._audit_rotated_copies(
+            target, copies, roots, successor, "migration", predecessor=True
+        )
+        qualify_directory_inventory(
+            SCRIPTS, inventory, roots, report, "migration", blocked=False
+        )
+        return copies, report
+
+    def _retire(
+        self,
+        target,
+        groups,
+        history,
+        predecessor,
+        successor,
+        live,
+        donor,
+        history_manifest,
+    ):
+        identity = (history / "root_identity.checkpoint").read_bytes()
+        directories = [backup._session_directory(history, identity)]
+        for group in groups:
+            directories.extend(
+                backup._table_directory_stores(history, group, identity, target.backend)
+            )
+        retained = {}
+        pins = {}
+        for store, owner in directories:
+            before = backup._verify_directory_key(
+                target.cli_binary, store, owner, predecessor, "migration"
+            )
+            backup._verify_directory_key(
+                target.cli_binary,
+                store,
+                owner,
+                successor,
+                None,
+                require_unavailable=True,
+            )
+            assert before["store_id"] in live
+            retained[before["store_id"]] = before["sha256"]
+            pins[store / "directory.key"] = before["sha256"]
+        assert len(retained) == len(directories)
+        # The ciphertext and owner identities on this independent copy have
+        # not changed. Restore the original envelope pins, including those
+        # on each dependent WAL control and index, before testing retirement.
+        copies = backup._rebase_copies(history_manifest, donor, history)
+        assert len(copies) == len(history_manifest)
+        roots = []
+        for row in copies:
+            if row["format"] == "directory_key":
+                path = Path(row["path"])
+                assert row["sha256"] != pins[path]
+                row["sha256"] = pins[path]
+                if path.parent.name != "change_journal":
+                    roots.append(path.parent)
+            if "envelope" in row:
+                row["envelope_sha256"] = pins[Path(row["envelope"])]
+        assert {
+            Path(row["path"]) for row in copies if row["format"] == "directory_key"
+        } == pins.keys()
+        inventory, blocked = backup._audit_rotated_copies(
+            target, copies, roots, predecessor, "migration"
+        )
+        qualify_directory_inventory(
+            SCRIPTS, inventory, roots, blocked, "migration", blocked=True
+        )
+        dependent = {
+            row["ref"] for row in blocked["copies"] if row["status"] == "requires_key"
+        }
+        assert dependent == {row["ref"] for row in copies}
+        self.evidence.record(
+            "retained",
+            dependencies=len(retained),
+            key_reference="migration",
+            sha256=backup.canonical_json_sha256(retained),
+        )
+        recovered, invoke = backup._rewrap_stopped_groups(
+            target,
+            history,
+            groups,
+            predecessor,
+            successor,
+            operate=partial(
+                operate_detached,
+                target,
+                history,
+                donor,
+                predecessor,
+                successor,
+                inventory,
+            ),
+            detached=True,
+        )
+        assert {row["store_id"] for row in recovered.values()} == set(retained)
+        assert all(
+            retained[row["store_id"]] != row["sha256"] for row in recovered.values()
+        )
+        _, report = self._audit(target, successor, invoke)
+        assert {row["ref"] for row in report["copies"]} == dependent
+        self.evidence.record(
+            "retirement",
+            blocked_before_rewrap=len(dependent),
+            verified_copies=len(report["copies"]),
+        )
+
+    def _replace(
+        self,
+        target,
+        session,
+        topology,
+        rows,
+        markers,
+        departing,
+        indexes,
+        original,
+        schema_version,
+    ):
+        drain = backup._VoterDrain(target, topology[1])
+        incoming = target.data_node_ids.stop
+        with ExitStack() as stack:
+            url, _, proc = drain.replace_voter(stack, 0, departing)
+            assert drain.survivors == set(target.data_node_ids) - {departing} | {
+                incoming
+            }
+            if target.backend == "quepaxa":
+                roots = target._replacement_roots(
+                    set(target.data_node_ids) | {incoming}
+                )
+                for group in topology[1]:
+                    target._assert_activation(
+                        group, set(target.data_node_ids), drain.survivors, roots
+                    )
+            stopped = target.data_procs[target.data_node_ids.index(departing)]
+            stopped.kill()
+            stopped.wait(timeout=10)
+
+            # Probe the same four restored rows and one checkpoint sentinel.
+            # Rewriting only the sentinel leaves the graph and vector controls
+            # unchanged, regardless of how many priming batches were required.
+            baseline = set(self.workload.rows) | {"new"}
+            sentinel = min(rows.keys() - baseline)
+            retired = rows[sentinel]["body"]
+            index_name = VOTER_TEXT_INDEX if indexes else "by_body"
+
+            def verify(endpoint, *, changed=()):
+                backup._assert_local_rows_at(
+                    target,
+                    target.last_metadata_snapshots[0],
+                    [endpoint.removesuffix(backup.ANTFLY_PUBLIC_API_ROOT)],
+                    topology,
+                    rows,
+                    consistency="read_index",
+                )
+                if indexes:
+                    # Row and graph readiness do not establish publication of
+                    # the learner's dense checkpoint. Check the serving API and
+                    # wait for its own files before either forced stop. The
+                    # offline audit still authenticates every checkpoint member.
+                    indexes.check(
+                        target,
+                        topology[1],
+                        indexes.redirected,
+                        receiver=(incoming, endpoint),
+                    )
+                # Local primary reads do not establish index publication.
+                expected = baseline | {sentinel} | set(changed)
+                return _probe_voter_indexes(
+                    session,
+                    endpoint,
+                    target.last_metadata_snapshots[0],
+                    topology,
+                    self.workload.table,
+                    {key: rows[key] for key in sorted(expected)},
+                    schema_version=schema_version,
+                    absent=(retired,) if changed else (),
+                )
+
+            initial, initial_local_groups = verify(url)
+            proc.kill()
+            proc.wait(timeout=10)
+
+            def audit(probes):
+                backup.assert_voter_no_cleartext(
+                    target._data_volume(incoming), incoming, probes
+                )
+                keys = {
+                    Path(value): json.loads(Path(value).read_bytes())["active"]
+                    for key, value in target.process_env.items()
+                    if key
+                    in (
+                        "ANTFLY_RAFT_PRIMARY_KEYRING",
+                        "ANTFLY_RAFT_WAL_KEYRING",
+                        "ANTFLY_RAFT_DATA_KEYRING",
+                    )
+                }
+                inventory = []
+                stores = backup._assert_table_protection(
+                    target,
+                    topology[1],
+                    probes,
+                    selected_nodes=(incoming,),
+                    inventory=inventory,
+                    raft_key_ids=keys,
+                    quepaxa_epoch=2,
+                )
+                # One session and one apply root. Each group has a table,
+                # change journal, apply projection and consensus WAL.
+                assert len(stores) == 2 + 4 * len(topology[1])
+                assert original.isdisjoint(stores.values())
+                primary = Path(
+                    target.process_env[
+                        f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"
+                    ]
+                )
+                assert sum(
+                    Path(ring) == primary for _, _, ring, _ in inventory
+                ) == 1 + 2 * len(topology[1])
+                assert json.loads(primary.read_bytes())["active"] == "successor"
+                if indexes:
+                    indexes.audit(target, topology[1], (incoming,))
+                return stores
+
+            admitted = audit(markers)
+            self.evidence.record(
+                "replacement",
+                departing=departing,
+                incoming=incoming,
+                groups=len(topology[1]),
+                stores=len(admitted),
+                index_name=index_name,
+                indexed_rows=len(initial),
+                local_index_groups=initial_local_groups,
+                sha256=backup.canonical_json_sha256(admitted),
+            )
+            # Each range must advance while the new voter is down. A local
+            # read of only the pre-restart rows cannot demonstrate rejoin.
+            missed = range_rows("offline")
+            assert missed.keys().isdisjoint(rows)
+            updates = missed | {sentinel: {"body": "rewritten" + secrets.token_hex(24)}}
+            index = target.data_node_ids.index(departing)
+            for key, row in updates.items():
+                backup._batch_cluster_docs_when_writable(
+                    target,
+                    session,
+                    self.workload.table,
+                    inserts={key: row},
+                    offline_data=(index,),
+                )
+            backup._assert_group_local_rows(
+                target,
+                topology,
+                updates,
+                voters=tuple(i for i in range(3) if i != index),
+                consistency="read_index",
+            )
+            rows = rows | updates
+            cold, _, rejoined = stack.enter_context(target.additional_data_frontend())
+            indexed, rejoined_local_groups = verify(cold, changed=missed)
+            rejoined.kill()
+            rejoined.wait(timeout=10)
+            probes = [
+                marker
+                for row in updates.values()
+                for marker in backup._retained_row_markers(row)
+            ]
+            recovered = audit([*markers, *probes])
+            assert recovered == admitted
+            self.evidence.record(
+                "rejoin",
+                node=incoming,
+                rows=len(rows),
+                missed=len(missed),
+                index_name=index_name,
+                indexed_rows=len(indexed),
+                local_index_groups=rejoined_local_groups,
+                missed_indexed=len(missed.keys() & set(indexed)),
+                retired_body_absent=True,
+                sha256=backup.canonical_json_sha256(recovered),
+            )

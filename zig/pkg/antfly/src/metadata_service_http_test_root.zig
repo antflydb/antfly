@@ -28,6 +28,8 @@ test {
     _ = @import("api/schema_validation/plan_builder.zig");
     _ = @import("metadata/schema_validation/plan.zig");
     _ = @import("metadata/schema_validation/attestation.zig");
+    _ = @import("metadata/detached_proof.zig");
+    _ = @import("metadata/standalone_native_owner.zig");
     _ = @import("metadata/schema_validation/bootstrap.zig");
     _ = @import("api/logical_replication_publisher_attestation.zig");
     _ = @import("system_catalog/replication/installation.zig");

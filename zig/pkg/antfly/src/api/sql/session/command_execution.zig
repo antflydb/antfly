@@ -66,7 +66,7 @@ pub const Controller = struct {
     }
     fn validateConnection(self: Controller, a: A, database: ?[]const u8) !?@import("../catalog/relation_lifetimes.zig").Owner {
         if (self.request_context) |context| context.sql_relation_owner = null;
-        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, if (self.request_context) |context| context.* else .{});
+        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, if (self.request_context) |context| context.* else self.port.journalContext());
         defer connection.deinit();
         if (database) |name| if (!std.mem.eql(u8, connection.value.database, name)) return error.SqlConnectionChanged;
         if (connection.value.state == .beginning or connection.value.state == .uncertain) return error.SqlConnectionBusy;
@@ -635,16 +635,33 @@ pub const Request = struct {
         try std.json.Stringify.value(body, .{}, &writer.writer);
         var digest: [32]u8 = undefined;
         writer.hasher.final(&digest);
-        self.loan = try owner.take(server.alloc, digest);
-        errdefer self.finish() catch {};
-        const io = server.embedding_provider_runtime.io;
-        try self.loan.?.bind(io, lease);
-        var current = try owner.load(server.alloc);
-        defer current.deinit();
-        if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?source.Ticket, self.loan.?.ticket))) return error.SqlConnectionBusy;
-        self.signal.expires_at_ms.store(current.value.registration.lease.expires_at_ms, .release);
-        try lease.bindSignal(io, self.loan.?.ticket.command, &self.signal);
+        const taken = try owner.take(server.alloc, digest);
+        try self.bindTaken(server.alloc, server.embedding_provider_runtime.io, lease, taken);
         return true;
+    }
+
+    /// TAKE has consumed the permit. Until liveness is bound, this call
+    /// alone owns FINISH. A caller's deferred cleanup must never repeat a
+    /// lost publication or mark a statement failed before it was admitted.
+    pub fn bindTaken(self: *Request, a: A, io: std.Io, lease: *admission.Lease, taken: Loan) !void {
+        std.debug.assert(self.loan == null);
+        var loan = taken;
+        self.bindSignal(a, io, lease, &loan) catch |err| {
+            loan.finish(a) catch |finish_err| {
+                if (@import("antfly_local_sources").sql_errors.isUnknownOutcome(finish_err) or finish_err == error.SourceOutcomeUnresolved) return finish_err;
+            };
+            return err;
+        };
+        self.loan = loan;
+    }
+
+    fn bindSignal(self: *Request, a: A, io: std.Io, lease: *admission.Lease, loan: *Loan) !void {
+        try loan.bind(io, lease);
+        var current = try loan.controller.load(a);
+        defer current.deinit();
+        if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?source.Ticket, loan.ticket))) return error.SqlConnectionBusy;
+        self.signal.expires_at_ms.store(current.value.registration.lease.expires_at_ms, .release);
+        try lease.bindSignal(io, loan.ticket.command, &self.signal);
     }
     pub fn attach(self: *Request, context: @import("antfly_local_sources").api_operation.RequestContext) @import("antfly_local_sources").api_operation.RequestContext {
         std.debug.assert(self.loan != null);

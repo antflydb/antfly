@@ -20,12 +20,13 @@ import os
 import secrets
 import sys
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, call as mock_call
 
 import pytest
 
-from recovery.evidence import canonical_json_sha256
+from recovery.evidence import VerificationError, canonical_json_sha256
 from recovery.lifecycle import advance
 
 
@@ -682,6 +683,42 @@ def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
         step()
     assert path.read_bytes() == receipt
     table.rewrap_key.assert_called_once()
+
+
+@pytest.mark.parametrize("role", ["active", "retired"])
+def test_fleet_inspection_rejects_unaccounted_key_claims(rewrap_table, role):
+    from recovery import managed
+
+    active = rewrap_table.key_dependencies.return_value
+    retired = deepcopy(active)
+    retired["file_wrapping_key_id"] = "previous"
+    pair = retired["key_dependencies"]
+    pair["file"]["key_reference"] = "previous"
+    pair["file_envelope_sha256"] = "76" * 32
+    rewrap_table.retired_key_dependencies.return_value = retired
+    rewrap_table.policy.return_value["retired_generations"] = dict(
+        files=[
+            dict(
+                version=None,
+                keys=dict(
+                    file_id=bytes.fromhex(active["file_id"]),
+                    file_cipher="aes256_gcm",
+                    file_envelope_sha256=bytes.fromhex("76" * 32),
+                    file_wrapping_key_id="previous",
+                    field_wrapping_key_id="old",
+                ),
+            )
+        ]
+    )
+    files = rewrap_table.file_inventory.return_value["file_generations"]
+    files[0]["version"] = "bb" * 16
+    files.append(dict(role="retired", presence="file", version=None))
+    secret = secrets.token_bytes(32)
+    observed = managed._collect("docs", rewrap_table, secret, {})
+    assert observed["retired"][0]["key_dependencies"] == pair
+    (active if role == "active" else retired)["wrapping_key_id"] = "unaccounted"
+    with pytest.raises(ValueError, match="unexpected key claim"):
+        managed._collect("docs", rewrap_table, secret, {})
 
 
 def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
@@ -2208,6 +2245,7 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
         {"stage_id": None},
         {"stage_id": "incomplete"},
         {"stage_id": "bf" * 16},
+        {"operation_id": "de" * 16},
         {"table_id": 7},
         {"state": "copying", "file_sha256": None},
         {"state": "copying"},
@@ -3493,7 +3531,7 @@ def mock_fleet(tmp_path):
         for name in ("left", "right")
     ]
 
-    def call(*flags):
+    def call(*flags, before_reclaim=None):
         plan.write_text(json.dumps(dict(version=1, members=rows)))
         return managed_fleet.run(
             [
@@ -3504,7 +3542,8 @@ def mock_fleet(tmp_path):
                 "--state-dir",
                 str(state),
                 *flags,
-            ]
+            ],
+            before_reclaim=before_reclaim,
         )
 
     return call, rows, state
@@ -5205,8 +5244,9 @@ def test_resume_checks_cancellation_intent_after_blocking_read(
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("boundary", ["intent", "refresh"])
 def test_retirement_rechecks_authority_after_reading_unlink_intent(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, boundary
 ):
     from recovery import lifecycle
 
@@ -5231,9 +5271,19 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     def read_receipt(*args, **kwargs):
         nonlocal revoked
         receipt = load(*args, **kwargs)
-        if receipt["phase"] == "reclaiming":
+        if boundary == "intent" and receipt["phase"] == "reclaiming":
             revoked = True
         return receipt
+
+    approved = False
+
+    def approve():
+        nonlocal revoked, approved
+        # Membership still agrees, but the last approval wait can outlive
+        # this invocation's authority to operate on the local mount.
+        if boundary == "refresh" and approved:
+            revoked = True
+        approved = True
 
     def check():
         if revoked:
@@ -5242,7 +5292,13 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     monkeypatch.setattr(lifecycle, "_load", read_receipt)
     with pytest.raises(ValueError, match="authority changed"):
         advance(
-            db, plan, path, operator_secret=secret, reclaim=True, check_current=check
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            reclaim=True,
+            check_current=check,
+            before_reclaim=approve,
         )
     table.reclaim_retired_file.assert_not_called()
     assert json.loads(path.read_text())["phase"] == "reclaiming"
@@ -6323,6 +6379,7 @@ def interrupted_migration(tmp_path):
         "duplicate",
         "changed_before_cleanup",
         "stage_changed_before_cleanup",
+        "controller_owned",
     ],
 )
 def test_cancel_copy_requires_exact_unverified_reservation(
@@ -6352,6 +6409,7 @@ def test_cancel_copy_requires_exact_unverified_reservation(
         job.update(
             {
                 "verified": {"state": "verified"},
+                "controller_owned": {"operation_id": "de" * 16},
                 "digest": {"file_sha256": "ee" * 32},
                 "source": {"source_sha256": "bb" * 32},
                 "file_id": {"file_id": "cd" * 16},
@@ -8046,17 +8104,59 @@ def test_approved_pin_only_admits_its_original_step(
     assert (path.read_bytes() if path.exists() else None) == before
 
 
-@pytest.mark.parametrize("verify_phase", [None, "verified"])
-def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase):
+def test_observed_lifecycle_checkpoint_is_only_for_preview(tmp_path, monkeypatch):
     from recovery import lifecycle
 
-    plan = dict(
-        operation="retire",
-        table="docs",
-        expected_file_id="cc" * 16,
-        version=None,
-        envelope_sha256="ee" * 32,
+    plan = rotation()
+    path = tmp_path / "checkpoint"
+    secret = secrets.token_bytes(32)
+    store = {"id": "one"}
+    kwargs = {"operator_secret": secret, "store": store}
+    intent = dict(
+        lifecycle._initial(plan, "rotate", store, checkpoint=path),
+        phase="cancelling",
     )
+    original = lifecycle._checkpoint_bytes(intent, secret)
+    path.write_bytes(original)
+    path.chmod(0o600)
+    observed = lifecycle.CheckpointPin(path)
+    assert advance(
+        None, plan, path, dry_run=True, cancel=True, checkpoint_pin=observed, **kwargs
+    ) == dict(intent, requested_action="cancel")
+
+    # A dry-run pin records the file generation. It has never admitted a
+    # resume action, even when the file has not changed since the preview.
+    db, af = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    with pytest.raises(ValueError, match="lifecycle step was not admitted"):
+        lifecycle.advance_offline(
+            tmp_path,
+            {},
+            {},
+            plan,
+            path,
+            check_current=lambda: None,
+            checkpoint_pin=observed,
+            **kwargs,
+        )
+    af.open.assert_not_called()
+    with pytest.raises(ValueError, match="lifecycle step was not admitted"):
+        advance(db, plan, path, checkpoint_pin=observed, **kwargs)
+    assert not db.mock_calls
+    assert path.read_bytes() == original
+
+
+def verified_retirement_checkpoint(tmp_path):
+    from recovery import lifecycle
+
+    plan = {
+        "operation": "retire",
+        "table": "docs",
+        "expected_file_id": "cc" * 16,
+        "version": None,
+        "envelope_sha256": "ee" * 32,
+    }
     secret = secrets.token_bytes(32)
     path = tmp_path / "receipt"
     store = {"id": "one"}
@@ -8068,6 +8168,42 @@ def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase)
     receipt = lifecycle._checkpoint_bytes(state, secret)
     path.write_bytes(receipt)
     path.chmod(0o600)
+    return plan, path, secret, store, state, receipt
+
+
+@pytest.mark.parametrize("action", ["cancel", "reclaim"])
+def test_offline_verification_rejects_mutating_action_before_open(
+    tmp_path, monkeypatch, action
+):
+    from recovery import lifecycle
+
+    plan, path, secret, store, _, receipt = verified_retirement_checkpoint(tmp_path)
+    af = Mock()
+    af.open.return_value = nullcontext(Mock())
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    flags = {"operator_secret": secret, "store": store, action: True}
+    with pytest.raises(ValueError, match="invalid verification phase"):
+        lifecycle.pin_for_open(plan, path, phase="verified", **flags)
+    with pytest.raises(ValueError, match="invalid verification phase"):
+        lifecycle.advance_offline(
+            tmp_path,
+            {},
+            {},
+            plan,
+            path,
+            verify_phase="verified",
+            check_current=lambda: None,
+            **flags,
+        )
+    af.open.assert_not_called()
+    assert path.read_bytes() == receipt
+
+
+@pytest.mark.parametrize("verify_phase", [None, "verified"])
+def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase):
+    from recovery import lifecycle
+
+    plan, path, secret, store, state, receipt = verified_retirement_checkpoint(tmp_path)
     pin = lifecycle.pin_for_open(
         plan,
         path,
@@ -8091,23 +8227,15 @@ def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase)
     assert path.read_bytes() == receipt
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_LIBRARY"), reason="requires native library"
-)
-@pytest.mark.parametrize(
-    "relational", [False, True], ids=["document", "released-column"]
-)
-def test_native_lifecycle_resumes_after_lost_publication(
-    tmp_path, monkeypatch, relational
-):
-    """Crash after the engine commits but before the coordinator records it."""
-    import managed_lifecycle
+def managed_operation_fixture(tmp_path, monkeypatch, relational):
+    """Same released-column export and document source for each CLI."""
+    from types import SimpleNamespace
     import antfly_embedded as af
 
     monkeypatch.syspath_prepend(
         Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
     )
-    from test_protected_tables import _column_schemas, _proof, released_column_export
+    from test_protected_tables import _column_schemas, released_column_export
 
     secret = secrets.token_bytes(32)
     options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
@@ -8168,6 +8296,44 @@ def test_native_lifecycle_resumes_after_lost_publication(
     operator.write_bytes(secret)
     config = tmp_path / "options.json"
     config.write_text(json.dumps(options))
+    return SimpleNamespace(
+        secret=secret,
+        options=options,
+        mount=mount,
+        roles=roles,
+        migrate=migrate,
+        count=count,
+        batch=batch,
+        root=root,
+        operator=operator,
+        config=config,
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires native library"
+)
+@pytest.mark.parametrize(
+    "relational", [False, True], ids=["document", "released-column"]
+)
+def test_native_lifecycle_resumes_after_lost_publication(
+    tmp_path, monkeypatch, relational
+):
+    """Crash after the engine commits but before the coordinator records it."""
+    import managed_lifecycle
+    import antfly_embedded as af
+
+    fixture = managed_operation_fixture(tmp_path, monkeypatch, relational)
+    from test_protected_tables import _proof
+
+    secret, options, mount, roles = (
+        fixture.secret,
+        fixture.options,
+        fixture.mount,
+        fixture.roles,
+    )
+    migrate, count, batch = fixture.migrate, fixture.count, fixture.batch
+    root, operator, config = fixture.root, fixture.operator, fixture.config
     common = [
         "--directory",
         str(root),
@@ -8555,3 +8721,295 @@ def test_fleet_member_admission_binds_approved_page(tmp_path, monkeypatch, chang
     af.open.assert_not_called()
     assert not (state / "members/0.json").exists()
     assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+
+
+@pytest.fixture
+def lifecycle_clock(monkeypatch):
+    from recovery import evidence, lifecycle
+
+    # Advance only lifecycle and verifier clocks, never pytest's process clock.
+    clock = Mock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(lifecycle, "time", clock)
+    monkeypatch.setattr(evidence, "time", clock)
+    return clock.monotonic
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf"])
+def test_fleet_invalid_timeout_never_admits_an_intent(tmp_path, seconds):
+    call, _, state = mock_fleet(tmp_path)
+    with pytest.raises(ValueError, match="invalid lifecycle timeout"):
+        call("--timeout-seconds", seconds)
+    assert not list(state.iterdir())
+
+
+def test_migration_deadline_covers_source_hash_before_intent(
+    tmp_path, monkeypatch, lifecycle_clock
+):
+    from recovery import authority
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    payload = b"x" * (512 * 1024)
+    source.write_bytes(payload)
+    plan = tmp_path / "rotate"
+    plan.write_text(
+        json.dumps(
+            dict(
+                json.loads(plan.read_text()),
+                source_sha256=hashlib.sha256(payload).hexdigest(),
+            )
+        )
+    )
+    original = authority.hash_generation
+    read = []
+
+    def hash_input(stream, size, *, deadline):
+        if size != len(payload):
+            return original(stream, size, deadline=deadline)
+        assert deadline == 101.0
+        wrapped = Mock(wraps=stream)
+
+        def expire(buffer):
+            read.append(stream.readinto1(buffer))
+            lifecycle_clock.return_value = deadline
+            return read[-1]
+
+        wrapped.readinto1.side_effect = expire
+        return original(wrapped, size, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, "hash_generation", hash_input)
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            call("--timeout-seconds", "1")
+    assert len(read) == 1 and 0 < read[0] < len(payload)
+    assert not list(state.iterdir())
+    assert call("--timeout-seconds", "1", "--dry-run")["phase"] == "planned"
+
+
+@pytest.mark.parametrize("boundary", ["open", "after_page", "staging_sync"])
+def test_managed_rotation_deadline_restarts_from_durable_intent(
+    tmp_path, monkeypatch, lifecycle_clock, boundary
+):
+    import managed_lifecycle
+
+    mock_fleet(tmp_path)
+    directory = tmp_path / "left"
+    (directory / "embedded/tables").mkdir()
+    checkpoint = tmp_path / "checkpoint"
+    db, af = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    table = db.protected_table.return_value
+    pending_rotation(table, directory)
+    args = [
+        "--directory",
+        str(directory),
+        "--operator-secret-file",
+        str(tmp_path / "secret"),
+        "--options",
+        str(tmp_path / "options"),
+        "advance",
+        "--plan",
+        str(tmp_path / "rotate"),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+
+    def page(**kwargs):
+        if boundary == "after_page":
+            lifecycle_clock.return_value = 101.0
+        return dict(
+            rows_copied=2 * table.rekey_field.call_count,
+            complete=False,
+            cancelled=False,
+            file_id=rotation()["expected_file_id"],
+        )
+
+    def open_table(name):
+        if boundary == "open":
+            lifecycle_clock.return_value = 101.0
+        return table
+
+    sync = os.fsync
+
+    def synced(fd):
+        sync(fd)
+        if boundary == "staging_sync" and table.rekey_field.called:
+            lifecycle_clock.return_value = 101.0
+
+    table.rekey_field.side_effect = page
+    db.protected_table.side_effect = open_table
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", synced)
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            managed_lifecycle.run([*args, "--timeout-seconds", "1"])
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    assert not list(tmp_path.glob(".lifecycle-*"))
+    assert table.rekey_field.call_count == int(boundary != "open")
+    # A later budget changes neither the authenticated plan nor the successor.
+    progress = managed_lifecycle.run(["--timeout-seconds", "2", *args])
+    assert progress["phase"] == "copying" and progress["file_id"] == "ab" * 16
+    assert progress["rows"] == (2 if boundary == "open" else 4)
+
+
+def test_rewrap_deadline_after_publication_settles_without_repeating(
+    tmp_path, rewrap_table, lifecycle_clock
+):
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "intent"
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+
+    def publish(*args, **kwargs):
+        publish_rewrap(rewrap_table)
+        lifecycle_clock.return_value = 101.0
+        return True
+
+    rewrap_table.rewrap_key.side_effect = publish
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        advance(db, plan, checkpoint, operator_secret=secret, deadline=101.0)
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    result = advance(db, plan, checkpoint, operator_secret=secret, deadline=102.0)
+    assert result["phase"] == "complete"
+    rewrap_table.rewrap_key.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", ["retire", "recover"])
+def test_fleet_deadline_is_shared_across_cold_verification(
+    tmp_path, monkeypatch, lifecycle_clock, kind
+):
+    call, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, kind
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    last = (state / "fleet.json").read_bytes()
+
+    def left_read(*args, **kwargs):
+        lifecycle_clock.return_value = 100.75
+
+    def right_read(*args, **kwargs):
+        lifecycle_clock.return_value = 101.0
+
+    left.verify_retired_file.side_effect = left_read
+    right.verify_retired_file.side_effect = right_read
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        call("--timeout-seconds", "1")
+    assert (state / "fleet.json").read_bytes() == last
+    assert not removals and all(path.is_file() for path in files)
+    left.verify_retired_file.side_effect = None
+    right.verify_retired_file.side_effect = None
+    expected = "verified" if kind == "retire" else "complete"
+    assert call("--timeout-seconds", "1")["phase"] == expected
+
+
+@pytest.mark.parametrize("boundary", ["intent", "removed"])
+def test_fleet_retirement_deadline_keeps_reclaim_intent(
+    tmp_path, monkeypatch, lifecycle_clock, boundary
+):
+    from recovery import lifecycle
+
+    call, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    assert call()["phase"] == "verified"
+    save = lifecycle._save
+    remove = left.reclaim_retired_file.side_effect
+
+    def saved(path, directory, progress, *args):
+        value = save(path, directory, progress, *args)
+        if (
+            boundary == "intent"
+            and progress["operation"] == "retire"
+            and progress["phase"] == "reclaiming"
+        ):
+            lifecycle_clock.return_value = 101.0
+        return value
+
+    def removed(*args, **kwargs):
+        value = remove(*args, **kwargs)
+        if boundary == "removed":
+            lifecycle_clock.return_value = 101.0
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", saved)
+        patch.setattr(left.reclaim_retired_file, "side_effect", removed)
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            call("--timeout-seconds", "1", "--reclaim")
+    for path in (state / "fleet.json", state / "members/0.json"):
+        assert json.loads(path.read_bytes())["phase"] == "reclaiming"
+    assert removals == files[: int(boundary == "removed")]
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        call("--cancel")
+    assert call("--timeout-seconds", "1", "--reclaim")["cursor"] == 1
+    assert removals == files[:1]
+    right.reclaim_retired_file.assert_not_called()
+
+
+def test_migration_deadline_keeps_exact_cancellation_after_cleanup(
+    interrupted_migration, lifecycle_clock
+):
+    step, path, job, db = interrupted_migration
+    action = dict(cancel=True, copy_file_id=job["file_id"])
+
+    def cleanup(*args, **kwargs):
+        db.pending_plaintext_migrations.return_value = []
+        lifecycle_clock.return_value = 101.0
+
+    db.cancel_plaintext_copy.side_effect = cleanup
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        step(**action, deadline=101.0)
+    intent = json.loads(path.read_bytes())
+    assert intent["phase"] == "cancelling" and intent["stage_id"] == job["stage_id"]
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        step()
+    assert step(**action, deadline=102.0)["phase"] == "cancelled"
+    db.cancel_plaintext_copy.assert_called_once()
+    db.migrate_plaintext_table.assert_called_once()
+
+
+@pytest.mark.parametrize("approval", [False, None, 1, "expired"])
+def test_fleet_reclaim_requires_fresh_positive_approval_before_unlink(
+    tmp_path, monkeypatch, lifecycle_clock, approval
+):
+    from functools import partial
+
+    offline, _, _, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch
+    )
+    gate = Mock()
+    fleet = partial(offline, before_reclaim=gate)
+    assert fleet()["cursor"] == 1
+    assert fleet()["phase"] == "verifying"
+    assert fleet()["phase"] == "verified"
+    gate.assert_not_called()
+
+    def approve():
+        if gate.call_count == 1:
+            return True
+        if approval == "expired":
+            lifecycle_clock.return_value = 101.0
+            return True
+        return approval
+
+    gate.side_effect = approve
+    failure = (
+        pytest.raises(VerificationError, match="deadline exceeded")
+        if approval == "expired"
+        else pytest.raises(ValueError, match="approval denied")
+    )
+    with failure:
+        fleet("--timeout-seconds", "1", "--reclaim")
+    assert gate.call_count == 2
+    assert not removals and all(path.is_file() for path in files)
+    left.reclaim_retired_file.assert_not_called()
+    right.reclaim_retired_file.assert_not_called()
+    gate.side_effect = None
+    gate.return_value = True
+    assert fleet("--timeout-seconds", "1", "--reclaim")["cursor"] == 1
+    assert gate.call_count == 4
+    assert removals == files[:1]

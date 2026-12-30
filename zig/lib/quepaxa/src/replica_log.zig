@@ -2117,6 +2117,21 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return hash;
         }
 
+        /// The parent anchor is certified by validateAnchor, which checks
+        /// one strictly increasing membership cut per inherited epoch. The
+        /// distance to the parent must be exactly the number of handoffs,
+        /// and the named position must be a data slot in the original epoch.
+        /// This also works after compaction, without reloading any payload.
+        pub fn immediatelyPrecedesHandoffs(self: *const Self, epoch: u64, index: u64) bool {
+            const parent = self.config.parent orelse return false;
+            const cuts = self.inherited_cuts.items;
+            if (!self.activated or !self.config.ordered_membership or epoch == 0 or epoch >= self.config.epoch or
+                index == 0 or index >= parent.index or parent.index - index != self.config.epoch - epoch or
+                cuts.len != self.config.epoch - 1 or cuts[cuts.len - 1] != parent.index) return false;
+            const first: usize = @intCast(epoch - 1);
+            return cuts[first] == index + 1 and (first == 0 or cuts[first - 1] < index);
+        }
+
         pub const CommittedPosition = struct { epoch: u64, value: u256 };
 
         /// Return the original position and digest of a retained decision.

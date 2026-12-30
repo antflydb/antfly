@@ -205,7 +205,7 @@ pub const State = struct {
         try tx.pinOwners(a, self.cuts, control, null);
         for (self.sources.values()) |source| try tx.pin(a, source);
         const Request = local.api_distributed_txn_contract.TableCommitRequest;
-        var target: Request = .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
+        var target: Request = .{ .source_producer = .ordinary, .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
         // Resolve relational UNIQUE owner claims through normal integrity
         // preparation. The private grant is a predicate-only participant,
         // never a primary mutation or a table available to the SQL binder.
@@ -234,7 +234,7 @@ pub const State = struct {
         if (table.storage_mode == .document) target.source_producer = .ordinary;
         const tables = [_]Request{
             target,
-            .{ .source_producer = target.source_producer, .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
+            tx.participant(control),
         };
         const mixed = if (table.storage_mode == .relational and x.server.cfg.deployment_mode != .standalone) blk: {
             // Gateway users have no local SQL role. The service may coordinate

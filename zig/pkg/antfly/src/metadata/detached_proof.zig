@@ -102,6 +102,10 @@ pub const Family = enum {
     quepaxa_split_cutover,
     quepaxa_successor_readiness,
     raft_return_readiness,
+    statement_owner,
+    statement_copy,
+    statement_freeze,
+    statement_ack,
     store_root_enrollment,
     raft_cohort_open,
     raft_cohort_accept,
@@ -170,6 +174,10 @@ pub const Family = enum {
             .quepaxa_split_cutover => "antfly/quepaxa-split-cutover",
             .quepaxa_successor_readiness => "antfly/quepaxa-successor-readiness",
             .raft_return_readiness => "antfly/native-raft-return-readiness",
+            .statement_owner => "antfly/statement/owner",
+            .statement_copy => "antfly/statement/copy",
+            .statement_freeze => "antfly/statement/freeze",
+            .statement_ack => "antfly/statement/ack",
             .schema_source_outbox => "antfly/schema-validation-source-outbox",
             .schema_bootstrap => "antfly/schema-validation-bootstrap",
             .schema_native => "antfly/schema-validation-native",
@@ -246,20 +254,18 @@ pub const Family = enum {
         }
     };
 
-    /// A fresh proof and its verifier must agree on the selected algorithm.
-    /// Missing enrollment cannot authorize an unverified countersignature.
-    pub fn admit(self: Family, public: ?*const signing.PqPublicKey, encoded: *const ?EncodedSignature) !?Evidence {
+    /// Neither missing input selects a historical policy. Retained readers
+    /// must resolve their activation and enrollment rules before admission.
+    pub fn admit(self: Family, public: ?*const signing.PqPublicKey, encoded: *const ?EncodedSignature) !Evidence {
         if (public) |key| return try self.require(key, encoded);
-        if (encoded.* != null) return error.Forbidden;
-        return null;
+        return error.Forbidden;
     }
 
     /// Variable-length wire fields borrow the request arena. Apply the same
     /// presence and canonical encoding rules as fixed-size proof fields.
-    pub fn admitSlice(self: Family, public: ?*const signing.PqPublicKey, encoded: ?[]const u8) !?Evidence {
+    pub fn admitSlice(self: Family, public: ?*const signing.PqPublicKey, encoded: ?[]const u8) !Evidence {
         if (public) |key| return try self.requireSlice(key, encoded);
-        if (encoded != null) return error.Forbidden;
-        return null;
+        return error.Forbidden;
     }
 
     pub fn requireSlice(self: Family, public: *const signing.PqPublicKey, encoded: ?[]const u8) !Evidence {
@@ -301,16 +307,19 @@ test "detached proof families preserve wire domains and reject substitution" {
         const encoded = try family.sign(&pq, "receipt");
         const present: ?EncodedSignature = encoded;
         const absent: ?EncodedSignature = null;
-        try std.testing.expect(try family.admit(null, &absent) == null);
+        try std.testing.expectError(error.Forbidden, family.admit(null, &absent));
         try std.testing.expectError(error.Forbidden, family.admit(&public, &absent));
         try std.testing.expectError(error.Forbidden, family.admit(null, &present));
-        try std.testing.expect(try family.admitSlice(null, null) == null);
+        try std.testing.expectError(error.Forbidden, family.admitSlice(null, null));
+        try std.testing.expectError(error.Forbidden, family.admitSlice(&public, null));
         try std.testing.expectError(error.Forbidden, family.admitSlice(null, &encoded));
         try std.testing.expectError(error.Forbidden, family.requireSlice(&public, null));
         try std.testing.expectError(error.Forbidden, family.requireSlice(&public, encoded[1..]));
         const borrowed = try family.requireSlice(&public, &encoded);
         try std.testing.expect(borrowed.encoded == &encoded);
-        const evidence = (try family.admit(&public, &present)).?;
+        const admitted = try family.admitSlice(&public, &encoded);
+        try std.testing.expect(admitted.encoded == &encoded);
+        const evidence = try family.admit(&public, &present);
         try std.testing.expectEqual(pq.key_id, evidence.keyId());
         try evidence.verify("receipt");
         try std.testing.expectError(error.Forbidden, families[(i + 1) % families.len].bind(&public, &encoded).verify("receipt"));

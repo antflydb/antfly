@@ -1318,6 +1318,10 @@ pub fn Peer(comptime Log: type) type {
                 defer self.unlockAfterMutation(protection);
                 const cfg = self.log.config;
                 const incarnation = cfg.incarnation orelse return error.ConflictingHandoff;
+                if (plan.protected_native) {
+                    if (plan.image_source != cfg.node) return error.InvalidHandoffPlan;
+                    try plan.requireCapture(raft_handoff.voterKey(self.config.key, cfg.group, cfg.node));
+                }
                 if (!cfg.ordered_membership or cfg.group != plan.source_group or cfg.epoch != plan.source_epoch or
                     cfg.application != plan.source_application or !std.mem.eql(u8, &incarnation, &plan.source_incarnation) or
                     !std.mem.eql(u64, &cfg.members, plan.source_voters))
@@ -1337,7 +1341,9 @@ pub fn Peer(comptime Log: type) type {
                 defer self.mutex.unlock(self.io);
                 break :blk try return_export.pin(self.alloc, self.log, application, destination, limits.entries);
             };
-            return capture.materialize(limits.snapshot_bytes);
+            const plan = capture.draft.plan;
+            const key = if (plan.protected_native) raft_handoff.voterKey(self.config.key, plan.source_group, plan.image_source.?) else null;
+            return capture.materializeForSource(limits.snapshot_bytes, key);
         }
 
         /// Verify the sealed log, application image and local receipts under
@@ -1899,7 +1905,7 @@ pub fn Peer(comptime Log: type) type {
                     else => return error.ApplicationDecoderUnavailable,
                 };
                 defer got.response.deinit(self.alloc);
-                if (!protocol.isMountedStatementFloor(got.message.statement_capability))
+                if (!protocol.supportsStatementDecoder(got.message.statement_capability))
                     return error.ApplicationDecoderUnavailable;
             }
         }

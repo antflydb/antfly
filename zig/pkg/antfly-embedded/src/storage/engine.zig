@@ -212,7 +212,7 @@ pub const VTable = struct {
     finishRestoreStaging: *const fn (self: *DB, alloc: std.mem.Allocator, scope: @import("db/restore_staging.zig").Digest, phase: @import("db/restore_staging.zig").Phase) Outcome(@import("db/restore_staging.zig").Digest),
     importPortableRestoreFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, options: PortableRestoreImportOptions) Outcome(void),
     importEncryptedPortableFileIntoUnpublishedEmpty: *const fn (*DB, Allocator, native.IoBorrow, std.Io.File, []const u8, u64, u64, @import("db/doc_identity.zig").Namespace, ?[32]u8) Outcome(void),
-    importPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace) Outcome(void),
+    importPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) Outcome(void),
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     search: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(types.SearchResult),
@@ -355,7 +355,7 @@ pub const VTable = struct {
     mergeDocumentsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     mergeCleanupKeysPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     repairVerifiedPrimarySnapshot: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64) Outcome(void),
-    repairVerifiedPrimarySnapshotWithKeys: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool, origin: ?@import("db/native_backup.zig").Origin) Outcome(void),
+    repairVerifiedPrimarySnapshotWithKeys: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool, origin: ?@import("db/native_backup.zig").Origin, statement: ?@import("statement_range.zig").NativeMount) Outcome(void),
     restoreSnapshotToStagedGeneration: *const fn (staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) Outcome(void),
     restoreIdentityPreservingSnapshotToStagedGeneration: *const fn (staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions, expected_namespace: @import("db/doc_identity.zig").Namespace) Outcome(void),
     openVerifiedRestoreSourceWithCancellation: *const fn (staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions, expected_namespace: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) Outcome(DB),
@@ -724,7 +724,11 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 106 resolves grouped unit evidence on the captured ranked reader.
 /// Version 107 adds bounded timeline merge pages and receiver progress.
 /// Version 108 preserves the ordered merge write versions and TTL sources.
-pub const descriptor_version: u32 = 110;
+/// Version 111 separates the typed scan projection from point hydration.
+/// Version 112 carries the caller cancellation token through portable staging.
+/// Version 113 admits per-page primary end checks and metered hydration.
+/// A retained index choice carries its authorized names and order requirement.
+pub const descriptor_version: u32 = 113;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -770,6 +774,7 @@ pub const Descriptor = extern struct {
     read_reader_request_layout: native.TypeContract,
     read_reader_filter_layout: native.TypeContract,
     read_reader_hydrated_layout: native.TypeContract,
+    read_reader_lookup_budget_layout: native.TypeContract,
     read_reader_typed_layout: native.TypeContract,
     read_reader_ordinal_view_layout: native.TypeContract,
     document_source_kind_layout: native.TypeContract,
@@ -984,6 +989,7 @@ pub fn validateDescriptor(descriptor: *const Descriptor) !void {
         !descriptor.read_reader_request_layout.matches(read_reader_request_layout) or
         !descriptor.read_reader_filter_layout.matches(read_reader_filter_layout) or
         !descriptor.read_reader_hydrated_layout.matches(read_reader_hydrated_layout) or
+        !descriptor.read_reader_lookup_budget_layout.matches(read_reader_lookup_budget_layout) or
         !descriptor.read_reader_typed_layout.matches(read_reader_typed_layout) or
         !descriptor.read_reader_ordinal_view_layout.matches(read_reader_ordinal_view_layout) or
         !descriptor.document_source_kind_layout.matches(document_source_kind_layout) or
@@ -1074,6 +1080,7 @@ pub const read_reader_filter_layout = blk: {
     @setEvalBranchQuota(100_000);
     break :blk native.TypeContract.of(@import("read_reader_values.zig").RowFilter);
 };
+pub const read_reader_lookup_budget_layout = native.TypeContract.of(@import("read_reader_values.zig").LookupBudget);
 pub const read_reader_hydrated_layout = blk: {
     @setEvalBranchQuota(100_000);
     break :blk native.TypeContract.of(@import("read_reader_values.zig").Hydrated);

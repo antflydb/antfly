@@ -57,6 +57,7 @@ class RestoreJob:
         manifest_repository_id (str | Unset): Repository ID pinned at signed native restore admission.
         manifest_mldsa_key_sha256 (str | Unset): SHA-256 of the pinned ML-DSA-87 public key.
         manifest_slhdsa_key_sha256 (str | Unset): SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+        table_manifest_sha256 (str | Unset): SHA-256 of the independent table manifest pinned at restore admission.
     """
 
     job_id: str
@@ -82,6 +83,7 @@ class RestoreJob:
     manifest_repository_id: str | Unset = UNSET
     manifest_mldsa_key_sha256: str | Unset = UNSET
     manifest_slhdsa_key_sha256: str | Unset = UNSET
+    table_manifest_sha256: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -133,6 +135,8 @@ class RestoreJob:
 
         manifest_slhdsa_key_sha256 = self.manifest_slhdsa_key_sha256
 
+        table_manifest_sha256 = self.table_manifest_sha256
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -174,6 +178,8 @@ class RestoreJob:
             field_dict["manifest_mldsa_key_sha256"] = manifest_mldsa_key_sha256
         if manifest_slhdsa_key_sha256 is not UNSET:
             field_dict["manifest_slhdsa_key_sha256"] = manifest_slhdsa_key_sha256
+        if table_manifest_sha256 is not UNSET:
+            field_dict["table_manifest_sha256"] = table_manifest_sha256
 
         return field_dict
 
@@ -233,6 +239,8 @@ class RestoreJob:
 
         manifest_slhdsa_key_sha256 = d.pop("manifest_slhdsa_key_sha256", UNSET)
 
+        table_manifest_sha256 = d.pop("table_manifest_sha256", UNSET)
+
         restore_job = cls(
             job_id=job_id,
             attempt_id=attempt_id,
@@ -257,6 +265,7 @@ class RestoreJob:
             manifest_repository_id=manifest_repository_id,
             manifest_mldsa_key_sha256=manifest_mldsa_key_sha256,
             manifest_slhdsa_key_sha256=manifest_slhdsa_key_sha256,
+            table_manifest_sha256=table_manifest_sha256,
         )
 
         restore_job.additional_properties = d

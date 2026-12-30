@@ -21,16 +21,21 @@ import os
 import threading
 from concurrent.futures import Future
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import requests
+import retained_statement_qualification as statements
 from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
 from helpers import wait_until
 from test_auth import AuthApi
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
+    _check_vector_probes,
     _create_cluster_table_when_admitted,
+    _create_external_index,
+    _create_graph_index,
     _encrypted_frozen_cluster,
     _placement_rosters,
     _quepaxa_session_keys,
@@ -45,6 +50,49 @@ from test_context_sources_auth import (
 from test_managed_raft_upgrade import record_traffic
 
 
+def _retained_row_ids(body):
+    """Read the ordered row identities before the ARP2 column blocks."""
+    # api/retained_read_page.zig writes a dictionary, cursor and row headers
+    # ahead of its typed columns. A control response is never an empty page.
+    offset = 0
+
+    def take(size):
+        nonlocal offset
+        end = offset + size
+        assert end <= len(body)
+        part = body[offset:end]
+        offset = end
+        return part
+
+    def number():
+        return int.from_bytes(take(4), "little")
+
+    def optional_blob():
+        size = number()
+        if size != 0xFFFFFFFF:
+            take(size)
+
+    assert take(4) == b"ARP\x02"
+    take(8)  # sequence
+    count, columns = number(), number()
+    for _ in range(columns):
+        take(number())
+    optional_blob()  # continuation key
+    ids = []
+    for _ in range(count):
+        ids.append(take(number()).decode("utf-8"))
+        take(12)  # row version and schema version
+        digest = take(1)[0]
+        assert digest in (0, 1, 2, 3)
+        if digest in (1, 2):
+            take(32)
+        if digest == 2:
+            take(8)
+        optional_blob()  # document
+        take(columns)  # column presence
+    return ids
+
+
 class _RemoteReads:
     """Change the gateway's own grant once an owner request is on the wire."""
 
@@ -52,12 +100,24 @@ class _RemoteReads:
         self.lock = threading.Lock()
         self.pending = None
         self.traffic = {}
+        # The recording proxy handles both halves of a single HTTP exchange
+        # on the same thread. Classify a retained reply by its request.
+        self.exchange = threading.local()
+        self.observed = set()
 
     def observe(self, index, path, body, *, reply_status=None):
+        if reply_status is None:
+            self.exchange.operation = (
+                json.loads(body)["operation"]
+                if path.endswith("/retained-read")
+                else None
+            )
         with self.lock:
             if self.pending is None:
                 return False
             match, change, done, expected_reply = self.pending
+            if self.exchange.operation is not None:
+                self.observed.add((self.exchange.operation, reply_status or 0))
             if reply_status != expected_reply or not match(path, body):
                 return False
             self.pending = None
@@ -73,6 +133,7 @@ class _RemoteReads:
     def observe_during(self, match, change, read, *, reply_status=None):
         done = Future()
         with self.lock:
+            self.observed.clear()
             self.pending = (match, change, done, reply_status)
         try:
             response = read()
@@ -88,7 +149,11 @@ class _RemoteReads:
         response, done = self.observe_during(
             match, change, read, reply_status=owner_status if at_reply else None
         )
-        assert done.done(), ("no intercepted owner read", response.status_code)
+        assert done.done(), (
+            "no intercepted owner read",
+            response.status_code,
+            sorted(self.observed),
+        )
         index, path = done.result()
         # Prove an owner actually completed the lookup or page. A proxy
         # rejection or an unrelated failed RPC is not revocation evidence.
@@ -143,6 +208,132 @@ def remote_document_cluster(request, monkeypatch, tmp_path):
         yield cluster, reads
 
 
+def _check_remote_statement(cluster, reads, request, case):
+    # Resolve placement per table. A second table need not use the same
+    # three owners as the earlier document and graph checks.
+    with requests.Session() as seed:
+        seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            cluster, seed, case.table, statements.definition(case)
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                case.table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, case.mode
+        _, groups = topology
+        (group,) = groups
+        owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
+        (gateway,) = set(cluster.data_node_ids) - owners
+        gateway_url = cluster.data_api_urls[cluster.data_node_ids.index(gateway)]
+        _seed_cluster_docs_when_writable(
+            cluster, seed, case.table, case.rows, sync_level="full_index"
+        )
+
+    api = AuthApi(gateway_url, cluster)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = f"sql_{case.mode}"
+    _create_user(api, reader, [(case.table, "read")])
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    key = api.post(keys, {"name": "retained"})
+    control = api.post(keys, {"name": "control"})
+    prefix = f"/internal/v1/groups/{group}/tables/"
+
+    def first_page(path, _body):
+        # The participant URL contains the routed storage name. Select the
+        # first next RPC on this table's sole group, then check the exact
+        # three row identities on the fresh and intercepted reply pages.
+        return (
+            path.startswith(prefix)
+            and path.endswith("/retained-read")
+            and reads.exchange.operation == "next"
+        )
+
+    def owner_page(path, body):
+        return first_page(path, body) and sorted(_retained_row_ids(body)) == sorted(
+            case.rows
+        )
+
+    def fetch():
+        return statements.fetch(api, case, key)
+
+    def ready():
+        result = fetch()
+        if result.status_code in (409, 503) and result.json().get("retryable") is True:
+            return None
+        return statements.allowed(case, result)
+
+    def regrant():
+        statements.withdraw(api, permissions, case)
+        api.post(permissions, statements.grant(case))
+
+    def withdraw():
+        api.delete(f"{keys}/{key['key_id']}")
+
+    def intercept(change):
+        result = reads.during(owner_page, change, fetch, 200, "POST", at_reply=True)
+        return statements.denied(case, result, 403)
+
+    initial = wait_until(ready, timeout_s=30)
+    assert initial is not None, case.mode
+    # Hold the first page request after the owner issued a cursor but
+    # before it reads any rows. Overwrite an existing key while the same
+    # bearer remains authorized. A fresh statement must see the new value.
+    target = next(iter(case.rows))
+    updated = replace(case, rows=case.rows | {target: case.later})
+    writes = []
+
+    def overwrite():
+        response = api.request_raw(
+            "POST",
+            f"/tables/{case.table}/batch",
+            json={"inserts": {target: case.later}, "sync_level": "full_index"},
+            allow_redirects=False,
+            timeout=10,
+        )
+        assert response.status_code in (200, 201), response.status_code
+        receipt = response.json()
+        assert receipt["status"] == "committed" and receipt["inserted"] == 1
+        assert not receipt.get("failure") and not receipt.get("failed")
+        writes.append(response)
+
+    held = reads.during(first_page, overwrite, fetch, 200, "POST")
+    statements.allowed(case, held)
+    assert case.later["body"] not in held.text
+    fresh = reads.during(owner_page, lambda: None, fetch, 200, "POST", at_reply=True)
+    statements.allowed(updated, fresh)
+    assert case.rows[target]["body"] not in fresh.text
+
+    replaced = intercept(regrant)
+    restored = statements.allowed(updated, fetch())
+    revoked = intercept(withdraw)
+    retry, dispatched = reads.observe_during(
+        lambda path, _: path.startswith(prefix) and path.endswith("/retained-read"),
+        lambda: None,
+        fetch,
+    )
+    statements.denied(case, retry, 401)
+    assert not dispatched.done(), case.mode
+    current = statements.allowed(updated, statements.fetch(api, case, control))
+    (write,) = writes
+    _record_revocation(
+        request, f"remote-sql-same-key-{case.mode}", initial, write, held, fresh
+    )
+    _record_revocation(
+        request,
+        f"remote-sql-{case.mode}",
+        initial,
+        replaced,
+        restored,
+        revoked,
+        retry,
+        current,
+    )
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_remote_document_grant_revocation(
     remote_document_cluster, record_property, request
@@ -152,6 +343,7 @@ def test_remote_document_grant_revocation(
     orders = "remote_orders"
     visible = {"title": "protected gold marker", "tier": "gold"}
     hidden = {"title": "protected silver marker", "tier": "silver"}
+    vectors = {"doc-a": [1.0, 0.0, 0.0], "doc-b": [0.0, 1.0, 0.0]}
     with requests.Session() as seed:
         seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _create_cluster_table_when_admitted(cluster, seed, orders, {"num_shards": 1})
@@ -161,16 +353,7 @@ def test_remote_document_grant_revocation(
             ),
             timeout_s=90,
         )
-        _seed_cluster_docs_when_writable(
-            cluster,
-            seed,
-            orders,
-            {
-                "order-a": {"customer_tier": "gold", "body": "shipment"},
-                "order-b": {"customer_tier": "silver", "body": "shipment"},
-            },
-            sync_level="full_text",
-        )
+        _create_graph_index(seed, cluster.data_api_urls[0], orders)
         _create_cluster_table_when_admitted(cluster, seed, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(
@@ -183,16 +366,51 @@ def test_remote_document_grant_revocation(
         (group,) = groups
         owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
         (gateway,) = set(cluster.data_node_ids) - owners
+        gateway_url = cluster.data_api_urls[cluster.data_node_ids.index(gateway)]
+        _create_external_index(cluster, seed, table, "dense", {"dimension": 3})
         _seed_cluster_docs_when_writable(
             cluster,
             seed,
             table,
-            {"doc-a": visible, "doc-b": hidden},
-            sync_level="full_text",
+            {
+                key: {**row, "_embeddings": {"dense": vectors[key]}}
+                for key, row in (("doc-a", visible), ("doc-b", hidden))
+            },
+            sync_level="full_index",
+        )
+        # The gateway may own the source, but never the foreign documents.
+        # Keep both targets on one owner page and publish the graph and text
+        # projections before the first reader request.
+        edges = [
+            {"target": key, "metadata": {"target_table": table}}
+            for key in ("doc-a", "doc-b")
+        ]
+        _seed_cluster_docs_when_writable(
+            cluster,
+            seed,
+            orders,
+            {
+                "order-a": {
+                    "customer_tier": "gold",
+                    "body": "shipment",
+                    "_edges": {"links": {"cites": edges}},
+                },
+                "order-b": {"customer_tier": "silver", "body": "shipment"},
+            },
+            sync_level="full_index",
+        )
+        # Observe both postings through this gateway before installing grant
+        # changes. No retries are allowed around the release checks below.
+        _check_vector_probes(
+            cluster,
+            seed,
+            table,
+            [("dense", vector, key) for key, vector in vectors.items()],
+            apis=[gateway_url],
         )
 
     # Basic accounts and their derived keys are scoped to the serving listener.
-    api = AuthApi(cluster.data_api_urls[cluster.data_node_ids.index(gateway)], cluster)
+    api = AuthApi(gateway_url, cluster)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     reader = "remote_reader"
     _create_user(api, reader, [(table, "read"), (orders, "read")])
@@ -231,12 +449,66 @@ def test_remote_document_grant_revocation(
         "limit": 5,
     }
 
+    # The second key wins by vector distance. A gold-only grant must
+    # replace that winner before the one-result limit is applied.
+    embedding_query = {
+        "embeddings": {"dense": [0.25, 1.0, 0.0]},
+        "indexes": ["dense"],
+        "fields": ["title", "_embeddings.dense"],
+        "limit": 1,
+    }
+
+    def projected_winner(page, owner_rows):
+        key = "doc-b" if "doc-b" in owner_rows else "doc-a"
+        hits = page["hits"]["hits"]
+        return (
+            len(hits) == 1
+            and hits[0]["_id"] == key
+            and hits[0].get("_source")
+            == {
+                "title": owner_rows[key]["title"],
+                "_embeddings": {"dense": vectors[key]},
+            }
+        )
+
+    graph_query = {
+        "fields": ["body"],
+        "graph_queries": {
+            "walk": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": ["order-a"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                    "include_documents": True,
+                    "fields": ["title"],
+                },
+            }
+        },
+    }
+
     def check(surface, *, key=None, expected=200, filtered=True):
         # Short unfiltered keys still take the GET transport during upgrades.
         # A credential alone must fence both the body and the absence result.
         owner_method = "GET" if key is not None and not filtered else "POST"
-        joining = surface in ("join_source", "join_unfiltered")
+        projected = surface == "join_left_reply"
+        joining = projected or surface in ("join_source", "join_unfiltered")
         ranked = surface in ("ranked_reply", "ranked_reply_unfiltered")
+        graph = surface == "graph_reply"
+        embedding = surface == "embedding_reply"
+        at_reply = ranked or projected or graph or embedding
+        join_query = joined
+        if projected:
+            # Both join keys are execution inputs only. Even when row policy
+            # excludes every right match, the left sources remain visible.
+            join_query = {
+                **joined,
+                "join": {
+                    **joined["join"],
+                    "join_type": "left",
+                    "right_fields": ["title"],
+                },
+            }
         sources = {"doc-a": visible}
         if not filtered:
             sources["doc-b"] = hidden
@@ -244,6 +516,9 @@ def test_remote_document_grant_revocation(
         token = api.post(keys, {"name": f"remote-{surface}"})
 
         def replace_filter():
+            if projected:
+                api.put(policy, {"term": {"tier": "bronze"}})
+                return
             api.put(policy, {"term": {"tier": "silver"}})
             if filtered:
                 api.put(policy, {"term": {"tier": "gold"}})
@@ -251,21 +526,49 @@ def test_remote_document_grant_revocation(
                 api.delete(policy)
 
         def match(
-            path, body, *, key=key, owner_method=owner_method, ranked_rows=sources
+            path, body, *, key=key, owner_method=owner_method, owner_rows=sources
         ):
             if not path.startswith(prefix):
                 return False
-            if ranked:
-                # Change the gateway revision only after a successful remote
-                # ranking includes exactly the originally authorized hits.
-                if not path.endswith("/query"):
+            retained = path.endswith("/retained-read")
+            search = retained and reads.exchange.operation == "ranked_search"
+            if embedding:
+                # The compact worker and full query routes both return hits.
+                # A candidate ID without its projected vector is insufficient.
+                if not search and not path.endswith(("/query", "/vector-worker")):
+                    return False
+                return projected_winner(json.loads(body)["responses"][0], owner_rows)
+            if graph:
+                # Existence probes also return successful hits. Hold only
+                # the completed foreign document batch, before projection
+                # is released to the reader.
+                if not path.endswith("/graph-hydrate"):
+                    return False
+                hits = json.loads(body)["hits"]
+                if len(hits) != len(owner_rows):
+                    return False
+                observed = {
+                    h["id"]: json.loads(h["stored_data"]).get("title")
+                    for h in hits
+                    if h.get("stored_data")
+                }
+                return observed == {k: row["title"] for k, row in owner_rows.items()}
+            if at_reply:
+                # Hold the completed owner result, including an empty right
+                # projection. A dispatch alone cannot prove late revocation.
+                if projected and retained and reads.exchange.operation == "next":
+                    return sorted(_retained_row_ids(body)) == sorted(owner_rows)
+                if not (search or path.endswith("/query")):
                     return False
                 page = json.loads(body)["responses"][0]
                 return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(
-                    ranked_rows
+                    owner_rows
                 )
             if joining:
-                return path.endswith("/query") and bool(body)
+                return bool(body) and (
+                    path.endswith("/query")
+                    or (retained and reads.exchange.operation == "next")
+                )
             if key is None:
                 if not path.endswith("/documents"):
                     return False
@@ -292,8 +595,12 @@ def test_remote_document_grant_revocation(
                 if as_owner
                 else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
             )
-            if joining or ranked:
-                target, query = (orders, joined) if joining else (table, ranked_query)
+            if joining or ranked or graph or embedding:
+                target, query = table, embedding_query if embedding else ranked_query
+                if joining:
+                    target, query = orders, join_query
+                elif graph:
+                    target, query = orders, graph_query
                 return requests.post(
                     f"{api.url}/tables/{target}/query", json=query, timeout=30, **creds
                 )
@@ -311,17 +618,27 @@ def test_remote_document_grant_revocation(
                 **creds,
             )
 
-        def allowed(response, *, ranked_rows=sources):
-            assert response.status_code == expected, response.text
+        def allowed(response, *, owner_rows=sources):
+            assert response.status_code == expected, (surface, response.status_code)
             if filtered:
                 assert hidden["title"] not in response.text
-            if ranked:
+            if embedding:
+                page = response.json()["responses"][0]
+                assert projected_winner(page, owner_rows), page["hits"]["hits"]
+            elif graph:
+                result = response.json()["responses"][0]
+                nodes = result["graph_results"]["walk"]["nodes"]
+                assert len(nodes) == len(owner_rows)
+                assert {node["key"]: node["document"] for node in nodes} == {
+                    k: {"title": row["title"]} for k, row in owner_rows.items()
+                }
+            elif ranked:
                 result = response.json()["responses"][0]
                 hits = result["hits"]["hits"]
-                assert int(result["hits"]["total"]["value"]) == len(ranked_rows)
-                assert sorted(h["_id"] for h in hits) == sorted(ranked_rows)
+                assert int(result["hits"]["total"]["value"]) == len(owner_rows)
+                assert sorted(h["_id"] for h in hits) == sorted(owner_rows)
                 for hit in hits:
-                    source = ranked_rows[hit["_id"]]
+                    source = owner_rows[hit["_id"]]
                     assert hit["_source"] == source
                     snippets = [
                         part["text"].lower() for part in hit["_highlights"]["title"]
@@ -332,11 +649,27 @@ def test_remote_document_grant_revocation(
                 buckets = result["aggregations"]["tiers"]["buckets"]
                 assert sorted(
                     (b["key"], int(b["doc_count"])) for b in buckets
-                ) == sorted((row["tier"], 1) for row in ranked_rows.values())
+                ) == sorted((row["tier"], 1) for row in owner_rows.values())
             elif joining:
                 result = response.json()["responses"][0]
                 profile = result["profile"]["join"]
                 assert profile["strategy_used"] == "broadcast"
+                if projected:
+                    expected_sources = {
+                        "order-a": {"body": "shipment"},
+                        "order-b": {"body": "shipment"},
+                    }
+                    if owner_rows:
+                        expected_sources["order-a"][f"{table}.title"] = visible["title"]
+                    else:
+                        assert visible["title"] not in response.text
+                    hits = result["hits"]["hits"]
+                    assert len(hits) == int(result["hits"]["total"]["value"]) == 2
+                    assert {h["_id"]: h["_source"] for h in hits} == expected_sources
+                    assert int(profile["right_rows_scanned"]) == len(owner_rows)
+                    assert int(profile["rows_matched"]) == len(owner_rows)
+                    assert int(profile["rows_unmatched_left"]) == 2 - len(owner_rows)
+                    return
                 want = {"order-a": (visible["tier"], visible["title"])}
                 if not filtered:
                     want["order-b"] = (hidden["tier"], hidden["title"])
@@ -374,8 +707,18 @@ def test_remote_document_grant_revocation(
                 '"_id"',
                 '"tier"',
                 '"rows_matched"',
+                '"rows_unmatched_left"',
+                '"customer_tier"',
+                f'"{table}.title"',
+                "bronze",
                 '"_score"',
+                '"_distance"',
+                '"_index_scores"',
+                '"dense"',
                 '"doc_count"',
+                '"nodes"',
+                '"edges"',
+                '"document"',
                 "gold",
                 "silver",
             )
@@ -383,42 +726,51 @@ def test_remote_document_grant_revocation(
 
         allowed(fetch())
         replaced = reads.during(
-            match, replace_filter, fetch, expected, owner_method, at_reply=ranked
+            match, replace_filter, fetch, expected, owner_method, at_reply=at_reply
         )
         denied(replaced, (403,))
-        allowed(fetch())
+        # The projected left join keeps the stricter policy in force. Require
+        # an authorized retry and then revoke the key on a completed empty page.
+        current_rows = {} if projected else sources
+        allowed(fetch(), owner_rows=current_rows)
 
-        if surface == "ranked_reply_unfiltered":
-            # Hold the completed two-hit owner page while narrowing the
-            # reader's grant. The same bearer must obtain a fresh, one-hit
-            # owner page, including its snippets and aggregation counts.
+        if surface == "ranked_reply_unfiltered" or graph or embedding:
+            # Narrow the grant during a completed owner page. The same bearer
+            # must obtain a fresh one-hit page, including a different top
+            # result for the vector query.
+            if embedding:
+                tier, narrowed_rows = "gold", {"doc-a": visible}
+                excluded, marker, step = "doc-b", "silver", "embedding-filter"
+            else:
+                tier, narrowed_rows = "silver", {"doc-b": hidden}
+                excluded, marker = "doc-a", "gold"
+                step = "graph-filter" if graph else "ranked-filter"
             changed = reads.during(
                 match,
-                lambda: api.put(policy, {"term": {"tier": "silver"}}),
+                lambda: api.put(policy, {"term": {"tier": tier}}),
                 fetch,
                 200,
                 "POST",
                 at_reply=True,
             )
             denied(changed, (403,))
-            silver = {"doc-b": hidden}
             restricted = reads.during(
-                lambda path, body: match(path, body, ranked_rows=silver),
+                lambda path, body: match(path, body, owner_rows=narrowed_rows),
                 lambda: None,
                 fetch,
                 200,
                 "POST",
                 at_reply=True,
             )
-            allowed(restricted, ranked_rows=silver)
-            assert "doc-a" not in restricted.text
-            assert "gold" not in restricted.text.lower()
+            allowed(restricted, owner_rows=narrowed_rows)
+            assert excluded not in restricted.text
+            assert marker not in restricted.text.lower()
             api.delete(policy)
             restored = reads.during(
                 match, lambda: None, fetch, 200, "POST", at_reply=True
             )
             allowed(restored)
-            _record_revocation(request, "ranked-filter", changed, restricted, restored)
+            _record_revocation(request, step, changed, restricted, restored)
 
         if surface == "get_present":
             # Leave the new filter active after a successful owner GET.
@@ -469,15 +821,28 @@ def test_remote_document_grant_revocation(
             api.delete(f"{keys}/{token['key_id']}")
 
         withdrawn = reads.during(
-            match, revoke_key, fetch, expected, owner_method, at_reply=ranked
+            lambda path, body: match(path, body, owner_rows=current_rows),
+            revoke_key,
+            fetch,
+            expected,
+            owner_method,
+            at_reply=at_reply,
         )
         denied(withdrawn, (401, 403))
 
         # Authentication must stop the retry before any owner dispatch,
         # including a different transport or a dropped credential filter.
         def is_owner_read(path, _body):
+            if graph and path.startswith("/internal/v1/groups/") and "/tables/" in path:
+                # The graph source and its targets can have different owners.
+                return (
+                    "/graph-" in path
+                    or path.endswith(("/query", "/retained-read"))
+                    or "/document" in path
+                )
             return path.startswith(prefix) and (
-                "/document" in path or path.endswith("/query")
+                "/document" in path
+                or path.endswith(("/query", "/vector-worker", "/retained-read"))
             )
 
         retry, dispatched = reads.observe_during(
@@ -487,7 +852,7 @@ def test_remote_document_grant_revocation(
         )
         denied(retry, (401,))
         assert not dispatched.done(), surface
-        allowed(fetch(as_owner=True))
+        allowed(fetch(as_owner=True), owner_rows=current_rows)
         # Both intercepted owner replies matched the same status. Record it
         # alongside the gateway outcomes only after the fresh owner control.
         record_property(
@@ -503,9 +868,14 @@ def test_remote_document_grant_revocation(
     check("page")
     check("empty")
     check("join_source")
+    check("join_left_reply")
     api.delete(policy)
     check("ranked_reply_unfiltered", filtered=False)
     check("unfiltered", filtered=False)
     check("get_present", key="doc-a", filtered=False)
     check("get_missing", key="doc-missing", expected=404, filtered=False)
     check("join_unfiltered", filtered=False)
+    check("graph_reply", filtered=False)
+    check("embedding_reply", filtered=False)
+    for case in statements.cases():
+        _check_remote_statement(cluster, reads, request, case)

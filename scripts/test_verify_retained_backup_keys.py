@@ -1358,6 +1358,135 @@ def test_native_audit_checks_both_ciphers_across_all_signed_objects(
             ]
 
 
+@pytest.mark.parametrize(
+    ("costs", "timeouts"),
+    [((4, 0, 0), []), ((1, 3, 0), [3]), ((1, 1, 2), [3, 2])],
+    ids=["authority", "manifest", "catalog"],
+)
+def test_per_copy_deadline_covers_native_dispatch_and_retry(
+    native_inventory, monkeypatch, costs, timeouts
+):
+    from recovery import native
+
+    inventory, _, calls, scan = native_inventory
+    (copy,) = retention.inventory(inventory.read_bytes())
+    args = SimpleNamespace(
+        inventory=inventory,
+        antfly="antfly",
+        native_catalog_keyring=inventory.parent / "catalog",
+        archive_keyring=inventory.parent / "shards",
+        manifest_openssl_library=inventory.parent / "crypto",
+        retiring_keys={"old"},
+        timeout=4,
+        max_input_bytes=None,
+        max_expanded_bytes=None,
+    )
+    args.authority_pins = retention.pin_recovery_authorities([copy], args)
+    now = 10
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (retention, repository, native):
+        monkeypatch.setattr(module, "time", clock)
+    current = retention.current_generations
+    budgets = []
+
+    def check(pins):
+        nonlocal now
+        if not calls:
+            now += costs[0]
+        return current(pins)
+
+    def dispatch(command, **kwargs):
+        nonlocal now
+        budgets.append(kwargs["timeout"])
+        result = scan(command, **kwargs)
+        if len(calls) < len(costs):
+            now += costs[len(calls)]
+        return result
+
+    monkeypatch.setattr(retention, "current_generations", check)
+    monkeypatch.setattr(retention.subprocess, "run", dispatch)
+    sources, cache = {}, {"prior": {}}
+    result = retention.verify_with_deadline(copy, args, sources, cache)
+    assert result == {"status": "unverified", "reason": "verification_timeout"}
+    assert budgets == timeouts
+    assert not sources and not cache
+
+    # A new attempt gets its own budget and must authenticate every blob.
+    costs = (1, 1, 1)
+    calls.clear()
+    budgets.clear()
+    result = retention.verify_with_deadline(copy, args, sources, cache)
+    assert result["status"] == "verified_other_key"
+    assert budgets == [3, 2, 1]
+    assert copy["ref"] in sources and len(cache) == 2
+
+
+def test_per_copy_deadline_expires_during_cache_pinning(tmp_path, monkeypatch):
+    from recovery import native
+
+    marker = tmp_path / "cache" / "encrypted-v1" / "lake-range.key"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"marker")
+    ring = tmp_path / "ring"
+    ring.write_bytes(b"ring")
+    copy = {
+        "ref": "cache",
+        "path": "cache",
+        "format": "lake_cache_key",
+        "owner": "ab" * 32,
+        "sha256": hashlib.sha256(marker.read_bytes()).hexdigest(),
+    }
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=1,
+        antfly="antfly",
+        max_input_bytes=None,
+        lake_cache_keyring=ring,
+    )
+    args.authority_pins = retention.pin_recovery_authorities([copy], args)
+    now = 10
+    clock = SimpleNamespace(monotonic=lambda: now)
+    pin = retention.recovery_generation
+
+    def slow_pin(path):
+        nonlocal now
+        now += 1
+        return pin(path)
+
+    def late_scan(*args, **kwargs):
+        pytest.fail("started a native verifier after the copy deadline")
+
+    monkeypatch.setattr(retention, "time", clock)
+    monkeypatch.setattr(native, "time", clock)
+    monkeypatch.setattr(retention, "recovery_generation", slow_pin)
+    monkeypatch.setattr(retention.subprocess, "run", late_scan)
+    assert retention.verify_with_deadline(copy, args, {}, {}) == {
+        "status": "unverified",
+        "reason": "verification_timeout",
+    }
+
+
+def test_per_copy_deadline_charges_scratch_mount_probe(tmp_path, monkeypatch):
+    from recovery import native
+
+    now = 10
+    probe = native.scratch_environment
+
+    def slow_probe(root):
+        nonlocal now
+        now += 1
+        return probe(root)
+
+    def late_scan(*args, **kwargs):
+        pytest.fail("started a native verifier after the staging probe timed out")
+
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(native, "scratch_environment", slow_probe)
+    monkeypatch.setattr(native.subprocess, "run", late_scan)
+    with pytest.raises(subprocess.TimeoutExpired):
+        native.native_report(["antfly"], 1, scratch=tmp_path)
+
+
 @pytest.mark.parametrize("elapsed", [0.9, 1.0, 1.1])
 def test_per_copy_deadline_includes_cleanup_and_cache_publication(monkeypatch, elapsed):
     now = 10.0
@@ -2622,7 +2751,9 @@ MANAGED_TABLE_CIPHERS = (
         ("complete", 1, "requires_key"),
         ("changed_keyring", 2, "unverified"),
         ("failed_restore", 2, "unverified"),
+        ("late_restore", 2, "unverified"),
         ("unexpected_tables", 2, "unverified"),
+        ("unexpected_key", 2, "unverified"),
         ("invalid_field_value_cipher", 2, "unverified"),
         ("retiring_cipher", 1, "uses_retiring_archive_cipher"),
         *[
@@ -2663,8 +2794,12 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
 
     target = "aes256-gcm"
     cipher_audit = mode.endswith("_cipher")
+    now = 100
+    if mode == "late_restore":
+        monkeypatch.setattr(retention.time, "monotonic", lambda: now)
 
     def scan(command, **kwargs):
+        nonlocal now
         if Path(command[2]).name == "managed_restore_worker.py":
             assert Path(command[5]).parent == scratch
             assert all(
@@ -2679,6 +2814,8 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
             (Path(command[5]) / "temporary-database").touch()
             if mode == "failed_restore":
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if mode == "late_restore":
+                now += kwargs["timeout"]
             if mode == "changed_keyring":
                 (tmp_path / "field").write_bytes(b"changed")
             report = (
@@ -2693,6 +2830,10 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                     )
                 ]
             )
+            if mode == "unexpected_key":
+                report[0].update(
+                    field_wrapping_key_id="field", wrapping_key_id="retiring"
+                )
             if cipher_audit:
                 for field in MANAGED_TABLE_CIPHERS:
                     if mode != f"missing_{field}":
@@ -2748,6 +2889,9 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                 field_wrapping_key_id="retiring",
             )
         ]
+    elif mode == "late_restore":
+        assert result["reason"] == "verification_timeout"
+        assert "tables" not in result and "wrapping_key_id" not in result
     elif mode.startswith("missing_"):
         assert result["reason"] == "archive_cipher_unverified"
     elif mode == "invalid_field_value_cipher":
@@ -5093,6 +5237,8 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         ("invalid_frozen", 2),
         ("orphan_witness", 2),
         ("orphan_frozen", 2),
+        ("unwitnessed", 2),
+        ("unwitnessed_frozen", 2),
         ("named", 0),
         ("unknown_profile", 2),
         ("missing_keyring", 2),
@@ -5173,14 +5319,18 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
             receipt.update(
                 primary_key_id="old" if change in ("primary", "shared") else "live",
                 frozen_key_id="old" if change in ("frozen", "shared") else None,
-                witness_key_id="old" if change in ("witness", "shared") else None,
+                witness_key_id="old" if change in ("witness", "shared") else "new",
             )
+        if change in ("unwitnessed", "unwitnessed_frozen"):
+            receipt["primary_key_id"] = "live"
+            if change == "unwitnessed_frozen":
+                receipt["frozen_key_id"] = "archive"
         if change in ("orphan_witness", "orphan_frozen"):
             receipt[change.removeprefix("orphan_") + "_key_id"] = "other"
         if change in ("missing_witness", "missing_primary", "missing_frozen"):
             del receipt[change.removeprefix("missing_") + "_key_id"]
         if change in ("invalid_witness", "invalid_primary", "invalid_frozen"):
-            receipt["primary_key_id"] = "live"
+            receipt.update(primary_key_id="live", witness_key_id="new")
             receipt[change.removeprefix("invalid_") + "_key_id"] = False
         if change == "invalid_payload":
             receipt["payload_key_id"] = " "
@@ -5447,6 +5597,7 @@ def test_raft_snapshot_cipher_retirement(
         "extra_role",
         "missing_none",
         "orphan_witness",
+        "omitted_witness",
         "missing_primary",
         "unknown_witness",
         "extra_field",
@@ -5472,7 +5623,7 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
         payload=dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm"),
         primary=checkpoint,
         frozen=None,
-        witness=None,
+        witness="aes256-gcm",
     )
     row = dict(
         format="raft_snapshot",
@@ -5487,18 +5638,20 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
             payload_key_id="p",
             primary_key_id="primary",
             frozen_key_id=None,
-            witness_key_id=None,
+            witness_key_id="witness",
         )
     if change == "extra_role":
         transfer["secondary"] = None
     elif change == "missing_none":
         del transfer["frozen"]
     elif change == "orphan_witness":
-        transfer["witness"] = "aes256-gcm"
+        row["witness_key_id"] = None
+    elif change == "omitted_witness":
+        row["witness_key_id"] = None
+        transfer["witness"] = None
     elif change == "missing_primary":
         transfer["primary"] = None
     elif change == "unknown_witness":
-        row["witness_key_id"] = "witness"
         transfer["witness"] = "chacha20-poly1305"
     elif change == "extra_field":
         checkpoint["extra"] = 0
@@ -6040,6 +6193,10 @@ def interrupt_staging_after_rename(patch, dest):
     "case",
     [
         "bounded_copy",
+        "pending_truncate",
+        "pending_replace",
+        "pending_cancelled",
+        "pending_first_cancelled",
         "cancel_pending",
         "cancel_planned",
         "cancel_published",
@@ -6053,6 +6210,12 @@ def interrupt_staging_after_rename(patch, dest):
         "timeout_cancel",
         "timeout_corrupt",
         "timeout_after_scan",
+        "timeout_offline",
+        "timeout_offline_approved",
+        "timeout_offline_replaced",
+        "timeout_offline_corrupt",
+        "timeout_offline_partial",
+        "timeout_offline_missing",
         "invalid_timeout",
         "invalid_budget",
         "resume_partial",
@@ -6508,6 +6671,11 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
     if case.startswith("timeout_"):
         from recovery import staging as workspace
 
+        offline = case.startswith("timeout_offline")
+        if offline and case != "timeout_offline":
+            assert staging.main([*arguments, "--dry-run"]) == 0
+            approval = hashlib.sha256(capsys.readouterr().out.encode()).hexdigest()
+            arguments.extend(["--expect-plan-sha256", approval])
         scanned = []
         clock = SimpleNamespace(now=0)
 
@@ -6550,8 +6718,31 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             cancelled = capsys.readouterr().out
             assert json.loads(cancelled)["status"] == "cancelled"
             assert staging.main(cancel) == 0 and capsys.readouterr().out == cancelled
-        if case == "timeout_corrupt":
+        if offline:
+            (root / "blobs").rename(tmp_path / "offline")
+        if case == "timeout_offline_approved":
+            assert (
+                staging.main([*arguments, "--resume", "--max-expanded-bytes", "1024"])
+                == 2
+            )
+            assert not capsys.readouterr().out and not (dest / "refs").exists()
+        if case == "timeout_offline_replaced":
+            preview = staging.preview
+
+            def replace_after_plan(*args, **kwargs):
+                proposed = preview(*args, **kwargs)
+                other = tmp_path / "replacement"
+                other.write_bytes(paths[-1].read_bytes())
+                other.replace(paths[-1])
+                return proposed
+
+            monkeypatch.setattr(staging, "preview", replace_after_plan)
+        if case in ("timeout_corrupt", "timeout_offline_corrupt"):
             paths[-1].write_bytes(b"x" * paths[-1].stat().st_size)
+        if case == "timeout_offline_partial":
+            paths[-1].write_bytes(paths[-1].read_bytes()[:-1])
+        if case == "timeout_offline_missing":
+            paths[-1].unlink()
         scanned.clear()
 
         def record(command, timeout):
@@ -6560,11 +6751,19 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
 
         monkeypatch.setattr(repository, "native_report", record)
         status = staging.main([*arguments, "--resume", "--max-copy-bytes", "1"])
+        if case in (
+            "timeout_offline_partial",
+            "timeout_offline_missing",
+            "timeout_offline_replaced",
+        ):
+            assert status == 2 and not capsys.readouterr().out and not scanned
+            assert not (dest / "refs").exists()
+            return
         assert inodes == [path.stat().st_ino for path in paths]
         assert scanned == (
             [] if case == "timeout_cancel" else ["verify-manifest", "verify", "verify"]
         )
-        if case in ("timeout_cancel", "timeout_corrupt"):
+        if case in ("timeout_cancel", "timeout_corrupt", "timeout_offline_corrupt"):
             assert status == 2 and not capsys.readouterr().out
             assert not (dest / "refs").exists()
         else:
@@ -6574,6 +6773,54 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         return
     if case == "invalid_budget":
         arguments.extend(["--max-copy-bytes", "0"])
+    if case.startswith("pending_"):
+        first = case == "pending_first_cancelled"
+        if not first:
+            assert staging.main([*arguments, "--max-copy-bytes", "2"]) == 3
+            assert json.loads(capsys.readouterr().out)["copied_blob_bytes"] == 2
+        catalog, shard = reports
+        completed = dest / "blobs/sha256" / catalog.name
+        partial = dest / "blobs/sha256" / shard.name
+        validate = staging.current_generations
+        changed = []
+
+        def replace_during_validation(observed):
+            valid = validate(observed)
+            if partial.is_file() and not changed:
+                assert partial.read_bytes() == shard.read_bytes()[:3]
+                if case == "pending_truncate":
+                    partial.write_bytes(partial.read_bytes()[:1])
+                elif case == "pending_replace":
+                    # The same budget finished the catalog and started the
+                    # shard. Both must still name the synced files.
+                    replacement = tmp_path / "replacement"
+                    replacement.write_bytes(completed.read_bytes())
+                    replacement.chmod(0o600)
+                    replacement.replace(completed)
+                else:
+                    marker = next(dest.glob(".antfly-stage-v1-*"))
+                    (marker / "cancelled").mkdir(mode=0o700)
+                changed.append(case)
+            return valid
+
+        retry = [*arguments, "--resume"]
+        command = arguments if first else retry
+        budget = str(catalog.stat().st_size + (3 if first else 1))
+        with monkeypatch.context() as patch:
+            patch.setattr(staging, "current_generations", replace_during_validation)
+            assert staging.main([*command, "--max-copy-bytes", budget]) == 2
+        assert changed == [case] and not capsys.readouterr().out
+        assert not (dest / "refs").exists()
+        assert (dest / "refs.pending/daily").read_bytes() == original
+        if case.endswith("_cancelled"):
+            assert partial.read_bytes() == shard.read_bytes()[:3]
+            assert staging.main(retry) == 2 and not capsys.readouterr().out
+        else:
+            # Resume uses actual lengths and authenticates the full selection.
+            assert staging.main(retry) == 0
+            assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+            assert partial.read_bytes() == shard.read_bytes()
+        return
     if case == "bounded_copy":
         total = sum(path.stat().st_size for path in reports)
         arguments.extend(["--max-copy-bytes", "4"])
@@ -7348,6 +7595,11 @@ def test_stage_native_set_publishes_only_complete_selection(
             assert staging.main([*unpinned, "--resume"]) == 2
             assert not capsys.readouterr().out
             assert not (dest / "refs").exists()
+            # The shared catalog and first shard are complete. Resume still
+            # needs the final byte of the second shard and both pinned refs.
+            for donor in reports:
+                if donor != new_path:
+                    donor.unlink()
         if case == "bounded_revised":
             # The second ref changes revision without changing its manifest.
             ref = root / "refs/weekly"

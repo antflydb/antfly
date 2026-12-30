@@ -306,9 +306,10 @@ def run_locked(args, reconcile):
     return with_voter_root(args, reconcile)
 
 
-def with_voter_root(args, reconcile):
+@contextmanager
+def locked_voter_root(path):
     """Exclude the data host and other offline operations on the same inode."""
-    root = args.root.absolute()
+    root = path.absolute()
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
@@ -316,11 +317,15 @@ def with_voter_root(args, reconcile):
         except BlockingIOError:
             raise InvalidRotation("voter root is still open") from None
         require(os.path.samestat(os.fstat(fd), root.lstat()), "changed voter root")
-        result = reconcile(args, root, fd)
+        yield root, fd
         require(os.path.samestat(os.fstat(fd), root.lstat()), "changed voter root")
-        return result
     finally:
         os.close(fd)
+
+
+def with_voter_root(args, reconcile):
+    with locked_voter_root(args.root) as (root, fd):
+        return reconcile(args, root, fd)
 
 
 def rotation_parser(description, projection, *, optional_wal=False):

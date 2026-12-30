@@ -16,6 +16,7 @@
 pub const antfly_sources = @import("source_owner_physical.zig");
 pub const implementation_tests_only = true;
 test {
+    _ = @import("storage/retained_read_registry.zig");
     _ = @import("api/backup_cohort_physical_test.zig");
 }
 comptime {

@@ -223,6 +223,8 @@ pub fn requestContext(ctx: *httpx.Context) operation.RequestContext {
             }.call,
         } else .none,
         .request_id = ctx.header("x-request-id") orelse "",
+        // The ingress cutoff is meaningful only on its originating clock.
+        // Handlers that tightened it to platform time already cleared the I/O.
         .deadline_ns = ctx.application_deadline_ns,
         .deadline_io = if (ctx.application_deadline_io) |io| @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null,
     };

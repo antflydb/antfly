@@ -213,6 +213,18 @@ pub const RaftApplyStore = struct {
         return if (handle) |value| .{ .handle = value } else null;
     }
 
+    pub fn snapshotCompacted(ptr: *anyopaque, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        var response = try self.projection(.{
+            .kind = .compact_snapshot_history,
+            .group_id = group_id,
+            .after_sequence = compact_index,
+            .through_sequence = snapshot_index,
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len != 0) return error.StorageKernelFailure;
+    }
+
     pub fn latestBatch(self: *RaftApplyStore, group_id: u64) !?AppliedDataBatch {
         var result: abi.DataApplyLatestResult = .{};
         try statusToError(abi.antfly_data_apply_store_latest(self.handle, &.{
@@ -237,26 +249,103 @@ pub const RaftApplyStore = struct {
         return try @import("../data/quepaxa_work.zig").Assignment.decode(response.slice());
     }
 
-    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
-        try self.verifyReturn(.verify_raft_return_receipts, group, cut, plan, applied);
+    pub fn verifyNativeReturnCheckpoint(self: *RaftApplyStore, group: u64, cut: u64, digest: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+        return self.verifyCheckpoint(.native_return, group, cut, digest, index, term, size, manifest, input, expected_receipts);
     }
 
-    pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+    pub fn verifyDirectoryCheckpoint(self: *RaftApplyStore, group: u64, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+        return self.verifyCheckpoint(.directory, group, 0, @splat(0), index, term, size, manifest, input, @splat(0));
+    }
+
+    fn verifyCheckpoint(self: *RaftApplyStore, kind: abi.DataApplyCheckpointKind, group: u64, cut: u64, digest: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+        if (!self.snapshot_transfer_configured) return error.UnsupportedRaftReturnHost;
+        const Adapter = struct {
+            fn read(raw: ?*anyopaque, destination: [*]u8, capacity: usize) callconv(.c) usize {
+                const reader: *std.Io.Reader = @ptrCast(@alignCast(raw.?));
+                return reader.readSliceShort(destination[0..capacity]) catch std.math.maxInt(usize);
+            }
+        };
+        try statusToError(abi.antfly_data_apply_verify_return_checkpoint(self.handle, &.{
+            .kind = kind,
+            .group_id = group,
+            .cut = cut,
+            .plan = digest,
+            .expected_receipts = expected_receipts,
+            .index = index,
+            .term = term,
+            .payload_len = size,
+            .manifest = .fromSlice(manifest),
+            .context = input,
+            .read = Adapter.read,
+        }));
+    }
+
+    pub fn prepareNativeReturn(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        proof: @import("../data/native_raft_return.zig").TransferRequest,
+        image: @import("../replication/return_image.zig").Image,
+    ) !@import("../data/native_raft_return.zig").Prepared {
+        if (!self.snapshot_transfer_configured or !proof.plan.protected_native) return error.UnsupportedRaftReturnHost;
+        const metadata = try std.json.Stringify.valueAlloc(alloc, proof, .{});
+        defer alloc.free(metadata);
+        if (metadata.len > @TypeOf(proof).max_metadata) return error.HandoffSnapshotTooLarge;
+        var response = try self.projection(.{
+            .kind = .prepare_native_return,
+            .group_id = proof.plan.target_group,
+            .after_sequence = proof.plan.cut,
+            .range_start = .fromSlice(image.bytes),
+            .range_end = .fromSlice(image.manifest),
+            .after_key = .fromSlice(metadata),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const prepared = try projection_wire.NativeReturn.decode(response.slice());
+        const manifest = try alloc.dupe(u8, prepared.manifest);
+        errdefer alloc.free(manifest);
+        return .{ .term = prepared.term, .image = .{ .bytes = try alloc.dupe(u8, prepared.bytes), .manifest = manifest } };
+    }
+
+    pub fn verifyStagedNativeReturn(self: *RaftApplyStore, group: u64, cut: u64, term: u64, digest: [32]u8, image: @import("../replication/return_image.zig").Image, expected_receipts: [32]u8) !void {
+        if (!self.snapshot_transfer_configured) return error.UnsupportedRaftReturnHost;
+        const approval: projection_wire.ReturnVerification = .{ .plan = digest, .expected_receipts = expected_receipts };
+        var buffer: [projection_wire.ReturnVerification.max_len]u8 = undefined;
+        var response = try self.projection(.{
+            .kind = .verify_staged_native_return,
+            .group_id = group,
+            .after_sequence = cut,
+            .through_sequence = term,
+            .range_start = .fromSlice(image.bytes),
+            .range_end = .fromSlice(image.manifest),
+            .after_key = .fromSlice(try approval.encode(true, &buffer)),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.slice().len != 1) return error.InvalidProjectionWire;
+        try projection_wire.ReturnStatus.check(response.slice()[0]);
+    }
+
+    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        try self.verifyReturn(.verify_raft_return_receipts, group, cut, plan, applied, null);
+    }
+
+    pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
         if (!self.native_source_delegate) return error.WrongHandoffApplication;
-        try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied);
+        try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied, expected_receipts);
     }
 
     pub fn verifyNativeRaftImport(self: *RaftApplyStore, group: u64, cut: u64, origin: [32]u8) !void {
-        try self.verifyReturn(.verify_native_raft_import, group, cut, origin, 0);
+        try self.verifyReturn(.verify_native_raft_import, group, cut, origin, 0, null);
     }
 
-    fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+    fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !void {
+        const protected = kind == .verify_native_raft_return and self.snapshot_transfer_configured;
+        const approval: projection_wire.ReturnVerification = .{ .plan = plan, .expected_receipts = expected_receipts };
+        var buffer: [projection_wire.ReturnVerification.max_len]u8 = undefined;
         var response = try self.projection(.{
             .kind = kind,
             .group_id = group,
             .after_sequence = cut,
             .through_sequence = applied,
-            .after_key = .fromSlice(&plan),
+            .after_key = .fromSlice(try approval.encode(protected, &buffer)),
         });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         const bytes = response.slice();
@@ -742,6 +831,7 @@ fn DataApplySnapshotBuilder(comptime history: RaftApplyStore.SnapshotSourceHisto
                 .vtable = &.{
                     .build_snapshot = buildSnapshot,
                     .prepare_snapshot = prepareSnapshot,
+                    .snapshot_compacted = if (history == .prune) RaftApplyStore.snapshotCompacted else null,
                     .install_snapshot = installSnapshot,
                     .apply_batch = applyBatch,
                     .requires_apply_delegate = requiresApplyDelegate,
@@ -786,7 +876,9 @@ fn DataApplySnapshotBuilder(comptime history: RaftApplyStore.SnapshotSourceHisto
             snapshot: []const u8,
         ) !void {
             const store: *RaftApplyStore = @ptrCast(@alignCast(ptr));
-            if (native_snapshot_delegate.isNative(snapshot)) {
+            if (native_snapshot_delegate.isNative(snapshot) or
+                (history == .prune and @import("../replication/return_image.zig").Transfer.framed(snapshot)))
+            {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
                 const install = if (history == .retain) delegate.install_quepaxa orelse delegate.install else delegate.install;
                 return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);

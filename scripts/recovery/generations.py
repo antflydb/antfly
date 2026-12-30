@@ -175,6 +175,27 @@ def scratch_identity(directory, *, private=False):
 
 
 @dataclass(frozen=True)
+class DirectoryListing:
+    """Direct members of a restart boundary, independent of filesystem clock ticks."""
+
+    names: frozenset[str]
+
+    def matches(self, path):
+        try:
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                return False
+            count = 0
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if entry.name not in self.names:
+                        return False
+                    count += 1
+            return count == len(self.names)
+        except OSError:
+            return False
+
+
+@dataclass(frozen=True)
 class ReservedDirectories:
     """Pin a set of child directories while unrelated cursor files change."""
 
@@ -203,7 +224,10 @@ class ReservedDirectories:
 
 def current_generations(sources):
     for path, observed in sources:
-        if isinstance(observed, (RootGeneration, ScratchIdentity, ReservedDirectories)):
+        if isinstance(
+            observed,
+            (RootGeneration, ScratchIdentity, ReservedDirectories, DirectoryListing),
+        ):
             if not observed.matches(path):
                 return False
         elif observed is None:

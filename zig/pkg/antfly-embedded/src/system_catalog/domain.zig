@@ -512,15 +512,27 @@ pub const Resource = struct {
         }
         if (self.sql_relation_id) |id| if (self.kind != .table or self.id == 0 or id == 0 or id > max_relation_oid) return error.InvalidCatalogRecord;
     }
+    /// Native integrity commands reflect the released resource layout,
+    /// including the null service and default graph fields on a table.
+    /// Keep the shorter public catalog JSON independent of that commitment.
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return (std.mem.eql(u8, field, "sql_publications") and self.sql_publications == null) or
-            (std.mem.eql(u8, field, "sql_all_publications") and self.sql_all_publications == null) or
-            (std.mem.eql(u8, field, "sql_security_labels") and self.sql_security_labels.len == 0) or ((std.mem.eql(u8, field, "graph_tables") or std.mem.eql(u8, field, "graph_indexes") or std.mem.eql(u8, field, "graph_revision")) and self.kind != .graph) or (std.mem.eql(u8, field, "sql_relation_id") and self.sql_relation_id == null) or (std.mem.eql(u8, field, "sql_temporary_owner") and self.sql_temporary_owner == null) or (std.mem.eql(u8, field, "sql_owner") and self.sql_owner == null) or (std.mem.eql(u8, field, "signature") and self.signature == null) or (std.mem.eql(u8, field, "native_service") and self.native_service == null) or (std.mem.eql(u8, field, "description") and self.description == null);
+        if (comptime std.mem.eql(u8, field, "sql_publications")) return self.sql_publications == null;
+        if (comptime std.mem.eql(u8, field, "sql_all_publications")) return self.sql_all_publications == null;
+        if (comptime std.mem.eql(u8, field, "sql_security_labels")) return self.sql_security_labels.len == 0;
+        if (comptime std.mem.eql(u8, field, "sql_relation_id")) return self.sql_relation_id == null;
+        if (comptime std.mem.eql(u8, field, "sql_temporary_owner")) return self.sql_temporary_owner == null;
+        if (comptime std.mem.eql(u8, field, "sql_owner")) return self.sql_owner == null;
+        if (comptime std.mem.eql(u8, field, "signature")) return self.signature == null;
+        if (comptime std.mem.eql(u8, field, "description")) return self.description == null;
+        return false;
     }
+
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            if (!self.nativeJsonSkipField(field)) {
+            const graph_field = comptime std.mem.eql(u8, field, "graph_tables") or std.mem.eql(u8, field, "graph_indexes") or std.mem.eql(u8, field, "graph_revision");
+            const service = comptime std.mem.eql(u8, field, "native_service");
+            if ((!graph_field or self.kind == .graph) and (!service or self.native_service != null) and !self.nativeJsonSkipField(field)) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }

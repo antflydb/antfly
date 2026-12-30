@@ -17,6 +17,8 @@
 //! a Raft placement and must never be inferred from a public table listing.
 const std = @import("std");
 const detached = @import("hybrid_proof.zig").detached;
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
+const protocol = @import("topology_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -104,7 +106,16 @@ pub const Registration = struct {
     /// Neither its presence nor its identity is selected by the reporter.
     pub fn verifyPq(self: *const Registration, public: ?*const signing.PqPublicKey) !void {
         const evidence = detached.Family.native_reporter.admit(public, &self.reporter_mldsa87) catch return error.InvalidStandaloneNativeOwner;
-        if (evidence) |proof| proof.verify(&try self.pqMessage(proof.keyId())) catch return error.InvalidStandaloneNativeOwner;
+        evidence.verify(&try self.pqMessage(evidence.keyId())) catch return error.InvalidStandaloneNativeOwner;
+    }
+
+    /// Only a released, pre-activation reporter may carry the classical proof
+    /// alone. The catalog selects the version and, when active, the verifier.
+    pub fn verifyReporterAtActivation(self: *const Registration, version: u16, public: ?*const signing.PqPublicKey) !void {
+        if (ProofPolicy.native_reporter.active(version)) return self.verifyPq(public);
+        if (version < protocol.store_root_enrollment_version or
+            public != null or self.reporter_mldsa87 != null) return error.InvalidStandaloneNativeOwner;
+        try self.validate();
     }
 
     pub fn validate(self: Registration) !void {
@@ -243,7 +254,7 @@ test "relational index publication native reporter registration binds identity a
     const hybrid = try request.signHybrid(root, &pq);
     try hybrid.validate();
     try hybrid.verifyPq(&public);
-    try request.verifyPq(null);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyPq(null));
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyPq(&public));
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyPq(null));
     const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(89))).public_key.toBytes();
@@ -251,6 +262,18 @@ test "relational index publication native reporter registration binds identity a
     var stripped = hybrid;
     stripped.reporter_mldsa87 = null;
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, stripped.validate());
+    const activation = ProofPolicy.native_reporter.version();
+    try request.verifyReporterAtActivation(activation - 1, null);
+    try hybrid.verifyReporterAtActivation(activation, &public);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(0, null));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(activation - 1, &public));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyReporterAtActivation(activation - 1, null));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyReporterAtActivation(activation - 1, &public));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, stripped.verifyReporterAtActivation(activation - 1, null));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(activation, null));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(activation, &public));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyReporterAtActivation(activation, null));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyReporterAtActivation(activation, &other));
     var replay = hybrid;
     replay.expected_reporter_incarnation = 1;
     replay = try replay.sign(root);

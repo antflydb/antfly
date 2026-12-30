@@ -127,6 +127,13 @@ fn physicalScope(table: catalog.Table, name: ast.Name, aliased: bool) ?catalog.T
 
 pub const Node = struct {
     pub const ConstantRef = struct { frame: usize, ordinal: usize };
+
+    /// No optimizer callback may use the source below a policy boundary.
+    /// Test both fields even while a view is being assembled.
+    pub fn restrictsPushdown(self: *const Node) bool {
+        return self.security_barrier or self.row_filter != null;
+    }
+
     /// A bound ownership property, not a row estimate. Captured producers may
     /// never be restarted against an exhausted native statement cursor.
     pub const ReplayPolicy = enum {
@@ -235,7 +242,7 @@ pub fn hasQualifiedPredicate(node: ?*const ast.Predicate) bool {
 /// Push only through transparent bag-preserving frames. Materialization,
 /// aggregation, outer joins and row bounds are semantic barriers.
 fn textScan(node: *const Node) anyerror!?usize {
-    if (node.security_barrier) return error.UnsupportedSqlShape;
+    if (node.restrictsPushdown()) return error.UnsupportedSqlShape;
     return switch (node.operation) {
         .scan => |scan| scan.index,
         .singleton, .outer_ref, .literal_rows, .prepared_rows => null,
@@ -2211,7 +2218,10 @@ const Builder = struct {
                         const r = self.scans.items[right.operation.scan.index].table.id;
                         if (peer_id != (if (scan.table.id == l) r else l)) return error.CatalogGenerationChanged;
                     };
-                    break :blk try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
+                    const keyed = try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
+                    if (!self.shape_only and keyed.operation != .query and self.requiresJoinEquality(first_scan))
+                        return error.UnsupportedSqlExecution;
+                    break :blk keyed;
                 }
                 const columns = try self.joinColumns(left, right, join.kind);
                 const expression_ = if (join.condition) |condition| try self.expression(columns, condition, &.{}) else null;
@@ -2228,6 +2238,8 @@ const Builder = struct {
                     }
                 }
                 const result = try self.joinNode(left, right, join.kind, expression_, apply_id);
+                if (!self.shape_only and self.requiresJoinEquality(first_scan) and !pairedEquality(expression_, left.columns, right.columns))
+                    return error.UnsupportedSqlExecution;
                 if (join.single_row) {
                     if (!lateral or join.kind != .left or apply_id == null or join.condition != null or join.membership != null) return error.InvalidSqlBackendResponse;
                     if (!self.shape_only) @constCast(result).operation.apply.single_row = true;
@@ -2414,6 +2426,25 @@ const Builder = struct {
             else => {},
         }
     }
+    fn requiresJoinEquality(self: *const Builder, first_scan: usize) bool {
+        for (self.scans.items[first_scan..]) |scan| if (scan.table.requires_join_equality) return true;
+        return false;
+    }
+
+    /// Validate after name resolution. A comparison can have two genuine
+    /// owners even when its coercion domain prevents hash acceleration.
+    /// Neither a constant nor a same-side residual can supply the pair.
+    fn pairedEquality(condition: ?*const ast.Scalar, left: []const Column, right: []const Column) bool {
+        const input = condition orelse return false;
+        if (input.* != .binary) return false;
+        const term = input.binary;
+        if (term.op == .@"and")
+            return pairedEquality(term.left, left, right) or pairedEquality(term.right, left, right);
+        if (term.op != .eq or sideLocal(&.{}, term.left) or sideLocal(&.{}, term.right)) return false;
+        return (sideLocal(left, term.left) and sideLocal(right, term.right)) or
+            (sideLocal(left, term.right) and sideLocal(right, term.left));
+    }
+
     fn joinKeys(self: *Builder, input: *const ast.Scalar, left: *const Node, right: *const Node, left_keys: *std.ArrayList(scalar.Program), right_keys: *std.ArrayList(scalar.Program)) anyerror!void {
         if (input.* != .binary) return;
         const binary = input.binary;
@@ -2690,6 +2721,9 @@ pub fn attachGraphConditions(alloc: Allocator, root: *const Node, program: scala
     try attachGraphConditionsAt(alloc, root, root, program, scans);
 }
 fn attachGraphConditionsAt(alloc: Allocator, root: *const Node, node: *const Node, program: scalar.Program, scans: []catalog.StatementScan) anyerror!void {
+    // A graph or ranked search has its own physical candidate window.
+    // Evaluate a caller's predicate above an intervening view policy.
+    if (node.restrictsPushdown()) return;
     switch (node.operation) {
         .scan => |scan| {
             const source = &scans[scan.index];
@@ -2979,7 +3013,7 @@ fn bindWithPurpose(alloc: Allocator, backend: catalog.Backend, statement: ast.Se
     // At the statement boundary all scalar names have already been bound.
     // Discard unused synthetic USING cells for count/qualified-only queries
     // without altering any nested join's ordinal layout or skipping binding.
-    while (root.row_filter == null and root.operation == .query and root.operation.query.elidable_projection) {
+    while (!root.restrictsPushdown() and root.operation == .query and root.operation.query.elidable_projection) {
         const source = root.operation.query.source;
         const required = for (root.columns) |column| {
             if (needed.contains(column.internal) and !hasInternal(source.columns, column.internal)) break true;
@@ -3082,13 +3116,15 @@ pub fn scanColumn(node_: *const Node, position_: usize) ?ScanColumn {
     var node = node_;
     var position = position_;
     for (0..32) |_| {
-        if (position >= node.columns.len) return null;
+        if (node.restrictsPushdown() or position >= node.columns.len) return null;
         switch (node.operation) {
             .scan => |scan| return if (position < scan.source_columns.len) .{ .scan_index = scan.index, .position = position, .name = scan.source_columns[position] } else null,
             .query => |query| {
-                if (query.statement.limit != null or query.statement.offset != null or query.statement.scalar_cardinality_limit or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or query.constant_refs.len != 0) return null;
+                if (query.statement.limit != null or query.statement.offset != null or query.statement.scalar_cardinality_limit or
+                    query.statement.distinct != null or query.statement.count_all or query.statement.locking != null or
+                    query.statement.invocation_constants.len != 0 or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or query.constant_refs.len != 0) return null;
                 // Every output must be safe, including columns beside the key.
-                for (query.binding.scalars.projections) |program| if (program) |value| if (JoinPlanning.identity(value) == null) return null;
+                if (!identityProjections(query.binding.scalars.projections)) return null;
                 if (query.binding.scalars.predicate) |predicate| if (!JoinPlanning.purePredicate(predicate)) return null;
                 if (position >= query.statement.columns.len) return null;
                 if (position < query.binding.scalars.projections.len and query.binding.scalars.projections[position] != null) {
@@ -3104,20 +3140,88 @@ pub fn scanColumn(node_: *const Node, position_: usize) ?ScanColumn {
     return null;
 }
 
+pub fn identityProjections(programs: []const ?scalar.Program) bool {
+    for (programs) |program| if (program) |value| if (JoinPlanning.identity(value) == null) return false;
+    return true;
+}
+
+/// Output-only license for a managed public top K. The coordinator still
+/// evaluates the projection on hydrated rows. Never use this to propagate
+/// ordering, predicates or column identity through a computed expression.
+pub fn managedCandidateOutputs(bound: *const describe.BoundStatement, columns: []const ast.Projection) bool {
+    const programs = bound.scalars.projections;
+    if (programs.len == 0) {
+        for (columns) |column| if (column.expression != null) return false;
+        return true;
+    }
+    if (programs.len != columns.len) return false;
+    for (columns, programs) |column, maybe| {
+        const program = maybe orelse {
+            if (column.expression != null) return false;
+            continue;
+        };
+        if (JoinPlanning.identity(program) != null) continue;
+        // These builtins share the bytea length kernel. A managed cell is
+        // at most 64 KiB, so even its bit count fits the int32 result.
+        if (program.instructions.len != 2 or program.root != 1) return false;
+        const input = program.instructions[0];
+        const result = program.instructions[1];
+        if (input.operation != .column or input.type.kind != .bytea or input.type.domain_binding != null or
+            result.operation != .call or result.type.kind != .integer or result.type.domain_binding != null) return false;
+        const call = result.operation.call;
+        if (call.routine != null or call.args.len != 1 or call.args[0] != 0) return false;
+        switch (call.function) {
+            .octet_length, .length, .bit_length => {},
+            else => return false,
+        }
+        const ordinal = input.operation.column;
+        if (ordinal >= bound.scalars.columns.len or program.required_columns.len != 1 or
+            program.required_columns[0] != ordinal) return false;
+        var name = bound.scalars.columns[ordinal].name;
+        const table = if (bound.relation) |relation| physical: {
+            if (relation.scans.len != 1 or ordinal >= relation.root.columns.len or
+                !std.mem.eql(u8, relation.root.columns[ordinal].internal, name)) return false;
+            const source = scanColumn(relation.root, ordinal) orelse return false;
+            if (source.scan_index != 0) return false;
+            name = source.name;
+            break :physical &relation.scans[0].table;
+        } else if (bound.table) |*direct| direct else return false;
+        const field = table.column(name) catch return false;
+        if (table.managed_relational == null or field.type != .bytea or field.read_type_guard or field.domain_view != null) return false;
+        for (table.managed_private_projections) |authorized| {
+            if (std.mem.eql(u8, field.path, authorized)) break;
+        } else return false;
+    }
+    return true;
+}
+
 /// Exact row-preserving identity lineage. Selection and every cardinality,
-/// effect, or invocation boundary decline the finite-prefix capability.
-pub fn rowPreservingScan(original: *const Node) ?usize {
+/// security, effect or invocation boundary decline the finite-prefix proof.
+/// The physical node also retains the demand mask used for build costing.
+pub fn rowPreservingSource(original: *const Node) ?*const Node {
     var node = original;
-    for (0..32) |_| switch (node.operation) {
-        .scan => |scan| return scan.index,
-        .query => |query| {
-            if (query.statement.predicate != null or query.binding.scalars.predicate != null or query.statement.limit != null or query.statement.offset != null or query.statement.scalar_cardinality_limit or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or query.constant_refs.len != 0) return null;
-            for (query.binding.scalars.projections) |program| if (program) |value| if (JoinPlanning.identity(value) == null) return null;
-            node = query.source;
-        },
-        else => return null,
-    };
+    for (0..32) |_| {
+        if (node.restrictsPushdown()) return null;
+        switch (node.operation) {
+            .scan => return node,
+            .query => |query| {
+                const s = query.statement;
+                if (s.predicate != null or query.binding.scalars.predicate != null or s.limit != null or s.offset != null or
+                    s.scalar_cardinality_limit or s.distinct != null or s.count_all or s.locking != null or s.invocation_constants.len != 0 or
+                    query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0 or
+                    query.constant_refs.len != 0) return null;
+                if (!identityProjections(query.binding.scalars.projections)) return null;
+                node = query.source;
+            },
+            else => return null,
+        }
+    }
     return null;
+}
+
+pub fn rowPreservingScan(original: *const Node) ?usize {
+    const source = rowPreservingSource(original) orelse return null;
+    return source.operation.scan.index;
 }
 
 /// Certify the entire outer predicate across row-preserving identity frames.
@@ -3141,6 +3245,51 @@ pub fn orderedGraphPredicate(a: Allocator, root: *const Node, program: scalar.Pr
 /// Snapshot-local estimates guide bounded left-deep enumeration. Unknown
 /// estimates decline reordering; estimates never become execution row limits.
 pub const JoinPlanning = struct {
+    const Join = @FieldType(@FieldType(Node, "operation"), "join");
+
+    /// A logical equality can survive binding without a common hash domain.
+    /// A second conjunct such as l.flag = true does not turn it into a
+    /// partition key. Test the programs left after type resolution.
+    pub fn hasPairedHashKey(join: Join) bool {
+        if (join.left_keys.len != join.right_keys.len) return false;
+        for (join.left_keys, join.right_keys) |l, r| {
+            if (l.required_columns.len != 0 and r.required_columns.len != 0) return true;
+        }
+        return false;
+    }
+
+    /// Only source guarantees can establish a singleton. In particular a
+    /// FULL join of two singletons can produce two unmatched rows.
+    pub fn pairBound(kind: ast.JoinKind, left: ?u64, right: ?u64) ?u64 {
+        if (left == 0 and kind != .right and kind != .full) return 0;
+        if (right == 0 and kind != .left and kind != .full) return 0;
+        const l = left orelse return null;
+        const r = right orelse return null;
+        return switch (kind) {
+            .inner, .cross => l *| r,
+            .left => l *| @max(1, r),
+            .right => @max(1, l) *| r,
+            .full => @max(l *| r, l +| r),
+        };
+    }
+
+    /// Local build costing also applies when the optimizer preserved the
+    /// input tree. Use the same fallback as joinedRows for a paired equality,
+    /// but budget every candidate when only a residual is available.
+    pub fn nestedRows(join: Join, left: ?u64, right: ?u64) ?u64 {
+        if (join.estimated_rows) |rows| return rows;
+        if (!hasPairedHashKey(join)) return pairBound(join.kind, left, right);
+        const l = left orelse return null;
+        const r = right orelse return null;
+        return switch (join.kind) {
+            .inner => @min(l, r),
+            .left => l,
+            .right => r,
+            .full => @max(l, r),
+            .cross => l *| r,
+        };
+    }
+
     pub const Estimate = struct {
         ptr: *anyopaque,
         rows: *const fn (*anyopaque, *const Node) ?u64,
@@ -3148,6 +3297,7 @@ pub const JoinPlanning = struct {
         bytes: ?*const fn (*anyopaque, *const Node) ?u64 = null,
         indexed: ?*const fn (*anyopaque, *const Node, usize) bool = null,
         memory_bytes: u64 = 64 * 1024 * 1024,
+        protected_spill: ?@import("cost_model.zig").ProtectedSpill = null,
     };
     const Edge = struct {
         left: []const u8,
@@ -3200,7 +3350,7 @@ pub const JoinPlanning = struct {
     /// Keep WHERE above the join; eliminate only NULL padding that cannot
     /// make that predicate TRUE. No predicate crosses a policy/view boundary.
     pub fn reduceOuter(a: Allocator, source: *const Node, predicate: ?scalar.Program) !*const Node {
-        if (source.operation != .join or source.security_barrier or source.row_filter != null) return source;
+        if (source.operation != .join or source.restrictsPushdown()) return source;
         const join = source.operation.join;
         if (join.kind != .left and join.kind != .right and join.kind != .full) return source;
         if (join.correlation or join.membership != null or join.output_order != null or
@@ -3279,9 +3429,7 @@ pub const JoinPlanning = struct {
             if (node.operation != .query or node.operation.query.source.operation != .scan) return false;
             const query = node.operation.query;
             if (query.statement.limit != null or query.statement.offset != null or query.binding.aggregate != null or query.binding.window != null or query.binding.order_keys.len != 0) return false;
-            for (query.binding.scalars.projections) |program| if (program) |value| {
-                if (identity(value) == null) return false;
-            };
+            if (!identityProjections(query.binding.scalars.projections)) return false;
             if (query.binding.scalars.predicate) |predicate| for (predicate.instructions) |instruction| switch (instruction.operation) {
                 .column, .literal => {},
                 .binary => |binary| switch (binary.op) {
@@ -3379,8 +3527,16 @@ pub const JoinPlanning = struct {
         var cost = lb + rb + @as(f64, @floatFromInt(output)) * self.width(lmask | rmask);
         // Account for hash metadata and serialized state; crossing the memory
         // grant adds write/read traffic instead of treating spill as free.
-        const build_bytes = @min(lb + @as(f64, @floatFromInt(lrows)) * 32, rb + @as(f64, @floatFromInt(rrows)) * 32);
-        if (build_bytes > @as(f64, @floatFromInt(self.estimate.memory_bytes))) cost += build_bytes * 2;
+        const left_build = lb + @as(f64, @floatFromInt(lrows)) * 32;
+        const right_build = rb + @as(f64, @floatFromInt(rrows)) * 32;
+        const build_bytes = @min(left_build, right_build);
+        if (build_bytes > @as(f64, @floatFromInt(self.estimate.memory_bytes))) {
+            cost += build_bytes * 2;
+            if (self.estimate.protected_spill) |scratch| {
+                const count = if (left_build < right_build) lrows else rrows;
+                cost += 2 * @as(f64, @floatFromInt(scratch.overhead(count, number(build_bytes))));
+            }
+        }
         for (self.edges[0..self.edge_count]) |edge| {
             const l = self.leaf(edge.left);
             const r = self.leaf(edge.right);
@@ -3555,6 +3711,18 @@ pub const JoinPlanning = struct {
         return if (changed) plan.build(a, original, order[0..plan.count], cardinality[0..plan.count]) else original;
     }
 };
+
+test "SQL managed join bounds preserve unmatched rows without trusting a soft singleton" {
+    const bound = JoinPlanning.pairBound;
+    try std.testing.expectEqual(@as(?u64, null), bound(.inner, 1, null));
+    try std.testing.expectEqual(@as(?u64, 0), bound(.inner, null, 0));
+    try std.testing.expectEqual(@as(?u64, 1), bound(.left, 1, 0));
+    try std.testing.expectEqual(@as(?u64, 1), bound(.right, 0, 1));
+    try std.testing.expectEqual(@as(?u64, 2), bound(.full, 1, 1));
+    try std.testing.expectEqual(@as(?u64, 3), bound(.full, 0, 3));
+    try std.testing.expectEqual(@as(?u64, 6), bound(.full, 3, 2));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), bound(.full, std.math.maxInt(u64), 2));
+}
 
 test "SQL snapshot join planning reduces connected intermediates and preserves logical output coordinates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

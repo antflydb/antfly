@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import secrets
 import shutil
 import subprocess
 import sys
@@ -343,12 +344,8 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     """Pin the captured stream, stopped primary, installed store and a rewrapped copy."""
     from recovery_files import file_sha256
 
-    scripts = Path(__file__).resolve().parents[3] / "scripts"
     owner = "antfly/standalone/metadata/v1"
-    primary, installed = stores
-    assert primary != installed
-    assert installed.parents[3].name == "live-generations"
-    activation = installed.parents[4]
+    _, installed = stores
     rotated = shutil.copytree(
         installed,
         base / "rewrapped/metadata/local-state/metadata-apply-store",
@@ -368,14 +365,42 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
         capture_output=True,
         timeout=60,
     )
-    roots = [primary, installed, rotated]
+    assert file_sha256(installed / "directory.key") != file_sha256(
+        rotated / "directory.key"
+    )
+    audit_standby_metadata_retirement(
+        binary,
+        base,
+        retained,
+        stores,
+        ring,
+        {rotated: ("metadata-next", successor)},
+        rotated=rotated,
+    )
+
+
+def audit_standby_metadata_retirement(
+    binary, base, retained, stores, ring, successors, *, rotated=None
+):
+    """Reconcile immutable captures with every installed and rewrapped directory."""
+    from recovery_files import file_sha256
+
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    owner = "antfly/standalone/metadata/v1"
+    primary, installed = stores
+    assert primary != installed
+    assert installed.parents[3].name == "live-generations"
+    activation = installed.parents[4]
+    roots = [primary, installed]
+    if rotated is not None:
+        roots.append(rotated)
+        assert set(successors) == {rotated}
+    else:
+        assert set(successors) == set(roots)
     envelopes = {
         str(key): dict(owner=owner, sha256=file_sha256(key).hex(), use="retained")
         for key in (root / "directory.key" for root in roots)
     }
-    assert file_sha256(installed / "directory.key") != file_sha256(
-        rotated / "directory.key"
-    )
     register = base / "standby-register.json"
     register.write_text(json.dumps(dict(version=1, envelopes=envelopes)))
     register_digest = file_sha256(register).hex()
@@ -415,7 +440,7 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     for root in roots:
         key = root / "directory.key"
         assert copies[key]["format"] == "directory_key"
-        expected[key] = "metadata-next" if root == rotated else "metadata"
+        expected[key] = successors[root][0] if root in successors else "metadata"
         controls[root] = []
         for member, kind in (
             ("wal.protection", "wal_protection"),
@@ -440,32 +465,57 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     assert len(copies) == len(inventory["copies"])
     profiles = ring.parent / "metadata-profiles.json"
     profiles.touch(mode=0o600, exist_ok=False)
-    profiles.write_text(json.dumps({"next": {"keyring": str(successor)}}))
+    by_key = {key_id: {"keyring": str(path)} for key_id, path in successors.values()}
+    assert len(by_key) == len(successors) and "metadata" not in by_key
+    profiles.write_text(json.dumps(by_key))
     for path, key_id in expected.items():
         assert copies[path]["sha256"] == file_sha256(path).hex()
-        if key_id == "metadata-next":
-            copies[path]["recovery_profile"] = "next"
+        if key_id in by_key:
+            copies[path]["recovery_profile"] = key_id
     manifest = base / "standby-retirement.json"
     manifest.write_text(json.dumps(inventory))
-    audit = subprocess.run(
-        [
-            sys.executable,
-            scripts / "verify_retained_backup_keys.py",
-            manifest,
-            "--antfly",
-            binary,
-            "--require-key-descriptors",
-            *(arg for root in roots for arg in ("--directory-envelope-root", root)),
-            "--standalone-metadata-keyring",
-            ring,
-            "--keyring-profiles",
-            profiles,
-            "--retiring-key",
-            "metadata",
-        ],
-        capture_output=True,
-        timeout=90,
-    )
+
+    def audit_inventory(path):
+        return subprocess.run(
+            [
+                sys.executable,
+                scripts / "verify_retained_backup_keys.py",
+                path,
+                "--antfly",
+                binary,
+                "--require-key-descriptors",
+                *(arg for root in roots for arg in ("--directory-envelope-root", root)),
+                "--standalone-metadata-keyring",
+                ring,
+                "--keyring-profiles",
+                profiles,
+                "--retiring-key",
+                "metadata",
+            ],
+            capture_output=True,
+            timeout=90,
+        )
+
+    if rotated is None:
+        # Both live directories have successor keys. Dropping the only
+        # predecessor references must fail inventory reconciliation.
+        omitted = base / "standby-missing-seeds.json"
+        omitted.write_text(
+            json.dumps(
+                {
+                    **inventory,
+                    "copies": [
+                        row
+                        for row in inventory["copies"]
+                        if row["format"] != "metadata_seed"
+                    ],
+                }
+            )
+        )
+        refused = audit_inventory(omitted)
+        assert refused.returncode == 2 and not refused.stdout
+        assert b"incomplete or changed standby capture inventory" in refused.stderr
+    audit = audit_inventory(manifest)
     assert audit.returncode == 1, (audit.stdout, audit.stderr)
     result = json.loads(audit.stdout)
     assert result["status"] == "retirement_dependency"
@@ -486,7 +536,7 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
         retiring_keys=["metadata"],
         retiring_archive_ciphers=[],
     )
-    proof = _replay_standby_metadata_plan(scripts, base, scope, result["started_at"])
+    proof = _replay_inventory_plan(scripts, base, scope, result, blocked=True)
     (approved,) = proof["scopes"]
     assert approved["replica_envelopes_sha256"] == register_digest
     assert {
@@ -496,8 +546,9 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
         }
         for key in proof["key_index"]
     } == {(key, None): uses for key, uses in refs.items()}
-    for secret_path in (ring, successor):
+    for secret_path in (ring, *(path for _, path in successors.values())):
         assert str(secret_path) not in json.dumps([inventory, result, proof])
+    return refs
 
 
 def _check_standby_metadata_controls(result, controls, copies, expected, owner):
@@ -511,12 +562,14 @@ def _check_standby_metadata_controls(result, controls, copies, expected, owner):
         assert all(
             rows[ref]["object_id"] == envelope["object_id"] for ref in controls[root]
         )
-    source, restored, replacement = (
+    source, restored, *replacements = (
         rows[copies[r / "directory.key"]["ref"]] for r in controls
     )
     assert source["object_id"] != restored["object_id"]
-    assert restored["object_id"] == replacement["object_id"]
-    refs = {"metadata": set(), "metadata-next": set()}
+    if replacements:
+        (replacement,) = replacements
+        assert restored["object_id"] == replacement["object_id"]
+    refs = {key: set() for key in expected.values()}
     for path, key_id in expected.items():
         row = rows[copies[path]["ref"]]
         refs[key_id].add(row["ref"])
@@ -532,18 +585,116 @@ def _check_standby_metadata_controls(result, controls, copies, expected, owner):
     return refs
 
 
-def _replay_standby_metadata_plan(scripts, base, scope, started_at):
-    plan = base / "standby-plan.json"
+def qualify_inventory_operation(scripts, path, result):
+    """Compare the durable inventory result with the independent fleet verifier."""
+    source = path.read_bytes()
+    cohort = json.loads(source)
+    token = secrets.token_hex(16)
+    state = path.parent / f"inventory-controller-{token}"
+    state.mkdir(mode=0o700)
+    controller = state / "authority"
+    controller.touch(mode=0o600)
+    controller.write_bytes(secrets.token_bytes(32))
+    plan = state / "plan.json"
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                backend="local",
+                operation="reconcile",
+                operation_id=token,
+                limits=dict(
+                    max_rows=1,
+                    max_bytes=128 << 20,
+                    memory_bytes=128 << 20,
+                    concurrency=1,
+                ),
+                spec=dict(
+                    plan=str(path.resolve(strict=True)),
+                    plan_sha256=hashlib.sha256(source).hexdigest(),
+                    keys=sorted(cohort["fleet_retiring_keys"]),
+                    archive_ciphers=[],
+                    scopes=sorted(row["id"] for row in cohort["scopes"]),
+                ),
+            )
+        )
+    )
+
+    def invoke(action, *flags):
+        receipt = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                scripts / "encryption_operation.py",
+                action,
+                "--plan",
+                plan,
+                "--state-dir",
+                state,
+                "--controller-secret-file",
+                controller,
+                *flags,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        assert receipt.returncode == 0, (receipt.stdout[:1024], receipt.stderr[:256])
+        return json.loads(receipt.stdout)
+
+    initial = invoke("plan")
+    final = invoke(
+        "advance", "--if-match", initial["checkpoint_sha256"], "--max-turns", "16"
+    )
+    assert final["phase"] == "complete" and final == invoke("status")
+    assert "required_approval" not in final
+    proof = final["evidence"]["verify"]
+    manifest = result["dependency_manifest"]
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    assert proof["dependency_manifest_sha256"] == hashlib.sha256(canonical).hexdigest()
+    dependencies = sum(len(r["dependencies"]) for r in result["fleet"]["keys"])
+    assert proof["dependencies"] == dependencies
+    assert bool(dependencies) == (result["status"] == "retirement_dependency")
+    assert final["evidence"]["retire"]["status"] == "inventory_only"
+    assert final["evidence"]["retire"]["deletion_authorized"] is False
+    return manifest
+
+
+def qualify_directory_inventory(scripts, inventory, roots, report, target, *, blocked):
+    # Keep an independent copy. The stopped-voter verifier reuses its
+    # output path on the next generation, even after a lost receipt.
+    base = inventory.parent / ("inventory-observation-" + secrets.token_hex(16))
+    base.mkdir(mode=0o700)
+    frozen = base / "inventory.json"
+    frozen.write_bytes(inventory.read_bytes())
+    audit = base / "report.json"
+    audit.write_text(json.dumps(report))
+    scope = dict(
+        id="directories",
+        audit="retained-backup-keys",
+        scope=dict(repository_roots=[], directory_envelope_roots=list(map(str, roots))),
+        inventory=frozen.name,
+        inventory_sha256=hashlib.sha256(frozen.read_bytes()).hexdigest(),
+        report=audit.name,
+        report_sha256=hashlib.sha256(audit.read_bytes()).hexdigest(),
+        key_dependency_version=1,
+        retiring_keys=[target],
+        retiring_archive_ciphers=[],
+    )
+    return _replay_inventory_plan(scripts, base, scope, report, blocked=blocked)
+
+
+def _replay_inventory_plan(scripts, base, scope, report, *, blocked):
+    plan = base / "retained-plan.json"
     plan.write_text(
         json.dumps(
             dict(
                 version=3,
                 require_audit_pins=True,
-                not_before=started_at,
+                not_before=report["started_at"],
                 valid_until=(
                     datetime.now(timezone.utc) + timedelta(minutes=5)
                 ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                fleet_retiring_keys=["metadata"],
+                fleet_retiring_keys=scope["retiring_keys"],
                 scopes=[scope],
             )
         )
@@ -558,8 +709,8 @@ def _replay_standby_metadata_plan(scripts, base, scope, started_at):
         capture_output=True,
         timeout=30,
     )
-    assert replay.returncode == 1, (replay.stdout, replay.stderr)
-    return json.loads(replay.stdout)["dependency_manifest"]
+    assert replay.returncode == int(blocked), (replay.stdout, replay.stderr)
+    return qualify_inventory_operation(scripts, plan, json.loads(replay.stdout))
 
 
 def _check_directory_retirement(

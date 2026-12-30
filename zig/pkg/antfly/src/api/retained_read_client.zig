@@ -86,6 +86,7 @@ pub const Client = struct {
     // Snapshot renewal, graph pagination and statement forks may overlap.
     // A failed transport permanently invalidates the shared capability.
     poisoned: std.atomic.Value(bool) = .init(false),
+    pages: reads.RelationalReadView.Controlled = undefined,
     cleanup_timeout_ms: u32 = 100,
     cleanup_next: ?*Client = null,
     native_descriptor: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
@@ -169,7 +170,7 @@ pub const Client = struct {
         defer parsed.deinit();
         self.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
         try self.checkDelivery(self.deadline_ns, opts.cancellation);
-        return .{ .ptr = self, .vtable = &.{ .next = next, .close = close } };
+        return self.pages.bind(self, &.{ .next = next, .close = close }, null, null);
     }
 
     pub fn admitGraph(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !void {
@@ -701,8 +702,7 @@ pub const Client = struct {
         // Normalization and retained graph reads do not advance a row cursor
         // or commit. An authenticated, protocol-acknowledged, canonical negative
         // result must preserve validation/cancellation/resource identity.
-        // Unknown names, mismatched status, missing ACK and other operations
-        // retain the fail-closed restart path; never replay this RPC.
+        // Unknown names cannot select a typed failure. Never replay this RPC.
         if ((request.operation == .normalize or request.operation == .graph_page) and response.status >= 400 and response.status < 600 and
             std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value))
         {
@@ -712,6 +712,19 @@ pub const Client = struct {
                     return err;
                 }
             }
+        }
+        const graph_operation = request.operation == .graph_invoke or request.operation == .graph_snapshot or request.operation == .graph_open or request.operation == .admit_graph;
+        // The owner may reject a service credential before route admission.
+        // Keep canonical graph policy failures, but never interpret a denial
+        // as a cursor restart, a vector fallback or a retryable graph error.
+        if (response.status == 401 or response.status == 403) {
+            self.poisoned.store(true, .release);
+            if (graph_operation) {
+                if (rpc.graph_errors.get(response.body)) |err| {
+                    if (rpc.errorStatus(err) == response.status) return err;
+                }
+            }
+            return error.Forbidden;
         }
         // Preserve the local owner's narrow vector fallback contract. Only
         // an acknowledged rejection before cursor creation qualifies.
@@ -732,7 +745,7 @@ pub const Client = struct {
         // These canonical failures never authorize cursor reuse. Preserve the
         // Cypher owner error identity while poisoning this handle, without
         // requiring a success acknowledgement on a rejected operation.
-        if (request.operation == .graph_invoke or request.operation == .graph_snapshot or request.operation == .graph_open or request.operation == .admit_graph) {
+        if (graph_operation) {
             if (response.status == 503 and std.mem.eql(u8, response.body, "NotLeader")) {
                 self.poisoned.store(true, .release);
                 return error.NotLeader;
@@ -879,7 +892,7 @@ pub const Client = struct {
 
     const RetainedSnapshot = @import("antfly_local_sources").storage_statement_read_fence.Snapshot;
     const snapshot_vtable: RetainedSnapshot.VTable = .{ .renew = renewRetainedSnapshot, .open = openSnapshot, .graph_page = graphPage, .release = close };
-    const cursor_vtable: reads.RelationalReadView.VTable = .{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs };
+    const cursor_methods: reads.RelationalReadView.Controlled.Methods = .{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs };
 
     fn localSnapshot(ptr: *anyopaque) RetainedSnapshot {
         return .{ .ptr = ptr, .vtable = &snapshot_vtable };
@@ -936,9 +949,8 @@ pub const Client = struct {
         pub fn collectViews(self: *@This(), views: []const reads.RelationalReadView) void {
             for (views) |view| {
                 if (Set.collectIfOwned(view, self)) continue;
-                const local = reads.RelationalReadView{ .ptr = view.ptr, .vtable = &cursor_vtable };
-                if (view.vtable == local.vtable and view.boundary_dispatch == local.boundary_dispatch) {
-                    self.enqueue(@ptrCast(@alignCast(view.ptr)));
+                if (reads.RelationalReadView.Controlled.ownerFor(view, &cursor_methods)) |owner| {
+                    self.enqueue(@ptrCast(@alignCast(owner)));
                 } else view.deinit();
             }
         }
@@ -1081,17 +1093,28 @@ pub const Client = struct {
         else
             @min(self.deadline_ns, opts.execution_deadline_ns orelse self.deadline_ns);
         const fork = try self.acquireChild(alloc, .{ .operation = kind, .graph_table = table, .schema_version = self.schema_version, .from = from, .to = to, .query = query, .required_sql_indexes = opts.required_sql_indexes, .filter_query_json = opts.filter_query_json, .inclusive_from = opts.inclusive_from, .exclusive_to = opts.exclusive_to, .sql_document_preimage = opts.sql_document_preimage, .include_content_hashes = opts.include_content_hashes, .include_range_proofs = opts.include_range_proofs, .row_policy_principal_proof = opts.row_policy_principal_proof, .row_policy_database = opts.row_policy_database, .privacy_policy_version = opts.privacy_policy_version }, deadline, opts.cancellation);
-        return .{ .text_filter_digest = fork.text_filter_digest, .required_indexes_digest = fork.required_indexes_digest, .ptr = fork.client, .vtable = &cursor_vtable };
+        return fork.client.pages.bind(fork.client, &cursor_methods, fork.text_filter_digest, fork.required_indexes_digest);
     }
 
-    fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !reads.RelationalReadView.Page {
+    fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const reads.RelationalReadView.RequestContext) !reads.RelationalReadView.Page {
         const self: *Client = @ptrCast(@alignCast(ptr));
+        // A later Execute can narrow, never renew, this cursor's budget.
+        // Borrow only during this RPC. Cleanup owns its separate deadline.
+        var current = try request.platformDeadline();
+        const deadline = @min(self.deadline_ns, current.deadline_ns orelse self.deadline_ns);
+        current.deadline_ns = deadline;
+        if (self.poisoned.load(.acquire)) return error.RetainedReadRestartRequired;
+        try current.ensureDeadlineActive();
         errdefer self.poisoned.store(true, .release);
-        var response = try self.call(.{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit });
+        var response = try self.callUntil(self.alloc, .{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit }, current.deadlineCancellation(), deadline, null);
         defer response.deinit(self.alloc);
+        try current.ensureActive();
         var page = try rpc.decodePage(alloc, response.body, self.sequence, self.schema_version, limit);
         errdefer page.deinit();
-        try self.checkDelivery(self.deadline_ns, null);
+        try current.ensureActive();
+        // A renewal cannot extend this Execute. A cursor deadline that
+        // expired while decoding must also fence the already consumed page.
+        try self.checkDelivery(@min(deadline, self.deadline_ns), null);
         self.sequence += 1;
         return page;
     }
@@ -1488,7 +1511,7 @@ fn consumerTests() type {
                 for (0..64) |_| {
                     const client = try Client.create(a, executor, "http://peer", "rows", route, 5, 0);
                     client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
-                    cleanup.collectViews(&.{.{ .ptr = client, .vtable = &Client.cursor_vtable }});
+                    cleanup.collectViews(&.{client.pages.bind(client, &Client.cursor_methods, null, null)});
                 }
                 cleanup.collectViews(&.{.{ .ptr = &fixture, .vtable = &.{ .next = undefined, .close = Fixture.release } }});
                 try std.testing.expectEqual(0, fixture.remote);
@@ -1510,7 +1533,7 @@ fn consumerTests() type {
                     for (children[0..64]) |*child| {
                         const client = try Client.create(a, executor, "http://peer", "rows", route, 5, 0);
                         client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
-                        child.* = .{ .ptr = client, .vtable = &Client.cursor_vtable };
+                        child.* = client.pages.bind(client, &Client.cursor_methods, null, null);
                     }
                     children[64] = .{ .ptr = &fixture, .vtable = &.{ .next = undefined, .close = Fixture.release } };
                     relation.* = try Client.SnapshotCleanup.combine(a, &children, true);
@@ -1536,7 +1559,7 @@ fn consumerTests() type {
                 for (views[0..6]) |*view| {
                     const client = try Client.create(a, executor, "http://peer", "rows", route, 5, 0);
                     client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
-                    view.* = .{ .ptr = client, .vtable = &Client.cursor_vtable };
+                    view.* = client.pages.bind(client, &Client.cursor_methods, null, null);
                 }
                 views[6] = .{ .ptr = &fixture, .vtable = &.{ .next = undefined, .close = Fixture.release } };
                 const completed = try Client.SnapshotCleanup.combine(a, views[4..], true);
@@ -1887,9 +1910,58 @@ fn consumerTests() type {
             try std.testing.expect(!client.poisoned.load(.acquire));
             try std.testing.expectEqual(1, fixture.calls);
             fixture.calls = 0;
-            try std.testing.expectError(error.ConnectionResetByPeer, Client.next(client, alloc, 1));
-            try std.testing.expectError(error.RetainedReadRestartRequired, Client.next(client, alloc, 1));
+            try std.testing.expectError(error.ConnectionResetByPeer, Client.next(client, alloc, 1, &.{}));
+            try std.testing.expectError(error.RetainedReadRestartRequired, Client.next(client, alloc, 1, &.{}));
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+        }
+
+        test "retained read client never replays an ambiguous page after Execute cancellation" {
+            const Fixture = struct {
+                stop: std.atomic.Value(bool) = .init(false),
+                calls: usize = 0,
+                closed: usize = 0,
+                deny: bool,
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    var parsed = try std.json.parseFromSlice(rpc.Request, a, req.body, .{});
+                    defer parsed.deinit();
+                    if (parsed.value.operation == .close) {
+                        if (req.cancellation != null or req.timeout_ms != 100) return error.InvalidCleanup;
+                        self.closed += 1;
+                        return error.ConnectionResetByPeer;
+                    }
+                    if (parsed.value.operation != .next or parsed.value.sequence != 0) return error.UnexpectedRequest;
+                    const guard = req.cancellation orelse return error.MissingCancellation;
+                    const timeout = req.timeout_ms orelse return error.MissingDeadline;
+                    if (timeout == 0 or timeout > 3000 or guard.isCancelled()) return error.InvalidDeadline;
+                    self.stop.store(true, .release);
+                    if (!guard.isCancelled()) return error.InactiveCancellation;
+                    self.calls += 1;
+                    if (self.deny) return .{ .status = 403, .body = try a.dupe(u8, ""), .headers = try a.alloc(http.Header, 0) };
+                    return error.ConnectionResetByPeer;
+                }
+            };
+            const a = std.testing.allocator;
+            for ([_]bool{ false, true }) |deny| {
+                var fixture: Fixture = .{ .deny = deny };
+                const client = try Client.create(a, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
+                client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                const view = client.pages.bind(client, &.{ .next = Client.next, .close = Client.close }, null, null);
+                {
+                    defer view.deinit();
+                    try std.testing.expectError(error.DeadlineExceeded, view.nextControlled(a, 1, &.{ .deadline_ns = 0 }));
+                    try std.testing.expect(!client.poisoned.load(.acquire));
+                    const current: reads.RelationalReadView.RequestContext = .{
+                        .deadline_ns = time.monotonicNs() +| 3 * std.time.ns_per_s,
+                        .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&fixture.stop),
+                    };
+                    try std.testing.expectError(if (deny) error.Forbidden else error.Canceled, view.nextControlled(a, 1, &current));
+                    try std.testing.expect(client.poisoned.load(.acquire));
+                    try std.testing.expectError(error.RetainedReadRestartRequired, view.next(a, 1));
+                    try std.testing.expectEqual(1, fixture.calls);
+                }
+                try std.testing.expectEqual(1, fixture.closed);
+            }
         }
 
         test "retained read client search cohort retries only proven unsent scheduler refusals during admission" {
@@ -2009,7 +2081,15 @@ fn consumerTests() type {
                 .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .expected = error.Forbidden },
                 .{ .operation = .graph_page, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
                 .{ .operation = .graph_page, .status = 500, .body = "OutOfMemory", .expected = error.OutOfMemory },
-                .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .ack = false },
+                .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .ack = false, .expected = error.Forbidden },
+                .{ .operation = .graph_page, .status = 401, .body = "ReadUnavailable", .expected = error.Forbidden },
+                .{ .operation = .graph_open, .status = 403, .body = "CypherSearchUnavailable", .expected = error.Forbidden },
+                .{ .operation = .graph_open, .status = 503, .body = "CypherSearchUnavailable", .expected = error.CypherSearchUnavailable },
+                .{ .operation = .graph_snapshot, .status = 401, .body = "ReadUnavailable", .ack = false, .expected = error.Forbidden },
+                .{ .operation = .graph_invoke, .status = 403, .body = "RowPolicyDenied", .ack = false, .expected = error.RowPolicyDenied },
+                .{ .operation = .admit_graph, .status = 403, .body = "RowPolicyAuthenticationRequired", .expected = error.RowPolicyAuthenticationRequired },
+                .{ .operation = .open, .vector = true, .status = 403, .body = "IndexRebuilding", .expected = error.Forbidden },
+                .{ .operation = .next, .status = 401, .body = "", .ack = false, .expected = error.Forbidden },
                 .{ .operation = .graph_page, .status = 409, .body = "Forbidden" },
                 .{ .operation = .next },
                 .{ .operation = .open },
@@ -2454,13 +2534,17 @@ fn consumerTests() type {
             const late = try other.open(alloc, "", "", .{ .relational_query = .{ .fields = &.{ "n", "j" } }, .sql_document_preimage = true, .include_content_hashes = true, .include_range_proofs = true });
             // Return a valid encoded page after the caller's deadline. The
             // page arena must unwind and this cursor must never advance again.
-            const expired: *Client = @ptrCast(@alignCast(late.ptr));
+            var late_live = true;
+            defer if (late_live) late.deinit();
+            const raw = reads.RelationalReadView.Controlled.ownerFor(late, &Client.cursor_methods) orelse return error.TestUnexpectedResult;
+            const expired: *Client = @ptrCast(@alignCast(raw));
             fixture.expire_page = expired;
             try std.testing.expectError(error.DeadlineExceeded, late.next(alloc, 1));
             fixture.expire_page = null;
             try std.testing.expectError(error.RetainedReadRestartRequired, late.next(alloc, 1));
             try std.testing.expectEqual(3, fixture.advances);
             late.deinit();
+            late_live = false;
             try std.testing.expectEqual(2, fixture.cursor_closed);
         }
     };

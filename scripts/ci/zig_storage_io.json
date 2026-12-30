@@ -87,6 +87,7 @@
     [null, "NativeStorage"],
     ["open", "NativeStorage"],
     ["loadProtectedGraph", "openFile"],
+    ["pinStatementClassified", "openFile"],
     ["stageProtectedPublication", "beginAtomicWrite"],
     ["writePublication", "beginAtomicWrite"],
     ["writeFileAtomicallyDurable", "createFilePortable", "writer"]
@@ -451,6 +452,14 @@
     ["reserveReplacement", "createFileAtomic", "writeStreamingAll"],
     ["writeImmutable", "createFileAtomic", "writeStreamingAll"]
   ],
+  "antfly/src/data/native_raft_return.zig": [
+    ["open", "openFile"],
+    ["openMembers", "openFile", "openFile"]
+  ],
+  "antfly/src/data/native_return_lineage.zig": [
+    ["verifyArchive", "openFile"],
+    ["verify", "openFile", "openFile", "openFile"]
+  ],
   "antfly/src/data/quepaxa_history_archives.zig": [
     ["voterCount", "openFile"],
     ["verifyCompaction", "openFile", "openFile"],
@@ -468,7 +477,7 @@
     ["copyLearnerCheckpoint", "openFile", "setLength", "setLength", "snapshot_files.create"],
     ["stageMountedCompaction", "writeStreamingAll", "snapshot_files.create"],
     ["stageCompactionSnapshot", "openFile"],
-    ["prepareSnapshotCatchUp", "openFile", "snapshot_files.create"],
+    ["prepareSnapshotCatchUp", "openFile"],
     ["openReplica", "openFile", "openFile", "snapshot_files.create"],
     ["verifyVoterSnapshot", "openFile"],
     ["checkedVoterSnapshot", "openFile"],
@@ -536,7 +545,6 @@
   ],
   "antfly/src/metadata/quepaxa_replica_host.zig": [
     ["compactLiveCatalog", "snapshot_files.create"],
-    ["installLiveDonor", "snapshot_files.create"],
     ["writeCatalogGeneration", "snapshot_files.create"]
   ],
   "antfly/src/metadata/quepaxa_snapshot.zig": [
@@ -593,8 +601,9 @@
   ],
   "antfly/src/quepaxa/handoff_client.zig": [
     ["load", "openFile"],
-    ["save", "createFileAtomic", "writeStreamingAll"],
+    ["save", "snapshot_files.replaceControl"],
     ["downloadApplicationSnapshotWith", "writePositionalAll"],
+    ["stageVoterSnapshot", "snapshot_files.create"],
     ["downloadChunks", "setLength", "setLength", "setLength", "setLength", "writePositionalAll"]
   ],
   "antfly/src/quepaxa/peer.zig": [
@@ -614,7 +623,7 @@
   "antfly/src/quepaxa/voter_wal.zig": [
     ["probeQuota", "createFileAtomic", "writeStreamingAll"],
     ["read", "openFile"],
-    ["publishTracked", "openFile", "createFileAtomic", "writeStreamingAll"]
+    ["publishTracked", "openFile", "snapshot_files.replaceControl"]
   ],
   "antfly/src/raft/enrichment_executor.zig": [
     ["testEventedExecutor", "createFile", "writePositionalAll"]
@@ -665,11 +674,14 @@
     ["rewrapInspected", "writePositionalAll", "writePositionalAll"]
   ],
   "antfly/src/raft/storage/snapshot_payload_store.zig": [
+    ["readDirectoryTransfer", "openFile"],
+    ["verifyTransferFile", "openFile"],
+    ["readProtectedIfPresent", "openFile"],
     ["pinWithKeyring", "openFile", "openFile", "hardLink"],
     ["publishCopy", "writePositionalAll", "openFile", "snapshot_files.create"],
     ["openRetainedWithKeyring", "openFile"],
     ["releaseReferenceWithKeyring", "openFile"],
-    ["stageArtifact", "writeFile", "snapshot_files.create"],
+    ["stageArtifactImpl", "writeFile", "snapshot_files.create"],
     ["writeClearFile", "writer", "writePositionalAll"],
     ["pin", "openFile"],
     ["readPayload", "openFile"],
@@ -679,13 +691,15 @@
     ["requireManagedFile", "openFile"]
   ],
   "antfly/src/raft/storage/snapshot_rotation.zig": [
+    ["verifyInner", "openFile"],
     ["openSource", "openFile"],
     ["run", "createFile"]
   ],
   "antfly/src/raft/storage/wal_replica_state.zig": [
     ["openOwner", "openFile"],
     ["loadAppliedWatermark", "openFile"],
-    ["writeFileAtomically", "createFile", "writer"],
+    ["writeAppliedWatermark", "snapshot_files.replaceControl"],
+    ["testDirectoryArtifact", "writeFile"],
     ["exerciseMembershipPair", "writeFile"]
   ],
   "antfly/src/raft/transport/http_snapshot.zig": [
@@ -713,6 +727,9 @@
     ["contains", "openFile"],
     ["releaseLease", "openFile"],
     ["writeTestFile", "createFilePortable", "writePositionalAll"]
+  ],
+  "antfly/src/storage/hot_standby/activation_pin.zig": [
+    ["lock", "openFile"]
   ],
   "antfly/src/storage/hot_standby/admin_exec.zig": [
     ["writeTestFile", "writeFile"]
@@ -786,6 +803,8 @@
     ["init", "IoStorage"]
   ],
   "antfly/src/storage/kernel_owner_test.zig": [
+    ["checkQuePaxaEnrollment", "writeFile", "writeFile", "writeFile"],
+    ["checkRaftEnrollment", "openFile", "writeFile", "writeFile", "writeFile"],
     ["exerciseNativePrimaryReopen", "writeFile"]
   ],
   "antfly/src/storage/quepaxa_metadata_migration.zig": [
@@ -800,7 +819,8 @@
     ["checkBoundedAdoption", "writeFile"]
   ],
   "antfly/src/storage/snapshot_files.zig": [
-    [null, "createFile", "snapshot_files.retain"]
+    [null, "createFile", "snapshot_files.retain"],
+    ["replaceControl", "createFileAtomic", "writeStreamingAll"]
   ],
   "antfly/src/storage/vector_migration_offline.zig": [
     ["copyChunk", "openFile", "createFile", "writePositionalAll", "setLength"]

@@ -778,13 +778,24 @@ pub const CheckpointedApply = struct {
         return return_outcome.encode(result.rejection);
     }
 
-    pub fn prepareRaftReturnSnapshot(self: *const CheckpointedApply, group: u64, index: u64) !checkpoint_storage.Pin {
-        if (index != try self.appliedIndex(group)) return error.ConflictingHandoff;
-        // Physical returns require a reproducible clear image. Reject an
-        // incompatible draft before pinning or materializing any table data.
+    pub fn raftReturnProtected(self: *const CheckpointedApply) !bool {
         const journal = self.results orelse return error.ApplicationResultsUnavailable;
-        try journal.observer.native_policy.check(false);
+        const observer = journal.observer;
+        const required = observer.native_policy == .require_protected;
+        const actual = if (observer.native_return_protected) |check| check(observer.ptr) else false;
+        if (actual != required) return error.InvalidApplicationSnapshot;
+        return required;
+    }
+
+    pub fn prepareReturnSource(self: *const CheckpointedApply, group: u64, index: u64, protected: bool) !checkpoint_storage.Pin {
+        if (index != try self.appliedIndex(group)) return error.ConflictingHandoff;
+        if (protected != try self.raftReturnProtected()) return error.InvalidApplicationSnapshot;
         return (try self.machine.prepareSnapshot(group, index)) orelse error.HandoffSnapshotUnavailable;
+    }
+
+    /// Reproduction is only valid for the deterministic clear format.
+    pub fn prepareRaftReturnSnapshot(self: *const CheckpointedApply, group: u64, index: u64) !checkpoint_storage.Pin {
+        return self.prepareReturnSource(group, index, false);
     }
 
     const return_image_record_prefix = "quepaxa-verified-return-image-";

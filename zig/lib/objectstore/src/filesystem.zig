@@ -17,6 +17,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const client_mod = @import("client.zig");
 const types = @import("types.zig");
+const transfer = @import("transfer.zig");
 const durable_directory = @import("durable_directory.zig");
 
 const multipart_part_size: usize = 5 * 1024 * 1024;
@@ -352,7 +353,7 @@ pub const FilesystemClient = struct {
         bucket: []const u8,
         key: []const u8,
         dest_path: []const u8,
-        opts: types.GetOptions,
+        opts: types.FileDownloadOptions,
     ) !void {
         if (opts.cancellation) |token| try token.check();
         const object_path = try objectPathAlloc(alloc, self.root_dir, bucket, key);
@@ -362,8 +363,11 @@ pub const FilesystemClient = struct {
         const source_stat = try source.stat(self.io);
         var header = try readObjectHeader(alloc, self.io, source, source_stat.size, self.codec, .{ .bucket = bucket, .key = key }, opts.cancellation, null);
         defer header.deinit(alloc);
+        if (opts.listed) |expected| {
+            if (header.content_length != expected.size or !std.mem.eql(u8, &header.etag, expected.etag))
+                return error.PreconditionFailed;
+        }
         try streamVerifiedObjectToFile(
-            alloc,
             self.io,
             destination_io,
             header.reader,
@@ -373,7 +377,7 @@ pub const FilesystemClient = struct {
         );
     }
 
-    fn getPrefix(self: *FilesystemClient, alloc: Allocator, destination_io: std.Io, bucket: []const u8, prefix: []const u8, dest_path: []const u8) !usize {
+    fn getPrefix(self: *FilesystemClient, alloc: Allocator, destination_io: std.Io, bucket: []const u8, prefix: []const u8, dest_path: []const u8, control: types.PrefixControl) !usize {
         try validatePrefix(prefix);
         const object_root = try objectRootAlloc(alloc, self.root_dir, bucket);
         defer alloc.free(object_root);
@@ -393,6 +397,7 @@ pub const FilesystemClient = struct {
 
         var count: usize = 0;
         while (try walker.next(self.io)) |entry| {
+            try control.check();
             if (entry.kind == .directory) continue;
             if (entry.kind != .file) return error.CorruptObjectNamespace;
             const key = if (prefix.len == 0)
@@ -402,7 +407,9 @@ pub const FilesystemClient = struct {
             defer alloc.free(key);
             const destination = try std.fs.path.join(alloc, &.{ dest_path, entry.path });
             defer alloc.free(destination);
-            try self.getFile(alloc, destination_io, bucket, key, destination);
+            try self.getFileWithOptions(alloc, destination_io, bucket, key, destination, .{
+                .cancellation = control.cancellation,
+            });
             count += 1;
         }
         return count;
@@ -713,14 +720,14 @@ pub const FilesystemClient = struct {
         return try self.getFile(alloc, io, bucket, key, dest_path);
     }
 
-    fn erasedGetFileWithOptions(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, dest_path: []const u8, opts: types.GetOptions) !void {
+    fn erasedGetFileWithOptions(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, dest_path: []const u8, opts: types.FileDownloadOptions) !void {
         const self: *FilesystemClient = @ptrCast(@alignCast(ptr));
         return try self.getFileWithOptions(alloc, io, bucket, key, dest_path, opts);
     }
 
-    fn erasedGetPrefix(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, prefix: []const u8, dest_path: []const u8) !usize {
+    fn erasedGetPrefix(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, prefix: []const u8, dest_path: []const u8, control: types.PrefixControl) !usize {
         const self: *FilesystemClient = @ptrCast(@alignCast(ptr));
-        return try self.getPrefix(alloc, io, bucket, prefix, dest_path);
+        return try self.getPrefix(alloc, io, bucket, prefix, dest_path, control);
     }
 
     fn erasedGetObject(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
@@ -876,34 +883,13 @@ fn lockObject(io: std.Io, alloc: Allocator, root_dir: []const u8, bucket: []cons
 }
 
 fn writeFileAtomically(path: []const u8, contents: []const u8) !void {
-    const tmp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp-fs-objectstore-{d}", .{ path, uniqueNs() });
-    defer std.heap.page_allocator.free(tmp_path);
-
     var io_impl = threadedIo();
     defer io_impl.deinit();
     const io = io_impl.io();
-
-    {
-        var file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true });
-        defer file.close(io);
-
-        var buf: [4096]u8 = undefined;
-        var writer = file.writer(io, &buf);
-        try writer.interface.writeAll(contents);
-        try writer.end();
-    }
-
-    if (std.fs.path.isAbsolute(path)) {
-        std.Io.Dir.renameAbsolute(tmp_path, path, io) catch |err| {
-            std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-            return err;
-        };
-    } else {
-        std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io) catch |err| {
-            std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-            return err;
-        };
-    }
+    var file = try transfer.stageDownload(io, path, null);
+    defer file.deinit(io);
+    try file.file.writePositionalAll(io, contents, 0);
+    try transfer.publishDownload(&file, io, null);
 }
 
 const ObjectHeader = struct {
@@ -945,10 +931,7 @@ fn writeObjectAtomically(
     };
 
     {
-        var file = if (std.fs.path.isAbsolute(tmp_path))
-            try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true, .exclusive = true })
-        else
-            try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true, .exclusive = true });
+        var file = try transfer.createUploadStage(io, tmp_path);
         owns_temp = true;
         defer file.close(io);
         try file.lock(io, .exclusive);
@@ -996,10 +979,7 @@ fn writeObjectFileAtomically(
 ) ![]u8 {
     if (cancellation) |token| try token.check();
     if (content_type.len > max_content_type_bytes) return error.InvalidObjectMetadata;
-    var output = if (std.fs.path.isAbsolute(tmp_path))
-        try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true, .exclusive = true })
-    else
-        try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true, .exclusive = true });
+    var output = try transfer.createUploadStage(io, tmp_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
     var output_open = true;
     defer if (output_open) output.close(io);
@@ -1161,7 +1141,6 @@ fn readObjectRangeAlloc(
 }
 
 fn streamVerifiedObjectToFile(
-    alloc: Allocator,
     source_io: std.Io,
     destination_io: std.Io,
     source: sealed.Reader,
@@ -1169,15 +1148,9 @@ fn streamVerifiedObjectToFile(
     dest_path: []const u8,
     cancellation: ?types.CancellationToken,
 ) !void {
-    if (cancellation) |token| try token.check();
-    try ensureParentDir(destination_io, dest_path);
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-objectstore-download-{d}", .{ dest_path, uniqueNs() });
-    defer alloc.free(tmp_path);
-    errdefer deleteFilePath(destination_io, tmp_path) catch {};
-
-    var output = try createFilePath(destination_io, tmp_path);
-    var output_open = true;
-    defer if (output_open) output.close(destination_io);
+    var staged = try transfer.stageDownload(destination_io, dest_path, cancellation);
+    defer staged.deinit(destination_io);
+    const output = staged.file;
     var writer_buf: [64 * 1024]u8 = undefined;
     defer if (source.state != null) std.crypto.secureZero(u8, &writer_buf);
     var writer = output.writer(destination_io, &writer_buf);
@@ -1203,31 +1176,7 @@ fn streamVerifiedObjectToFile(
     if (!std.mem.eql(u8, &actual_etag, &header.etag)) return error.ChecksumMismatch;
     if (cancellation) |token| try token.check();
     try output.sync(destination_io);
-    if (cancellation) |token| try token.check();
-    output.close(destination_io);
-    output_open = false;
-    try renameFilePath(destination_io, tmp_path, dest_path);
-}
-
-fn createFilePath(io: std.Io, path: []const u8) !std.Io.File {
-    return if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true })
-    else
-        try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-}
-
-fn deleteFilePath(io: std.Io, path: []const u8) !void {
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.deleteFileAbsolute(io, path)
-    else
-        try std.Io.Dir.cwd().deleteFile(io, path);
-}
-
-fn renameFilePath(io: std.Io, source: []const u8, destination: []const u8) !void {
-    if (std.fs.path.isAbsolute(destination))
-        try std.Io.Dir.renameAbsolute(source, destination, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), source, std.Io.Dir.cwd(), destination, io);
+    try transfer.publishDownload(&staged, destination_io, cancellation);
 }
 
 fn computePartRange(total_len: usize, part_number: u32) !struct { start: usize, end: usize } {
@@ -1371,10 +1320,6 @@ fn nowNs() u64 {
     defer io_impl.deinit();
     const now = std.Io.Timestamp.now(io_impl.io(), .awake);
     return @intCast(now.toNanoseconds());
-}
-
-fn uniqueNs() u64 {
-    return nowNs();
 }
 
 fn tmpPath(buf: []u8, label: []const u8) [*:0]const u8 {
@@ -1584,6 +1529,14 @@ test "filesystem whole-file download honors cancellation before publication" {
     const destination = try std.fs.path.join(alloc, &.{ std.mem.span(path), "restore", "segment" });
     defer alloc.free(destination);
     try std.testing.expectError(error.Canceled, client.getFile("bucket", "backup/segment", destination, .{
+        .cancellation = types.CancellationToken.fromCallback(&state, State.isCancelled),
+    }));
+    try std.testing.expect(state.checks >= 5);
+    try std.testing.expect(!fileExists(fs.io, destination));
+
+    // Native traversal retains cancellation inside the file transfer too.
+    state = .{};
+    try std.testing.expectError(error.Canceled, client.getPrefixWithControl(fs.io, "bucket", "backup/", std.fs.path.dirname(destination).?, .{
         .cancellation = types.CancellationToken.fromCallback(&state, State.isCancelled),
     }));
     try std.testing.expect(state.checks >= 5);

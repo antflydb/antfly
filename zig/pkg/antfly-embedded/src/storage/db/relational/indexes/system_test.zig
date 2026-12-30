@@ -5090,7 +5090,7 @@ const TestNativeIndexPublisher = struct {
         return self.lsn;
     }
     fn identity(_: *anyopaque) contract.Publisher.Identity {
-        return .{ .table_id = 101, .shard_id = 11, .timeline_id = 1, .epoch = 1 };
+        return .{ .cluster_id = 1, .table_id = 101, .shard_id = 11, .timeline_id = 1, .epoch = 1 };
     }
     fn publish(_: contract.AsyncEffectMirror, _: outboxes.Kind, _: []const u8, _: @import("../../doc_identity.zig").Namespace) !u64 {
         return error.UnexpectedNonDurablePublication;
@@ -12180,7 +12180,7 @@ test "relational index system query lease typed point hydration retains nulls nu
     const updated = (try current.lookupTypedRow(a, "a")).?;
     try std.testing.expectEqualStrings("0.123456789012345678901", updated.typed.?.object.get("payload").?.object.get("fraction").?.number_string);
     const output_layout = try @import("../../../../sql/catalog.zig").Row.TypedLayout.init(a, &.{ "score", "optional", "payload" });
-    const batch = try reader.lookupSqlBatch(a, &.{ "z", "a", "missing" }, output_layout, 256 * 1024);
+    const batch = try reader.lookupSqlBatch(a, &.{ "z", "a", "missing" }, output_layout, .{ .target_bytes = 256 * 1024 });
     try std.testing.expectEqual(@as(usize, 3), batch.consumed);
     try std.testing.expectEqualStrings("z", batch.rows[0].?.key);
     try std.testing.expectEqualStrings("a", batch.rows[1].?.key);
@@ -12188,14 +12188,20 @@ test "relational index system query lease typed point hydration retains nulls nu
     try std.testing.expectEqualSlices(bool, &.{ false, true, true }, batch.rows[1].?.typed_cells.?.presence.?);
     try std.testing.expect(!batch.rows[1].?.typed_cells.?.values[2].sql_null);
     try std.testing.expect(batch.rows[1].?.typed_cells.?.values[2].value == .null);
-    const one = try reader.lookupSqlBatch(a, &.{ "z", "a" }, output_layout, 1);
+    const one = try reader.lookupSqlBatch(a, &.{ "z", "a" }, output_layout, .{ .target_bytes = 1 });
     try std.testing.expectEqual(@as(usize, 1), one.consumed);
+    try std.testing.expectEqual(@as(usize, 2), one.primary_lookups);
+    const capped = try reader.lookupSqlBatch(a, &.{ "z", "a" }, output_layout, .{ .target_bytes = 1024, .records = 1 });
+    try std.testing.expectEqual(@as(usize, 1), capped.primary_lookups);
+    try std.testing.expectEqual(@as(usize, 1), capped.consumed);
+    try std.testing.expectEqualStrings("z", capped.rows[0].?.key);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, reader.lookupSqlBatch(a, &.{"z"}, output_layout, .{ .target_bytes = 1, .records = 0 }));
     const Probe = struct {
         fn run(backing: std.mem.Allocator, live: *@import("read_session_backend").RelationalRows.Reader) !void {
             var region = std.heap.ArenaAllocator.init(backing);
             defer region.deinit();
             const layout = try @import("../../../../sql/catalog.zig").Row.TypedLayout.init(region.allocator(), &.{ "payload", "optional", "score" });
-            const result = try live.lookupSqlBatch(region.allocator(), &.{ "z", "a", "missing" }, layout, 256 * 1024);
+            const result = try live.lookupSqlBatch(region.allocator(), &.{ "z", "a", "missing" }, layout, .{ .target_bytes = 256 * 1024 });
             try std.testing.expectEqualStrings("z", result.rows[0].?.key);
             try std.testing.expectEqual(@as(usize, 3), result.consumed);
         }
@@ -12226,7 +12232,7 @@ test "relational index system query lease typed point hydration retains nulls nu
             const out = output.allocator();
             const layout = try @import("../../../../sql/catalog.zig").Row.TypedLayout.init(out, &.{ "payload", "optional" });
             if (batched) {
-                const result = try points.lookupSqlBatch(out, &ids, layout, 256 * 1024);
+                const result = try points.lookupSqlBatch(out, &ids, layout, .{ .target_bytes = 256 * 1024 });
                 try std.testing.expectEqual(@as(usize, 64), result.consumed);
                 for (result.rows, &ids) |row, id| {
                     try std.testing.expectEqualStrings(id, row.?.key);
@@ -12267,7 +12273,7 @@ test "relational index system query lease typed point hydration retains nulls nu
     const small_layout = try @import("../../../../sql/catalog.zig").Row.TypedLayout.init(a, &.{"optional"});
     var delivered: usize = 0;
     while (delivered < 16) {
-        const result = try wide_reader.lookupSqlBatch(a, ids[delivered..16], small_layout, 256 * 1024);
+        const result = try wide_reader.lookupSqlBatch(a, ids[delivered..16], small_layout, .{ .target_bytes = 256 * 1024 });
         try std.testing.expect(result.consumed > 0);
         for (result.rows, ids[delivered..][0..result.consumed]) |row, id| {
             try std.testing.expectEqualStrings(id, row.?.key);

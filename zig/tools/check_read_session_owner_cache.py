@@ -41,6 +41,7 @@ import tempfile
 import time
 
 from cache_overlay import link_children, own
+from owner_build_options import add_owner_build_options, owner_build_flags
 
 ZIG = Path(__file__).resolve().parents[1]
 REPO = ZIG.parent
@@ -451,12 +452,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--strip", action="store_true", help="Omit Debug information for cache checks"
     )
-    parser.add_argument(
-        "--no-local-inference",
-        dest="local_inference",
-        action="store_false",
-        help="Build all cache phases with -Dlocal-inference=false.",
-    )
+    add_owner_build_options(parser)
     parser.add_argument("--expected-tests", type=int, default=6)
     args = parser.parse_args(argv)
     if args.timeout < 1:
@@ -480,7 +476,7 @@ def build_command(args):
         "runtime-unit-storage-engine",
         "-Doptimize=debug",
         f"-Dstrip={str(args.strip).lower()}",
-        *([] if args.local_inference else ["-Dlocal-inference=false"]),
+        *owner_build_flags(args),
         "-Dshared-image-operations=true",
         "-Dshared-lake-execution=true",
         "-Dmetal=false",

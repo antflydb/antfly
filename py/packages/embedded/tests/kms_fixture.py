@@ -71,15 +71,15 @@ def verify_signature(headers, body, credentials):
     return access
 
 
-def _kms_tls_identity(stack, tmp_path):
+def _kms_tls_identity(stack: ExitStack, tmp_path: Path) -> tuple[str, Path, Path, Path]:
     proxy = os.environ.get("ANTFLY_KMS_TEST_TLS_PROXY")
     if not proxy:
         pytest.skip("set ANTFLY_KMS_TEST_TLS_PROXY to the Go TLS fixture")
-    settings = [os.environ.get(f"ANTFLY_KMS_TEST_TLS_{name}") for name in ("CERT", "KEY", "CA")]
-    if any(settings):
-        if not all(settings):
+    cert, key, ca = (os.environ.get(f"ANTFLY_KMS_TEST_TLS_{name}") for name in ("CERT", "KEY", "CA"))
+    if cert or key or ca:
+        if not (cert and key and ca):
             pytest.fail("supply all three KMS TLS certificate, key and CA paths together")
-        return proxy, *map(Path, settings)
+        return proxy, Path(cert), Path(key), Path(ca)
     parent = stack.enter_context(TemporaryDirectory(dir=tmp_path))
     identity = Path(parent) / "localhost"
     subprocess.run([proxy, "--generate-test-identity", identity], check=True, timeout=30)
@@ -111,15 +111,17 @@ def _start_kms_tls_proxy(stack, tmp_path, upstream, identity, *, mode="hybrid"):
         stderr=stream,
         text=True,
     )
+    stdout = process.stdout
+    assert stdout is not None
 
     def stop():
         if process.poll() is None:
             process.terminate()
         process.wait(timeout=15)
-        process.stdout.close()
+        stdout.close()
 
     stack.callback(stop)
-    endpoint = process.stdout.readline().strip()
+    endpoint = stdout.readline().strip()
     assert endpoint.startswith("https://localhost:"), log.read_text()
     return endpoint, ca.resolve()
 
@@ -222,13 +224,15 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
                 failures.append(type(exc).__name__)
                 self.send_error(500)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, ExitStack() as proxies:
         endpoint = f"https://127.0.0.1:{server.server_port}"
+        controls: dict[str, str] = {}
+        upstream = f"http://127.0.0.1:{server.server_port}"
+        identity = None
         if strict_pq or default_hybrid:
-            upstream = f"http://127.0.0.1:{server.server_port}"
             if default_hybrid:
                 proxy = os.environ.get("ANTFLY_KMS_TEST_TLS_PROXY")
                 if not proxy:
@@ -237,7 +241,6 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
             else:
                 identity = _kms_tls_identity(proxies, tmp_path)
             endpoint, cert = _start_kms_tls_proxy(proxies, tmp_path, upstream, identity, mode=proxy_mode)
-            controls = {}
         else:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -255,6 +258,7 @@ def kms_server(tmp_path, monkeypatch, kms_reject=(), mode=None):
                 assert (default_hybrid and tls_control == "classical") or (
                     strict_pq and tls_control in ("classical", "mlkem768", "classical-auth")
                 )
+                assert identity is not None
                 if tls_control not in controls:
                     controls[tls_control], _ = _start_kms_tls_proxy(
                         proxies, tmp_path, upstream, identity, mode=tls_control

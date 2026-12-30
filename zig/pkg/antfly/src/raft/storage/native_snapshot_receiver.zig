@@ -22,6 +22,7 @@ const lifecycle = local.storage_db_generation_lifecycle;
 const wire = @import("native_snapshot.zig");
 const adapter = @import("../../storage/server_db_adapter.zig");
 const Cancellation = local.storage_db_types.CancellationToken;
+const NativeMount = local.storage_db_apply_receipts.visibility.NativeMount;
 const Dir = std.Io.Dir;
 
 pub const Managed = struct {
@@ -57,6 +58,7 @@ pub const Receipt = struct {
     range_end: []const u8,
     root_generation: u64,
     replicated_leann: bool = false,
+    statement: ?NativeMount.Cut = null,
 };
 
 /// Both donor forms have already been encrypted under the local policy.
@@ -138,7 +140,22 @@ pub fn prepareStream(alloc: std.mem.Allocator, io: std.Io, input: anytype, recei
     }
     try cancellation.check();
     const applied: ?local.storage_db_types.OrderedApplyReceipt = if (expected.native_index == 0) null else .{ .term = expected.native_term, .index = expected.native_index };
-    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann, expected.origin);
+    // Require an independently verified donor identity for the exact raw
+    // statement cut. An originless legacy snapshot cannot transfer a timeline.
+    const mount: ?NativeMount = if (receipt.statement) |cut| block: {
+        const origin = expected.origin orelse return error.InvalidTimelineOwner;
+        if (!std.meta.eql(cut.position, origin.applied orelse return error.InvalidTimelinePosition) or
+            !std.meta.eql(cut.position, applied orelse return error.InvalidTimelinePosition)) return error.InvalidTimelinePosition;
+        break :block .{
+            .source = .{
+                .root = origin.physical_root_incarnation,
+                .namespace = origin.namespace orelse return error.InvalidTimelineOwner,
+            },
+            .cut = cut,
+            .cancellation = cancellation,
+        };
+    } else null;
+    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann, expected.origin, mount);
     // The first read only verifies the primary. Repair creates the new
     // journal, so the second open can require its authenticated envelope.
     opts.change_journal_backend = null;

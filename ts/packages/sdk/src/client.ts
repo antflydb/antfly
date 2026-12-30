@@ -152,34 +152,72 @@ export interface RestoreOptions {
   idempotencyKey?: string;
 }
 
-function uncertainNativeRestore(reason: string): AntflyResponseError {
+function uncertainRestore(reason: string): AntflyResponseError {
   return new AntflyResponseError(
-    `Native restore admission is uncertain (${reason}). Reconcile the restore using the original idempotency key.`
+    `Restore admission is uncertain (${reason}). Reconcile the restore using the original idempotency key.`
   );
 }
 
-function verifyNativeRestore(
+const nativeRestoreFields = [
+  "destination_primary_key_policy_id",
+  "native_manifest_sha256",
+  "manifest_policy_generation",
+  "manifest_repository_id",
+  "manifest_mldsa_key_sha256",
+  "manifest_slhdsa_key_sha256",
+] as const;
+
+function validRestoreIdentity(job: RestoreJob): boolean {
+  return (
+    typeof job.job_id === "string" &&
+    /^[1-9][0-9]{0,18}$/.test(job.job_id) &&
+    Number.isSafeInteger(job.created_at_ms) &&
+    ["table", "cluster"].includes(job.scope) &&
+    ["queued", "running", "succeeded", "failed", "cancelled"].includes(job.phase)
+  );
+}
+
+function validRestoreManifest(job: RestoreJob): boolean {
+  if (typeof job !== "object" || !job) return false;
+  const pin = job.table_manifest_sha256;
+  return (
+    pin === undefined ||
+    (typeof pin === "string" &&
+      /^[0-9a-f]{64}$/.test(pin) &&
+      validRestoreIdentity(job) &&
+      job.scope === "table" &&
+      nativeRestoreFields.every((field) => job[field] === undefined))
+  );
+}
+
+function verifyPinnedRestore(
   job: RestoreJob | undefined,
-  policy: string,
-  backupId: string,
+  request: RestoreRequest,
   key?: string
 ): void {
-  if (job?.destination_primary_key_policy_id !== policy) {
-    throw uncertainNativeRestore("destination key policy mismatch");
+  if (!job) throw uncertainRestore("invalid restore job response");
+  if (job.destination_primary_key_policy_id !== request.destination_primary_key_policy_id) {
+    throw uncertainRestore("destination key policy mismatch");
   }
   // The API returns a catalog display name, which can differ from the request path.
   if (
     job.scope !== "table" ||
-    job.backup_id !== backupId ||
+    job.backup_id !== request.backup_id ||
     typeof job.job_id !== "string" ||
     !job.job_id.trim() ||
-    typeof job.table_name !== "string" ||
-    !job.table_name.trim() ||
+    (request.table_manifest_sha256 === undefined && job.table_name === undefined) ||
+    (job.table_name !== undefined &&
+      (typeof job.table_name !== "string" || !job.table_name.trim())) ||
     (key !== undefined && job.idempotency_key !== key)
   ) {
-    throw uncertainNativeRestore("restore job identity mismatch");
+    throw uncertainRestore("restore job identity mismatch");
   }
+  if (request.table_manifest_sha256 === undefined && !validSignedManifest(job)) {
+    throw uncertainRestore("invalid signed manifest identity");
+  }
+}
 
+function validSignedManifest(job: RestoreJob): boolean {
   const validPin = (value: unknown) =>
     typeof value === "string" && /^[0-9a-f]{64}$/.test(value) && value !== "0".repeat(64);
   // JSON decodes the uint64 generation as a number. Rounded values cannot identify a policy.
@@ -190,14 +228,45 @@ function verifyNativeRestore(
     job.manifest_slhdsa_key_sha256,
   ];
   const emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  return (
+    typeof job.destination_primary_key_policy_id === "string" &&
+    /^[0-9a-f]{32}$/.test(job.destination_primary_key_policy_id) &&
+    job.destination_primary_key_policy_id !== "0".repeat(32) &&
+    typeof generation === "number" &&
+    Number.isSafeInteger(generation) &&
+    generation > 0 &&
+    validPin(job.manifest_repository_id) &&
+    digests.every((digest) => validPin(digest) && digest !== emptySha256)
+  );
+}
+
+function checkRestoreProgress(job: RestoreJob): void {
   if (
-    typeof generation !== "number" ||
-    !Number.isSafeInteger(generation) ||
-    generation < 1 ||
-    !validPin(job.manifest_repository_id) ||
-    digests.some((digest) => !validPin(digest) || digest === emptySha256)
+    !validRestoreManifest(job) ||
+    !validRestoreIdentity(job) ||
+    (job.destination_primary_key_policy_id !== undefined && !validSignedManifest(job))
   ) {
-    throw uncertainNativeRestore("invalid signed manifest identity");
+    throw new AntflyResponseError("Invalid restore job identity or manifest pins");
+  }
+}
+
+/** Compare a poll, cancellation or replay with the original admission. Worker attempts may change. */
+export function verifyRestoreProgress(initial: RestoreJob, observed: RestoreJob): void {
+  checkRestoreProgress(initial);
+  checkRestoreProgress(observed);
+  for (const field of [
+    "job_id",
+    "created_at_ms",
+    "backup_id",
+    "scope",
+    "table_name",
+    "idempotency_key",
+    "table_manifest_sha256",
+    ...nativeRestoreFields,
+  ] as const) {
+    if (initial[field] !== observed[field]) {
+      throw new AntflyResponseError("Restore job identity or manifest pins changed");
+    }
   }
 }
 
@@ -311,6 +380,28 @@ export interface RestoreJobListOptions {
 export interface RestoreJobPage {
   jobs: RestoreJob[];
   next_cursor?: string;
+}
+
+type LookupFilter = Record<string, unknown> | string;
+
+function encodeLookupFilter(filter: LookupFilter | undefined): string | undefined {
+  if (filter === undefined) return undefined;
+  if (typeof filter === "string") {
+    if (!filter.trim()) throw new TypeError("A document filter cannot be empty");
+    return filter;
+  }
+  if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
+    throw new TypeError("A document filter must be a JSON object or JSON text");
+  }
+  return JSON.stringify(filter, (_, value) => {
+    if (typeof value === "number" && !Number.isSafeInteger(value)) {
+      throw new RangeError("Use JSON text for document filter integers outside the safe range");
+    }
+    if (value === undefined || typeof value === "symbol" || typeof value === "function") {
+      throw new TypeError("Cannot omit a document filter operand");
+    }
+    return value;
+  });
 }
 
 export interface IndexOperations {
@@ -3624,32 +3715,48 @@ export class AntflyClient {
       request: RestoreRequest,
       options?: RestoreOptions
     ): Promise<RestoreJob> => {
-      const policy = request.destination_primary_key_policy_id;
+      // Verify against the identity submitted even if the caller reuses the request.
+      const body = { ...request };
+      const policy = body.destination_primary_key_policy_id;
+      const tablePin = body.table_manifest_sha256;
       if (
         policy !== undefined &&
         (typeof policy !== "string" || !/^[0-9a-f]{32}$/.test(policy) || policy === "0".repeat(32))
       ) {
         throw new TypeError("Invalid destination primary key policy ID");
       }
-      const backupId = request.backup_id;
+      if (tablePin !== undefined) {
+        if (typeof tablePin !== "string" || !/^[0-9a-f]{64}$/.test(tablePin)) {
+          throw new TypeError("Invalid table manifest SHA-256");
+        }
+        if (policy !== undefined) {
+          throw new TypeError(
+            "Table manifest SHA-256 cannot be combined with a destination key policy"
+          );
+        }
+      }
+      const pinned = policy !== undefined || tablePin !== undefined;
       const key = options?.idempotencyKey;
       const { data, error, response } = await this.client
         .POST("/db/v1/tables/{tableName}/restore", {
           params: { path: { tableName } },
           ...(key ? { headers: { "Idempotency-Key": key } } : {}),
-          body: request,
+          body,
         })
         .catch((cause: unknown) => {
-          if (policy !== undefined && cause instanceof SyntaxError) {
-            throw uncertainNativeRestore("invalid restore job response");
+          if (pinned && cause instanceof SyntaxError) {
+            throw uncertainRestore("invalid restore job response");
           }
           throw cause;
         });
       const refused = refusal("Restore failed", error, response);
       if (refused) throw refused;
-      if (policy !== undefined) {
-        if (response.status !== 202) throw uncertainNativeRestore("unexpected restore status");
-        verifyNativeRestore(data, policy, backupId, key);
+      if (data && (!validRestoreManifest(data) || data.table_manifest_sha256 !== tablePin)) {
+        throw uncertainRestore("table manifest SHA-256 mismatch");
+      }
+      if (pinned) {
+        if (response.status !== 202) throw uncertainRestore("unexpected restore status");
+        verifyPinnedRestore(data, body, key);
       }
       if (!data) throw new Error("Restore failed: unexpected empty response");
       return data;
@@ -3663,32 +3770,65 @@ export class AntflyClient {
      * @param options.fields - Comma-separated list of fields to include (e.g., "title,author,metadata.tags")
      * @param options.decrypt - Request authorized protected fields on a managed document table.
      * Omit fields to request all protected fields allowed by the caller's roles.
+     * @param options.filterQuery - Public managed fields only. Pass an object or raw JSON text.
+     * @param options.scope - Explicit database and namespace for this read.
      */
     lookup: async (
       tableName: string,
       key: string,
-      options?: { fields?: string; decrypt?: boolean }
+      options?: {
+        fields?: string;
+        decrypt?: boolean;
+        filterQuery?: LookupFilter;
+        filter_query?: LookupFilter;
+        scope?: { database: string; namespace: string };
+      }
     ) => {
       const fields = options?.fields;
       const decrypt = options?.decrypt === true;
+      const scope = options?.scope;
+      if (scope !== undefined && (!scope?.database || !scope.namespace)) {
+        throw new TypeError("Document lookup requires both database and namespace");
+      }
+      if (options?.filterQuery !== undefined && options.filter_query !== undefined) {
+        throw new TypeError("Specify only one document filter");
+      }
+      const filter = encodeLookupFilter(
+        options?.filterQuery !== undefined ? options.filterQuery : options?.filter_query
+      );
       if (
-        decrypt &&
+        (decrypt || filter !== undefined) &&
         fields !== undefined &&
         (typeof fields !== "string" || fields.split(",").some((path) => !path.trim()))
       ) {
-        throw new TypeError("Decrypted lookups require nonempty field paths");
+        throw new TypeError("Managed lookups require nonempty field paths");
       }
       const query =
-        fields || decrypt ? { ...(fields && { fields }), ...(decrypt && { decrypt }) } : undefined;
-      const { data, error, response } = await this.client.GET(
-        "/db/v1/tables/{tableName}/documents/{key}",
-        {
-          params: {
-            path: { tableName, key },
-            query,
-          },
-        }
-      );
+        fields || decrypt || filter !== undefined
+          ? {
+              ...(fields && { fields }),
+              ...(decrypt && { decrypt }),
+              ...(filter !== undefined && { filter_query: filter }),
+            }
+          : undefined;
+      const { data, error, response } = scope
+        ? await this.client.GET(
+            "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/documents/{key}",
+            {
+              params: {
+                path: {
+                  databaseName: scope.database,
+                  namespaceName: scope.namespace,
+                  tableName,
+                  key,
+                },
+                query,
+              },
+            }
+          )
+        : await this.client.GET("/db/v1/tables/{tableName}/documents/{key}", {
+            params: { path: { tableName, key }, query },
+          });
       if (!response.ok)
         throw new AntflyHTTPError(
           `Key lookup failed: ${apiErrorMessage(error)}`,
@@ -4093,7 +4233,18 @@ export class AntflyClient {
       const refused = refusal("Cluster restore failed", error, response);
       if (refused) throw refused;
       if (!data) throw new Error("Cluster restore failed: unexpected empty response");
+      if (data.table_manifest_sha256 !== undefined)
+        throw uncertainRestore("unexpected cluster table manifest");
       return data;
+    },
+
+    /** Poll once and check the result against the original accepted job. */
+    getProgress: async (initial: RestoreJob): Promise<RestoreJob> => {
+      const accepted = { ...initial };
+      checkRestoreProgress(accepted);
+      const observed = await this.restoreJobs.get(accepted.job_id);
+      verifyRestoreProgress(accepted, observed);
+      return observed;
     },
 
     get: async (jobId: string): Promise<RestoreJob> => {
@@ -4103,6 +4254,8 @@ export class AntflyClient {
       if (error) throw new Error(`Get restore job failed: ${error.error}`);
       if (!data) throw new Error("Get restore job failed: unexpected empty response");
       if (data.job_id !== jobId) throw new AntflyResponseError("Restore job ID mismatch");
+      if (!validRestoreManifest(data))
+        throw new AntflyResponseError("Invalid restore job manifest");
       return data;
     },
 
@@ -4112,6 +4265,8 @@ export class AntflyClient {
       });
       if (error) throw new Error(`List restore jobs failed: ${error.error}`);
       if (!data) throw new Error("List restore jobs failed: unexpected empty response");
+      if (!data.jobs.every(validRestoreManifest))
+        throw new AntflyResponseError("Invalid restore job manifest");
       return data;
     },
 
@@ -4139,6 +4294,8 @@ export class AntflyClient {
       if (error) throw new Error(`Cancel restore job failed: ${error.error}`);
       if (!data) throw new Error("Cancel restore job failed: unexpected empty response");
       if (data.job_id !== jobId) throw new AntflyResponseError("Restore job ID mismatch");
+      if (!validRestoreManifest(data))
+        throw new AntflyResponseError("Invalid restore job manifest");
       return data;
     },
   };

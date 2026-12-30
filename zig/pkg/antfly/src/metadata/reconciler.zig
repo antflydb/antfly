@@ -682,8 +682,11 @@ pub const Reconciler = struct {
                 var transition_intent = desired;
                 transition_intent.peer_node_ids = latched_peers orelse transition_peers orelse desired.peer_node_ids;
 
-                const effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
+                var effective = effectivePlacementIntent(&restores, &evidence, transition_intent);
                 const existing = membership_index.currentIntent(effective.record.group_id, effective.record.local_node_id);
+                if (existing) |prior| {
+                    reconcileCompletedRestorePlacement(&effective, prior, current_ranges.get(effective.record.group_id));
+                }
                 if (existing == null or !placementIntentsEqual(existing.?, effective)) {
                     try placement_upserts.ensureUnusedCapacity(self.alloc, 1);
                     try placement_upsert_preconditions.ensureUnusedCapacity(self.alloc, 1);
@@ -1825,6 +1828,106 @@ const NativeRestoreCapabilityIndex = struct {
         return targets.count != 0 and targets.all_capable;
     }
 };
+
+/// Placement planning inherits the mode, but the restore owner normally
+/// supplies its payload. Completion can retire the range intent before the
+/// final voter gets a persisted placement. Preserve real fetches and retire
+/// only an unchanged serving slot backed by a completed range restore.
+fn reconcileCompletedRestorePlacement(
+    desired: *raft_reconciler.PlacementIntent,
+    prior: raft_reconciler.PlacementIntent,
+    current: ?table_manager.RangeRecord,
+) void {
+    const previous = prior.record;
+    const record = &desired.record;
+    if (record.bootstrap_mode != .fetch_snapshot or previous.bootstrap_mode != .fetch_snapshot or
+        record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
+        record.native_return_plan != null or record.initial_fk_root_generation != 0 or
+        record.group_id != previous.group_id or record.local_node_id != previous.local_node_id or
+        record.replica_id != previous.replica_id or desired.store_id != prior.store_id) return;
+
+    // Keep the original source when a fetch cannot be retired. The planner
+    // borrows this data until clonePlacementIntent owns the proposed record.
+    record.snapshot_bootstrap = previous.snapshot_bootstrap;
+    record.backup_restore_bootstrap = previous.backup_restore_bootstrap;
+    if (previous.snapshot_bootstrap != null or previous.native_return_plan != null or previous.initial_fk_root_generation != 0 or
+        prior.serving_state != .serving or desired.serving_state != .serving or
+        prior.learner_node_ids.len != 0 or desired.learner_node_ids.len != 0 or
+        prior.relocation_generation != 0 or desired.relocation_generation != 0 or
+        desired.relocation_source_node_id != 0 or desired.relocation_source_store_id != 0 or desired.relocation_applied_sequence != 0 or
+        prior.relocation_source_node_id != 0 or prior.relocation_source_store_id != 0 or prior.relocation_applied_sequence != 0 or
+        !std.mem.eql(u64, prior.peer_node_ids, desired.peer_node_ids)) return;
+
+    const range = current orelse return;
+    if (range.group_id != record.group_id or range.restore_backup_id.len != 0 or range.restore_artifact_backup_id.len != 0 or
+        range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or range.restore_connection.len != 0 or
+        range.restore_artifact_size_bytes != 0 or range.restore_artifact_sha256.len != 0 or
+        range.restore_native_manifest_size_bytes != 0 or range.restore_native_manifest_sha256.len != 0 or
+        std.mem.eql(u8, &range.completed_restore_fingerprint, &table_manager.empty_restore_completion_fingerprint)) return;
+    if (previous.backup_restore_bootstrap) |backup| {
+        if (!table_manager.rangeRestoreCompletionMatches(range, backup.backup_id, backup.artifact_backup_id, backup.location)) return;
+        if (backup.destination_table_id != 0 and (backup.destination_table_id != range.table_id or
+            backup.destination_shard_id != table_manager.rangeDocIdentityShardId(range) or
+            backup.destination_range_id != table_manager.rangeDocIdentityRangeId(range))) return;
+    }
+    record.bootstrap_mode = .persisted;
+    record.backup_restore_bootstrap = null;
+}
+
+test "metadata reconciler retires only completed serving restore fetches" {
+    const t = std.testing;
+    const slot: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 4901, .replica_id = 1, .local_node_id = 5, .bootstrap_mode = .fetch_snapshot },
+        .peer_node_ids = &.{ 4, 5, 6 },
+        .store_id = 5,
+        .serving_state = .serving,
+    };
+    var range = table_manager.RangeRecord{ .table_id = 490, .group_id = 4901, .start_key = "", .end_key = null };
+    var desired = slot;
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    range.completed_restore_fingerprint = table_manager.restoreCompletionFingerprint("backup", "artifact", "repo");
+
+    // A prior planning round may have dropped the payload alone.
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.persisted, desired.record.bootstrap_mode);
+    var prior = slot;
+    prior.record.backup_restore_bootstrap = .{
+        .backup_id = "backup",
+        .artifact_backup_id = "other",
+        .location = "repo",
+        .snapshot_path = "range",
+        .connection = "local",
+        .artifact_size_bytes = 1,
+        .artifact_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    try t.expectEqualStrings("other", desired.record.backup_restore_bootstrap.?.artifact_backup_id);
+    prior.record.backup_restore_bootstrap.?.artifact_backup_id = "artifact";
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.persisted, desired.record.bootstrap_mode);
+    try t.expect(desired.record.backup_restore_bootstrap == null);
+
+    prior = slot;
+    prior.record.snapshot_bootstrap = .{ .from_node_id = 4, .snapshot_id = "learner" };
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    try t.expect(desired.record.snapshot_bootstrap != null);
+    prior = slot;
+    prior.serving_state = .replaying;
+    prior.learner_node_ids = &.{5};
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, prior, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+    range.restore_backup_id = "new";
+    desired = slot;
+    reconcileCompletedRestorePlacement(&desired, slot, range);
+    try t.expectEqual(.fetch_snapshot, desired.record.bootstrap_mode);
+}
 
 fn normalizeRestoreBootstrapIntent(
     restores: *const RestoreReadiness,

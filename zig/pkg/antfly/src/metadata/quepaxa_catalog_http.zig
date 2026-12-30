@@ -610,9 +610,17 @@ fn AdapterFor(comptime Group: type) type {
                     },
                     .quepaxa_successor_plan => |query| {
                         if (!request.setting_admin) return error.Forbidden;
+                        if (query.required_native_return != null and !query.check_native_return_decoder) return error.InvalidSuccessorPlan;
                         if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(query.group) or query.predecessor_epoch == 0)
                             return error.InvalidSuccessorPlan;
                         try read(self, request);
+                        if (query.check_native_return_decoder) {
+                            const result = Catalog.nativeReturnPreflight(a, self.peer, self.store, query.group, query.predecessor_epoch, query.required_native_return) catch |err| switch (err) {
+                                error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                                else => return err,
+                            };
+                            return std.json.Stringify.valueAlloc(a, result, .{});
+                        }
                         var found = (try self.store.getQuePaxaSuccessorPlan(a, self.peer.log.config.group, query.group, query.predecessor_epoch)) orelse
                             return a.dupe(u8, "null");
                         defer found.deinit();
@@ -1095,7 +1103,7 @@ fn AdapterFor(comptime Group: type) type {
                 const fenced_fk_publication = (command == .apply_fk_generation_publication and
                     (required == topology_protocol.fenced_fk_generation_version or required == topology_protocol.native_fk_loss_version)) or
                     (command == .apply_fk_initial_create and
-                        (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version or required == topology_protocol.store_root_replacement_version));
+                        (required == topology_protocol.fenced_initial_create_version or required == topology_protocol.native_initial_fk_receipt_version or required == topology_protocol.native_initial_fk_cancel_version or required == topology_protocol.native_initial_fk_adoption_version or required == topology_protocol.native_initial_fk_provision_recovery_version or required == topology_protocol.native_initial_fk_forward_recovery_version or required == topology_protocol.native_initial_fk_image_replacement_version or required == topology_protocol.native_fk_lifetime_version or required == topology_protocol.store_root_replacement_version));
                 const root_replacement = command == .apply_store_root_enrollment and required == topology_protocol.store_root_replacement_version;
                 const source_payload = self.catalog_worker != null and command == .apply_source_control and isSourcePayloadDecoder(required) and
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required));
@@ -1574,13 +1582,13 @@ fn AdapterFor(comptime Group: type) type {
                 session.cut = null;
             }
             var effective = command;
-            if (command.action == .cancel) {
+            if (command.isPlainCancel()) {
                 try session.ensureCatalogMutationReadWithContext(request);
                 effective = try operations.selectNativeInitialFkCancel(session.group.store, a, session.metadata_group_id, command);
                 if (effective.action == .cancel_native_unpublished)
                     try session.ensureCatalogDecoderActivation(request, topology_protocol.native_initial_fk_cancel_version);
             }
-            if (effective.action == .begin or effective.action == .cancel) {
+            if (effective.action == .begin or effective.isPlainCancel()) {
                 const ready = ready: {
                     runRequest(void, session.group, request, Group.ensureUnpublishedFkCancelReady, .{session.group}) catch |err| switch (err) {
                         error.ApplicationDecoderUnavailable => break :ready false,
@@ -1591,7 +1599,7 @@ fn AdapterFor(comptime Group: type) type {
                 };
                 // Capability enrollment may advance the catalog prefix.
                 session.cut = null;
-                if (ready and command.action == .cancel) {
+                if (ready and effective.isPlainCancel()) {
                     try session.ensureCatalogMutationReadWithContext(request);
                     const publication = @import("fk_generation_publication.zig");
                     const state = try session.group.store.fkInitialCreateStatusJson(a, session.metadata_group_id, command.child_table_id);
@@ -2085,7 +2093,7 @@ fn AdapterFor(comptime Group: type) type {
             return head(session.group);
         }
 
-        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !statement_routes.StatementPreparationReply {
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
             return http.AdminSource.readStatementPreparation(self.store, self.peer.log.config.group, a, request, input);
@@ -2190,16 +2198,8 @@ fn AdapterFor(comptime Group: type) type {
         fn activatedSnapshotSource(self: *Group, index: u64) !AdminSnapshotSource {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
-            if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = if (active.satisfies(self.topologyActivation(topology_protocol.split_vector_bootstrap_version)))
-                    topology_protocol.split_vector_bootstrap_version
-                else if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
-                    ProofPolicy.native_initial_child.version()
-                else
-                    ProofPolicy.sql_binding.version();
-                if (active.satisfies(self.topologyActivation(version)))
-                    source.snapshot_status.store_registration_protocol_version = version;
-            }
+            if (try self.store.topologyActivation(self.peer.log.config.group)) |active|
+                source.snapshot_status.store_registration_protocol_version = self.storeRegistrationVersion(active);
             return source;
         }
 

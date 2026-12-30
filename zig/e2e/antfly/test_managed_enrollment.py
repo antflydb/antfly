@@ -2668,9 +2668,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     timeout_s=timeout_s,
                 )
 
-            def check_projection(fields, expected, endpoint=document):
+            def check_projection(fields, expected, endpoint=document, *, decrypt=True):
                 response = read_document(
-                    endpoint, {"decrypt": "true", "fields": fields}
+                    endpoint,
+                    {"decrypt": "true" if decrypt else "false", "fields": fields},
                 )
                 assert response.status_code == 200, response.text
                 assert response.json() == expected
@@ -2680,6 +2681,54 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     == public.headers["X-Antfly-Version"]
                 )
 
+            check_projection("notes", {}, decrypt=False)
+            check_projection("visits,visits", {"visits": 7}, decrypt=False)
+            if diagnosis is not None:
+                check_projection("patient.*", {"patient": {"ward": 14}}, decrypt=False)
+
+            def filtered_lookup(predicate, *, decrypt=False, fields=None, url=document):
+                params = {
+                    "filter_query": json.dumps(predicate),
+                    "decrypt": "true" if decrypt else "false",
+                }
+                if fields is not None:
+                    params["fields"] = fields
+                return read_document(url, params)
+
+            matching = {"term": {"visits": 7}}
+            nonmatching = {"term": {"visits": 6}}
+            visible = filtered_lookup(matching)
+            assert visible.status_code == 200, visible.text
+            assert visible.json() == public_row
+            assert visible.headers["Cache-Control"] == "private, no-store"
+            assert (
+                visible.headers["X-Antfly-Version"]
+                == public.headers["X-Antfly-Version"]
+            )
+            for predicate in (nonmatching, {"term": {"visits": "7"}}):
+                hidden = filtered_lookup(predicate)
+                assert hidden.status_code == 404
+                assert "X-Antfly-Version" not in hidden.headers
+                assert notes not in hidden.text
+            # A false filter cannot short circuit the required decrypt role.
+            assert filtered_lookup(nonmatching, decrypt=True).status_code == 403
+            for invalid in (
+                "",
+                "{}",
+                '{"term":{"visits":7,"visits":6}}',
+                '{"term":{"path":"visits","value":7,"value":6}}',
+                '{"term":{"visits":7.1}}',
+                [json.dumps(matching), json.dumps(nonmatching)],
+            ):
+                malformed = session.get(
+                    document, params={"filter_query": invalid}, timeout=5
+                )
+                assert malformed.status_code == 400, malformed.text
+                assert notes not in malformed.text
+            for fields in ("", ["visits", "notes"], "patient..diagnosis"):
+                malformed = session.get(document, params={"fields": fields}, timeout=5)
+                assert malformed.status_code == 400
+                assert notes not in malformed.text
             assert (
                 session.get(document, params={"decrypt": "true"}, timeout=5).status_code
                 == 403
@@ -2703,7 +2752,46 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 assert private.json() == private_row
             check_projection("visits", {"visits": 7})
             check_projection("notes", {"notes": notes})
+            selected = filtered_lookup(matching, decrypt=True, fields="notes")
+            assert selected.status_code == 200, selected.text
+            assert selected.json() == {"notes": notes}
+            assert (
+                selected.headers["X-Antfly-Version"]
+                == public.headers["X-Antfly-Version"]
+            )
+            assert (
+                filtered_lookup(nonmatching, decrypt=True, fields="notes").status_code
+                == 404
+            )
+            # Bind all operands before touching either row. A decrypt role
+            # allows a projected value but does not permit filtering on it.
+            for endpoint in (document, tables + "/documents/nonexistent"):
+                denied = filtered_lookup(
+                    {"conjuncts": [nonmatching, {"term": {"notes": "hidden"}}]},
+                    decrypt=True,
+                    url=endpoint,
+                )
+                assert denied.status_code == 403, denied.text
+                assert notes not in denied.text
             if diagnosis is not None:
+                predicate = {
+                    "conjuncts": [
+                        matching,
+                        {"term": {"path": "patient.ward", "value": 14}},
+                    ]
+                }
+                selected = filtered_lookup(
+                    predicate,
+                    decrypt=True,
+                    fields="patient.diagnosis",
+                    url=api + "/tables/enrolled_records/documents/visit-a",
+                )
+                assert selected.status_code == 200, selected.text
+                assert selected.json() == {"patient": {"diagnosis": diagnosis}}
+                for path in ("patient", "patient.diagnosis", "patient.diagnosis.value"):
+                    denied = filtered_lookup({"term": {path: "hidden"}}, decrypt=True)
+                    assert denied.status_code == 403, denied.text
+                    assert diagnosis not in denied.text
                 for endpoint in (
                     document,
                     api + "/tables/enrolled_records/documents/visit-a",
@@ -2729,31 +2817,48 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     ANTFLY_USERNAME=reader,
                     ANTFLY_PASSWORD=password,
                 )
-                result = subprocess.run(
-                    [
-                        self.binary,
-                        "--no-agent",
-                        "--output",
-                        "json",
-                        "lookup",
-                        "--table",
-                        "enrolled_records",
-                        "--key",
-                        "visit-a",
-                        "--decrypt",
-                        "--fields",
-                        "visits,patient.*,-patient.ward",
-                    ],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                assert result.returncode == 0, result.stderr
-                assert json.loads(result.stdout) == {
-                    "visits": 7,
-                    "patient": {"diagnosis": diagnosis},
-                }
+
+                def lookup_cli(query=None):
+                    filters = (
+                        [] if query is None else ["--filter-query", json.dumps(query)]
+                    )
+                    return subprocess.run(
+                        [
+                            self.binary,
+                            "--no-agent",
+                            "--output",
+                            "json",
+                            "lookup",
+                            "--table",
+                            "enrolled_records",
+                            "--key",
+                            "visit-a",
+                            "--decrypt",
+                            "--fields",
+                            "visits,patient.*,-patient.ward",
+                            *filters,
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+
+                for selection in (None, predicate):
+                    result = lookup_cli(selection)
+                    assert result.returncode == 0, result.stderr
+                    assert json.loads(result.stdout) == {
+                        "visits": 7,
+                        "patient": {"diagnosis": diagnosis},
+                    }
+                for selection in (
+                    nonmatching,
+                    {"term": {"patient.diagnosis": "hidden"}},
+                ):
+                    result = lookup_cli(selection)
+                    assert result.returncode != 0
+                    assert diagnosis not in result.stdout + result.stderr
+                    assert notes not in result.stdout + result.stderr
             if hasattr(self, "point_proxies"):
                 self.check_remote_revocation(
                     session,
@@ -2769,7 +2874,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 private.headers["X-Antfly-Version"]
                 == public.headers["X-Antfly-Version"]
             )
-            if checkpoint_table_id is None:
+
+            def check_derivative_denials():
                 # Handler authorization must keep ordinary indexing and
                 # enrichment away from this table, including for catalog
                 # administrators and readers who can decrypt point reads.
@@ -2778,6 +2884,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         "POST",
                         "/indexes/notes_text",
                         {"type": "full_text", "field": "notes"},
+                    ),
+                    (
+                        "POST",
+                        "/indexes/notes_vector",
+                        {"type": "embeddings", "field": "notes", "dimension": 3},
                     ),
                     (
                         "PUT",
@@ -2811,6 +2922,16 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                             "count": True,
                         },
                     ),
+                    (
+                        "POST",
+                        "/query",
+                        {
+                            "indexes": ["notes_vector"],
+                            "embeddings": {"notes_vector": [1, 0, 0]},
+                            "fields": ["_embeddings.notes_vector", "notes"],
+                            "limit": 1,
+                        },
+                    ),
                     ("GET", "/documents/visit-a/artifacts/notes_copy", None),
                 )
                 for base in (tables, api + "/tables/enrolled_records"):
@@ -2827,7 +2948,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         )
                         assert response.status_code == 404, (route, response.text)
                         assert notes not in response.text
+                        if diagnosis is not None:
+                            assert diagnosis not in response.text
 
+            check_derivative_denials()
             requests.delete(
                 membership, auth=admin, params={"role": decrypt_role}, timeout=5
             ).raise_for_status()
@@ -2856,6 +2980,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             )
             assert revoked.status_code == 403
             assert notes not in revoked.text
+            denied = filtered_lookup(matching, decrypt=True, fields="notes")
+            assert denied.status_code == 403
+            assert notes not in denied.text
             assert session.get(document, timeout=5).json() == public_row
             if checkpoint_table_id is not None:
                 activation_request, activated = self.start_checkpoint_rollout(
@@ -3048,6 +3175,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     decrypted.headers["X-Antfly-Version"]
                     == reopened.headers["X-Antfly-Version"]
                 )
+                check_projection("notes", {}, decrypt=False)
+                check_projection(
+                    "*,-notes", {k: v for k, v in private_row.items() if k != "notes"}
+                )
+                assert filtered_lookup(matching, decrypt=True).json() == private_row
+                assert filtered_lookup(nonmatching, decrypt=True).status_code == 404
+                check_derivative_denials()
                 if checkpoint_compaction:
                     for key in later_keys:
                         decrypted = read_document(
@@ -3608,6 +3742,85 @@ def _cli_restore(cluster, env, name, request, key):
     return result.stdout
 
 
+def _check_sdk_restore_identity(client, observation, completed):
+    for field in (
+        "job_id",
+        "phase",
+        "backup_id",
+        "idempotency_key",
+        "destination_primary_key_policy_id",
+        "native_manifest_sha256",
+        "manifest_policy_generation",
+        "manifest_repository_id",
+        "manifest_mldsa_key_sha256",
+        "manifest_slhdsa_key_sha256",
+    ):
+        assert observation[field] == completed[field], (client, field)
+
+
+def _check_released_python_reader(
+    cluster, packages, release, reads, client, destination, finished, value, version
+):
+    # 0.3.1 can read cold rows but rejects the durable result enum.
+    # Never retry a failed job decode as a documents-only qualification.
+    assert reads in ("jobs-and-documents", "documents")
+    reader = """
+import json, sys
+from importlib.metadata import version
+import httpx
+from antfly.client_generated.client import AuthenticatedClient
+from antfly.client_generated.api.data_operations import lookup_key
+p = json.load(sys.stdin)
+if version("antfly-sdk") != p["release"]:
+    raise RuntimeError("unexpected released reader version")
+try:
+    with AuthenticatedClient(base_url=p["url"].removesuffix("/db/v1"),
+                             token=p["authorization"], prefix="",
+                             timeout=httpx.Timeout(8), httpx_args={"trust_env": False}) as sdk:
+        job = None
+        if p["jobs"]:
+            from antfly.client_generated.api.cluster_management import get_restore_job
+            job = get_restore_job.sync_detailed(p["job_id"], client=sdk)
+        row = lookup_key.sync_detailed(p["table"], "account", client=sdk)
+except httpx.TransportError:
+    print("null")
+else:
+    codes = [row.status_code] + ([job.status_code] if job is not None else [])
+    if 503 in codes:
+        print("null")
+    elif any(code != 200 for code in codes):
+        raise RuntimeError(f"unexpected restore status codes {codes}")
+    else:
+        print(json.dumps({"job": job.parsed.to_dict() if job is not None else None, "row": row.parsed.to_dict(),
+                          "version": int(row.headers["X-Antfly-Version"])}))
+"""
+    probe = (
+        "released-python",
+        Path(packages) / "released-python",
+        ["venv/bin/python", "-I", "-c", reader],
+    )
+
+    def read():
+        base_url, _ = _sdk_endpoint(cluster)
+        return json.loads(
+            _run_sdk_probe(
+                probe,
+                base_url,
+                destination,
+                release=release,
+                jobs=reads == "jobs-and-documents",
+                job_id=finished["job_id"],
+            )
+        )
+
+    observed = wait_until(read, timeout_s=60)
+    assert observed is not None, client
+    if reads == "jobs-and-documents":
+        _check_sdk_restore_identity(client, observed["job"], finished)
+    assert observed["row"] == {"secret": value}, client
+    assert observed["version"] == version, client
+
+
 def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
     """The source ref is gone. Only replay of the same durable admission can succeed."""
     base_url, env = _sdk_endpoint(cluster)
@@ -3615,23 +3828,7 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
     packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
 
     def check_job(client, output):
-        replay = json.loads(output)
-        for field in (
-            "job_id",
-            "phase",
-            "backup_id",
-            "idempotency_key",
-            "destination_primary_key_policy_id",
-            "native_manifest_sha256",
-        ):
-            assert replay[field] == completed[field], (client, field, replay[field])
-        for field in (
-            "manifest_policy_generation",
-            "manifest_repository_id",
-            "manifest_mldsa_key_sha256",
-            "manifest_slhdsa_key_sha256",
-        ):
-            assert replay[field] == completed[field], (client, field)
+        _check_sdk_restore_identity(client, json.loads(output), completed)
         if packages:
             record_property("packaged_restore_client", client)
 
@@ -3693,6 +3890,44 @@ def _check_manifest_policy(job, policy):
             job[f"manifest_{algorithm}_key_sha256"]
             == hashlib.sha256(public_key).hexdigest()
         )
+
+
+def _check_retained_restore_cancellation(cluster, admitted, drained, policy, successor):
+    """Rejoin each old owner to its cancellation after the name has been reused."""
+    original = drained["cancellation"]
+    assert original["source"] == admitted["request"]["source"]
+    assert bytes(original["destination_policy_id"]).hex() == policy
+    assert original["reservation"] == admitted["reservation"]
+    assert original["transition_generation"] == admitted["transition_generation"]
+    assert successor["reservation"] != original["reservation"]
+    assert successor["transition_generation"] == original["transition_generation"] + 1
+    assert drained["fenced"]["plan"] == admitted["range"]["plan"]
+
+    # Only a complete set of voter acknowledgements permits a reclaim cut.
+    # Compare the enrolled voter identities, as advertised URLs can change.
+    expected = {
+        endpoint["target"]["store_id"]: endpoint["target"]
+        for endpoint in admitted["endpoints"]
+    }
+    assert set(expected) == set(cluster.data_node_ids)
+    targets = [endpoint["target"] for endpoint in drained["endpoints"]]
+    assert len(targets) == len(expected)
+    assert {target["store_id"]: target for target in targets} == expected
+    for replica_id, target in enumerate(targets, 1):
+        request = {"data_group": admitted["range"]["group_id"], "target": target}
+        cut = wait_until(
+            lambda request=request: cluster.catalog_read(
+                {"native_primary_canceled_restore_reclaim_cut": request}
+            ),
+            timeout_s=30,
+        )
+        assert cut is not None, (target["store_id"], cluster.debug_logs())
+        assert cut["request"] == request
+        assert cut["replica_id"] == replica_id
+        assert cut["range_id"] == admitted["range"]["range_id"]
+        assert cut["cancellation"] == original
+        assert cut["intent"] == drained["intent"]
+        assert cut["fence"] == drained["fenced"]
 
 
 @pytest.mark.skipif(
@@ -4867,6 +5102,16 @@ def test_native_encrypted_document_lifecycle(
         replacement = wait_until(observe_replacement, timeout_s=100)
         assert replacement is not None, cluster.debug_logs()
         _check_manifest_policy(replacement, active_policy)
+        if admitted_cancel_route is not None:
+            # Recover both the replacement and the old cleanup obligation
+            # from persisted metadata after the old directories are gone.
+            cluster.cold_restart_metadata_voters()
+            retained = wait_until(lambda: request_restore_job(pending_id), timeout_s=30)
+            assert retained is not None, cluster.debug_logs()
+            assert retained["job_id"] == pending_id
+            assert retained["phase"] == "cancelled"
+            assert retained["published_table_count"] == 0
+            _check_manifest_policy(retained, active_policy)
         replacement_route = wait_until(
             lambda: cluster.catalog_read(
                 {
@@ -4883,6 +5128,14 @@ def test_native_encrypted_document_lifecycle(
         assert (
             int(replacement_route["publication"]["table_id"]) != original_destination_id
         )
+        if admitted_cancel_route is not None:
+            _check_retained_restore_cancellation(
+                cluster,
+                admitted_cancel_route,
+                drained,
+                cancelled_policy,
+                replacement_route["publication"],
+            )
         replacement_row = session.get(cancelled_document, timeout=10)
         replacement_row.raise_for_status()
         assert replacement_row.json() == {"secret": private_value}
@@ -4944,6 +5197,7 @@ def test_native_encrypted_document_lifecycle(
             # the source name has been reused for a different table and row.
             jobs = {completed_job["job_id"]}
             destinations = {}
+            completed_by_writer = {}
             for backup_id, writer in writers.items():
                 client = writer if writer == "zig-cli" else writer[0]
                 destination = "recovered_" + client.replace("-", "_")
@@ -5003,6 +5257,7 @@ def test_native_encrypted_document_lifecycle(
                     timeout_s=15,
                 )
                 destinations[client] = destination
+                completed_by_writer[client] = finished
 
             def scan_stopped_replicas():
                 for group in groups:
@@ -5051,6 +5306,20 @@ def test_native_encrypted_document_lifecycle(
                     cluster.debug_logs()
                 )
                 record_property("packaged_admission_client", client)
+                if release := os.environ.get("ANTFLY_RESTORE_RELEASED_PYTHON"):
+                    reads = os.environ["ANTFLY_RESTORE_RELEASED_READS"]
+                    _check_released_python_reader(
+                        cluster,
+                        packages,
+                        release,
+                        reads,
+                        client,
+                        destination,
+                        completed_by_writer[client],
+                        private_value,
+                        source_version,
+                    )
+                    record_property("released_python_cold_read", f"{reads}/{client}")
 
 
 def _cohort_batch_connection_reused(lines):
@@ -7352,14 +7621,16 @@ def test_live_replica_rotation_waits_for_quorum(
         "StoreRootEnrollmentChanged",
     )
 
+    from managed_rotation_operation import RotationOperations
+
+    operations = RotationOperations(cluster, route, name, policy, admin, lookup)
+
     def phase(voter=target):
         nonlocal last
-        response = rotation_request(voter, voter)
-        last = (response.status_code, response.text)
-        if response.status_code == 503:
-            return None
-        assert response.status_code in (200, 202), (last, cluster.debug_logs())
-        return response.json()["phase"]
+        result = operations.phase(voter)
+        report = operations.previous.get(voter, {})
+        last = (voter, result, report.get("phase"), report.get("error"))
+        return result
 
     cluster.rotation_gate_blocked_voter = other
     assert wait_until(phase, timeout_s=45) == "rotation_authorized", (
@@ -7413,6 +7684,7 @@ def test_live_replica_rotation_waits_for_quorum(
         traffic = cluster.rotation_gate_traffic[voter]
         before_restart = len(traffic)
         cluster.withdraw_predecessor_wrappers(voter, policy, "disk-next", "fields-next")
+        operations.stopped(voter, inventories[voter])
         cluster.restart_crashed_node(metadata=False, index=voter - 4)
         assert wait_until(
             lambda: phase(voter),
@@ -7984,8 +8256,23 @@ def test_clustered_relational_column_replacement(
 
             return execute
 
+        # A write-only principal may supply all three inputs. Check the
+        # direct map and ensure replay cannot overwrite a later import.
+        marker = secrets.token_hex(16).encode()
+        original = marker + b"\xa1\xa9"
+        transcoded = marker + b"\xa5\x8a"
+        convert_write = tracked_update(
+            "UPDATE column_records SET notes = "
+            "convert($1::bytea, $2::text, $3::text) WHERE _id = $4",
+            ["\\x" + original.hex(), "LATIN2", "WIN1250", row_key],
+        )
+        convert_write()
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (transcoded, attachment, 2)
+        ]
         import_write = tracked_update(import_binary, [armored, passphrase, row_key])
         import_write()
+        convert_write()
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (source_bytes, attachment, 2)
         ]
@@ -8215,6 +8502,10 @@ def test_clustered_relational_column_replacement(
                 attachment_marker,
                 source_text.encode(),
                 source_bytes,
+                original,
+                transcoded,
+                base64.b64encode(original),
+                base64.b64encode(transcoded),
                 passphrase.encode(),
                 wrong_password.encode(),
                 base64.b64encode(notes_marker),
@@ -8781,12 +9072,15 @@ def test_clustered_managed_relational_range_reads(
     reader = ("range_reader", secrets.token_hex(16))
     target = {"database": "default", "namespace": "public", "table": "range_records"}
     other = {**target, "table": "range_labels"}
+    links = {**target, "table": "range_links"}
     role_names = [
         "range_read",
         "range_write",
         "range_decrypt",
         "label_read",
         "label_decrypt",
+        "link_read",
+        "link_decrypt",
     ]
 
     def connect(auth, *, connect_timeout=10):
@@ -8843,11 +9137,17 @@ def test_clustered_managed_relational_range_reads(
     )
     assert authority is not None, cluster.debug_logs()
     assert [role["name"] for role in authority["roles"]] == role_names
-    read_role, write_role, decrypt_role, label_role, label_decrypt = (
-        _binary_hex(role["instance"]) for role in authority["roles"]
-    )
+    (
+        read_role,
+        write_role,
+        decrypt_role,
+        label_role,
+        label_decrypt,
+        link_role,
+        link_decrypt,
+    ) = (_binary_hex(role["instance"]) for role in authority["roles"])
 
-    def enroll(table, read_role, decrypt_role):
+    def enroll(table, read_role, decrypt_role, public_column="visits BIGINT"):
         policy_id = secrets.token_hex(16)
         keyring_id = secrets.token_hex(16)
         grants = json.dumps(
@@ -8859,7 +9159,7 @@ def test_clustered_managed_relational_range_reads(
             }
         )
         statement = (
-            f"CREATE TABLE {table['table']} (visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"CREATE TABLE {table['table']} ({public_column} NOT NULL, notes BYTEA NOT NULL) "
             f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}', "
             f"antfly.primary_key_policy='{keyring_id}', antfly.enrollment_id='{policy_id}')"
         )
@@ -8883,10 +9183,11 @@ def test_clustered_managed_relational_range_reads(
 
     enroll(target, read_role, decrypt_role)
     enroll(other, label_role, label_decrypt)
+    enroll(links, link_role, link_decrypt, "public_ref TEXT")
 
     native = {**target, "table": "range_native"}
     counts = {**target, "table": "range_counts"}
-    # Enrollment just published both protected tables. Use the same bounded
+    # Enrollment just published the protected tables. Use the same bounded
     # startup as a fresh reader. Never replay the DDL after ReadyForQuery.
     with _connect_after_publication(connect, admin) as conn:
         conn.execute("CREATE TABLE range_counts (id TEXT PRIMARY KEY, visits BIGINT)")
@@ -8924,6 +9225,16 @@ def test_clustered_managed_relational_range_reads(
         for key, _, _ in (rows[0], rows[-1])
     ]
 
+    # Each link lives on the opposite side of the split from its public
+    # reference. An inferred point lookup on the link's own ID loses it.
+    link_rows = [
+        ("z-link", rows[0][0], b"link-lower-" + secrets.token_bytes(16)),
+        ("0-link", rows[-1][0], b"link-upper-" + secrets.token_bytes(16)),
+    ]
+    # Exactly one link satisfies both public equalities below. Its key has
+    # no native row and cannot add a result to the four-input bridge.
+    identity_link = (split_key, split_key, b"link-midpoint-" + secrets.token_bytes(16))
+
     def point_route(lookup):
         route = wait_until(
             lambda: cluster.catalog_read(
@@ -8943,6 +9254,20 @@ def test_clustered_managed_relational_range_reads(
     routes = [point_route(lookup) for lookup in lookups]
     assert len({int(route["range"]["group_id"]) for route in routes}) == 2, routes
 
+    link_groups = {
+        int(
+            point_route(
+                {
+                    "target": links,
+                    "key_hex": key.encode().hex(),
+                    "require_serving": True,
+                }
+            )["range"]["group_id"]
+        )
+        for key, _, _ in link_rows
+    }
+    assert len(link_groups) == 2
+
     for credentials, access in ((writer, "write"), (reader, "read")):
         requests.post(
             cluster.metadata_admin_urls[origin - 1]
@@ -8952,7 +9277,7 @@ def test_clustered_managed_relational_range_reads(
                 "password": credentials[1],
                 "initial_policies": [
                     {"resource_type": "table", "table_target": table, "type": access}
-                    for table in (target, other, native, counts)
+                    for table in (target, other, links, native, counts)
                 ],
             },
             timeout=10,
@@ -8961,6 +9286,7 @@ def test_clustered_managed_relational_range_reads(
         conn.execute(f"GRANT {role_names[0]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[1]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[3]} TO {writer[0]}")
+        conn.execute(f"GRANT {role_names[5]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[0]} TO {reader[0]}")
 
     def reader_stamp():
@@ -9031,6 +9357,14 @@ def test_clustered_managed_relational_range_reads(
                 (key, visits + 10, rows[0][2] if key == "z-upper" else label_marker),
             )
 
+        for row in (*link_rows, identity_link):
+            result = writes.execute(
+                "INSERT INTO range_links (_id, public_ref, notes) VALUES (%s, %s, %s)",
+                row,
+                prepare=True,
+            )
+            assert result.statusmessage == "INSERT 0 1"
+
         # One deliberately public reference value also occurs in the
         # protected column. All other private markers stay managed.
         writes.execute(
@@ -9071,6 +9405,20 @@ def test_clustered_managed_relational_range_reads(
             cursor = reads.execute(private, (3,), prepare=True)
             assert cursor.description[2].type_code == 17
             return sorted(cursor.fetchall())
+
+        ranked_lengths = (
+            "SELECT octet_length(notes), length(notes), bit_length(notes) "
+            "FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
+        )
+        qualified_length = (
+            "SELECT octet_length(r.notes) FROM range_records r "
+            "WHERE r.visits >= %s ORDER BY r.visits DESC LIMIT 1"
+        )
+
+        def read_length(query, minimum):
+            return reads.execute(
+                query, (minimum,), binary=True, prepare=True
+            ).fetchall()
 
         def private_point(key, minimum):
             return reads.execute(
@@ -9113,6 +9461,48 @@ def test_clustered_managed_relational_range_reads(
                     prepare=True,
                 ).fetchall()
             )
+
+        def protected_cast_group(minimum=3):
+            return reads.execute(
+                "SELECT encode(r.notes, 'hex')::text, count(*) "
+                "FROM range_native n JOIN range_records r ON n.id::text = r._id::text "
+                "WHERE r.visits >= %s AND r._id IN (%s, %s, %s) "
+                "GROUP BY encode(r.notes, 'hex')::text "
+                "ORDER BY encode(r.notes, 'hex')::text",
+                (minimum, rows[-1][0], rows[0][0], rows[-1][0]),
+                prepare=True,
+            ).fetchall()
+
+        def explain_sparse(minimum=5):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) "
+                "SELECT notes FROM range_records "
+                "WHERE visits >= %s AND _id IN (%s, %s, %s)",
+                (minimum, rows[-1][0], rows[0][0], rows[-1][0]),
+                prepare=True,
+            ).fetchone()
+            plan = json.loads(raw)
+            assert "policy_id" not in raw and rows[-1][2].hex() not in raw
+            assert plan["runtime"]["result_rows"] == 1
+            scans = [n for n in plan["runtime"]["nodes"] if n.get("managed_access")]
+            assert len(scans) == 1, [
+                (n["node_type"], n["rows"], n.get("row_upper_bound"))
+                for n in plan["runtime"]["nodes"]
+            ]
+            assert scans[0]["row_upper_bound"] == 2
+            assert scans[0]["managed_access"] == {
+                "path": "sparse",
+                "public_conditions": 1,
+                # The scalar residual for IN also checks the visits term.
+                "public_columns_per_row": 1,
+                "private_cells_per_row": 1,
+                "candidate_limit_per_shard": 0,
+            }
+            work = scans[0]["managed_work"]
+            assert work["records_examined"] == work["primary_lookups"] == 2
+            assert work["decrypted_cells"] == 1 and work["public_scores"] == 0
+            assert work["projected_bytes"] > 0 and work["owner_pages"] >= 2
+            return True
 
         def check_private_keys():
             for query in (private_in, private_or, private_guarded_or):
@@ -9158,16 +9548,33 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def explain_public_build(identifier):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
+                "FROM range_records r JOIN range_counts c ON r.visits = c.visits "
+                "WHERE c.id = %s",
+                (identifier,),
+                prepare=True,
+            ).fetchone()
+            runtime = json.loads(raw)["runtime"]
+            (scan,) = [node for node in runtime["nodes"] if node.get("managed_access")]
+            return runtime["result_rows"], scan["managed_work"]
+
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 private_point(split_key, 6)
             for query in (
+                lambda: protected_cast_group(100),
+                lambda: explain_sparse(100),
+                lambda: read_length(ranked_lengths, 3),
+                lambda: read_length(qualified_length, 6),
                 lambda: private_in(rows[0][0], rows[-1][0]),
                 lambda: private_or("0-absent", "z-absent"),
                 lambda: mixed_point(split_key, 6),
                 lambda: private_guarded_or("0-absent", "z-absent"),
                 bare_projection,
+                lambda: explain_public_build("absent"),
                 lambda: bare_residual(rows[0][2]),
                 bare_filter,
             ):
@@ -9199,8 +9606,71 @@ def test_clustered_managed_relational_range_reads(
             assert private_point(key, visits + 1) == []
         assert private_rows() == rows
         check_private_keys()
+        grouped = sorted((row[2].hex(), 1) for row in (rows[0], rows[-1]))
+        assert protected_cast_group() == grouped
+        assert protected_cast_group(5) == [(rows[-1][2].hex(), 1)]
+        assert explain_sparse()
+        (raw,) = reads.execute(
+            "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT notes FROM range_records "
+            "WHERE _id IN (%s, %s, %s)",
+            (rows[0][0], rows[-1][0], rows[-1][0]),
+            prepare=True,
+        ).fetchone()
+        (key_scan,) = [
+            n for n in json.loads(raw)["runtime"]["nodes"] if n.get("managed_access")
+        ]
+        assert key_scan["managed_access"]["public_columns_per_row"] == 0
+        assert key_scan["managed_work"]["decrypted_cells"] == 2
+
+        # An exact key fixes its cut during capture. Hits and misses both
+        # spend one owner request, but only a hit opens a private cell.
+        for key, hits in ((rows[0][0], 1), ("0-absent", 0)):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) "
+                "SELECT notes FROM range_records WHERE _id = %s",
+                (key,),
+                prepare=True,
+            ).fetchone()
+            runtime = json.loads(raw)["runtime"]
+            assert runtime["result_rows"] == hits
+            (scan,) = [n for n in runtime["nodes"] if n.get("managed_access")]
+            assert scan["managed_access"]["path"] == "point"
+            assert scan["row_upper_bound"] == hits
+            work = scan["managed_work"]
+            assert work["records_examined"] == work["primary_lookups"] == 1
+            assert work["owner_pages"] == 1 and work["public_scores"] == 0
+            assert work["decrypted_cells"] == hits
+            assert (work["projected_bytes"] > 0) == bool(hits)
 
         assert bare_projection() == [("three", rows[0][2])]
+        # This native filter is unrelated to the join key. An empty
+        # public build needs no remote data page after cut confirmation.
+        # Reusing the syntax with a real build must still open the probe.
+        for identifier in ("absent", "three", "absent"):
+            hits, work = explain_public_build(identifier)
+            if identifier == "absent":
+                assert hits == 0
+                assert work["owner_pages"] == work["records_examined"] == 0
+                assert work["decrypted_cells"] == 0
+            else:
+                assert hits == 1
+                assert work["owner_pages"] > 0 and work["decrypted_cells"] > 0
+        # The explicit public operand is bound to the native input only.
+        # Its equality class also limits the protected input before any
+        # values are revealed. Reusing the plan must rebind this operand.
+        for visits, hits in ((3, 1), (97, 0), (3, 1)):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
+                "FROM range_counts c JOIN range_records r ON c.visits = r.visits "
+                "WHERE c.visits = %s",
+                (visits,),
+                prepare=True,
+            ).fetchone()
+            runtime = json.loads(raw)["runtime"]
+            assert runtime["result_rows"] == hits
+            (managed,) = [n for n in runtime["nodes"] if n.get("managed_access")]
+            assert managed["managed_access"]["public_conditions"] == 1
+            assert managed["managed_work"]["decrypted_cells"] == hits
         assert bare_residual(rows[0][2]) == [("three", "0-lower")]
         assert bare_residual(b"miss") == [("three", None)]
         assert bare_filter() == (1,)
@@ -9272,6 +9742,19 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_guarded(first, second):
+            # The managed lookup can use both public keys. The protected
+            # comparisons still need a live grant even for public output.
+            return reads.execute(
+                "SELECT n.score FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "WHERE (n.id = %s AND l.notes = %s) "
+                "OR (l.notes = %s AND %s = n.id) ORDER BY n.score",
+                (first, rows[0][2], label_marker, second),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def native_interval(low, high):
             return reads.execute(
                 "SELECT n.score, l.notes FROM range_native n "
@@ -9294,6 +9777,19 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_slice(prefix="0-", component="0"):
+            # Only the hidden ON predicate reads notes. An inferred scan
+            # bound cannot replace the delimiter check or discard a native row.
+            return reads.execute(
+                "SELECT n.score, l.visits FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "AND split_part(l._id, '-', 1) = %s AND l.notes IS NOT NULL "
+                "WHERE left(n.id, 2) = %s ORDER BY n.score",
+                (component, prefix),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def joined_private(both=False):
             fields = "r._id, r.notes" + (", l.notes" if both else "")
             return sorted(
@@ -9303,6 +9799,177 @@ def test_clustered_managed_relational_range_reads(
             )
 
         expected_private = [(key, notes) for key, _, notes in (rows[0], rows[-1])]
+
+        def late_rank(minimum):
+            return reads.execute(
+                "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                "ORDER BY visits DESC LIMIT 1",
+                (minimum,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def aliased_rank(minimum):
+            return reads.execute(
+                "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.visits <= %s "
+                "ORDER BY r.visits DESC LIMIT 1",
+                (minimum, 5),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def check_public_candidates():
+            assert aliased_rank(3) == [(rows[-1][2],)]
+            assert aliased_rank(6) == []
+            size = len(rows[-1][2])
+            assert read_length(ranked_lengths, 3) == [(size, size, 8 * size)]
+            assert read_length(qualified_length, 3) == [(size,)]
+            assert read_length(qualified_length, 6) == []
+            assert reads.execute(
+                "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
+                "ORDER BY r.visits DESC LIMIT 1",
+                (3, rows[-1][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(rows[1][2],)]
+            assert late_rank(0) == expected_private[-1:]
+            assert late_rank(6) == []
+            assert reads.execute(
+                "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                "ORDER BY visits DESC LIMIT 1 OFFSET 1",
+                (3,),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(split_key, rows[1][2])]
+            # An unpushed private condition can remove the winner. Neither
+            # a row goal nor a bounded sort is a proof of predicate coverage.
+            for query, arguments, cap in (
+                (ranked_lengths, (3,), 1),
+                (qualified_length, (3,), 1),
+                (
+                    "SELECT octet_length(notes) FROM range_records "
+                    "WHERE visits >= %s AND notes <> %s ORDER BY visits DESC LIMIT 1",
+                    (3, rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT octet_length(r.notes) AS n FROM range_records r "
+                    "WHERE r.visits >= %s ORDER BY n DESC LIMIT 1",
+                    (3,),
+                    0,
+                ),
+                (
+                    "SELECT octet_length(coalesce(notes, notes)) FROM range_records "
+                    "WHERE visits >= %s ORDER BY visits DESC LIMIT 1",
+                    (3,),
+                    0,
+                ),
+                (
+                    "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                    "ORDER BY visits DESC LIMIT 1",
+                    (3,),
+                    1,
+                ),
+                (
+                    "SELECT _id, notes FROM range_records WHERE visits >= %s AND notes <> %s "
+                    "ORDER BY visits DESC LIMIT 1",
+                    (3, rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.visits <= %s "
+                    "ORDER BY r.visits DESC LIMIT 1",
+                    (3, 5),
+                    1,
+                ),
+                (
+                    "SELECT notes FROM range_records WHERE _id >= %s AND _id <= %s "
+                    "ORDER BY visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0]),
+                    1,
+                ),
+                (
+                    "SELECT notes FROM range_records WHERE _id >= %s AND _id <= %s "
+                    "AND visits >= %s ORDER BY visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], 3),
+                    1,
+                ),
+                (
+                    "SELECT notes FROM range_records WHERE _id > %s AND _id <= %s "
+                    "AND notes <> %s ORDER BY visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r._id >= %s AND r._id <= %s "
+                    "ORDER BY r.visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0]),
+                    1,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r._id >= %s AND r._id <= %s "
+                    "AND r.visits >= %s ORDER BY r.visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], 3),
+                    1,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r._id > %s AND r._id <= %s "
+                    "AND r.notes <> %s ORDER BY r.visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
+                    "ORDER BY r.visits DESC LIMIT 1",
+                    (3, rows[-1][2]),
+                    0,
+                ),
+            ):
+                try:
+                    (raw,) = reads.execute(
+                        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + query,
+                        arguments,
+                        prepare=True,
+                    ).fetchone()
+                except psycopg.Error as exc:
+                    exc.add_note(f"managed candidate query {query}")
+                    raise
+                plan = json.loads(raw)
+                assert plan["runtime"]["result_rows"] == 1, query
+                scans = [n for n in plan["runtime"]["nodes"] if n.get("managed_access")]
+                assert len(scans) == 1
+                assert scans[0]["managed_access"]["candidate_limit_per_shard"] == cap, (
+                    query
+                )
+                work = scans[0]["managed_work"]
+                assert work["records_examined"] >= work["decrypted_cells"] >= 1, query
+                if cap:
+                    assert scans[0]["row_upper_bound"] == 2
+                    assert scans[0]["rows"] <= 2
+                    assert work["decrypted_cells"] == work["primary_lookups"] <= 2, (
+                        query
+                    )
+                    assert work["public_scores"] >= work["decrypted_cells"], query
+                    assert work["owner_pages"] > 1, query
+                else:
+                    assert work["public_scores"] == 0, query
+            assert reads.execute(
+                "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                "AND notes <> %s ORDER BY visits DESC LIMIT 1",
+                (3, rows[-1][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(split_key, rows[1][2])]
+
+        def wrapped_mixed_sum(secret, minimum):
+            return reads.execute(
+                "SELECT COALESCE(SUM(n.score) FILTER (WHERE r.notes = %s), 0)::bigint + 1 "
+                "FROM range_native n JOIN range_records r ON n.id = r._id "
+                "WHERE n.score >= %s",
+                (secret, minimum),
+                binary=True,
+                prepare=True,
+            ).fetchone()
 
         def mixed_rows():
             return sorted(
@@ -9328,9 +9995,160 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def optional_mixed_chain(key):
+            # Only the public native key narrows the two protected scans.
+            # The hidden label predicate may leave a preserved row unmatched.
+            return reads.execute(
+                "SELECT n.score, r.notes, l.visits FROM range_native n "
+                "JOIN range_records r ON n.id = r._id "
+                "LEFT JOIN range_labels l ON r._id = l._id AND l.notes = %s "
+                "WHERE n.id = %s",
+                (label_marker, key),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def shared_native_key(key):
+            # Both managed IDs equal the same public column. Restricting the
+            # label scan to one key still requires its hidden notes grant.
+            return reads.execute(
+                "SELECT n.score, r.notes FROM range_native n "
+                "JOIN range_records r ON n.id = r._id "
+                "JOIN range_labels l ON n.id = l._id "
+                "WHERE r._id = %s AND l.notes IS NOT NULL",
+                (key,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        # These are four distinct inputs. The protected primary keys are
+        # equal only through a native key and a managed public TEXT column.
+        bridge = (
+            "FROM range_records r JOIN range_native n ON n.id = r._id "
+            "JOIN range_links m ON m.public_ref = n.id "
+        )
+        linked = bridge + "JOIN range_labels l ON l._id = m.public_ref "
+        expected_links = [(9, "z-link", 13), (11, "0-link", 15)]
+
+        def public_links(low=rows[0][0], high=rows[-1][0]):
+            return reads.execute(
+                f"SELECT n.score, m._id, l.visits {linked}"
+                "WHERE l._id >= %s AND r._id <= %s ORDER BY n.score",
+                (low, high),
+                prepare=True,
+            ).fetchall()
+
+        def private_links(key, marker):
+            # Only the record is projected. Link and label predicates
+            # still require their own decrypt grants, even for a miss.
+            return reads.execute(
+                f"SELECT n.score, m._id, r.notes {linked}"
+                "WHERE r._id = %s AND m.notes = %s AND l.notes IS NOT NULL",
+                (key, marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def composite_link(key, marker):
+            # m.public_ref can narrow m._id only because both equal r._id.
+            # Keep the private predicate even when that lookup misses.
+            return reads.execute(
+                "SELECT m._id, r.notes FROM range_links m JOIN range_records r "
+                "ON r._id = m.public_ref AND m._id = r._id "
+                "WHERE m.public_ref = %s AND m.notes = %s",
+                (key, marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def check_composite_denied():
+            for _, key, marker in (identity_link, link_rows[0]):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    composite_link(key, marker)
+
+        def optional_links(key):
+            # A bound on the nullable side cannot propagate backwards
+            # through m.public_ref and n.id to discard a preserved row.
+            return reads.execute(
+                f"SELECT n.score, m._id, l.visits {bridge}"
+                "LEFT JOIN range_labels l ON l._id = m.public_ref "
+                "AND l._id = %s AND l.notes IS NOT NULL ORDER BY n.score",
+                (key,),
+                prepare=True,
+            ).fetchall()
+
+        def mapped_label(key, marker):
+            # Only the preserved record ID is bound. The nullable label ID
+            # follows from n.id and m.public_ref. Neither hidden ON predicate
+            # can discard a record, even when both public inputs matched.
+            return reads.execute(
+                f"SELECT n.score, m._id, r.notes, l.visits {bridge}"
+                "LEFT JOIN range_labels l ON l._id = m.public_ref "
+                "AND m.notes = %s AND l.notes = %s WHERE r._id = %s",
+                (marker, label_marker, key),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def check_link_denied():
+            for key in (rows[0][0], split_key):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    private_links(key, link_rows[0][2])
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    mapped_label(key, link_rows[0][2])
+
+        def check_links(read_mixed):
+            assert read_mixed(lambda: composite_link(rows[0][0], link_rows[0][2])) == []
+            assert read_mixed(lambda: composite_link(split_key, identity_link[2])) == [
+                (split_key, rows[1][2])
+            ]
+            # Both public keys match. Only the protected predicate rejects it.
+            assert read_mixed(lambda: composite_link(split_key, link_rows[1][2])) == []
+            assert (
+                read_mixed(lambda: composite_link(rows[-1][0], link_rows[1][2])) == []
+            )
+            assert read_mixed(public_links) == expected_links
+            assert (
+                read_mixed(lambda: public_links(split_key, rows[-1][0]))
+                == expected_links[1:]
+            )
+            assert read_mixed(lambda: public_links(split_key, split_key)) == []
+            for i, (link, key, marker) in enumerate(link_rows):
+                assert read_mixed(
+                    lambda key=key, marker=marker: private_links(key, marker)
+                ) == [(expected_links[i][0], link, expected_private[i][1])]
+            assert read_mixed(lambda: private_links(split_key, link_rows[0][2])) == []
+            assert read_mixed(lambda: private_links(rows[0][0], link_rows[1][2])) == []
+            assert read_mixed(lambda: mapped_label(rows[0][0], link_rows[0][2])) == [
+                (9, "z-link", rows[0][2], 13)
+            ]
+            assert read_mixed(lambda: mapped_label(rows[0][0], link_rows[1][2])) == [
+                (9, "z-link", rows[0][2], None)
+            ]
+            assert read_mixed(lambda: mapped_label(rows[-1][0], link_rows[1][2])) == [
+                (11, "0-link", rows[-1][2], None)
+            ]
+            assert read_mixed(lambda: mapped_label(split_key, identity_link[2])) == []
+            assert read_mixed(lambda: optional_links(rows[-1][0])) == [
+                (9, "z-link", None),
+                expected_links[1],
+            ]
+            assert read_mixed(lambda: optional_links(split_key)) == [
+                (9, "z-link", None),
+                (11, "0-link", None),
+            ]
+
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_chain(split_key)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            optional_mixed_chain(split_key)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            shared_native_key(split_key)
         assert mixed_rows() == expected_mixed
+        check_public_candidates()
+        assert wrapped_mixed_sum(rows[0][2], 0) == (10,)
+        assert wrapped_mixed_sum(rows[-1][2], 0) == (12,)
+        assert wrapped_mixed_sum(rows[-1][2], 12) == (1,)
         for (key, _, notes), score in zip((rows[0], rows[-1]), (9, 11), strict=True):
             assert reads.execute(
                 "SELECT n.score, r.notes FROM range_native n "
@@ -9610,6 +10428,20 @@ def test_clustered_managed_relational_range_reads(
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
                 (rows[0][2], rows[0][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_convert():
+            # Only the encodings use private inputs. Both grants must follow
+            # this prepared read through revocation and the owner change.
+            return reads.execute(
+                "SELECT pg_catalog.convert(%s::bytea, "
+                "CASE WHEN r.notes = %s THEN 'LATIN1' ELSE 'WIN1252' END, "
+                "CASE WHEN l.notes = %s THEN 'UTF8' ELSE 'SQL_ASCII' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (b"\x80", rows[0][2], label_marker),
                 binary=True,
                 prepare=True,
             ).fetchall()
@@ -10376,6 +11208,7 @@ def test_clustered_managed_relational_range_reads(
                 (None, None),
                 (None, None),
             ]
+            assert protected_convert() == [(b"\xc2\x80",), (b"\x80",), (b"\x80",)]
             assert protected_escape() == [(True,), (False,), (False,)]
             assert protected_rank() == [(rows[0][0],)]
             assert protected_cosine() == [(1.0,), (-1.0,), (-1.0,)]
@@ -10688,6 +11521,7 @@ def test_clustered_managed_relational_range_reads(
             export_join,
             encrypt_options,
             protected_text,
+            protected_convert,
             protected_escape,
             protected_rank,
             protected_cosine,
@@ -10759,6 +11593,8 @@ def test_clustered_managed_relational_range_reads(
             label_interval,
             native_interval,
             native_prefix,
+            native_slice,
+            native_guarded,
             *digest_reads,
         )
         for window in protected_windows:
@@ -10782,6 +11618,17 @@ def test_clustered_managed_relational_range_reads(
         assert native_prefix("", "z-!%") == [(9, None), (11, None)]
         assert native_prefix("", "0%") == [(9, label_marker), (11, None)]
         assert native_prefix("missing", "%") == []
+        assert native_slice() == [(9, 13)]
+        assert native_slice("z-", "z") == [(11, 15)]
+        assert native_slice("0-", "0-") == [(9, None)]
+        assert native_slice("0", "0") == []
+        assert native_slice(None, "0") == []
+        assert native_guarded(rows[-1][0], rows[0][0]) == [(9,), (11,)]
+        # Reversing the keys leaves the span unchanged but rejects both rows.
+        assert native_guarded(rows[0][0], rows[-1][0]) == []
+        assert native_guarded(rows[-1][0], rows[-1][0]) == [(11,)]
+        assert native_guarded(None, rows[0][0]) == [(9,)]
+        assert native_guarded("!", "zz") == []
         expected_digests = [
             (9, hashlib.sha256(label_marker).digest()),
             (11, hashlib.sha256(rows[0][2]).digest()),
@@ -10798,6 +11645,28 @@ def test_clustered_managed_relational_range_reads(
         assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
         assert mixed_chain(split_key) == []
         assert mixed_chain(rows[-1][0]) == [(11, rows[-1][2], rows[0][2])]
+        assert optional_mixed_chain(rows[0][0]) == [(9, rows[0][2], 13)]
+        assert optional_mixed_chain(split_key) == []
+        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
+        assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
+        assert shared_native_key(split_key) == []
+        assert shared_native_key(rows[-1][0]) == [(11, rows[-1][2])]
+
+        # A decrypt grant does not authorize a read on the mapping table.
+        change_grant(6, grant=True)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            public_links()
+        check_link_denied()
+        check_composite_denied()
+        change_grant(5, grant=True)
+        check_links(read_once)
+        change_grant(6, grant=False)
+        check_link_denied()
+        check_composite_denied()
+        assert public_links() == expected_links
+        assert optional_links(rows[0][0]) == [expected_links[0], (11, "0-link", None)]
+        change_grant(6, grant=True)
+        check_links(read_once)
         assert hidden_order() == (
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
@@ -10811,10 +11680,19 @@ def test_clustered_managed_relational_range_reads(
                 computed_mixed_outer()
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 mixed_chain(rows[-1][0])
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                optional_mixed_chain(rows[-1][0])
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                shared_native_key(rows[-1][0])
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                public_links()
+            check_link_denied()
         finally:
             change_grant(3, grant=True)
         check_computed_keys()
         assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
+        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
+        assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
         assert label_pairs() == expected_pairs
         check_distinct()
         assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
@@ -10855,11 +11733,19 @@ def test_clustered_managed_relational_range_reads(
         for analyze in (False, True):
             explain_mixed(analyze)
         change_grant(4, grant=False)
+        assert public_links() == expected_links
+        check_link_denied()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            optional_links(split_key)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(rows[0][0])
         for key in (rows[0][0], split_key):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 mixed_chain(key)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                optional_mixed_chain(key)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                shared_native_key(key)
         for window in protected_windows:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[0][0], rows[-1][0])
@@ -10904,6 +11790,7 @@ def test_clustered_managed_relational_range_reads(
             export_join,
             encrypt_options,
             protected_text,
+            protected_convert,
             protected_escape,
             protected_rank,
             protected_cosine,
@@ -11168,7 +12055,15 @@ def test_clustered_managed_relational_range_reads(
             "grant": cluster.managed_relational_grant(upper_route, "read"),
         }
 
+        # Match the range owner prefix. Each response reports actual work
+        # even when a filter or page boundary produced no output.
+        prefix = struct.Struct("<8s64x16sQIB4I")
+        row_frame = struct.Struct("<IHIIQ")
+        records = 1024
+
         def retained(operation):
+            if "page" in operation:
+                operation = {"page": {**operation["page"], "records": records}}
             return requests.post(
                 range_url,
                 json={**range_request, "retained": operation},
@@ -11176,47 +12071,66 @@ def test_clustered_managed_relational_range_reads(
                 timeout=10,
             )
 
+        def response_parts(response):
+            response.raise_for_status()
+            wire = response.content
+            (
+                magic,
+                incarnation,
+                sequence,
+                slot,
+                more,
+                examined,
+                lookups,
+                scores,
+                size,
+            ) = prefix.unpack_from(wire)
+            assert magic == b"AFRNGE05" and more in (0, 1)
+            assert 0 <= lookups <= examined <= records and scores == 0
+            assert size <= 1024 * 1024 and wire[-4:] == bytes(4)
+            token = {
+                "incarnation": int.from_bytes(incarnation, "little"),
+                "sequence": sequence,
+                "slot": slot,
+            }
+            payload = wire[prefix.size : -4]
+            assert bool(payload) == bool(size)
+            return token, bool(more), examined, payload
+
         def next_wire(sequence, token):
             response = retained(
                 {"page": {"token": token, "sequence": sequence, "rows": 1}}
             )
-            response.raise_for_status()
-            wire = response.content
-            assert wire[:8] == b"AFRNGE04"
-            return wire
+            reply, more, examined, payload = response_parts(response)
+            assert not any(reply.values())
+            if payload:
+                assert examined >= 1
+            return more, payload
 
         def page(sequence, token, key, visits):
             for _ in range(8):
-                wire = next_wire(sequence, token)
+                more, payload = next_wire(sequence, token)
                 sequence += 1
-                if len(wire) > 105:
+                if payload:
                     break
-                assert wire[100:] == b"\x01" + bytes(4)
+                assert more
             else:
                 pytest.fail("retained cursor did not deliver its next row")
-            size, key_len, json_len, private_len, version = struct.unpack_from(
-                "<IHIIQ", wire, 101
+            size, key_len, json_len, private_len, version = row_frame.unpack_from(
+                payload
             )
             assert version and private_len == 0xFFFFFFFF
-            row_start = 101 + struct.calcsize("<IHIIQ")
-            json_start = row_start + key_len
-            assert wire[row_start:json_start] == key.encode()
-            assert json.loads(wire[json_start : json_start + json_len]) == {
-                "visits": visits
-            }
-            assert len(wire) == 101 + 4 + size + 4 and wire[-4:] == bytes(4)
-            return sequence, bool(wire[100])
+            json_start = row_frame.size + key_len
+            assert payload[row_frame.size : json_start] == key.encode()
+            assert json.loads(payload[json_start:]) == {"visits": visits}
+            assert len(payload) == 4 + size == json_start + json_len
+            return sequence, more
 
         def open_lease():
-            opened = retained({"open": {}})
-            opened.raise_for_status()
-            assert opened.content[:8] == b"AFRNGE04"
-            assert opened.content[100:] == bytes(5)
-            return {
-                "incarnation": int.from_bytes(opened.content[72:88], "little"),
-                "sequence": int.from_bytes(opened.content[88:96], "little"),
-                "slot": int.from_bytes(opened.content[96:100], "little"),
-            }
+            token, more, examined, payload = response_parts(retained({"open": {}}))
+            assert token["incarnation"] and token["sequence"]
+            assert not more and not examined and not payload
+            return token
 
         # Revoke between capture and the first page. The direct voter has
         # no SQL principal and must derive the same new revision as pgwire.
@@ -11271,7 +12185,7 @@ def test_clustered_managed_relational_range_reads(
         ).fetchone() == (11,)
         sequence, more = page(sequence, token, "z-upper", 5)
         if more:
-            assert next_wire(sequence, token)[100:] == bytes(5)
+            assert next_wire(sequence, token) == (False, b"")
             sequence += 1
         closed = retained({"page": {"token": token, "sequence": sequence, "rows": 1}})
         assert closed.status_code == 409, closed.text
@@ -11724,10 +12638,16 @@ def test_clustered_managed_relational_range_reads(
             return result
 
         assert read_after_election(mixed_rows) == expected_mixed
+        assert read_after_election(lambda: late_rank(0)) == expected_private[-1:]
+        assert read_after_election(lambda: aliased_rank(3)) == [(rows[-1][2],)]
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
+        assert read_after_election(protected_cast_group) == grouped
+        assert read_after_election(explain_sparse)
         change_grant(4, grant=True)
+        check_links(read_after_election)
+        assert read_after_election(native_slice) == [(9, 13)]
         assert matched_ids() == expected_matches
         check_computed_keys(read_mixed=read_after_election)
         assert label_pairs() == expected_pairs
@@ -11736,13 +12656,20 @@ def test_clustered_managed_relational_range_reads(
             extra_keys if wide_join else (), read_mixed=read_after_election
         )
         if wide_join:
-            assert wide_outer() == expected_outer
+            # Each aggregate opens its own consistent read, even when a
+            # preceding prepared query succeeded on the same connection.
+            assert read_after_election(wide_outer) == expected_outer
             assert read_after_election(wide_ordered) == expected_top
-            assert sorted(wide_groups()) == expected_groups
-            assert wide_partition() == expected_partition
-            assert wide_conditional() == expected_conditional
+            assert sorted(read_after_election(wide_groups)) == expected_groups
+            assert read_after_election(wide_partition) == expected_partition
+            assert read_after_election(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
         change_grant(2, grant=False)
+        check_link_denied()
+        check_composite_denied()
+        assert read_after_election(public_links) == expected_links
+        _managed_sql_check(record_property, "mixed-mapping-grants")
+        _managed_sql_check(record_property, "composite-mapping-grants")
         check_bare_denied()
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -11781,6 +12708,7 @@ def test_clustered_managed_relational_range_reads(
             export_join,
             encrypt_options,
             protected_text,
+            protected_convert,
             protected_escape,
             protected_rank,
             protected_cosine,
@@ -11839,9 +12767,19 @@ def test_clustered_managed_relational_range_reads(
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            late_rank(6)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            aliased_rank(6)
+        # The filter consumes a private input even with an empty public side.
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            wrapped_mixed_sum(rows[0][2], 12)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
+        for query in (protected_cast_group, explain_sparse):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                query()
         _managed_sql_check(record_property, "decrypt-revoked")
         assert public_rows() == [("z-upper", 5)]
         _managed_sql_check(record_property, "public-retained")
@@ -11852,6 +12790,8 @@ def test_clustered_managed_relational_range_reads(
         pgp_bytes,
         binary_password.encode(),
         *(notes for _, _, notes in rows),
+        *(notes for _, _, notes in link_rows),
+        identity_link[2],
     )
     if load_rows:
         markers += (load_marker,)

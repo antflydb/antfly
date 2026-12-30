@@ -34,9 +34,11 @@ from recovery.generations import (
     root_generation,
 )
 from recovery.key_dependency import (
+    TABLE_KEY_FIELDS,
     KeyDependency,
     ManagedGeneration,
     RetainedDependencies,
+    check_nested_key_claims,
     managed_descriptors,
     managed_envelope_bindings,
     MANAGED_CIPHERS,
@@ -380,9 +382,12 @@ def _completed_reclaims(pairs, secret, store, sources):
     return approvals
 
 
-def _collect(name, table, secret, reclaimed):
+def _collect(name, table, secret, reclaimed, deadline=None):
     auth = dict(operator_secret=secret)
+    lifecycle.check_deadline(deadline)
     active = table.key_dependencies(**auth, include_descriptors=True)
+    lifecycle.check_deadline(deadline)
+    check_nested_key_claims(active, TABLE_KEY_FIELDS)
     policy = table.policy()
     lifecycle.require_finished_rewrap(policy)
     inventory = table.file_inventory(**auth)
@@ -417,7 +422,12 @@ def _collect(name, table, secret, reclaimed):
         proof = None
         details = {}
         if entry["presence"] == "file":
+            lifecycle.check_deadline(deadline)
             report = table.retired_key_dependencies(v, **auth)
+            lifecycle.check_deadline(deadline)
+            # Check the full native report before selecting the file and field
+            # pair. A later verifier cannot see claims omitted by this step.
+            check_nested_key_claims(report, TABLE_KEY_FIELDS)
             if (
                 report["file_id"] != _binary(keys["file_id"]).hex()
                 or report["policy_id"] != active["policy_id"]
@@ -456,6 +466,7 @@ def _collect(name, table, secret, reclaimed):
         raise ValueError("incomplete managed inventory")
     # Authenticating the retained files can outlast a concurrent rewrap.
     # Do not combine descriptors from different cuts in a fleet receipt.
+    lifecycle.check_deadline(deadline)
     lifecycle.confirm_inventory(table, secret, active, inventory, policy)
     return dict(
         table_id=inventory["table_id"],
@@ -489,6 +500,7 @@ def inspect(
     mount=None,
     ordinary_tables=(),
     check_current=None,
+    deadline=None,
 ):
     """Run under an external maintenance fence held through fleet verification."""
     directory = Path(directory).resolve(strict=True)
@@ -506,21 +518,25 @@ def inspect(
     sources = []
 
     def check_store():
+        lifecycle.check_deadline(deadline)
         if check_current is not None:
             check_current()
         if not current_generations(sources):
             raise ValueError("managed reclaim evidence changed during inspection")
         if store != store_identity(directory, owner):
             raise ValueError("managed store changed during inspection")
+        lifecycle.check_deadline(deadline)
 
     # A later table can take minutes to authenticate. Pin earlier files
     # across that work and SDK close using the two existing metadata walks.
     generations = {}
 
     def observe(name, info):
+        lifecycle.check_deadline(deadline)
         generations[name] = file_generation(info)
 
     def confirm(name, info):
+        lifecycle.check_deadline(deadline)
         # An offline inventory opens active and retained children read-only.
         if generations.pop(name, None) != file_generation(info):
             raise ValueError("managed generation changed during inspection")
@@ -543,12 +559,16 @@ def inspect(
         # Never classify a failed protected lookup as ordinary. The operator
         # must enumerate generic handles and each must open under the mount.
         for name in ordinary:
+            lifecycle.check_deadline(deadline)
             with db.open_table(name):
                 pass
-        tables = {
-            name: _collect(name, db.protected_table(name), secret, approved)
-            for name in managed
-        }
+        tables = {}
+        for name in managed:
+            lifecycle.check_deadline(deadline)
+            tables[name] = _collect(
+                name, db.protected_table(name), secret, approved, deadline
+            )
+        lifecycle.check_deadline(deadline)
         # The file walk cannot detect an ordinary table or a migration
         # reservation added while another table's predecessors were read.
         if _catalog_names(db, secret) != names:
@@ -603,6 +623,7 @@ def _check_reclaims(name, row):
 
 
 def _components(receipt, observed_files):
+    check_nested_key_claims(receipt, {"tables", "ordinary_tables"})
     tables = receipt["tables"]
     descriptors = managed_descriptors(
         [dict(row["active"], table=name) for name, row in tables.items()],
@@ -612,6 +633,7 @@ def _components(receipt, observed_files):
     tracked = set()
     table_ids = set()
     for name, row in tables.items():
+        check_nested_key_claims(row)
         # The catalog assigns one ID per current name. Its own historical
         # versions retain that ID, including unsuffixed predecessors.
         table_id = row["table_id"]
@@ -652,6 +674,9 @@ def _components(receipt, observed_files):
                 elif not HEX.fullmatch(item["envelope_sha256"]):
                     raise ValueError("invalid retired envelope")
                 if item["presence"] == "missing":
+                    # Historical key IDs remain in signed records, but a
+                    # missing file has no independently observed components.
+                    check_nested_key_claims(item, TABLE_KEY_FIELDS)
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")

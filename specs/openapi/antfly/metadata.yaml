@@ -8591,6 +8591,10 @@ components:
             ID of a configured `external_io` connection with `restore.read`.
             Object locations enforce bucket and prefix scopes; filesystem URI
             paths resolve beneath the connection root.
+        table_manifest_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
     ClusterBackupRequest:
       type: object
       description: |
@@ -8903,6 +8907,10 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+        table_manifest_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of the independent table manifest pinned at restore admission.
     RestoreJobList:
       type: object
       additionalProperties: false
@@ -18751,6 +18759,26 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: filter_query
+          in: query
+          required: false
+          # Omitted and empty filters have different wire semantics.
+          x-go-type-skip-optional-pointer: false
+          description: |
+            Optional URL-encoded JSON filter for a managed document key.
+            Use an exact term such as `{"term":{"visits":7}}` or
+            `{"term":{"path":"patient.ward","value":14}}`.
+            Combine up to 16 terms on distinct public paths with `conjuncts`.
+            Values must be strings, booleans or signed 64-bit integers.
+            The decoded JSON may contain at most 2048 bytes.
+            The owner checks all paths before lookup and evaluates the filter
+            before decryption. Protected paths and overlapping paths return
+            403 even for missing keys. A nonmatch returns 404. Unsupported
+            filters and lookups on other table types return 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
       responses:
         "200":
           description: Record found
@@ -21685,6 +21713,26 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: filter_query
+          in: query
+          required: false
+          # Omitted and empty filters have different wire semantics.
+          x-go-type-skip-optional-pointer: false
+          description: |
+            Optional URL-encoded JSON filter for a managed document key.
+            Use an exact term such as `{"term":{"visits":7}}` or
+            `{"term":{"path":"patient.ward","value":14}}`.
+            Combine up to 16 terms on distinct public paths with `conjuncts`.
+            Values must be strings, booleans or signed 64-bit integers.
+            The decoded JSON may contain at most 2048 bytes.
+            The owner checks all paths before lookup and evaluates the filter
+            before decryption. Protected paths and overlapping paths return
+            403 even for missing keys. A nonmatch returns 404. Unsupported
+            filters and lookups on other table types return 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
       responses:
         "200":
           description: Record found

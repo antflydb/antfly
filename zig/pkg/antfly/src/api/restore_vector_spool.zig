@@ -189,13 +189,14 @@ pub fn stepPart(alloc: std.mem.Allocator, io: std.Io, location: *@import("backup
     _ = std.fmt.hexToBytes(&digest, artifact.sha256) catch return error.InvalidNativeBackupManifest;
     var file = try openPart(alloc, io, root, artifact.install_path, artifact.size_bytes, cipher);
     defer file.deinit();
-    const progress = try materialization.stepVerifiedDownload(alloc, io, location, .{
+    // Persist the new part directory before its first range can commit,
+    // including when a later range times out in this same step.
+    try fs.syncDirPortable(io, root);
+    return materialization.stepVerifiedDownload(alloc, io, location, .{
         .path = from,
         .size = artifact.size_bytes,
         .digest = digest,
     }, scope, part, &file, cancellation, limit);
-    if (progress.status != .pending) try fs.syncDirPortable(io, root);
-    return progress;
 }
 
 /// Keep the resumable transfer intact until the logical decoder publishes.

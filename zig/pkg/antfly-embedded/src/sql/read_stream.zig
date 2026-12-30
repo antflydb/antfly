@@ -1218,10 +1218,16 @@ pub const Stream = struct {
             for (names) |*name| name.* = iterator.next().?.*;
             const row_goal: ?u64 = if (statement.limit != null and predicates.complete) (try self.context.count(statement.offset, 0)) +| (try self.context.count(statement.limit, 0)) else null;
             const request: catalog.Scan = .{ .row_goal = row_goal, .fields = names, .order = requested_order, .conditions = predicates.terms.items, .expression_equalities = try self.context.expressionEqualities(table, predicates.primary_key == null and !predicates.empty), .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .limit = limits.page_rows };
-            if (backend.vtable.open_scan) |open_scan| {
-                const candidate = try open_scan(backend.ptr, self.budget.allocator(), table, request);
-                if (candidate) |cursor| {
-                    if (cursor.order_satisfied) preferred = cursor else cursor.close(cursor.ptr);
+            // A managed range always returns primary-key order. An order
+            // trial would pin and close all shards before the real top-K
+            // operator can request its public candidate projection.
+            const needs_rows = statement.limit == null or (try self.context.count(statement.limit, std.math.maxInt(usize))) != 0;
+            if (needs_rows and !predicates.empty and (table.managed_relational == null or predicates.primary_key != null)) {
+                if (backend.vtable.open_scan) |open_scan| {
+                    const candidate = try open_scan(backend.ptr, self.budget.allocator(), table, request.withManagedBudget(limits.managed_read));
+                    if (candidate) |cursor| {
+                        if (cursor.order_satisfied) preferred = cursor else cursor.close(cursor.ptr);
+                    }
                 }
             }
         }
@@ -1333,9 +1339,12 @@ pub const Stream = struct {
                 self.cursor = try @import("relation_runtime.zig").openCursor(self.context);
             } else {
                 if (self.cursor == null) {
-                    if (backend.vtable.open_scan) |open_scan| self.cursor = try open_scan(backend.ptr, self.budget.allocator(), table, self.request);
+                    if (backend.vtable.open_scan) |open_scan| self.cursor = try open_scan(backend.ptr, self.budget.allocator(), table, self.request.withManagedBudget(limits.managed_read));
                 }
                 if (self.cursor == null and !backend.pinned_statement_snapshot) return error.SqlStatementSnapshotRequired;
+                if (self.cursor) |cursor| if (cursor.managed_meter) |meter| {
+                    meter.remaining.constrain(self.context.limits.managed_read);
+                };
             }
         }
         return self;

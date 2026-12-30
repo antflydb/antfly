@@ -215,6 +215,70 @@ test "retained graph statement cut row readers use the captured TTL clock for re
     }
 }
 
+test "retained graph statement cut owns its physical root until the last fork and rejects a restored alias" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Protection = @import("../lsm_backend/mod.zig").WalProtection;
+    inline for (.{ "relational", "document" }) |mode| {
+        var original = try directory_mod.TestDirectory.init("snapshot-root");
+        defer original.cleanup();
+        var restored = try directory_mod.TestDirectory.init("snapshot-restored");
+        defer restored.cleanup();
+        // These replicas share durable ID, sequence and schema. Each has
+        // its own physical files and DEK.
+        var first = Protection.initForDirectory(t.io, &@splat(31), @splat(6));
+        defer first.deinit();
+        var second = Protection.initForDirectory(t.io, &@splat(32), @splat(6));
+        defer second.deinit();
+        var db = try db_mod.DB.open(a, original.path(), .{ .primary_backend = .{ .lsm = .{ .wal_protection = &first } }, .start_optional_runtimes = false, .start_index_workers = false });
+        defer db.close();
+        var alias = try db_mod.DB.open(a, restored.path(), .{ .primary_backend = .{ .lsm = .{ .wal_protection = &second } }, .start_optional_runtimes = false, .start_index_workers = false });
+        defer alias.close();
+        const schema = try std.fmt.allocPrint(a, "{{\"version\":1,\"storage_mode\":\"{s}\",\"default_type\":\"row\",\"document_schemas\":{{\"row\":{{\"schema\":{{\"type\":\"object\",\"properties\":{{\"n\":{{\"type\":\"integer\"}}}},\"additionalProperties\":false}}}}}}}}", .{mode});
+        defer a.free(schema);
+        for ([_]*db_mod.DB{ &db, &alias }) |owner| {
+            try owner.setSchemaJson(a, schema);
+            try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"n\":1}" }} });
+        }
+        const source = db.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+        const copy = alias.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+        try t.expectEqual(source.store_id, copy.store_id);
+        try t.expect(source.readers != copy.readers);
+        const options: types.ScanOptions = .{ .relational_query = .{ .fields = &.{"n"}, .schema_version = 1 } };
+        const open = if (comptime std.mem.eql(u8, mode, "relational")) db_mod.DB.openRelationalReadSessionAtSnapshot else db_mod.DB.openDocumentReadSessionAtSnapshot;
+        {
+            var cut = try capture(&db, &.{});
+            var active = true;
+            defer if (active) cut.deinit();
+            try t.expectError(error.PreparedGenerationChanged, open(&alias, a, "", "", options, &cut));
+            try t.expectEqual(0, copy.readers.load(.acquire));
+            const reader = try open(&db, a, "", "", options, &cut);
+            defer reader.deinit();
+            var child = try cut.read.forkRead();
+            var child_active = true;
+            defer if (child_active) child.abort();
+            try t.expectEqual(1, source.readers.load(.acquire));
+            cut.deinit();
+            active = false;
+            // A child can still fork after the original owner closed.
+            var descendant = try child.forkRead();
+            defer descendant.abort();
+            child.abort();
+            child_active = false;
+            try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"n\":2}" }} });
+            try t.expectEqual(1, source.readers.load(.acquire));
+            var page = if (comptime std.mem.eql(u8, mode, "relational"))
+                try reader.nextTypedPage(a, null, .{ .rows = 8 })
+            else
+                try reader.next(a, 8);
+            defer page.deinit();
+            try t.expectEqual(@as(usize, 1), page.rows.len);
+        }
+        try t.expectEqual(0, source.readers.load(.acquire));
+        try t.expectEqual(0, copy.readers.load(.acquire));
+    }
+}
+
 test "retained graph statement cut raw admission drains existing calls and rejects new calls throughout policy activation" {
     const a = std.testing.allocator;
     var directory = try directory_mod.TestDirectory.init("graph-raw-policy-admission");
@@ -242,7 +306,174 @@ test "retained graph statement cut raw admission drains existing calls and rejec
         try std.testing.expectError(error.RowPolicyUnsupported, query.executeStorageKernelGraphEdges(a, &database, .{ .index_name = @constCast("g"), .key = @constCast("root"), .direction = .out }));
         try std.testing.expectError(error.RowPolicyUnsupported, database.graphHydrateKeysForInternalRead(a, .{}, &.{}));
         try std.testing.expectError(error.RowPolicyUnsupported, database.searchGraph(a, .{}, .{ .query_type = .neighbors, .index_name = "g", .start_nodes = .{ .keys = &.{"root"} } }, null));
+        // Preparation revokes stale raw results, even while the physical
+        // lease still prevents the new policy from publishing.
         try std.testing.expectError(error.RowPolicyCatalogChanged, raw.check());
+        try std.testing.expect(!gate.quiesced());
     }
     try std.testing.expect(gate.quiesced());
+}
+
+test "retained graph statement cut gates encrypted owner probes on visibility, generation and replay" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const T = @import("../statement_timeline.zig").Time;
+    const snapshots = @import("../snapshot_retention.zig");
+    var directory = try directory_mod.TestDirectory.init("graph-owner-visibility");
+    defer directory.cleanup();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"writer","keys":[{"id":"writer","key":"1122334455667788990011223344556677889900112233445566778899001122"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var options: db_mod.OpenOptions = .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 3 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "graph-owner", .provider = ring.provider(), .index_format = .graph };
+    var database = try db_mod.DB.open(a, directory.path(), options);
+    defer database.close();
+    try database.addIndex(.{ .name = "g", .kind = .graph, .coverage_generation = 42, .config_json = "{}" });
+    try seed(&database, "before", "old", .full_index);
+
+    const physical = database.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+    const owner = @import("apply_receipts.zig").visibility.Owner{ .lineage = @splat(1), .incarnation = database.statementBinding().domain().? };
+    const active = database.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+    _ = try database.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, T.tick(1), bounds);
+    const identity = database.core.index_manager.coverageIdentityForIndex("g").?;
+    const request = @import("../../api/graph.zig").GraphEdgesRequest{
+        .index_name = @constCast("g"),
+        .key = @constCast("root"),
+        .direction = .out,
+    };
+    {
+        var result = try database.graphEdgesForInternalRead(a, request);
+        defer result.deinit(a);
+        try std.testing.expectEqual(1, result.edges.len);
+        try std.testing.expectEqualStrings("old", result.edges[0].target);
+        const incoming = try database.graphHasIncomingEdgesForInternalRead(a, "g", &.{ "old", "new" }, identity, null);
+        defer a.free(incoming);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, incoming);
+    }
+    {
+        const entry = database.core.index_manager.graphIndex("g").?;
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        defer entry.apply_mutex.unlock();
+        var observed: ?usize = null;
+        var busy = request;
+        busy.physical_scan_observation = &observed;
+        try std.testing.expectError(error.ReadUnavailable, database.graphEdgesForInternalRead(a, busy));
+        try std.testing.expectEqual(@as(?usize, 0), observed);
+        try std.testing.expectError(error.ReadUnavailable, database.graphHasIncomingEdgesForInternalRead(a, "g", &.{"old"}, identity, null));
+    }
+    var stale = request;
+    stale.identity_read_generation = (try database.currentIdentityReadGenerationForRequest(null)) +% 1;
+    try std.testing.expectError(error.IdentityReadGenerationChanged, database.graphEdgesForInternalRead(a, stale));
+    try std.testing.expectError(error.IdentityReadGenerationChanged, database.graphHasIncomingEdgesForInternalRead(a, "g", &.{"old"}, identity, stale.identity_read_generation));
+    const Probe = struct {
+        fn check(ptr: *const anyopaque) anyerror!void {
+            const readers: *const snapshots.Readers = @ptrCast(@alignCast(ptr));
+            if (readers.load(.acquire) != 0) return error.Canceled;
+        }
+    };
+    try std.testing.expectEqual(0, physical.readers.load(.acquire));
+    var canceled = request;
+    canceled.cancellation = .{ .ptr = physical.readers, .check_fn = Probe.check };
+    try std.testing.expectError(error.Canceled, database.graphEdgesForInternalRead(a, canceled));
+    try std.testing.expectEqual(0, physical.readers.load(.acquire));
+
+    // Commits close their own instant. Keep an earlier vote unresolved so
+    // the new row floor has no readable interval until the abort applies.
+    const Timeline = struct {
+        const receipts = @import("apply_receipts.zig");
+        fn apply(db: *db_mod.DB, bound: receipts.visibility.Owner, index: u64, command: receipts.visibility.Command) !void {
+            db.core.lockApply();
+            defer db.core.unlockApply();
+            var write = try db.core.store.beginWriteTxn();
+            errdefer write.abort();
+            _ = try receipts.stageVisibility(&write, .{
+                .owner = bound,
+                .term = 1,
+                .index = index,
+                .predecessor = index - 1,
+            }, command);
+            try write.commit();
+        }
+    };
+    const vote_id: [16]u8 = @splat(23);
+    try Timeline.apply(&database, owner, 2, .{ .prepare = .{
+        .id = vote_id,
+        .vote = .{ .physical = 1, .dependency = T.tick(1), .proposed = T.tick(2) },
+    } });
+    try database.applyTimelineRows(&.{.{ .key = "root", .value =
+        \\{"phase":"after","_edges":{"g":{"cites":[{"target":"new","weight":2.5}]}}}
+    }}, &.{}, .{
+        .entry = .{ .owner = owner, .term = 1, .index = 3, .predecessor = 2 },
+        .assignment = .{ .physical = 1, .dependency = T.tick(2), .proposed = T.tick(3) },
+    }, false);
+    try std.testing.expectError(error.IndexRebuilding, database.graphEdgesForInternalRead(a, request));
+    try std.testing.expectError(error.IndexRebuilding, database.graphHasIncomingEdgesForInternalRead(a, "g", &.{"old"}, identity, null));
+    try std.testing.expectError(error.IndexRebuilding, database.graphHydrateKeysForInternalRead(a, .{}, &.{"old"}));
+    try Timeline.apply(&database, owner, 4, .{ .resolve = .{ .id = vote_id, .commit = null } });
+    // Once visible, the newer primary still cannot serve old edge data.
+    try std.testing.expectError(error.ReadUnavailable, database.graphEdgesForInternalRead(a, request));
+    try std.testing.expectError(error.ReadUnavailable, database.graphHasIncomingEdgesForInternalRead(a, "g", &.{"old"}, identity, null));
+    try std.testing.expectError(error.ReadUnavailable, database.getEdges(a, "g", "root", "cites", .out));
+    try std.testing.expectError(error.ReadUnavailable, database.traverseEdges(a, "g", "root", .{}));
+    try std.testing.expectError(error.ReadUnavailable, database.findShortestPathWithOptions(a, "g", "root", "old", .{}));
+    try std.testing.expectError(error.ReadUnavailable, database.findKShortestPathsWithOptions(a, "g", "root", "old", 2, .{}));
+    try database.catchUpPendingDerivedReplay();
+    var batched = request;
+    var keys = [_][]const u8{"root"};
+    batched.keys = &keys;
+    batched.allow_partial_keys = true;
+    var after = try database.graphEdgesForInternalRead(a, batched);
+    defer after.deinit(a);
+    try std.testing.expectEqual(1, after.edges.len);
+    try std.testing.expectEqualStrings("new", after.edges[0].target);
+    const incoming = try database.graphHasIncomingEdgesForInternalRead(a, "g", &.{ "old", "new" }, identity, null);
+    defer a.free(incoming);
+    try std.testing.expectEqualSlices(bool, &.{ false, true }, incoming);
+    {
+        const paths = @import("../../graph/paths.zig");
+        const direct = try database.getEdges(a, "g", "root", "cites", .out);
+        defer @import("../../graph/graph.zig").GraphIndex.freeEdges(a, direct);
+        try std.testing.expectEqual(1, direct.len);
+        try std.testing.expectEqualStrings("new", direct[0].target);
+        const traversal = try database.traverseEdges(a, "g", "root", .{ .direction = .out, .max_depth = 1 });
+        defer @import("../../graph/traversal.zig").freeOwnedResults(a, traversal);
+        try std.testing.expectEqual(1, traversal.len);
+        try std.testing.expectEqualStrings("new", traversal[0].key);
+        const via = try database.findShortestPathWithOptions(a, "g", "new", "root", .{ .direction = .in }) orelse return error.TestUnexpectedResult;
+        defer paths.freePath(a, via);
+        try std.testing.expectEqualStrings("root", via.nodes[1]);
+        const candidates = try database.findKShortestPathsWithOptions(a, "g", "root", "new", 2, .{ .direction = .both });
+        defer paths.freePaths(a, candidates);
+        try std.testing.expectEqual(1, candidates.len);
+        try std.testing.expectEqualStrings("new", candidates[0].nodes[1]);
+    }
+    try std.testing.expectEqual(0, physical.readers.load(.acquire));
+
+    // Revoke between admission and delivery without a timing race.
+    const Revoke = struct {
+        const Gate = @import("row_policy_gate.zig").Gate;
+        fn filter(ptr: ?*anyopaque, allocator: std.mem.Allocator, nodes: []const @import("../../graph/node_admission.zig").NodeRef) anyerror![]bool {
+            const gate: *Gate = @ptrCast(@alignCast(ptr.?));
+            if (gate.currentPhase() == .disabled) try gate.beginPreparing(.disabled);
+            const result = try allocator.alloc(bool, nodes.len);
+            @memset(result, true);
+            return result;
+        }
+    };
+    const gate = &database.local_execution.row_policy_gate;
+    try std.testing.expectError(error.RowPolicyCatalogChanged, database.findShortestPathWithOptions(a, "g", "root", "new", .{
+        .node_admission = .{ .ctx = gate, .filter_many = Revoke.filter },
+    }));
+    try std.testing.expect(gate.quiesced());
+    try std.testing.expectEqual(0, physical.readers.load(.acquire));
 }

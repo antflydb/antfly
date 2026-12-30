@@ -29,6 +29,7 @@ from .evidence import (
     bounded_recovery_chunks,
     file_generation,
     hash_generation,
+    remaining_seconds,
     unique_fields,
 )
 from .generations import current_generations, recovery_generation
@@ -68,10 +69,15 @@ def open_pinned(observations):
         raise ValueError("recovery file changed while loading")
 
 
-def digest_pinned(observations):
+def digest_pinned(observations, *, deadline=None):
     """Hash exactly the admitted generation, even if a writer appends data."""
+    if deadline is not None:
+        remaining_seconds(deadline)
     with open_pinned(observations) as (stream, size):
-        return hash_generation(stream, size).hexdigest()
+        digest = hash_generation(stream, size, deadline=deadline).hexdigest()
+    if deadline is not None:
+        remaining_seconds(deadline)
+    return digest
 
 
 def confirm_recovery_digest(pin, expected, deadline):

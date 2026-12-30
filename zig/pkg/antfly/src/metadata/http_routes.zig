@@ -49,6 +49,25 @@ pub const StatementSourceGrant = struct {
     activation: [32]u8,
 };
 
+/// A confirmation is a fresh read of the exact pending preparation. It
+/// applies only to the current authenticated request and never replaces
+/// the full plan needed for installation or replicated validation.
+pub const StatementPreparationGrant = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    table: u64,
+    prepared_digest: [32]u8,
+
+    pub const wire_limit = 1024;
+};
+
+pub const StatementPreparationReply = union(enum) {
+    plan: @import("storage/statement_activation.zig").Intent,
+    confirmed: StatementPreparationGrant,
+
+    pub const plan_wire_limit = 4 * 1024 * 1024;
+};
+
 pub const StatementPreparationRequest = struct {
     table: u64,
     name: []const u8,
@@ -57,8 +76,14 @@ pub const StatementPreparationRequest = struct {
     parent: ?enum { freeze, retire } = null,
     source_step: ?StatementSourceStep = null,
     barrier_round: ?[32]u8 = null,
+    confirm: ?struct { metadata_group: u64, incarnation: [32]u8 } = null,
 
     pub fn validate(self: @This()) !void {
+        if (self.confirm) |cached| {
+            if (self.split_receiver != null or self.parent != null or self.source_step != null or self.barrier_round != null or
+                cached.metadata_group == 0 or std.mem.allEqual(u8, &cached.incarnation, 0) or std.mem.allEqual(u8, &self.digest, 0))
+                return error.InvalidTableTransitionFence;
+        }
         if (self.barrier_round) |round| {
             if (self.parent != null or self.source_step != null or self.split_receiver == null or
                 std.mem.allEqual(u8, &round, 0) or std.mem.allEqual(u8, &self.digest, 0)) return error.InvalidTableTransitionFence;
@@ -76,20 +101,37 @@ pub const StatementPreparationRequest = struct {
     }
 };
 
+const StatementPin = @import("storage/statement_activation.zig").StatementPin;
+
+fn statementJsonBytes(value: anytype) !usize {
+    var buffer: [1024]u8 = undefined;
+    var count = std.Io.Writer.Discarding.init(&buffer);
+    try std.json.Stringify.value(value, .{}, &count.writer);
+    return @intCast(count.fullCount());
+}
+
 pub const StatementParentReply = struct {
     donor: ?@import("storage/statement_activation.zig").Split.Donor = null,
     receiver: u64,
     descriptor_base64: []const u8,
     retirement: ?[32]u8 = null,
 
-    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, retirement: ?[32]u8) !@This() {
-        const encoded = try StatementSplitReply.encode(a, receiver, bytes, @splat(0));
-        return .{ .receiver = receiver, .descriptor_base64 = encoded.decision_base64, .retirement = retirement };
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, retirement: ?[32]u8, donor: @FieldType(@This(), "donor")) !@This() {
+        if (bytes.len > StatementSplitReply.limit) return error.InvalidTableTransitionFence;
+        var reply = @This(){ .receiver = receiver, .descriptor_base64 = "", .retirement = retirement, .donor = donor };
+        // The donor URI has variable JSON escaping costs. Count only the
+        // header and account for the unescaped base64 payload arithmetically
+        // before allocating or transmitting the response.
+        const size = std.base64.standard.Encoder.calcSize(bytes.len);
+        if (try statementJsonBytes(reply) > StatementSplitReply.wire_limit - size) return error.InvalidTableTransitionFence;
+        const encoded = try StatementSplitReply.encode(a, receiver, bytes, .{ .classical = @splat(0), .pq_id = @splat(0) });
+        reply.descriptor_base64 = encoded.decision_base64;
+        return reply;
     }
 
     pub fn decode(self: @This(), a: std.mem.Allocator, receiver: u64, retire: bool) ![]u8 {
         if ((self.retirement != null) != retire) return error.InvalidTableTransitionFence;
-        const frame = StatementSplitReply{ .receiver = self.receiver, .decision_base64 = self.descriptor_base64, .parent_key = @splat(0) };
+        const frame = StatementSplitReply{ .receiver = self.receiver, .decision_base64 = self.descriptor_base64, .parent_key = .{ .classical = @splat(0), .pq_id = @splat(0) } };
         return frame.decode(a, receiver);
     }
 };
@@ -99,13 +141,13 @@ pub const StatementParentReply = struct {
 pub const StatementSplitReply = struct {
     receiver: u64,
     decision_base64: []const u8,
-    parent_key: [32]u8,
-    other_parent_key: ?[32]u8 = null,
+    parent_key: StatementPin,
+    other_parent_key: ?StatementPin = null,
 
     const limit = 4 * 1024 * 1024;
     pub const wire_limit = std.base64.standard.Encoder.calcSize(limit) + 1024;
 
-    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, parent_key: [32]u8) !@This() {
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, parent_key: StatementPin) !@This() {
         if (receiver == 0 or bytes.len == 0 or bytes.len > limit) return error.InvalidTableTransitionFence;
         const encoder = std.base64.standard.Encoder;
         const data = try a.alloc(u8, encoder.calcSize(bytes.len));
@@ -124,6 +166,47 @@ pub const StatementSplitReply = struct {
     }
 };
 
+test "statement recovery confirmations bind only an exact pending plan" {
+    const t = std.testing;
+    var input = StatementPreparationRequest{ .name = "docs", .table = 1, .digest = @splat(1), .confirm = .{ .metadata_group = 2, .incarnation = @splat('1') } };
+    try input.validate();
+    input.split_receiver = 7;
+    try t.expectError(error.InvalidTableTransitionFence, input.validate());
+    input.split_receiver = null;
+    input.confirm.?.metadata_group = 0;
+    try t.expectError(error.InvalidTableTransitionFence, input.validate());
+    const max = std.math.maxInt(u64);
+    const grant = StatementPreparationGrant{ .metadata_group = max, .incarnation = @splat(255), .table = max, .prepared_digest = @splat(255) };
+    try t.expect(try statementJsonBytes(grant) <= StatementPreparationGrant.wire_limit);
+
+    // Exercise the largest integer fields and the optional QuePaxa roster
+    // on every route. This is a wire-size bound, not an admissible cover.
+    const activation = @import("storage/statement_activation.zig");
+    const routes = try t.allocator.alloc(activation.Range, activation.evidence_pages.max_ranges);
+    defer t.allocator.free(routes);
+    @memset(routes, .{
+        .group = max,
+        .range = max,
+        .shard = max,
+        .bounds = @splat(255),
+        .primary_root = std.math.maxInt(u128),
+        .placement = .{ .node = max, .store = max, .replica = max, .version = max, .root = std.math.maxInt(u128) },
+        .quepaxa = .{ .epoch = max, .application = max, .roster = @splat(255) },
+    });
+    const plan = activation.Intent{
+        .metadata_group = max,
+        .incarnation = @splat(255),
+        .table = max,
+        .generation = max,
+        .definition = @splat(255),
+        .baseline = max,
+        .placement_epoch = max,
+        .previous = @splat(255),
+        .ranges = routes,
+    };
+    try t.expect(try statementJsonBytes(plan) <= StatementPreparationReply.plan_wire_limit);
+}
+
 test "statement split reply binds the receiver and distinguishes freeze from retirement" {
     const a = std.testing.allocator;
     var input = StatementPreparationRequest{ .name = "table", .table = 1, .digest = @splat(1), .parent = .freeze };
@@ -132,7 +215,7 @@ test "statement split reply binds the receiver and distinguishes freeze from ret
     try input.validate();
     const bytes = [_]u8{ 255, 0, 33, 11 };
     for ([_]bool{ false, true }) |retire| {
-        const reply = try StatementParentReply.encode(a, 23, &bytes, if (retire) @as([32]u8, @splat(1)) else null);
+        const reply = try StatementParentReply.encode(a, 23, &bytes, if (retire) @as([32]u8, @splat(1)) else null, null);
         defer a.free(reply.descriptor_base64);
         try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 24, retire));
         try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 23, !retire));
@@ -142,10 +225,42 @@ test "statement split reply binds the receiver and distinguishes freeze from ret
     }
 }
 
+test "statement split reply binds the receiver within the full JSON and base64 budget" {
+    const t = std.testing;
+    const a = t.allocator;
+    const max = std.math.maxInt(u64);
+    const pin = StatementPin{ .classical = @splat(255), .pq_id = @splat(255) };
+    const raw = try a.alloc(u8, StatementSplitReply.limit);
+    defer a.free(raw);
+    @memset(raw, 255);
+    {
+        var reply = try StatementSplitReply.encode(a, max, raw, pin);
+        defer a.free(reply.decision_base64);
+        reply.other_parent_key = pin;
+        try t.expect(try statementJsonBytes(reply) <= StatementSplitReply.wire_limit);
+    }
+    {
+        const retire = try StatementParentReply.encode(a, max, raw, @as([32]u8, @splat(255)), null);
+        defer a.free(retire.descriptor_base64);
+        try t.expect(try statementJsonBytes(retire) <= StatementSplitReply.wire_limit);
+    }
+    const empty = StatementParentReply{ .receiver = max, .descriptor_base64 = "", .donor = .{ .uri = "", .key = pin } };
+    const header = try statementJsonBytes(empty);
+    const room = StatementSplitReply.wire_limit - std.base64.standard.Encoder.calcSize(raw.len) - header;
+    var uri: [1024]u8 = @splat('a');
+    try t.expect(room > 0 and room < uri.len);
+    const exact = try StatementParentReply.encode(a, max, raw, null, .{ .uri = uri[0..room], .key = pin });
+    defer a.free(exact.descriptor_base64);
+    try t.expectEqual(StatementSplitReply.wire_limit, try statementJsonBytes(exact));
+    // Even an unchanged URI length can cross the limit after escaping.
+    uri[0] = '"';
+    try t.expectError(error.InvalidTableTransitionFence, StatementParentReply.encode(t.failing_allocator, max, raw, null, .{ .uri = uri[0..room], .key = pin }));
+}
+
 test "statement split reply binds the receiver and preserves binary keys" {
     const a = std.testing.allocator;
     const raw = [_]u8{ 0, 255, 0x80, 0, 42 };
-    var reply = try StatementSplitReply.encode(a, 3, &raw, @splat(1));
+    var reply = try StatementSplitReply.encode(a, 3, &raw, .{ .classical = @splat(1), .pq_id = @splat(2) });
     const encoded = reply.decision_base64;
     defer a.free(encoded);
     const decoded = try reply.decode(a, 3);

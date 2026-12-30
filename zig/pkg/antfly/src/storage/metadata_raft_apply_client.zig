@@ -475,12 +475,16 @@ pub const RaftApplyStore = struct {
         return base;
     }
 
+    pub fn statementSignerPin(self: *RaftApplyStore, group: u64, claim: @import("../metadata/storage/statement_activation.zig").SignerClaim, budget: ProjectionBudget) !?@import("../metadata/storage/statement_activation.zig").StatementPin {
+        return self.controlledProjection(?@import("../metadata/storage/statement_activation.zig").StatementPin, self.alloc, group, .{ .statement_signer_pin = claim }, budget);
+    }
+
     pub fn verifyStatementOwner(self: *RaftApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: @import("../metadata/storage/statement_activation.zig").OwnerProof, budget: ProjectionBudget) !void {
         const status = try self.controlledProjection(contract.StatementOwnerStatus, self.alloc, group, .{ .statement_owner_proof = .{
             .table = table,
             .shard = shard,
             .challenge = challenge,
-            .proof = proof,
+            .proof = &proof,
         } }, budget);
         switch (status) {
             .verified => {},
@@ -575,6 +579,16 @@ pub const RaftApplyStore = struct {
         return page.table;
     }
 
+    pub fn statementPageMatches(self: *RaftApplyStore, group: u64, bytes: []const u8, budget: ProjectionBudget) !bool {
+        try budget.checkpoint();
+        const probe = try @import("../metadata/storage/statement_evidence.zig").PageProbe.init(group, bytes);
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_page_matches = probe }, budget);
+    }
+
+    pub fn statementPreparationMatches(self: *RaftApplyStore, group: u64, check: contract.StatementPreparationCheck, budget: ProjectionBudget) !bool {
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_preparation_matches = check }, budget);
+    }
+
     pub fn getStatementPreparationWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -606,7 +620,15 @@ pub const RaftApplyStore = struct {
             try budget.checkpoint();
             return raw;
         }
-        const result = try self.projectionWithAllocator(T, alloc, input);
+        // JSON may allocate temporary base64 strings even when the decoded
+        // value contains only inline arrays. Discard the decoder's scratch
+        // before returning these value projections, including on cancellation.
+        const pin = @import("../metadata/storage/statement_activation.zig").StatementPin;
+        const result = if (T == ?pin or T == ?contract.SplitBasis or T == contract.StatementProtocolObservation) blk: {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            break :blk try self.projectionWithAllocator(T, scratch.allocator(), input);
+        } else try self.projectionWithAllocator(T, alloc, input);
         try budget.checkpoint();
         return result;
     }
@@ -1536,6 +1558,9 @@ pub const RaftApplyStore = struct {
     }
     pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
         return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
+    }
+    pub fn nativeReturnReservationDigest(self: *RaftApplyStore, metadata_group: u64, group: u64, epoch: u64) !?[32]u8 {
+        return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_reservation_digest = .{ .group = group, .epoch = epoch } });
     }
     pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
         const request: contract.CatalogProjectionRequest = if (query.pools.len == 0)

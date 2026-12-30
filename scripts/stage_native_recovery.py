@@ -74,7 +74,7 @@ def publication(digest, manifest, read_member):
     return raw, seal, revision
 
 
-def preview(args, copies, observed, selection, *, published_root=None):
+def preview(args, copies, observed, selection, *, retry=None):
     """Inventory a selection without writing or authenticating any payload."""
     blobs = {}
     generations = []
@@ -82,7 +82,7 @@ def preview(args, copies, observed, selection, *, published_root=None):
     for ref in args.ref:
         row = copies[ref]
         backup, _, commitment, revision = copy_generation(
-            args, row, None, observed, blobs, published_root
+            args, row, None, observed, blobs, retry
         )
         if backup in backup_ids:
             raise ValueError("duplicate repository backup ID")
@@ -222,12 +222,10 @@ def stage(args):
             raise ValueError("plan a new, unbudgeted destination")
         return preview(args, copies, observed, selection)
 
-    def check_plan(published_root=None):
+    def check_plan(retry=None):
         if args.expect_plan_sha256 is None:
             return
-        proposed = preview(
-            args, copies, observed, selection, published_root=published_root
-        )
+        proposed = preview(args, copies, observed, selection, retry=retry)
         if (
             hashlib.sha256(receipt_bytes(proposed)).hexdigest()
             != args.expect_plan_sha256
@@ -245,24 +243,24 @@ def stage(args):
     )
     with workspace.locked():
         if args.resume:
-            # Only the locked workspace can establish that refs already
-            # moved. Compare the same approved plan using the installed
-            # blob lengths in that case. Donor metadata remains mandatory.
-            check_plan(destination if workspace.published else None)
+            # Compare the same approved plan under the workspace lock.
+            # Complete blobs can survive donor loss before or after the
+            # refs rename. Donor metadata remains mandatory on resume.
+            check_plan(workspace)
         copied = {}
         prepared = []
         for ref in refs:
             result = copy_generation(args, copies[ref], workspace, observed, copied)
             if result is None:
-                workspace.sync()
-                if not current_generations(observed):
-                    raise ValueError("recovery inputs changed")
+                transferred = workspace.pending_bytes(
+                    lambda: current_generations(observed)
+                )
                 return {
                     "version": 1,
                     "status": "pending",
                     "inventory_sha256": args.inventory_sha256,
                     "ref": ref,
-                    "copied_blob_bytes": workspace.copied,
+                    "copied_blob_bytes": transferred,
                 }
             prepared.append(result)
         # No trust survives a restart. Authenticate only when the full set
@@ -301,7 +299,7 @@ def stage(args):
         return report
 
 
-def copy_generation(args, copy, workspace, observed, copied, published_root=None):
+def copy_generation(args, copy, workspace, observed, copied, retry=None):
     root = args.inventory.parent / copy["path"]
     digest = copy["sha256"]
     detached = args.published_receipt_sha256 is not None
@@ -360,7 +358,18 @@ def copy_generation(args, copy, workspace, observed, copied, published_root=None
             with workspace.output(relative, size):
                 pass
             continue
-        pins = pin_file((published_root or root) / relative)
+        local = workspace or retry
+        installed = local.complete_blob(relative, size) if local is not None else None
+        if installed is not None:
+            # Keep this exact generation pinned through publication, even
+            # across the approved-plan pass. A crash before fsync can leave
+            # a complete file, so sync it again before verification.
+            observed.append(installed)
+            if workspace is not None:
+                with workspace.output(relative, size):
+                    pass
+            continue
+        pins = pin_file(root / relative)
         observed.extend(pins)
         if pins[0][1][2] != size:
             raise ValueError("invalid object length")

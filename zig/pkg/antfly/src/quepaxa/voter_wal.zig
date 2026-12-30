@@ -17,6 +17,7 @@
 const std = @import("std");
 const Anchor = @import("quepaxa").membership.Anchor;
 const fs = @import("antfly_runtime_fs").fs_paths;
+const snapshot_files = @import("../storage/snapshot_files.zig");
 
 pub const selected_name = "quepaxa-voter-wal.v1";
 pub const snapshot_name = "quepaxa-compaction-snapshot.v1";
@@ -47,7 +48,7 @@ pub fn canAttemptRecovery(io: std.Io, path: []const u8, available: u64, failure:
 fn probeWritable(io: std.Io, path: []const u8, bytes: usize) !void {
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
-    var tmp = try dir.createFileAtomic(io, "quepaxa-capacity-probe", .{});
+    var tmp = try dir.createFileAtomic(io, "quepaxa-capacity-probe", .{ .permissions = snapshot_files.permissions });
     defer tmp.deinit(io);
     // Bound work even for a very large failed snapshot or history page.
     // Force delayed allocation errors to surface before draining the voter.
@@ -225,13 +226,7 @@ pub const Generation = struct {
         std.mem.writeInt(u64, bytes[60..68], self.snapshot.index, .little);
         bytes[68..100].* = self.snapshot.hash;
         std.crypto.hash.Blake3.hash(bytes[0..100], bytes[100..132], .{});
-        var atomic = try root.createFileAtomic(io, selected_name, .{ .replace = true });
-        defer atomic.deinit(io);
-        try atomic.file.writeStreamingAll(io, &bytes);
-        try atomic.file.sync(io);
-        replacement_attempted.* = true;
-        try atomic.replace(io);
-        try fs.syncDirectoryHandlePortable(io, root);
+        try snapshot_files.replaceControl(io, root, selected_name, &bytes, replacement_attempted);
     }
 
     /// Called under the root lock after startup verifies the active WAL and

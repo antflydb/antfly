@@ -7240,7 +7240,7 @@ pub const MetadataAdminVoprSource = struct {
         return .{ .activated_version = owner.state.activation.version };
     }
 
-    fn statementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !StatementActivation.Intent {
+    fn statementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !StatementRoutes.StatementPreparationReply {
         var owner = try statementOwner(ptr, request);
         defer owner.close();
         try owner.ensureLinearizableReadWithContext(request);
@@ -16495,7 +16495,12 @@ const PublicDocumentScenario = struct {
                 defer owner.node.freeProjectedStores(owner.alloc, stores);
                 const signer = for (stores) |item| {
                     if (item.node_id == placement.node and item.store_id == placement.store and
-                        item.replica_root_incarnation == placement.root) break item.replica_root_public_key;
+                        item.replica_root_incarnation == placement.root) break try StatementActivation.SignerClaim.resolve(
+                        owner.projectedStore() orelse return error.MissingMetadataStore,
+                        owner.metadata_group_id,
+                        item,
+                        .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation },
+                    );
                 } else return error.MergeReceiptSignerMissing;
                 const parents = try StatementActivation.Split.Parents.select(&plan, self.receiver, &decision, point.parent_key, point.other_parent_key);
                 try first.verifyPair(&plan, 0, parents.proofs[0..2].*, parents.keys, parents.sequence, signer);

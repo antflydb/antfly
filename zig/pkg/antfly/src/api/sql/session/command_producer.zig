@@ -674,13 +674,8 @@ const Change = union(enum) {
 };
 fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change, context: RequestContext) !void {
     if (!store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
-    const mutex = store.mutationMutex();
-    while (!mutex.tryLock()) {
-        try context.ensureActive();
-        @import("antfly_platform").time.yieldBriefly();
-    }
+    const mutex = try @import("connections.zig").lockMutation(store, context);
     defer mutex.unlock();
-    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     switch (store.backend) {
         .docstore => |backend| {
@@ -1232,7 +1227,7 @@ pub const Port = struct {
                     // Upkeep may have renewed while the next request helped
                     // FINISH. Discard this cut only for a proven renewal of
                     // this exact command. The controller reloads before acting.
-                    var current = (try load(mode.progress, a, value.registration.connection)) orelse return error.InvalidSqlBackendResponse;
+                    var current = (try loadControlled(mode.progress, a, value.registration.connection, self.journalContext())) orelse return error.InvalidSqlBackendResponse;
                     defer current.deinit();
                     if (try renewalOf(a, value, current.value, scope.registration.lease.expires_at_ms)) return error.SqlConnectionChanged;
                 }

@@ -82,6 +82,9 @@ pub const Observer = struct {
     // The projection and its result stream travel together through reopen,
     // compaction and installation. A new observer must choose a transfer policy.
     native_policy: @import("application_snapshot.zig").Snapshot.NativePolicy,
+    /// Recheck the live snapshot owner before a return can materialize a
+    /// file. A protected cursor cannot rely on a clear or missing producer.
+    native_return_protected: ?*const fn (*anyopaque) bool = null,
     native_first_application: ?u64 = null,
     // Apply the composite state machine once. Infrastructure errors propagate.
     apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!Observation,

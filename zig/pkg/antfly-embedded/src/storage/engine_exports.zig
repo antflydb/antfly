@@ -1233,8 +1233,8 @@ fn repairVerifiedPrimarySnapshot(alloc: std.mem.Allocator, staged: *const @impor
     return .{ .value = DB.repairVerifiedPrimarySnapshot(alloc, staged, namespace, receipt, root_generation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool, origin: ?@import("db/native_backup.zig").Origin) engine.Outcome(void) {
-    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys, replicated_leann, origin) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool, origin: ?@import("db/native_backup.zig").Origin, statement: ?@import("statement_range.zig").NativeMount) engine.Outcome(void) {
+    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys, replicated_leann, origin, statement) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn restoreSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) engine.Outcome(void) {
@@ -2141,10 +2141,10 @@ fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.All
     return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmpty(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity, source_sha256) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace) engine.Outcome(void) {
+fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
     const received_io = receiver.io();
-    return .{ .value = self.importPortableFileIntoUnpublishedEmpty(alloc, received_io, file, file_size, target_identity) catch |err| return .{ .failure = .init(@errorName(err)) } };
+    return .{ .value = self.importPortableFileIntoUnpublishedEmpty(alloc, received_io, file, file_size, target_identity, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn importCohortPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) engine.Outcome(void) {
@@ -2601,6 +2601,7 @@ const descriptor: engine.Descriptor = .{
     .read_reader_request_layout = engine.read_reader_request_layout,
     .read_reader_filter_layout = engine.read_reader_filter_layout,
     .read_reader_hydrated_layout = engine.read_reader_hydrated_layout,
+    .read_reader_lookup_budget_layout = engine.read_reader_lookup_budget_layout,
     .read_reader_typed_layout = engine.read_reader_typed_layout,
     .read_reader_ordinal_view_layout = engine.read_reader_ordinal_view_layout,
     .document_source_kind_layout = engine.document_source_kind_layout,

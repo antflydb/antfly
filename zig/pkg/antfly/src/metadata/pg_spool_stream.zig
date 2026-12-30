@@ -106,6 +106,73 @@ pub fn releaseActor(svc: anytype, policy: anytype, a: A, id: control.Id, actor: 
     if (now < slot.observed_at or now >= slot.session_expires_at or (current.value.phase != .streaming and current.value.phase != .bootstrap)) return;
     try mutate(svc, a, current.value, .{ .release = .{ .session = session, .now = now } }, request);
 }
+/// The actor alone cannot prove an ambiguous acquire. Bind both reads back
+/// to the same feed generation and the exact lease requested by this open.
+/// Only fixed-size values survive the release of each catalog response.
+const OpenLease = struct {
+    epoch: u64,
+    authority: control.Digest,
+    definition: control.Digest,
+    session: slot_control.Session,
+    expires: u64,
+    observed_at: u64,
+
+    fn matches(self: OpenLease, state: control.State, name: []const u8) bool {
+        const definition = state.definition orelse return false;
+        const slot = state.slot orelse return false;
+        const current = slot.session orelse return false;
+        return state.epoch == self.epoch and same(state.authority, self.authority) and
+            same(definition.identity(), self.definition) and std.mem.eql(u8, name, slot.name) and
+            same(current.actor, self.session.actor) and current.fence == self.session.fence and
+            slot.session_expires_at == self.expires and slot.observed_at >= self.observed_at;
+    }
+};
+
+/// A lost reply never authorizes a second proposal. Reuse the normal
+/// linearizable readback, requiring advancement beyond the admitted revision
+/// as well as the precise lease and (for bind) publication identity.
+const OpenWrite = struct {
+    revision: u64,
+    sequence: u64,
+
+    fn submit(svc: anytype, a: A, state: control.State, mutation: slot_control.Mutation, request: anytype) !?OpenWrite {
+        mutate(svc, a, state, mutation, request) catch |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => {
+                // A live lease can be renewed without changing its deadline
+                // at the feed expiry cap. An unrelated catalog revision
+                // cannot distinguish that write from the preexisting lease.
+                if (mutation == .acquire) {
+                    const slot = state.slot.?;
+                    if (slot.session) |old| {
+                        if (same(old.actor, mutation.acquire.actor) and
+                            slot.session_expires_at == mutation.acquire.expires) return err;
+                    }
+                }
+                return .{ .revision = state.revision, .sequence = state.authority_sequence };
+            },
+            else => return err,
+        };
+        return null;
+    }
+
+    fn observe(svc: anytype, a: A, id: control.Id, request: anytype, pending: ?OpenWrite) !control.Parsed {
+        var observed = load(svc, a, id, request) catch |err| {
+            if (pending != null) return error.MetadataMutationOutcomeUnknown;
+            return err;
+        };
+        errdefer observed.deinit();
+        if (pending) |write| {
+            if (observed.value.revision <= write.revision or observed.value.authority_sequence <= write.sequence)
+                return error.MetadataMutationOutcomeUnknown;
+        }
+        return observed;
+    }
+
+    fn mismatch(pending: ?OpenWrite) anyerror {
+        return if (pending != null) error.MetadataMutationOutcomeUnknown else error.ChangefeedConflict;
+    }
+};
+
 pub const Owner = struct {
     id: control.Id,
     epoch: u64,
@@ -128,7 +195,8 @@ pub const Owner = struct {
         try binding.validate();
         // Only one owned metadata reply should occupy the connection
         // budget at each step, even when a restarting slot has backlog.
-        {
+        var pending: ?OpenWrite = null;
+        const lease: OpenLease = proposed: {
             var before = try load(svc, a, id, request);
             defer before.deinit();
             const now = try active(policy, before.value, binding, request);
@@ -144,25 +212,38 @@ pub const Owner = struct {
                 if (now < slot.session_expires_at and !same(current_session.actor, actor))
                     return error.ReplicationSlotActive;
             }
-            try mutate(svc, a, before.value, .{ .acquire = .{ .actor = actor, .expected = slot.fence, .now = now, .expires = @max(slot.session_expires_at, expires) } }, request);
-        }
-        const session = acquired_session: {
-            var acquired = try load(svc, a, id, request);
+            const until = @max(slot.session_expires_at, expires);
+            const proposed_slot = try slot.acquire(actor, slot.fence, now, until);
+            const definition = before.value.definition orelse return error.ChangefeedConflict;
+            pending = try OpenWrite.submit(svc, a, before.value, .{ .acquire = .{ .actor = actor, .expected = slot.fence, .now = now, .expires = until } }, request);
+            break :proposed .{
+                .epoch = before.value.epoch,
+                .authority = before.value.authority,
+                .definition = definition.identity(),
+                .session = proposed_slot.session.?,
+                .expires = until,
+                .observed_at = proposed_slot.observed_at,
+            };
+        };
+        const session = lease.session;
+        {
+            var acquired = try OpenWrite.observe(svc, a, id, request, pending);
             defer acquired.deinit();
             const acquired_now = try active(policy, acquired.value, binding, request);
-            const current_session = acquired.value.slot.?.session orelse return error.ChangefeedConflict;
-            if (!same(current_session.actor, actor)) return error.ChangefeedConflict;
-            try acquired.value.slot.?.verifySession(current_session, acquired_now);
-            if (acquired.value.slot.?.binding == null)
-                try mutate(svc, a, acquired.value, .{ .bind = .{ .session = current_session, .now = acquired_now, .binding = binding } }, request);
-            break :acquired_session current_session;
-        };
-        var observed = try load(svc, a, id, request);
+            if (!lease.matches(acquired.value, name)) return OpenWrite.mismatch(pending);
+            const slot = acquired.value.slot.?;
+            try slot.verifySession(session, acquired_now);
+            pending = null;
+            if (slot.binding == null)
+                pending = try OpenWrite.submit(svc, a, acquired.value, .{ .bind = .{ .session = session, .now = acquired_now, .binding = binding } }, request);
+        }
+        var observed = try OpenWrite.observe(svc, a, id, request, pending);
         defer observed.deinit();
         const observed_now = try active(policy, observed.value, binding, request);
         const current = observed.value.slot.?;
+        if (!lease.matches(observed.value, name) or current.binding == null or !same(current.binding.?.identity(), binding.identity()))
+            return OpenWrite.mismatch(pending);
         try current.verifySession(session, observed_now);
-        if (current.binding == null or !same(current.binding.?.identity(), binding.identity())) return error.ChangefeedConflict;
         const initial = try current.restartAt(requested);
         for (current.entries) |entry| {
             const record = current.spool.find(entry.spool_id) orelse return error.ChangefeedCapabilityUnsupported;

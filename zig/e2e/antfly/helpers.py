@@ -473,6 +473,17 @@ def ddl_publication_pending(diagnostic):
     )
 
 
+def ddl_topology_pending(diagnostic):
+    return (
+        _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "53300"
+        and diagnostic.get("message")
+        == "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted. Upgrade all metadata voters and learners, "
+        "then retry the complete DDL."
+    )
+
+
 def ddl_statement_not_applied(diagnostic):
     """A lock error alone cannot prove that a DDL statement did not take effect."""
     message = (

@@ -54,7 +54,7 @@ pub const format_version: u16 = 2;
 pub const generations_dir_name = "generations";
 pub const live_generations_dir_name = contract.live_generations_dir_name;
 pub const active_receipt_name = "ACTIVE.json";
-pub const generation_receipt_name = ".antfly-ha-active-generation.json";
+pub const generation_receipt_name = @import("activation_pin.zig").generation_receipt_name;
 
 pub const ActivateRequest = contract.ActivateRequest;
 pub const MaterializationTarget = contract.MaterializationTarget;
@@ -1824,10 +1824,13 @@ test "storage.hot_standby materialized activation gc deletes raw and live genera
     try fs_paths.createDirPathPortable(std.testing.io, old_live);
     const old_raw_file = try std.fs.path.join(alloc, &.{ old_raw, "raw" });
     defer alloc.free(old_raw_file);
+    const old_receipt = try std.fs.path.join(alloc, &.{ old_raw, generation_receipt_name });
+    defer alloc.free(old_receipt);
     const old_live_file = try std.fs.path.join(alloc, &.{ old_live, "live" });
     defer alloc.free(old_live_file);
     for ([_]struct { path: []const u8, body: []const u8 }{
         .{ .path = old_raw_file, .body = "immutable-transport" },
+        .{ .path = old_receipt, .body = "old-activation" },
         .{ .path = old_live_file, .body = "mutable-runtime" },
     }) |entry| {
         var file = try std.Io.Dir.cwd().createFile(std.testing.io, entry.path, .{ .truncate = true });
@@ -1843,6 +1846,21 @@ test "storage.hot_standby materialized activation gc deletes raw and live genera
         .checkpoint_lsn = 1,
         .checkpoint_bytes = "old-durable-seeded-slot-activation",
     });
+
+    {
+        const pin = try @import("activation_pin.zig").retain(alloc, std.testing.io, target_root, "gen-a-old");
+        defer pin.close(std.testing.io);
+        var held = try pruneActivatedGenerations(alloc, .{
+            .target_root = target_root,
+            .slot_activation_receipt_path = checkpoint_path,
+            .retain_generations = 1,
+        });
+        defer held.deinit(alloc);
+        try std.testing.expectEqual(0, held.deleted_generations);
+        try std.testing.expectEqual(2, held.retained_generations);
+        try std.Io.Dir.cwd().access(std.testing.io, old_raw_file, .{});
+        try std.Io.Dir.cwd().access(std.testing.io, old_live_file, .{});
+    }
 
     var pruned = try pruneActivatedGenerations(alloc, .{
         .target_root = target_root,

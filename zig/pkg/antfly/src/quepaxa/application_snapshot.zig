@@ -23,9 +23,7 @@ const ReceiptEncoding = @import("results.zig").SnapshotEncoding;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 const local = @import("antfly_local_sources");
 const encrypted = local.storage_encrypted_backup;
-const record = local.common_secret_record;
 const native_snapshot = @import("../replication/native_snapshot_delegate.zig");
-const witness_scope = @import("../data/storage/managed_apply_snapshot.zig").Authority.witness_scope;
 
 pub const Snapshot = struct {
     const magic = "AFQASNP1";
@@ -56,17 +54,12 @@ pub const Snapshot = struct {
     // This dispatch uses framing only. The storage owner still verifies the
     // witness identity and opens the matching ciphertext with its transfer key.
     fn formatForManifest(manifest: []const u8) Format {
-        const view = record.decode(manifest) catch return .native;
-        return if (std.mem.eql(u8, view.identity.scope, witness_scope)) .protected_native else .native;
+        return if (native_snapshot.Image.nativeForManifest(manifest) == .protected_native) .protected_native else .native;
     }
 
     fn validateNative(format: Format, manifest: []const u8, prefix: []const u8) !void {
-        // Require agreement between the outer package, the witness and
-        // the actual storage image, even when the package MAC is valid.
-        if (format == .split or formatForManifest(manifest) != format) return error.InvalidApplicationSnapshot;
-        const image = native_snapshot.Image.classify(prefix) catch return error.InvalidApplicationSnapshot;
-        const expected: native_snapshot.Image = if (format == .native) .native else .protected_native;
-        if (image != expected) return error.InvalidApplicationSnapshot;
+        if (format == .split) return error.InvalidApplicationSnapshot;
+        try native_snapshot.Image.requireNative(format == .protected_native, manifest, prefix);
     }
 
     /// Inherit the destination projection's transfer requirement even when

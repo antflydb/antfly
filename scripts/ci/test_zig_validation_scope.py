@@ -30,6 +30,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def lake_fixture_command(fixture, options=(), *, report_dir=None):
+    # Exercise the real argument parser and print the array at the call site.
+    # Never run the MinIO setup, build wrapper or compiler.
+    invocation = fixture.split("python3 tools/run_bounded_zig_build.py -- ", 1)[1]
+    # bash -c has no BASH_SOURCE. Supply the real script location as $0.
+    setup = fixture[: fixture.index("\nversion=")].replace("${BASH_SOURCE[0]}", "$0")
+    script = setup + "\nprintf '%s\\n' " + invocation.split(" 2>&1", 1)[0] + "\n"
+    if report_dir is not None:
+        script += "report_dir=" + shlex.quote(str(report_dir)) + "\n"
+        script += invocation[invocation.index('python3 - "${report_dir}"') :]
+    script_path = ROOT / "scripts/test-lake-s3-integration.sh"
+    return subprocess.run(
+        ["bash", "-c", script, str(script_path), *options],
+        capture_output=True,
+        text=True,
+    )
+
+
 class ZigValidationScopeTests(unittest.TestCase):
     def test_recovery_builds_do_not_require_local_inference(self):
         fixture = ROOT / "zig/e2e/antfly/test_managed_raft_upgrade.py"
@@ -113,11 +131,9 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertIn("tools/check_owner_archive_symbols.py --report", workflow)
         self.assertIn("run: scripts/test-lake-s3-integration.sh", workflow)
         self.assertIn('env -i PATH="${PATH}" HOME="${fixture_dir}"', fixture)
-        replay = shlex.split(
-            fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
-            .split("2>&1", 1)[0]
-            .replace("\\\n", " ")
-        )
+        result = lake_fixture_command(fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        replay = result.stdout.splitlines()
         self.assertIn("lake-execution-abi-integration-test", replay)
         self.assertIn("LAKE_S3_QUALIFIED source=s3", fixture)
         self.assertTrue(
@@ -134,26 +150,26 @@ class ZigValidationScopeTests(unittest.TestCase):
 
     def test_lake_fixture_selects_only_the_requested_inference_mode(self):
         fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
-        # Exercise the real argument handling and final flags without starting
-        # MinIO or building any compiler targets.
-        command = fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
-        script = (
-            fixture.split("repo_root=", 1)[0]
-            + "printf '%s\\n' "
-            + command.split("2>&1", 1)[0]
-        )
         for options, expected in (
             ([], []),
             (["--no-local-inference"], ["-Dlocal-inference=false"]),
             (["-Dstrip=false"], None),
             (["--no-local-inference", "-j8"], None),
+            (["--no-local-inference", "--no-local-inference"], None),
+            (["--memory-overrides", "/tmp/name=8GiB"], None),
+            (["--memory-overrides", "owner=8GiB\n-j9"], None),
+            (
+                [
+                    "--memory-overrides",
+                    "owner=8GiB",
+                    "--memory-overrides",
+                    "other=1GiB",
+                ],
+                None,
+            ),
         ):
             with self.subTest(options=options):
-                result = subprocess.run(
-                    ["bash", "-c", script, "fixture", *options],
-                    capture_output=True,
-                    text=True,
-                )
+                result = lake_fixture_command(fixture, options)
                 if expected is None:
                     self.assertEqual(result.returncode, 2)
                     self.assertFalse(result.stdout)
@@ -167,6 +183,81 @@ class ZigValidationScopeTests(unittest.TestCase):
                     [a for a in args if a.startswith("-Dstrip=")], ["-Dstrip=true"]
                 )
                 self.assertEqual([a for a in args if a.startswith("-j")], ["-j1"])
+
+    def test_lake_receipt_identifies_minio_and_the_exact_public_build_arguments(self):
+        fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
+        module = {
+            "Path": "github.com/minio/minio",
+            "Version": "v0.0.0-20250422221226-0d7408fc9969",
+            "Sum": "h1:module",
+            "GoModSum": "h1:go-mod",
+        }
+        overrides = (
+            "antfly-runtime-api_kernel=11GiB,antfly-storage-kernel=11GiB,"
+            "antfly-storage-engine=11GiB,antfly-runtime-distributed=11GiB"
+        )
+        for options in (
+            [],
+            ["--no-local-inference"],
+            ["--memory-overrides", overrides],
+            ["--memory-overrides", overrides, "--no-local-inference"],
+        ):
+            with (
+                self.subTest(options=options),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                (root / "source-module.json").write_text(
+                    json.dumps(
+                        module
+                        | {
+                            "Dir": str(root / "cache"),
+                            "Info": str(root / "module.info"),
+                            "Origin": {"URL": "private-origin"},
+                        }
+                    )
+                )
+                (root / "binary-sha256.txt").write_text("b" * 64 + "\n")
+                (root / "test.log").write_text(
+                    "LAKE_S3_QUALIFIED source=s3 artifacts=s3 catalog=managed "
+                    "pinned=7 head=8 missing_head=fenced incarnation=fenced "
+                    "retired=fenced\n"
+                )
+                result = lake_fixture_command(fixture, options, report_dir=root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                body = (root / "result.json").read_text()
+                report = json.loads(body)
+                self.assertIs(report["passed"], True)
+                self.assertEqual(report["zig_build_args"], result.stdout.splitlines())
+                self.assertEqual(
+                    report["zig_build_args"][:2],
+                    ["build", "lake-execution-abi-integration-test"],
+                )
+                args = report["zig_build_args"]
+                self.assertIs(
+                    report["local_inference"], "--no-local-inference" not in options
+                )
+                self.assertEqual([a for a in args if a.startswith("-j")], ["-j1"])
+                self.assertEqual(
+                    [a for a in args if a.startswith("-Dmemory-overrides=")],
+                    [f"-Dmemory-overrides={overrides}"] if overrides in options else [],
+                )
+                self.assertIs(report["strip"], True)
+                self.assertEqual(report["source_module"], module)
+                self.assertEqual(report["minio_binary_sha256"], "b" * 64)
+                self.assertEqual(report["binary_sha256"], report["minio_binary_sha256"])
+                self.assertNotIn(str(root), body)
+                self.assertNotIn("private-origin", body)
+
+    def test_lake_receipt_requires_successful_s3_marker(self):
+        fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "test.log").write_text("Skipped S3 integration test\n")
+            result = lake_fixture_command(fixture, report_dir=root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing successful real S3 completion marker", result.stderr)
+            self.assertFalse((root / "result.json").exists())
 
     def test_owner_cache_policy_overrides_setup_zig_defaults(self):
         workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
@@ -692,6 +783,10 @@ class ZigValidationScopeTests(unittest.TestCase):
             )
         )
         signed = blocks["signed-native-primary"]
+        self.assertLess(
+            signed.index("install_ubuntu_packages.sh xz-utils"),
+            signed.index("uses: cachix/install-nix-action@"),
+        )
         self.assertIn("--focus signed-native-primary", signed)
         self.assertIn('--openssl-library "$openssl_lib/lib/libcrypto.so.3"', signed)
         self.assertIn('ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"', signed)
@@ -990,6 +1085,11 @@ class ZigValidationScopeTests(unittest.TestCase):
                 "\n      - name: ", 1
             )[0]
 
+        contract = step("Check the encryption controller report contract")
+        self.assertIn(
+            "uv run --locked --project scripts python scripts/test_encryption_operation_schema.py",
+            contract,
+        )
         proofs = step("Verify managed Raft proofs and terminal journal retirement")
         self.assertIn('python_bin="$(uv run --locked --project e2e/antfly ', proofs)
         self.assertIn('ANTFLY_RETAINED_TEST_PYTHON="$python_bin"', proofs)
@@ -999,6 +1099,26 @@ class ZigValidationScopeTests(unittest.TestCase):
                 [
                     "scripts/test_checkpoint_archive.py",
                     "scripts/test_checkpoint_journal_retention.py",
+                    "scripts/test_native_return_inventory.py",
+                    "scripts/test_native_report.py",
+                    "scripts/test_retained_quepaxa_return.py",
+                    "scripts/test_retained_return_predecessors.py",
+                    "scripts/test_retained_return_lineage.py",
+                    "zig/bench/consensus/test_native_raft_return_live.py",
+                    "zig/bench/consensus/test_native_raft_return_donors.py",
+                    "zig/bench/consensus/test_native_raft_return_fleet.py",
+                    "zig/bench/consensus/test_native_raft_return_repair.py",
+                    "scripts/test_raft_return_receipt.py",
+                    "scripts/test_operation_voter.py",
+                    "scripts/test_operation_archive.py",
+                    "scripts/test_operation_detached.py",
+                    "scripts/test_operation_voter_recovery.py",
+                    "scripts/test_operation_rotation.py",
+                    "scripts/test_operation_replica.py",
+                    "scripts/test_operation_retirement.py",
+                    "scripts/test_operation_standby.py",
+                    "scripts/test_operation_standby_restore.py",
+                    "scripts/test_operation_standby_rewrap.py",
                     "scripts/test_verify_key_retirement_evidence.py",
                     "scripts/test_verify_aws_storage_encryption.py",
                     "scripts/test_verify_gcp_disk_retirement.py",
@@ -1014,7 +1134,15 @@ class ZigValidationScopeTests(unittest.TestCase):
             self.assertEqual(command[command.index("--project") + 1], "zig/e2e/antfly")
             for fixture in expected:
                 self.assertIn(fixture, command)
-        native = step("Verify managed rotation and retirement with the installed C ABI")
+        native = step("Verify encrypted operations with the installed C ABI and CLI")
+        self.assertIn("ANTFLY_CLI:", native)
+        for suite in (
+            "operations",
+            "operation_managed",
+            "operation_fleet",
+            "operation_restore",
+        ):
+            self.assertIn(f"scripts/test_{suite}.py", native)
         self.assertIn("ANTFLY_LIBRARY:", native)
         self.assertIn("scripts/bench/test_embedded_archive_export.py", native)
 
@@ -1041,6 +1169,8 @@ class ZigValidationScopeTests(unittest.TestCase):
             "scripts/pgwire_drivers/rust/src/main.rs",
             "scripts/test_pgwire_drivers.py",
             "scripts/recovery/checkpoint_archive.py",
+            "scripts/test_encryption_operation_schema.py",
+            "docs/operations/encryption-operation-report-v1.schema.json",
             "scripts/test_checkpoint_archive.py",
             "scripts/test_checkpoint_journal_retention.py",
             "scripts/bench/cluster_portable_backup.py",

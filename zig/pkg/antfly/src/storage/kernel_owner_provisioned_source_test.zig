@@ -4710,14 +4710,18 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         try std.testing.expectError(error.InvalidTimelineOwner, held.applyOrderedTimelineBaseline(entry, T.tick(4), imports.storage_statement_read_fence.RankedRead.rangeDigest("", "m")));
         try std.testing.expectError(error.MissingTimelineBaseline, observe(held, timeline.lineage));
         const migration = @import("../metadata/storage/statement_activation.zig");
-        const signer = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
+        var signer = migration.StatementSigner{
+            .root = try imports.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root),
+            .pq = try imports.storage_db_root_signing_identity.preparePqIdentity(a, std.testing.io, root),
+        };
+        defer signer.deinit();
         const range: migration.Range = .{
             .group = 21,
             .shard = 21,
             .range = 21,
             .bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", ""),
             .primary_root = held.binding.root,
-            .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root_incarnation },
+            .placement = .{ .node = 1, .store = 2, .replica = 21, .version = 1, .root = signer.root.root_incarnation },
         };
         const intent: migration.Intent = .{ .metadata_group = 1, .table = 7, .incarnation = realm, .generation = 1, .definition = @splat(7), .baseline = 4, .ranges = &.{range} };
         const control = @import("../data/statement_route.zig");
@@ -4779,19 +4783,19 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             try std.testing.expectEqual(T.tick(4), progress.progress.closed);
             try std.testing.expectEqual(1, progress.progress.position.index);
         }
-        const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, signer);
-        try ack.verify(try intent.digest(a), range, signer.public_key);
+        const ack = try migration.Ack.install(a, intent, 21, range.placement, held, .{ .term = 1, .index = 1 }, 0, &signer);
+        try ack.verify(try intent.digest(a), range, signer.pin());
         const stored = try parsed.record.encode(a, 21);
         defer a.free(stored);
         const retained = try control.decode(a, 21, stored);
         defer retained.deinit();
         const accepted = try intent.digest(a);
-        const replacement_ack = try migration.Ack.recover(a, intent, accepted, &retained.value, range.placement, held, signer);
-        try replacement_ack.verify(accepted, range, signer.public_key);
-        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.recover(a, intent, accepted, &retained.value, stale, held, signer));
+        const replacement_ack = try migration.Ack.recover(a, intent, accepted, &retained.value, range.placement, held, &signer);
+        try replacement_ack.verify(accepted, range, signer.pin());
+        try std.testing.expectError(error.InvalidTimelineOwner, migration.Ack.recover(a, intent, accepted, &retained.value, stale, held, &signer));
         var changed_cut = intent;
         changed_cut.definition = @splat(8);
-        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Ack.recover(a, changed_cut, try changed_cut.digest(a), &retained.value, range.placement, held, signer));
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Ack.recover(a, changed_cut, try changed_cut.digest(a), &retained.value, range.placement, held, &signer));
         const installed = try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds);
         try std.testing.expectError(error.IncompatibleTimeline, observe(held, @splat(6)));
         try std.testing.expectEqualDeep(installed, try held.applyOrderedTimelineBaseline(entry, T.tick(4), bounds));

@@ -1698,6 +1698,8 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     const Prepared = struct { response: restore.Response, batch_json: ?[]const u8 = null };
     // Restore also creates sibling source images, generation locks and
     // snapshots. Give the entire family of paths a per-test lifetime.
+    // Hidden restore checks every path component without following links.
+    // Use the physical directory even on systems where /tmp is a symlink.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
@@ -1738,9 +1740,9 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     var owner_open = true;
     defer if (owner_open) owner.deinit();
     const Control = struct {
-        fn bootstrapAt(root_path: []const u8, target: ?*client.Owner, context: *client.Context, table_id: u64) !std.json.Parsed(staging.OwnerBootstrap) {
+        fn bootstrapAt(directory: []const u8, target: ?*client.Owner, context: *client.Context, table_id: u64) !std.json.Parsed(staging.OwnerBootstrap) {
             var bytes: abi.OwnedBytes = .{};
-            try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(if (target) |value| value.handle else null, &.{ .operation = .read_bootstrap, .context = context.handle, .path = .fromSlice(root_path), .table_id = table_id }, &bytes));
+            try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(if (target) |value| value.handle else null, &.{ .operation = .read_bootstrap, .context = context.handle, .path = .fromSlice(directory), .table_id = table_id }, &bytes));
             defer abi.antfly_storage_owner_buffer_destroy(&bytes);
             return std.json.parseFromSlice(staging.OwnerBootstrap, std.testing.allocator, bytes.slice(), .{ .allocate = .alloc_always });
         }
@@ -1796,11 +1798,7 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     var snapshot_output: abi.OwnedBytes = .{};
     try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(owner.handle, &.{ .operation = .capture_snapshot, .table_name = .fromSlice("docs"), .table_id = 71, .scope = scope.digest(), .snapshot_token = .fromSlice("canceled-owner"), .destination_root = .fromSlice(snapshot_path) }, &snapshot_output));
     abi.antfly_storage_owner_buffer_destroy(&snapshot_output);
-    var snapshot_io = std.Io.Threaded.init(alloc, .{});
-    defer snapshot_io.deinit();
-    const snapshot_store = try std.fs.path.join(alloc, &.{ snapshot_path, "store.bin" });
-    defer alloc.free(snapshot_store);
-    const captured = try std.Io.Dir.cwd().statFile(snapshot_io.io(), snapshot_store, .{});
+    const captured = try tmp.dir.statFile(std.testing.io, "seed/store.bin", .{});
     try std.testing.expect(captured.kind == .file and captured.size != 0);
     owner.deinit();
     owner_open = false;
@@ -2205,6 +2203,7 @@ test "opaque WAL copies managed credentials and refuses plaintext fallback" {
     defer a.free(path);
     var opts: wal_client.WalOptions = .{ .directory_keyring = .{ .owner = "consensus-197-3", .keyring_path = key_path } };
     const marker = "important-encrypted-consensus-payload";
+    var original_id: [16]u8 = undefined;
     {
         const temporary_path = try a.dupe(u8, key_path);
         defer a.free(temporary_path);
@@ -2213,6 +2212,7 @@ test "opaque WAL copies managed credentials and refuses plaintext fallback" {
         transient.directory_keyring = .{ .owner = &temporary_owner, .keyring_path = temporary_path };
         var wal = try wal_client.WAL.open(path.ptr, transient);
         defer wal.close();
+        original_id = (try wal.directoryStoreId()).?;
         @memset(temporary_path, 'z');
         @memset(&temporary_owner, 'z');
         try std.testing.expectEqual(@as(u64, 1), try wal.append(marker));
@@ -2222,6 +2222,7 @@ test "opaque WAL copies managed credentials and refuses plaintext fallback" {
         opts.read_only = true;
         var wal = try wal_client.WAL.open(path.ptr, opts);
         defer wal.close();
+        try std.testing.expectEqualDeep(original_id, (try wal.directoryStoreId()).?);
         const entry = (try wal.readAt(a, 1)).?;
         defer a.free(@constCast(entry.data));
         try std.testing.expectEqualStrings(marker, entry.data);
@@ -2251,6 +2252,12 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expect(rejected_open.handle == null);
     var wal = try wal_client.WAL.open(path_z.ptr, TestWalOptions{ .disable_compression = true });
     defer wal.close();
+    try std.testing.expect((try wal.directoryStoreId()) == null);
+    var present: u8 = 1;
+    var id: [16]u8 = @splat(9);
+    try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_wal_directory_store_id(wal.handle, abi.abi_version - 1, &present, &id));
+    try std.testing.expectEqual(@as(u8, 0), present);
+    try std.testing.expectEqualDeep(@as([16]u8, @splat(0)), id);
     try wal.admitAppendBytes(5);
     try std.testing.expectError(error.WalRecordTooLarge, wal.admitAppendBytes(std.math.maxInt(usize)));
     try std.testing.expectEqual(@as(u64, 0), wal.lastLsn());
@@ -4458,10 +4465,225 @@ test "opaque data raft committed entry point reads retain exact term bytes and b
     try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .committed_normal_entry, .group_id = 81, .after_sequence = 8, .through_sequence = 3, .max_bytes = 1024, .max_entries = 1 }, &response));
     try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .committed_normal_entry, .group_id = 81, .after_sequence = 8, .through_sequence = 3, .max_bytes = 1024, .expected = .{ .last_entry_index = 8 } }, &response));
     try std.testing.expect(response.ptr == null and response.len == 0);
+
+    // A prepared pin and unrelated checkpoint modes cannot authorize cleanup.
+    const builder = store.snapshotBuilderWithHistory(.prune);
+    const pin = (try builder.prepareSnapshot(81, 10)).?;
+    pin.cancel();
+    pin.deinit();
+    try store.snapshotBuilderWithHistory(.retain).snapshotCompacted(81, 10, 10);
+    try store.snapshotBuilderWithHistory(.quepaxa).snapshotCompacted(81, 10, 10);
+    try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_data_apply_store_projection(store.handle, &.{ .version = abi.abi_version - 1, .kind = .compact_snapshot_history, .group_id = 81, .after_sequence = 8, .through_sequence = 10 }, &response));
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .compact_snapshot_history, .group_id = 81, .after_sequence = 10, .through_sequence = 8 }, &response));
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .compact_snapshot_history, .group_id = 81, .after_sequence = 8, .through_sequence = 10, .max_entries = 1 }, &response));
+    try std.testing.expect(response.ptr == null and response.len == 0);
+    var retained = try store.committedNormalEntry(81, 3, 8, payload.len);
+    defer retained.deinit();
+    try std.testing.expectEqualSlices(u8, payload, retained.bytes());
+
+    try builder.snapshotCompacted(81, 8, 10);
+    try std.testing.expectError(error.NotFound, store.committedNormalEntry(81, 3, 8, payload.len));
+    var suffix = try store.committedNormalEntry(81, 4, 9, 1);
+    defer suffix.deinit();
+    try std.testing.expectEqual(0, suffix.bytes().len);
     try std.testing.expectEqual(before, (try store.latestBatch(81)).?);
 }
 
+const retained_fixture = @import("retained_grant_fixture.zig");
+const ReaderMode = retained_fixture.Mode;
+
+// Exercise the same archive-backed reader and RPC lifetime authority on
+// both sides of a same-backend replacement. The generation pointer is
+// borrowed from the donor and must never be inspected after owner close.
+const RetainedDonorReads = struct {
+    const initial_pins = 4; // active, revoked, disconnected and expiring
+    const t = std.testing;
+    const local = @import("antfly_local_sources");
+    const native = @import("relational_read_provider.zig");
+    const authority = @import("retained_read_registry.zig");
+    const lifecycle = local.storage_db_generation_lifecycle;
+
+    fn controlScope(mode: ReaderMode) authority.Scope {
+        // A separate principal whose grant remains unchanged.
+        return .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 81, .group_id = 8181, .topology_revision = 3, .schema_version = @intFromBool(mode == .relational) };
+    }
+
+    const Cursor = struct {
+        view: native.View = undefined,
+        token: authority.Token = undefined,
+        binding: authority.Scope = undefined,
+        mode: ReaderMode = undefined,
+        expires_ns: u64 = 100,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn open(self: *Cursor, registry: *authority.Registry, provider: native.Provider, connection: u128, mode: ReaderMode, scope: authority.Scope) !void {
+            self.mode = mode;
+            self.binding = scope;
+            self.view = try provider.open(t.allocator, "docs", "", "", .{
+                .relational_query = .{ .fields = if (mode == .relational) &.{"body"} else &.{"_id"}, .schema_version = scope.schema_version },
+                .sql_document_preimage = mode == .document,
+                .cancellation = .fromAtomic(&self.cancelled),
+                .limit = 1,
+            });
+            errdefer self.view.deinit();
+            self.token = try registry.insert(scope, connection, 1, self.expires_ns, .{ .ptr = self, .kind = .cursor, .close = close, .cancellation = &self.cancelled });
+        }
+
+        fn close(raw: *anyopaque) void {
+            const self: *Cursor = @ptrCast(@alignCast(raw));
+            self.view.deinit();
+        }
+
+        fn expectBody(self: *Cursor, registry: *authority.Registry, body: []const u8) !void {
+            var borrow = try registry.borrow(self.token, self.binding, .cursor, 2);
+            defer borrow.deinit();
+            var page = try self.view.next(t.allocator, 1);
+            defer page.deinit();
+            try borrow.validate(3);
+            try t.expectEqual(1, page.rows.len);
+            try t.expectEqualStrings("a", page.rows[0].id);
+            if (self.mode == .relational) {
+                try t.expect(page.rows[0].typed_cells != null);
+                try t.expectEqualStrings(body, (try page.rows[0].cell("body")).value.string);
+            } else {
+                const doc = page.rows[0].document orelse return error.TestExpectedDocument;
+                try t.expectEqualStrings(body, doc.object.get("body").?.string);
+            }
+        }
+    };
+
+    provider: native.Provider,
+    store_id: [16]u8,
+    registry: authority.Registry,
+    grant: retained_fixture.Grant = undefined,
+    active: Cursor = .{},
+    revoked: Cursor = .{},
+    disconnected: Cursor = .{},
+    expiring: Cursor = .{ .expires_ns = retained_fixture.expires_ns },
+
+    fn open(self: *RetainedDonorReads, donor: *client.Owner, mode: ReaderMode) !void {
+        var write = try applyCommittedOwnerEntry(donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"original-voter-view\"}},\"_timestamp_ns\":\"1233\",\"sync_level\":\"write\"}", 2, 4);
+        write.deinit();
+        const provider = try native.acquire(donor.handle);
+        const initial = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(0, initial.retained_snapshots);
+        self.* = .{ .provider = provider, .store_id = initial.store_id, .registry = try authority.Registry.init(t.allocator, t.io, 17, 4, 3, 100) };
+        errdefer self.registry.deinit();
+        const scope = controlScope(mode);
+        try self.grant.init(scope.table_id, scope.group_id, scope.topology_revision, scope.schema_version);
+        errdefer self.grant.deinit();
+        try self.active.open(&self.registry, provider, 1, mode, scope);
+        try self.revoked.open(&self.registry, provider, 2, mode, self.grant.admitted);
+        try self.disconnected.open(&self.registry, provider, 3, mode, scope);
+        try self.expiring.open(&self.registry, provider, 4, mode, scope);
+        try self.expectSnapshots(initial_pins);
+    }
+
+    fn expectSnapshots(self: *RetainedDonorReads, count: usize) !void {
+        const stats = (try self.provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(self.store_id, stats.store_id);
+        try t.expectEqual(count, stats.retained_snapshots);
+    }
+
+    fn deinit(self: *RetainedDonorReads) void {
+        self.registry.deinit();
+        self.grant.deinit();
+    }
+
+    fn expectHeld(self: *RetainedDonorReads, path: []const u8, count: usize) !void {
+        try self.expectSnapshots(count);
+        try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
+    }
+
+    fn drain(self: *RetainedDonorReads, backend: @import("replica_protection.zig").Backend, root: []const u8, path: []const u8, retained_key: []const u8) !void {
+        // Bind the old key dependency to the actual pinned physical store.
+        const identity = try local.storage_db_root_identity.load(t.allocator, t.io, root);
+        var owner: [80]u8 = undefined;
+        const mount = try local.common_directory_key_mount.Mount.init(t.allocator, .{
+            .owner = try backend.tableRoot(&owner, identity.incarnation),
+            .keyring_path = retained_key,
+            .index_format = local.common_directory_key.IndexFormat.current,
+        });
+        defer mount.deinit();
+        const envelope = local.common_directory_key;
+        const file = try std.fs.path.join(t.allocator, &.{ path, "directory.key" });
+        defer t.allocator.free(file);
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(t.io, file, t.allocator, .limited(envelope.max_envelope_bytes));
+        defer t.allocator.free(encoded);
+        var primary_owner: [64]u8 = undefined;
+        var dependency: @FieldType(envelope.Inventory, "dependency") = undefined;
+        var material = try envelope.unlock(mount.table(8181, &primary_owner), encoded, &dependency);
+        defer material.deinit();
+        try t.expectEqualStrings("donor", dependency.key_id);
+        try t.expectEqualSlices(u8, &self.store_id, &material.store_id);
+
+        const scope = self.active.binding;
+        var expired = try retained_fixture.expireCursor(&self.registry, self.expiring.token, scope, self.expiring.view);
+        defer expired.deinit();
+        try self.expectHeld(path, initial_pins);
+        {
+            // Revocation between materialization and delivery must fence
+            // this page even before the outstanding borrow is released.
+            var pending = try self.registry.borrow(self.revoked.token, self.grant.admitted, .cursor, 2);
+            defer pending.deinit();
+            var page = try self.revoked.view.next(t.allocator, 1);
+            defer page.deinit();
+            try t.expectEqual(1, page.rows.len);
+            try self.grant.revokePending(&self.registry, self.revoked.token, &pending);
+            try t.expect(self.revoked.cancelled.load(.acquire));
+            try self.expectHeld(path, initial_pins);
+        }
+        {
+            var running = try self.registry.borrow(self.disconnected.token, scope, .cursor, 2);
+            defer running.deinit();
+            self.registry.disconnectScoped(scope, 3);
+            try t.expectError(error.Canceled, self.disconnected.view.next(t.allocator, 1));
+            try t.expectError(error.RetainedReadExpired, running.validate(3));
+            try self.expectHeld(path, 3);
+        }
+        try self.active.expectBody(&self.registry, "original-voter-view");
+        try self.expectHeld(path, 2);
+        try self.registry.close(self.active.token, scope);
+        try self.registry.close(self.active.token, scope);
+        // The swept cursor is now the sole reader on the donor generation.
+        try self.expectHeld(path, 1);
+        expired.deinit();
+        try t.expectError(error.RetainedReadNotFound, self.registry.borrow(self.expiring.token, scope, .cursor, retained_fixture.expires_ns));
+        try self.expectSnapshots(0);
+    }
+
+    fn reclaim(root: []const u8, path: []const u8) !void {
+        {
+            var exclusive = try lifecycle.beginProcessExclusiveWithIo(path, t.io);
+            defer exclusive.deinit();
+            try exclusive.validate(path);
+            try std.Io.Dir.cwd().deleteTree(t.io, path);
+        }
+        // The disposable donor also owns the projection and retained
+        // transfer workspaces. Remove those before dropping its test key.
+        try std.Io.Dir.cwd().deleteTree(t.io, root);
+        try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(t.io, root, .{}));
+    }
+
+    fn verifyReplacement(owner: *client.Owner, old: authority.Token, body: []const u8, mode: ReaderMode) !void {
+        const scope = controlScope(mode);
+        var cursor: Cursor = .{};
+        var registry = try authority.Registry.init(t.allocator, t.io, 18, 1, 1, 100);
+        defer registry.deinit();
+        try cursor.open(&registry, try native.acquire(owner.handle), 1, mode, scope);
+        try t.expectEqual(old.slot, cursor.token.slot);
+        try t.expectEqual(old.sequence, cursor.token.sequence);
+        try t.expectError(error.RetainedReadNotFound, registry.borrow(old, scope, .cursor, 2));
+        try cursor.expectBody(&registry, body);
+    }
+};
+
 test "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient" {
+    try checkRaftEnrollment(.document);
+    try checkRaftEnrollment(.relational);
+}
+
+fn checkRaftEnrollment(mode: ReaderMode) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4494,19 +4716,25 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         .identity_table_id = 81,
         .identity_shard_id = 8181,
         .identity_range_id = 8181,
+        .schema_json = if (mode == .relational) .fromSlice(mode.schema()) else .{},
     };
     const marker = "protected-raft-snapshot-row";
+    const wire = @import("../replication/return_image.zig").Transfer;
     var released = false;
+    var donor_context: client.Context = .{};
+    try donor_context.ensure();
+    defer donor_context.deinit();
+    try client.Context.configureRaftTableDirectoryKeys(donor_context.handle, source_root, donor_key);
+    var options = table;
+    options.context = donor_context.handle;
+    options.path = .fromSlice(source_path);
+    var donor = try client.Owner.open(options);
+    var donor_open = true;
+    defer if (donor_open) donor.deinit();
+    var reads: RetainedDonorReads = undefined;
+    try reads.open(&donor, mode);
+    defer reads.deinit();
     const bytes = cut: {
-        var donor_context: client.Context = .{};
-        try donor_context.ensure();
-        defer donor_context.deinit();
-        try client.Context.configureRaftTableDirectoryKeys(donor_context.handle, source_root, donor_key);
-        var options = table;
-        options.context = donor_context.handle;
-        options.path = .fromSlice(source_path);
-        var donor = try client.Owner.open(options);
-        defer donor.deinit();
         var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"" ++ marker ++ "\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
         write.deinit();
         var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_root, .context = donor_context.handle }, donor_key, transfer);
@@ -4534,20 +4762,38 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(!released);
         var artifact = try pinned.materializeFile(a);
         defer artifact.deinit(a);
-        break :cut try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, a, .limited(artifact.size + 1));
+        const frame = try a.alloc(u8, try wire.size(artifact.size, artifact.application_manifest.len));
+        errdefer a.free(frame);
+        const body = try wire.payload(frame, artifact.application_manifest.len);
+        const file = try std.Io.Dir.cwd().openFile(io, artifact.path, .{});
+        defer file.close(io);
+        try std.testing.expectEqual(body.len, try file.readPositionalAll(io, body, 0));
+        try wire.finish(frame, artifact.application_manifest);
+        break :cut frame;
     };
     defer a.free(bytes);
+    const image = try wire.decode(bytes);
     try std.testing.expect(released);
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
-    try tmp.dir.deleteFile(io, "donor.json");
+    // Keep a recovery copy for the old generation, but make the
+    // original provider unavailable throughout verification and install.
+    try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
+    try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
 
     {
         var target_context: client.Context = .{};
         try target_context.ensure();
         defer target_context.deinit();
         try client.Context.configureRaftTableDirectoryKeys(target_context.handle, destination, recipient_key);
-        var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle }, recipient_key, transfer);
+        var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle, .native_source_delegate = true }, recipient_key, transfer);
         defer target.deinit();
+        // The pre-publication application gate has the independent Raft
+        // term. The install below consumes the same immutable pair again.
+        var input = std.Io.Reader.fixed(image.bytes);
+        try std.testing.expectError(error.InvalidSnapshot, target.verifyDirectoryCheckpoint(8181, 7, 1, image.len(), image.manifest, &input));
+        input = .fixed(image.bytes);
+        try target.verifyDirectoryCheckpoint(8181, 7, 2, image.len(), image.manifest, &input);
+        try std.testing.expectEqual(0, input.bufferedLen());
         var request: abi.SnapshotPrepareRequest = .{
             .path = .fromSlice(target_path),
             .table_name = table.table_name,
@@ -4555,6 +4801,7 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
             .identity_table_id = table.identity_table_id,
             .identity_shard_id = table.identity_shard_id,
             .identity_range_id = table.identity_range_id,
+            .schema_json = table.schema_json,
             .encoded_snapshot = .fromSlice(bytes),
             .projection_store = target.handle,
             .expected_applied_index = 7,
@@ -4572,12 +4819,34 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.replicated_leann = 0;
-        bytes[bytes.len / 2] ^= 1;
+        request.encoded_snapshot = .fromSlice(image.bytes);
+        try std.testing.expectEqual(abi.Status.invalid_snapshot, abi.antfly_storage_snapshot_prepare(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        request.encoded_snapshot = .fromSlice(bytes);
+        const payload_start = bytes.len - image.bytes.len;
+        bytes[payload_start - 1] ^= 1;
+        input = .fixed(image.bytes);
+        try std.testing.expectError(error.CorruptInput, target.verifyDirectoryCheckpoint(8181, 7, 2, image.len(), image.manifest, &input));
+        try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        bytes[payload_start - 1] ^= 1;
+        const body_offset = payload_start + image.bytes.len / 2;
+        bytes[body_offset] ^= 1;
         try std.testing.expectEqual(abi.Status.invalid_encrypted_backup, abi.antfly_storage_snapshot_prepare(&request, &rejected));
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
-        bytes[bytes.len / 2] ^= 1;
+        bytes[body_offset] ^= 1;
+        {
+            var abandoned = try client.Snapshot.prepare(request);
+            defer abandoned.deinit();
+        }
+        // A verified prepare has sealed its projection. Its primary remains
+        // private until promotion, so re-preparing the same cut must work.
+        try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+        try reads.expectHeld(source_path, RetainedDonorReads.initial_pins);
         var snapshot = try client.Snapshot.prepare(request);
         defer snapshot.deinit();
         try snapshot.promote();
@@ -4585,6 +4854,12 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try snapshot.commit();
         try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
     }
+
+    try reads.drain(.raft, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch));
+    donor.deinit();
+    donor_open = false;
+    try RetainedDonorReads.reclaim(source_root, source_path);
+    try tmp.dir.deleteFile(io, "retained-donor.json");
 
     // A fresh owner must recover with only the recipient's local wrapping key.
     try tmp.dir.deleteFile(io, "wire.json");
@@ -4599,12 +4874,22 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
     recipient.path = .fromSlice(target_path);
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
+    try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, marker, mode);
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), marker) != null);
 }
 
 test "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys" {
+    try checkQuePaxaEnrollment(false, .document);
+}
+
+test "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment" {
+    try checkQuePaxaEnrollment(true, .document);
+    try checkQuePaxaEnrollment(true, .relational);
+}
+
+fn checkQuePaxaEnrollment(encrypted: bool, mode: ReaderMode) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4613,8 +4898,9 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     defer arena.deinit();
     const scratch = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", scratch);
-    const source_path = try std.fs.path.join(scratch, &.{ root, "source" });
-    const source_projection = try std.fs.path.join(scratch, &.{ root, "source-projection" });
+    const source_root = try std.fs.path.join(scratch, &.{ root, "source" });
+    const source_path = if (encrypted) try std.fs.path.join(scratch, &.{ source_root, "group-8181", "table-db" }) else source_root;
+    const source_projection = if (encrypted) source_root else try std.fs.path.join(scratch, &.{ root, "source-projection" });
     const destination = try std.fs.path.join(scratch, &.{ root, "destination" });
     const target_path = try std.fs.path.join(scratch, &.{ destination, "group-8181", "table-db" });
     try tmp.dir.createDirPath(io, "destination/group-8181");
@@ -4630,12 +4916,45 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var donor_context: client.Context = .{};
     try donor_context.ensure();
     defer donor_context.deinit();
-    const table: abi.OpenRequest = .{ .context = donor_context.handle, .path = .fromSlice(source_path), .table_name = .fromSlice("docs"), .group_id = 8181, .has_identity_namespace = 1, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181 };
+    const donor_key: ?[]const u8 = if (encrypted) key: {
+        try tmp.dir.createDirPath(io, "source/group-8181");
+        try tmp.dir.writeFile(io, .{ .sub_path = "donor.json", .data =
+            \\{"active":"donor","keys":[{"id":"donor","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+        });
+        const path = try tmp.dir.realPathFileAlloc(io, "donor.json", scratch);
+        try client.Context.configureTableDirectoryKeys(donor_context.handle, source_root, path);
+        break :key path;
+    } else null;
+    const table: abi.OpenRequest = .{
+        .replicated_leann = @intFromBool(encrypted),
+        .context = donor_context.handle,
+        .path = .fromSlice(source_path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 8181,
+        .has_identity_namespace = 1,
+        .identity_table_id = 81,
+        .identity_shard_id = 8181,
+        .identity_range_id = 8181,
+        .schema_json = if (mode == .relational) .fromSlice(mode.schema()) else .{},
+    };
     var donor = try client.Owner.open(table);
-    defer donor.deinit();
+    var donor_open = true;
+    defer if (donor_open) donor.deinit();
+    var reads: RetainedDonorReads = undefined;
+    if (encrypted) try reads.open(&donor, mode);
+    defer if (encrypted) reads.deinit();
     var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
     write.deinit();
-    try @import("quepaxa_enrollment_fixture.zig").install(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring);
+    try @import("quepaxa_enrollment_fixture.zig").installWithKeyring(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring, donor_key, table.schema_json);
+    try tmp.dir.deleteFile(io, "wire.json");
+    if (encrypted) {
+        try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
+        try reads.drain(.quepaxa, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch));
+        donor.deinit();
+        donor_open = false;
+        try RetainedDonorReads.reclaim(source_root, source_path);
+        try tmp.dir.deleteFile(io, "retained-donor.json");
+    }
     var target_context: client.Context = .{};
     try target_context.ensure();
     defer target_context.deinit();
@@ -4646,6 +4965,7 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
+    if (encrypted) try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, "protected fixture", mode);
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "protected fixture") != null);
@@ -4883,7 +5203,7 @@ test "opaque metadata HA callback preserves lost ack replay and full checkpoint 
         const actual = (try target.getRestoreJobValue(alloc, group, key)).?;
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(initial, actual);
-        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition, .sync_policy = .{ .mode = .remote_apply }, .sync_wait_ctx = &wait_ctx, .sync_wait_fn = Failure.wait }));
+        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition, .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} }, .sync_wait_ctx = &wait_ctx, .sync_wait_fn = Failure.wait }));
         try std.testing.expectError(error.HASyncCommitWouldBlock, source.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = key, .value = updated } }));
         try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
         try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, root ++ "/checkpoint"));
@@ -4894,6 +5214,14 @@ test "opaque metadata HA callback preserves lost ack replay and full checkpoint 
         var source = try metadata_apply_client.RaftApplyStore.init(alloc, .{ .root_dir = root ++ "/source" });
         defer source.deinit();
         try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition }));
+        try std.testing.expectError(error.SyncPolicyUnsatisfied, source.flushHotStandbyOutbox());
+        try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, root ++ "/checkpoint"));
+        try primary.createSlot("replica", 0);
+        try primary.standbyStatusUpdate("replica", primary.identity.timeline_id, 2, 2);
+        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+            .transition_mutex = &transition,
+            .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} },
+        }));
         try source.flushHotStandbyOutbox();
         try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
         const checkpoint = try source.exportHotStandbyCheckpoint(io, root ++ "/checkpoint");
@@ -4971,6 +5299,11 @@ test "opaque metadata standby acknowledgement cannot retire an outbox across pro
     transition.unlock();
     const prior_lsn = primary.lastLsn();
     try source.bindHotStandby(.{ .shared = .{ .state = gate.storageWriteState() } }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition }));
+    try std.testing.expectError(error.SyncPolicyUnsatisfied, source.flushHotStandbyOutbox());
+    try source.bindHotStandby(.{ .shared = .{ .state = gate.storageWriteState() } }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+        .transition_mutex = &transition,
+        .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"standby-a"} },
+    }));
     try source.flushHotStandbyOutbox();
     try std.testing.expectEqual(prior_lsn, primary.lastLsn());
     _ = try source.exportHotStandbyCheckpoint(std.testing.io, root ++ "/checkpoint");
@@ -5144,8 +5477,11 @@ test "opaque metadata compound rewrite admission preserves job and source reserv
     defer source.deinit();
     const original: @import("../metadata/table_manager.zig").TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}" };
     const range: @import("../metadata/table_manager.zig").RangeRecord = .{ .table_id = 9, .group_id = 301, .range_id = 301, .start_key = "" };
-    try source.applyStandaloneCommand(group, .{ .upsert_table = original });
-    try source.applyStandaloneCommand(group, .{ .upsert_range = range });
+    try source.updateStandaloneCatalog(group, try source.standaloneRevision(), .{
+        .tables = &.{original},
+        .ranges = &.{range},
+        .auxiliary_json = "{}",
+    });
     const scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope = .{
         .fence = .{ .role = .rewrite_source, .transition_id = 7, .attempt = 1, .owner_group_id = 301, .peer_group_id = 401, .namespace = .{ .table_id = 9, .shard_id = 301, .range_id = 301 }, .catalog_digest = @splat(4) },
         .receiver_namespace = .{ .table_id = 10, .shard_id = 401, .range_id = 401 },
@@ -5183,11 +5519,18 @@ test "opaque metadata compound rewrite admission preserves job and source reserv
     defer alloc.free(encoded);
     var replacement = try metadata_apply_client.RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}/replacement", .{root}), .no_sync = true });
     defer replacement.deinit();
-    // A standalone document image cannot bootstrap a replicated catalog
-    // without statement authority. The receiver has to be a standalone
-    // catalog before it can recover the staged rewrite.
+    // This rewrite preserves an unmarked standalone document table. Neither
+    // the incoming catalog nor its pending plan can grant the receiver that
+    // role. Reject it before installing any job, reservation or checkpoint.
     try std.testing.expectError(error.InvalidMetadataSnapshot, replacement.snapshotBuilder().installSnapshot(alloc, group, 1, encoded));
-    try replacement.updateStandaloneCatalog(group, try replacement.standaloneRevision(), .{ .auxiliary_json = "{}" });
+    try std.testing.expect(try replacement.latestCheckpoint(group) == null);
+    try std.testing.expect(try replacement.getRestoreJobValue(a, group, key) == null);
+    try std.testing.expect(try replacement.loadRestoreStagingProgress(a, group, plan.id) == null);
+    try replacement.updateStandaloneCatalog(group, try replacement.standaloneRevision(), .{
+        .tables = &.{},
+        .ranges = &.{},
+        .auxiliary_json = "{}",
+    });
     try std.testing.expect(try replacement.snapshotBuilder().installSnapshot(alloc, group, 1, encoded));
     for ([_]*metadata_apply_client.RaftApplyStore{ &source, &replacement }) |owner| {
         const stored = (try owner.getRestoreJobValue(alloc, group, key)) orelse return error.TestExpectedRestoreJob;
@@ -5520,13 +5863,18 @@ test "opaque metadata snapshot retries retain later committed prefix across reop
     defer a.free(path);
     var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
     defer store.deinit();
-    try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .auxiliary_json = "{}" });
-    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "before", .schema_json = "{}" } });
+    // A replicated document table must carry its incarnation and pending
+    // statement initialization through both snapshot retries and reopen.
+    const incarnation = "11111111111111111111111111111111".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    var definition: @import("../metadata/table_manager.zig").TableRecord = .{ .table_id = 8, .name = "before", .schema_json = "{}", .requires_statement_timeline = true };
+    try store.applyStandaloneCommand(group, .{ .upsert_table = definition });
     const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
     try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 11, snapshot));
     try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 12, .entries_bytes = "completed-prefix" });
-    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "after", .schema_json = "{}" } });
+    definition.name = "after";
+    try store.applyStandaloneCommand(group, .{ .upsert_table = definition });
     try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 11, snapshot));
     store.deinit();
     store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
@@ -5535,6 +5883,10 @@ test "opaque metadata snapshot retries retain later committed prefix across reop
     const table = (try store.getTable(a, group, 8)).?;
     defer @import("../metadata/table_manager.zig").freeTable(a, table);
     try std.testing.expectEqualStrings("after", table.name);
+    try std.testing.expect(table.requires_statement_timeline and table.statement_timeline == null);
+    try std.testing.expectEqual(incarnation, (try store.getMetadataIncarnation(group)).?);
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 8), try store.nextFreshStatement(group, &cursor, .{}));
     const changed = try a.dupe(u8, snapshot);
     defer a.free(changed);
     changed[changed.len - 1] ^= 1;
@@ -7370,8 +7722,11 @@ test "selected owner readiness compiled timeline preparation survives store repl
     const incarnation = "11111111111111111111111111111111".*;
     const enrollment = @import("../metadata/store_root_enrollment.zig");
     const timeline = @import("../metadata/storage/statement_activation.zig");
+    const protocol = @import("../metadata/topology_protocol.zig");
     const seed: [32]u8 = @splat(9);
     const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const signer = try timeline.StatementSigner.fixture(.{ .root_incarnation = 7, .seed = seed, .public_key = key });
+    const claim: timeline.SignerClaim = .{ .node = 2, .store = 3, .root = 7, .classical = key };
     const signed = try enrollment.Request.sign(.{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = key }, seed);
     const registration = try std.json.Stringify.valueAlloc(a, signed, .{});
     defer a.free(registration);
@@ -7387,6 +7742,19 @@ test "selected owner readiness compiled timeline preparation survives store repl
         try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = @import("../metadata/table_manager.zig").node_lifecycle_active } });
         try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = key, .live = true, .role = "data" } });
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = registration });
+        try std.testing.expect(try store.statementSignerPin(group, claim, .{}) == null);
+        const floor = try std.json.Stringify.valueAlloc(a, protocol.Activation{
+            .version = protocol.pq_store_root_version,
+            .incarnation = incarnation,
+            .member_count = 1,
+            .membership_fingerprint = @splat(7),
+        }, .{});
+        defer a.free(floor);
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = floor });
+        const hybrid = try @import("../metadata/consensus_proof_fixture.zig").hybridEnrollment(a, incarnation, claim.node, claim.store, signer.root, null);
+        defer a.free(hybrid);
+        try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = hybrid });
+        try std.testing.expectEqualDeep(signer.pin(), (try store.statementSignerPin(group, claim, .{})).?);
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows", .requires_statement_timeline = true } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
@@ -7414,9 +7782,38 @@ test "selected owner readiness compiled timeline preparation survives store repl
             .primary_root = route.group + 100,
         };
         const intent = timeline.Intent{ .table = 9, .definition = base.definition, .incarnation = incarnation, .metadata_group = group, .generation = base.generation, .baseline = 1, .ranges = &parts };
+        const digest = try intent.digest(a);
+        const observation = try timeline.OwnerProof.sign(digest, 9, parts[0].group, parts[0].placement, parts[0].primary_root, 1, &signer);
+        try store.verifyStatementOwner(group, 9, parts[0].group, digest, observation, .{});
+        var incomplete = observation;
+        incomplete.signature = incomplete.signature.compact();
+        try std.testing.expectError(error.InvalidTimelineOwner, store.verifyStatementOwner(group, 9, parts[0].group, digest, incomplete, .{}));
         const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
         errdefer a.free(encoded);
         try store.applyStandaloneCommand(group, .{ .prepare_statement_timeline = encoded });
+        const confirmation = @import("../metadata/storage/raft_apply_contract.zig").StatementPreparationCheck{
+            .table = 9,
+            .name = "rows",
+            .incarnation = incarnation,
+            .digest = digest,
+        };
+        try std.testing.expect(try store.statementPreparationMatches(group, confirmation, .{}));
+        var changed = confirmation;
+        changed.incarnation[0] ^= 1;
+        try std.testing.expect(!try store.statementPreparationMatches(group, changed, .{}));
+        changed = confirmation;
+        changed.name = "other";
+        try std.testing.expect(!try store.statementPreparationMatches(group, changed, .{}));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementPreparationMatches(group, confirmation, .{ .deadline_ns = 0 }));
+        const pages = @import("../metadata/storage/statement_evidence.zig");
+        const vector = try pages.Vector.init(.activation, group, 9, pages.per_page + 1, encoded);
+        const rows = try a.alloc(@TypeOf(observation), pages.per_page + 1);
+        defer a.free(rows);
+        @memset(rows, observation);
+        const probe = try vector.encodePage(a, 0, rows);
+        defer a.free(probe);
+        try std.testing.expect(!try store.statementPageMatches(group, probe, .{}));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementPageMatches(group, probe, .{ .deadline_ns = 0 }));
         const applied = try store.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
         defer a.free(applied);
         try std.testing.expectEqualSlices(u8, encoded, applied);
@@ -7425,6 +7822,10 @@ test "selected owner readiness compiled timeline preparation survives store repl
     defer a.free(bytes);
     var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
+    try std.testing.expectEqualDeep(signer.pin(), (try reopened.statementSignerPin(group, claim, .{})).?);
+    var stale = claim;
+    stale.root += 1;
+    try std.testing.expect(try reopened.statementSignerPin(group, stale, .{}) == null);
     const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
     try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
     try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));

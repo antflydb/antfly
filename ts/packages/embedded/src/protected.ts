@@ -57,12 +57,25 @@ export interface PendingProtectedMigration {
   state: "copying" | "cancelling" | "verified";
   file_id: string;
   stage_id: string;
+  /** Present for bounded copies. Older libraries can omit this field. */
+  operation_id?: string | null;
 }
+export type ProtectedMigrationWindow = {
+  /** A fresh nonzero 32-character lowercase hex ID per import. */
+  operation_id: string;
+  /** Last acknowledged rows count, initially zero. */
+  after_rows: Uint64Like;
+  /** Number of rows to copy in one call, from 1 to 256. */
+  max_rows: number;
+};
 export interface ProtectedMigrationReceipt {
   rows: Uint64Like;
   resumed_rows: Uint64Like;
   source_sha256: string;
   file_id: string;
+}
+export interface ProtectedMigrationPageReceipt extends ProtectedMigrationReceipt {
+  verified: boolean;
 }
 export interface ProtectedKeyDependencies {
   file_id: string;
@@ -91,11 +104,28 @@ export interface ProtectedFileInventory {
     presence: "missing" | "file" | "unexpected_type";
   }>;
 }
+export type ProtectedRekeyRequest = {
+  operation_id: string;
+  expected_file_id: string;
+  file_key_id: string;
+  field_key_id: string;
+  max_rows?: number;
+} & (
+  | { cancel: true; stage_only?: false; after_rows?: never; verified_successor?: never }
+  | { cancel?: false; stage_only: true; after_rows: Uint64Like; verified_successor?: never }
+  | {
+      cancel?: false;
+      stage_only?: boolean;
+      after_rows?: never;
+      verified_successor?: { file_id: string; rows_copied: Uint64Like };
+    }
+);
 export interface ProtectedRekeyProgress {
   rows_copied: Uint64Like;
   complete: boolean;
   cancelled: boolean;
   file_id: string;
+  staged_file_id?: string;
   cleanup?: "removed" | "absent" | "deferred";
 }
 export interface ProtectedSelectResult {
@@ -432,7 +462,12 @@ export class ProtectedTable {
       s.read<boolean>("protected_rewrap_key", [this.#name, s.secret(secret), s.json(request)])
     );
   }
-  rekeyField(secret: Uint8Array, request: JsonInput) {
+  /**
+   * Use stage_only and after_rows (zero initially, then rows_copied) to retry
+   * the same page safely. Once staged_file_id appears, omit after_rows and
+   * supply that ID and rows_copied in verified_successor to verify or publish.
+   */
+  rekeyField(secret: Uint8Array, request: ProtectedRekeyRequest | JsonInput) {
     return this.#run((s) =>
       s.read<ProtectedRekeyProgress>("protected_rekey_field", [
         this.#name,
@@ -479,6 +514,27 @@ export class ProtectedTable {
         s.text(sha256),
       ])
     );
+  }
+  /**
+   * Stage one bounded page. After a lost reply, repeat the same window.
+   * Publish separately with migratePlaintext only after verified is true.
+   */
+  stagePlaintextPage(
+    secret: Uint8Array,
+    schema: JsonInput,
+    path: string,
+    sha256: string,
+    window: ProtectedMigrationWindow | string | Uint8Array
+  ) {
+    return this.#run(async (s) => {
+      const receipt = await s.read<ProtectedMigrationPageReceipt>(
+        "protected_stage_plaintext_page",
+        [this.#name, s.secret(secret), s.json(schema), s.text(path), s.text(sha256), s.json(window)]
+      );
+      if (typeof receipt?.verified !== "boolean")
+        throw new InternalError("Missing bounded migration verification status");
+      return receipt;
+    });
   }
   migratePlaintext(secret: Uint8Array, schema: JsonInput, path: string, sha256: string) {
     return this.#run((s) =>

@@ -130,13 +130,14 @@ const StatementInstallAck = @import("../metadata/storage/statement_activation.zi
 
 const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
 const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
+const StatementSeal = @import("../metadata/storage/statement_activation.zig").Seal;
 const SplitFrozen = @import("../metadata/storage/statement_activation.zig").Split.Frozen;
 const SplitRetired = @import("../metadata/storage/statement_activation.zig").Split.Retirement.Reply;
 const CopyProof = @import("../metadata/storage/statement_activation.zig").Split.CopyProof;
 pub const ParentReply = union(enum) { frozen: SplitFrozen, moved: OwnerProof, advanced: CopyProof, ineligible: CopyProof, retired: SplitRetired };
 
 // Logical times are non-exhaustive enums. Encode their integer values
-// explicitly and keep the largest signed proof within the 1 KiB RPC cap.
+// explicitly. Every direct reply carries its full enrolled statement proof.
 const FrozenWire = struct {
     lineage: [16]u8,
     incarnation: [16]u8,
@@ -147,7 +148,7 @@ const FrozenWire = struct {
     plan: [32]u8,
     bounds: [32]u8,
     copy: [32]u8,
-    signature: [64]u8,
+    signature: StatementSeal,
     prefix_hash: ?[32]u8,
 
     fn encode(proof: SplitFrozen) !FrozenWire {
@@ -195,6 +196,21 @@ pub const InstallationReply = union(enum) {
     ineligible: CopyProof,
     moved: OwnerProof,
     retired: SplitRetired,
+
+    // A compact reference is meaningful only inside a catalog operation.
+    // The coordinator checks the complete proof against enrolled keys.
+    fn requireDirectEvidence(self: *const InstallationReply) !void {
+        const seal: *const StatementSeal = switch (self.*) {
+            .merge_page => return error.InvalidInstallRequest,
+            .installed => |*ack| &ack.signature,
+            .owner, .moved => |*owner| &owner.signature,
+            .successor => |*reply| &reply.ack.signature,
+            .frozen => |*proof| &proof.signature,
+            .copy, .advanced, .ineligible => |*proof| &proof.owner.signature,
+            .retired => |*reply| &reply.ack.signature,
+        };
+        _ = seal.requireWitness() catch return error.InvalidInstallRequest;
+    }
 
     fn frozenReply(proof: SplitFrozen) !@This() {
         return .{ .frozen = try FrozenWire.encode(proof) };
@@ -430,10 +446,10 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     const route = @import("antfly_local_sources").api_routing_budget.RouteBudget{ .clock = budget, .cancellation = budget.cancellation };
     var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
     defer response.deinit(client.alloc);
-    const reply_limit: usize = if (mode == .freeze or mode == .successor) contract.max_split_install_reply_bytes else 1024;
-    if (response.body.len > reply_limit) return error.InvalidInstallRequest;
+    if (response.body.len > contract.max_split_install_reply_bytes) return error.InvalidInstallRequest;
     const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
     defer parsed.deinit();
+    try parsed.value.requireDirectEvidence();
     try route.check();
     return parsed.value;
 }
@@ -9672,7 +9688,7 @@ fn implementationTests() type {
                         },
                         .primary_root = std.math.maxInt(u128) - 1,
                         .term = std.math.maxInt(u64),
-                        .signature = @splat(255),
+                        .signature = StatementSeal.fixture(255),
                     };
                     if (self.moved) return .{ .moved = proof };
                     if (retire != self.wrong_reply) return .{ .retired = .{
@@ -9686,14 +9702,14 @@ fn implementationTests() type {
                         .last = @fromBackingInt(std.math.maxInt(u128) - 1),
                         .closed = @fromBackingInt(std.math.maxInt(u128) - 2),
                         .seal = .{ .plan = @splat(255), .bounds = @splat(255), .copy = @splat(255) },
-                    }, .signature = @splat(255) } };
+                    }, .signature = StatementSeal.fixture(255) } };
                 }
 
                 fn receiveSplit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget) !StatementSuccessorAck {
                     const ack = try accept(ptr, alloc, group, name, table_id, digest, budget);
                     return .{
                         .mounted = .{ .group = group, .shard = 41, .range = 41, .primary_root = std.math.maxInt(u128), .bounds = @splat(255), .placement = .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = std.math.maxInt(u128) } },
-                        .ack = .{ .term = ack.term, .index = ack.index, .signature = @splat(255) },
+                        .ack = .{ .term = ack.term, .index = ack.index, .signature = StatementSeal.fixture(255) },
                     };
                 }
                 fn accept(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, _: table_catalog.RoutingBudget) !StatementInstallAck {
@@ -9701,7 +9717,7 @@ fn implementationTests() type {
                     self.calls += 1;
                     try std.testing.expect(group == 42 and table_id == 7 and std.mem.eql(u8, name, "docs"));
                     try std.testing.expectEqualDeep(@as([32]u8, @splat(9)), digest);
-                    return .{ .term = 3, .index = 17, .signature = @splat(1) };
+                    return .{ .term = 3, .index = 17, .signature = StatementSeal.fixture(1) };
                 }
             };
             var receiver = Receiver{};
@@ -9762,7 +9778,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(42, reply.successor.mounted.group);
             const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
             defer a.free(encoded);
-            try std.testing.expect(encoded.len <= 1024);
+            try std.testing.expect(encoded.len <= contract.max_split_install_reply_bytes);
             const parsed = try std.json.parseFromSlice(InstallationReply, a, encoded, .{});
             defer parsed.deinit();
             try std.testing.expectEqualDeep(reply, parsed.value);
@@ -9776,10 +9792,10 @@ fn implementationTests() type {
                 route.placement = .{ .node = max, .store = max, .replica = max, .version = max, .root = std.math.maxInt(u128) };
                 route.quepaxa = .{ .epoch = max, .application = max, .roster = @splat(255) };
                 full.successor.copy_predecessor = max - 1;
-                full.successor.ack = .{ .term = 0, .index = max, .signature = @splat(255), .quepaxa = .{ .config = route.quepaxa.?, .index = max, .hash = @splat(255) } };
+                full.successor.ack = .{ .term = 0, .index = max, .signature = StatementSeal.fixture(255), .quepaxa = .{ .config = route.quepaxa.?, .index = max, .hash = @splat(255) } };
                 const payload = try std.json.Stringify.valueAlloc(a, full, .{});
                 defer a.free(payload);
-                try std.testing.expect(payload.len > 1024 and payload.len <= contract.max_split_install_reply_bytes);
+                try std.testing.expect(payload.len > contract.statement_witness_text_bytes and payload.len <= contract.max_split_install_reply_bytes);
                 const received = try std.json.parseFromSlice(InstallationReply, a, payload, .{});
                 defer received.deinit();
                 try std.testing.expectEqualDeep(full, received.value);
@@ -9800,7 +9816,7 @@ fn implementationTests() type {
                 const result = try installStatement(enabled, a, 42, "docs", input, .init(deadline));
                 const wire = try std.json.Stringify.valueAlloc(a, result, .{});
                 defer a.free(wire);
-                try std.testing.expect(wire.len <= if (retire) @as(usize, 1024) else contract.max_split_install_reply_bytes);
+                try std.testing.expect(wire.len <= contract.max_split_install_reply_bytes);
                 const response = try std.json.parseFromSlice(InstallationReply, a, wire, .{});
                 defer response.deinit();
                 const received = try response.value.parentReply(retire);
@@ -9833,15 +9849,19 @@ fn implementationTests() type {
                     const moved = try installStatement(enabled, a, 42, "docs", input, .init(deadline));
                     const bytes = try std.json.Stringify.valueAlloc(a, moved, .{});
                     defer a.free(bytes);
-                    try std.testing.expect(bytes.len <= 1024);
+                    try std.testing.expect(bytes.len <= contract.max_split_install_reply_bytes);
                     const decoded = try std.json.parseFromSlice(InstallationReply, a, bytes, .{});
                     defer decoded.deinit();
+                    try decoded.value.requireDirectEvidence();
+                    var compact = decoded.value;
+                    compact.moved.signature = compact.moved.signature.compact();
+                    try std.testing.expectError(error.InvalidInstallRequest, compact.requireDirectEvidence());
                     try std.testing.expectEqualDeep(moved.moved, (try decoded.value.parentReply(false)).moved);
                     try std.testing.expectError(error.InvalidInstallRequest, decoded.value.parentReply(true));
                     const advanced = InstallationReply{ .advanced = .{ .owner = moved.moved, .sequence = std.math.maxInt(u64) } };
                     const raw = try std.json.Stringify.valueAlloc(a, advanced, .{});
                     defer a.free(raw);
-                    try std.testing.expect(raw.len <= 1024);
+                    try std.testing.expect(raw.len <= contract.max_split_install_reply_bytes);
                     const back = try std.json.parseFromSlice(InstallationReply, a, raw, .{});
                     defer back.deinit();
                     try std.testing.expectEqualDeep(advanced.advanced, (try back.value.parentReply(false)).advanced);

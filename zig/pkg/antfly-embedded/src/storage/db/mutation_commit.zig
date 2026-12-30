@@ -16,7 +16,8 @@
 //! Authoritative local commit, durable receipts and ordered publication.
 //! Receivers borrow local resources; lifetime and scheduling remain with DB.
 
-const DurableReplicationOutboxKind = @import("durable_outbox.zig").Kind;
+const replication_outbox = @import("durable_outbox.zig");
+const DurableReplicationOutboxKind = replication_outbox.Kind;
 const write_stage_profile = @import("../write_stage_profile.zig");
 pub const IndexTargetVisibility = @import("query_visibility.zig").IndexTargetVisibility;
 pub const QueryVisibilityEvent = @import("query_visibility.zig").QueryVisibilityEvent;
@@ -398,6 +399,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         const MutationWriteBuffers = struct {
             alloc: Allocator,
+            preparation_alloc: Allocator,
+            batch_envelope: ?[]u8 = null,
+            replay_envelope: ?[]u8 = null,
             use_preprepared_rows: bool,
             // All receipt and document revision writes borrow the same
             // sequence through staging and the durability wait.
@@ -420,6 +424,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
 
+            fn stageBatchEnvelope(
+                buffers: *@This(),
+                mirror: ReplicationAsyncEffectMirror,
+                from_lsn: u64,
+                owner: *?[]u8,
+            ) !replication_outbox.Encoded {
+                if (owner.* == null) return error.ReplicationPublisherUnavailable;
+                std.debug.assert(buffers.batch_envelope == null);
+                const pending = try replication_outbox.takeBoundPending(buffers.preparation_alloc, from_lsn, owner, mirror.recoveryBinding());
+                buffers.batch_envelope = pending.value;
+                return pending;
+            }
+
+            fn stageReplayEnvelope(
+                buffers: *@This(),
+                mirror: ReplicationAsyncEffectMirror,
+                from_lsn: u64,
+                payload: []const u8,
+            ) !replication_outbox.Encoded {
+                // The journal still borrows the original for local apply.
+                std.debug.assert(buffers.replay_envelope == null);
+                const pending = try mirror.pending(buffers.preparation_alloc, from_lsn, payload);
+                buffers.replay_envelope = pending.value;
+                return pending;
+            }
+
+            fn stageTransactionMirror(buffers: *@This(), name: []const u8, pending: replication_outbox.Encoded) ![]const u8 {
+                try buffers.store_writes.ensureUnusedCapacity(buffers.alloc, 1);
+                try buffers.owned_store_keys.ensureUnusedCapacity(buffers.alloc, 1);
+                const key = try buffers.alloc.dupe(u8, name);
+                buffers.owned_store_keys.appendAssumeCapacity(key);
+                buffers.store_writes.appendAssumeCapacity(.{ .key = key, .value = pending.value });
+                return pending.payload;
+            }
+
             fn stageCoverage(
                 buffers: *@This(),
                 core: anytype,
@@ -439,6 +478,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             noinline fn deinit(buffers: *@This()) void {
+                if (buffers.batch_envelope) |value| buffers.preparation_alloc.free(value);
+                if (buffers.replay_envelope) |value| buffers.preparation_alloc.free(value);
                 for (buffers.identity_visibility_deletes.items) |key| buffers.alloc.free(key);
                 buffers.identity_visibility_deletes.deinit(buffers.alloc);
 
@@ -2098,6 +2139,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try stage.deleteDocument(&index_writer, key);
             };
             var write_buffers = MutationWriteBuffers{
+                .preparation_alloc = preparation_alloc,
                 .alloc = S.ownerField(self, "alloc").*,
                 .use_preprepared_rows = use_preprepared_rows,
             };
@@ -4027,14 +4069,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var durable_replication_replay_outbox_key: ?[]const u8 = null;
             if (!opts.bypass_replication_write_gate and (opts.transaction_resolution == null or scoped_replication)) {
                 if (S.ownerField(self, "local_execution").*.replication_async_batch_mirror) |mirror| if (scoped_replication or replicationMirrorRequiresDurableOutbox(mirror)) {
-                    const payload = preencoded_replication_batch_payload orelse return error.ReplicationPublisherUnavailable;
                     const from_lsn = mirror.publisher.nextLsn();
-                    const pending = try mirror.pending(S.ownerField(self, "alloc").*, from_lsn, payload);
+                    const pending = try write_buffers.stageBatchEnvelope(mirror, from_lsn, &preencoded_replication_batch_payload);
                     const outbox = pending.value;
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, outbox) catch |err| {
-                        S.ownerField(self, "alloc").*.free(outbox);
-                        return err;
-                    };
                     const outbox_key = try durableReplicationOutboxKeyAlloc(
                         S.ownerField(self, "alloc").*,
                         if (scoped_replication) .restore_batch else .batch,
@@ -4052,12 +4089,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
                 if (append_derived_replay and !scoped_replication) if (S.ownerField(self, "local_execution").*.replication_async_effect_mirror) |mirror| if (replicationMirrorRequiresDurableOutbox(mirror)) {
                     const from_lsn = mirror.publisher.nextLsn();
-                    const pending = try mirror.pending(S.ownerField(self, "alloc").*, from_lsn, replay_payload);
+                    const pending = try write_buffers.stageReplayEnvelope(mirror, from_lsn, replay_payload);
                     const outbox = pending.value;
-                    write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, outbox) catch |err| {
-                        S.ownerField(self, "alloc").*.free(outbox);
-                        return err;
-                    };
                     const outbox_key = try durableReplicationOutboxKeyAlloc(
                         S.ownerField(self, "alloc").*,
                         .replay,
@@ -4458,23 +4491,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var transaction_replication_replay_payload: ?[]const u8 = null;
             if (opts.transaction_resolution) |resolution| if (!opts.bypass_replication_write_gate and !scoped_replication) {
                 if (S.ownerField(self, "local_execution").*.replication_async_batch_mirror) |mirror| if (replicationMirrorSyncEnabled(mirror)) {
-                    const payload = preencoded_replication_batch_payload orelse return error.ReplicationPublisherUnavailable;
-                    // The outbox borrows the request-owned buffer through commit
-                    // and the hot-standby wait; keep its original budgeted owner intact.
-                    const key_array = transactions_mod.makeTransactionReplicationBatchOutboxKey(resolution.txn_id);
-                    const key = try S.ownerField(self, "alloc").*.dupe(u8, &key_array);
-                    try write_buffers.owned_store_keys.append(S.ownerField(self, "alloc").*, key);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = payload });
-                    transaction_replication_batch_payload = payload;
+                    const pending = try write_buffers.stageBatchEnvelope(mirror, mirror.publisher.nextLsn(), &preencoded_replication_batch_payload);
+                    const key = transactions_mod.makeTransactionReplicationBatchOutboxKey(resolution.txn_id);
+                    transaction_replication_batch_payload = try write_buffers.stageTransactionMirror(&key, pending);
                 };
                 if (append_derived_replay) if (S.ownerField(self, "local_execution").*.replication_async_effect_mirror) |mirror| if (replicationMirrorSyncEnabled(mirror)) {
-                    const payload = try S.ownerField(self, "alloc").*.dupe(u8, replay_payload);
-                    try write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, payload);
-                    const key_array = transactions_mod.makeTransactionReplicationReplayOutboxKey(resolution.txn_id);
-                    const key = try S.ownerField(self, "alloc").*.dupe(u8, &key_array);
-                    try write_buffers.owned_store_keys.append(S.ownerField(self, "alloc").*, key);
-                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = key, .value = payload });
-                    transaction_replication_replay_payload = payload;
+                    const pending = try write_buffers.stageReplayEnvelope(mirror, mirror.publisher.nextLsn(), replay_payload);
+                    const key = transactions_mod.makeTransactionReplicationReplayOutboxKey(resolution.txn_id);
+                    transaction_replication_replay_payload = try write_buffers.stageTransactionMirror(&key, pending);
                 };
             };
             // Mutable: the journal-suppression block below (after every
@@ -6672,6 +6696,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return if (page.byte_limited) pending.len else 0;
         }
 
+        // Transaction sidecars previously contained the raw batch JSON or
+        // change journal. Only those payloads may take the legacy path.
+        // The general AHO1/2 envelopes never belonged to transaction keys.
+        fn transactionPending(alloc: Allocator, raw: []const u8, kind: transactions_mod.ReplicationOutboxKind) !?DurableReplicationOutbox {
+            const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                if (!try std.json.validate(alloc, trimmed)) return error.InvalidHAOutbox;
+                return null;
+            }
+            if (kind == .replay and change_journal_mod.looksLikeBinaryRecord(raw)) {
+                var record = try change_journal_mod.decodeBinaryRecordBorrowed(alloc, raw);
+                defer record.deinit();
+                return null;
+            }
+            const pending = try decodeDurableReplicationOutbox(raw);
+            if (pending.authority == null) return error.InvalidHAOutbox;
+            return pending;
+        }
+
         pub fn flushTransactionReplicationOutbox(self: anytype, txn_id: transactions_mod.TxnId) !void {
             var outbox = try S.ownerField(self, "core").*.loadTransactionReplicationOutbox(S.ownerField(self, "alloc").*, txn_id);
             defer outbox.deinit(S.ownerField(self, "alloc").*);
@@ -6692,15 +6735,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var ctx = self.batchContext();
             if (outbox.batch_payload != null) try preflightReplicationMirrorSyncCommitContext(&ctx, ctx.replication_async_batch_mirror);
             if (outbox.replay_payload != null) try preflightReplicationMirrorSyncCommitContext(&ctx, ctx.replication_async_effect_mirror);
+            // Decode both before publishing either. Each bound recovery
+            // checks its original authority under the transition lock, then
+            // waits on a matching retained record or appends a missing one.
+            const batch = if (outbox.batch_payload) |raw| try transactionPending(ctx.alloc, raw, .batch) else null;
+            const replay = if (outbox.replay_payload) |raw| try transactionPending(ctx.alloc, raw, .replay) else null;
 
             if (outbox.batch_payload) |payload| {
-                try self.mirrorReplicationEncodedBatchMutationCommit(payload);
+                if (batch) |pending| {
+                    try recoverDurableReplicationOutboxContext(&ctx, ctx.replication_async_batch_mirror.?, pending, .batch);
+                } else try self.mirrorReplicationEncodedBatchMutationCommit(payload);
                 try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .batch);
             }
             if (outbox.replay_payload) |payload| {
-                try self.mirrorReplicationReplayPayloadCommit(payload);
+                if (replay) |pending| {
+                    try recoverDurableReplicationOutboxContext(&ctx, ctx.replication_async_effect_mirror.?, pending, .replay);
+                } else try self.mirrorReplicationReplayPayloadCommit(payload);
                 try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .replay);

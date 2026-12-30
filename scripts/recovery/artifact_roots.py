@@ -20,7 +20,7 @@ from pathlib import Path
 from .authority import pin_file
 from .generations import current_generations, root_generation
 from .key_dependency import descriptor_fields
-from .native import native_report
+from .native import native_report, verification_timeout
 from .retained_bindings import ROOT_EVIDENCE
 from .retained_dependencies import retained_dependencies
 from .retained_inventory import ARTIFACT_ROOTS
@@ -73,7 +73,7 @@ def authenticate_artifact_root(
     ]
     if args.max_input_bytes is not None:
         command.extend(("--max-input-bytes", str(args.max_input_bytes)))
-    report = native_report(command, args.timeout)
+    report = native_report(command, verification_timeout(args))
     if not current_generations(observed):
         raise RootVerificationError("source_changed")
     if (

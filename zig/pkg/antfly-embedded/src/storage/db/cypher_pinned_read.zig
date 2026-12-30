@@ -82,7 +82,7 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
     const policy_epoch = policy.catalog_epoch.load(.acquire);
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
-    var primary = try db.core.store.beginReadTxn();
+    var primary = try db.core.store.beginStatementRead(db, .retain);
     errdefer primary.abort();
     const population = if (try @import("doc_identity.zig").readVisibilitySummaryTxn(&primary)) |summary| summary.live_ordinals else null;
     var indexes = db.core.relational_indexes.acquire();

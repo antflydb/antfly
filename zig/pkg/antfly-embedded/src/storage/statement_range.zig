@@ -55,6 +55,52 @@ pub const Rejection = enum(u8) {
     topology_catalog_changed = 17,
     handoff_sealed = 18,
     cutover_required = 19,
+    row_policy_denied = 20,
+    row_policy_authentication_required = 21,
+    row_policy_catalog_changed = 22,
+    row_policy_forbidden = 23,
+    row_policy_mutation_unsupported = 24,
+    row_policy_unsupported = 25,
+
+    const authority = @import("../usermgr/row_policy_authority.zig");
+    pub const PolicyRejection = authority.MutationRejection;
+
+    pub fn policyDecision(err: anyerror) ?Rejection {
+        return switch (authority.mutationRejection(err) orelse return null) {
+            error.RowPolicyDenied => .row_policy_denied,
+            error.RowPolicyAuthenticationRequired => .row_policy_authentication_required,
+            error.RowPolicyCatalogChanged => .row_policy_catalog_changed,
+            error.Forbidden => .row_policy_forbidden,
+            error.RowPolicyMutationUnsupported => .row_policy_mutation_unsupported,
+            error.RowPolicyUnsupported => .row_policy_unsupported,
+        };
+    }
+
+    /// These errors attest to an ordered no-effect receipt. A raw denial
+    /// before receipt publication must never advance the applied prefix.
+    pub fn policyFailure(self: Rejection) anyerror {
+        return switch (self) {
+            .row_policy_denied => error.TimelineRowPolicyDenied,
+            .row_policy_authentication_required => error.TimelineRowPolicyAuthenticationRequired,
+            .row_policy_catalog_changed => error.TimelineRowPolicyCatalogChanged,
+            .row_policy_forbidden => error.TimelineRowPolicyForbidden,
+            .row_policy_mutation_unsupported => error.TimelineRowPolicyMutationUnsupported,
+            .row_policy_unsupported => error.TimelineRowPolicyUnsupported,
+            else => error.InvalidTimelineRecord,
+        };
+    }
+
+    pub fn recordedPolicyFailure(err: anyerror) ?PolicyRejection {
+        return switch (err) {
+            error.TimelineRowPolicyDenied => error.RowPolicyDenied,
+            error.TimelineRowPolicyAuthenticationRequired => error.RowPolicyAuthenticationRequired,
+            error.TimelineRowPolicyCatalogChanged => error.RowPolicyCatalogChanged,
+            error.TimelineRowPolicyForbidden => error.Forbidden,
+            error.TimelineRowPolicyMutationUnsupported => error.RowPolicyMutationUnsupported,
+            error.TimelineRowPolicyUnsupported => error.RowPolicyUnsupported,
+            else => null,
+        };
+    }
 
     pub fn topologyDecision(err: anyerror) ?Rejection {
         return switch (err) {
@@ -158,6 +204,12 @@ pub const Rejection = enum(u8) {
             17 => .topology_catalog_changed,
             18 => .handoff_sealed,
             19 => .cutover_required,
+            20 => .row_policy_denied,
+            21 => .row_policy_authentication_required,
+            22 => .row_policy_catalog_changed,
+            23 => .row_policy_forbidden,
+            24 => .row_policy_mutation_unsupported,
+            25 => .row_policy_unsupported,
             else => error.InvalidTimelineRecord,
         };
     }
@@ -333,7 +385,12 @@ pub const PreparedVoteV1 = struct {
                 self.trigger_preparation_command_digest != null) return error.InvalidTimelineVote;
             if (self.row_policy_principal_proof.len == 0) {
                 if (self.row_policy_database.len != 0 or self.row_policy_admitted_at_seconds != 0) return error.InvalidTimelineVote;
-            } else if (self.row_policy_database.len == 0 or self.row_policy_admitted_at_seconds <= 0) return error.InvalidTimelineVote;
+            } else {
+                const authority = @import("../usermgr/row_policy_authority.zig");
+                if (self.row_policy_principal_proof.len > authority.maximum_token_bytes or
+                    self.row_policy_database.len == 0 or self.row_policy_database.len > authority.maximum_name_bytes or
+                    self.row_policy_admitted_at_seconds <= 0) return error.InvalidTimelineVote;
+            }
             inline for (.{ self.graph_writes, self.graph_deletes }) |edges| {
                 for (edges) |edge| {
                     if (edge.index_name.len == 0 or edge.source.len == 0 or edge.target.len == 0 or edge.edge_type.len == 0)
@@ -347,6 +404,11 @@ pub const PreparedVoteV1 = struct {
 
     /// Predicates are durable PREPARE inputs even on a shard with no
     /// postimages. They never authorize a standalone row or an empty vote.
+    pub fn hasPolicy(self: *const PreparedVoteV1) bool {
+        const proof = self.guarded orelse return false;
+        return proof.row_policy_principal_proof.len != 0;
+    }
+
     pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
         const vote = prepared orelse return writes != 0 or deletes != 0;
         if (vote.guarded) |guarded| {
@@ -366,7 +428,8 @@ pub const PreparedVoteV1 = struct {
             return packet.len != 0 and (writes != 0 or vote.transforms.len != 0 or deletes != 0);
         // A predicate may accompany literal deletes. No row, transform
         // or direct enrichment may evade frozen postimage validation.
-        return vote.predicates.len != 0 and writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
+        return vote.predicates.len != 0 and
+            writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
     }
 
     pub fn capture(input: types.BatchRequest, origin: MetadataReceipt.Input) !PreparedVoteV1 {
@@ -379,9 +442,11 @@ pub const PreparedVoteV1 = struct {
             try evidence.validate();
             try MetadataReceipt.requireEnvelope(&literal);
         } else try MetadataReceipt.requireLiteralInput(&literal, origin);
-        if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
-            literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
-            literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
+        // Only an admitted PREPARE can carry a policy proof. Guarded.take
+        // has moved the complete binding, including a zero schema version.
+        if (literal.source_producer != .ordinary or literal.schema_version != null or
+            literal.row_policy_principal_proof.len != 0 or literal.row_policy_database.len != 0 or
+            literal.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
         const vote: PreparedVoteV1 = .{
             .document_version_scheme = input.document_version_scheme,
             .commit_requires = input.commit_requires,
@@ -427,8 +492,8 @@ pub const PreparedVoteV1 = struct {
 pub const ArtifactEffect = struct {
     const Request = @import("db/types.zig").BatchRequest;
 
-    /// Context dependencies and LEANN records belong to the stamped range.
-    /// They have no artifact namespace and cannot carry a document effect.
+    /// Dependencies, policy installs and LEANN records belong to the stamped
+    /// range even without an artifact namespace. None can carry a document.
     pub fn isControl(req: Request) bool {
         return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or
             req.activate_range_tracking or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0 or namespace(req) != null;
@@ -479,6 +544,10 @@ pub const ArtifactEffect = struct {
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null)
             return error.UnsupportedTimelineEffect;
+        if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
+            if (clock.physical == 0) return error.MissingTimelineClock;
+            return @import("db/types.zig").validateRowPolicyPublicationRequest(req);
+        }
         if (req.group_source != null) {
             if (clock.physical == 0) return error.MissingTimelineClock;
             return requireOrderedGroupSource(req);
@@ -818,6 +887,49 @@ pub const Binding = struct {
         var digest: [32]u8 = undefined;
         hash.final(&digest);
         return digest[0..16].*;
+    }
+};
+
+/// A same-group native checkpoint keeps its logical timeline and installs a
+/// fresh local root. The receiver derives source from the verified primary
+/// origin and cut independently from the ordered projection.
+pub const NativeMount = struct {
+    source: Binding,
+    cut: Cut,
+    cancellation: @import("antfly_cancellation").CancellationToken = .none,
+
+    pub const Cut = struct {
+        lineage: Id,
+        position: ReceiptPosition,
+        seal: ?SourceSeal,
+        bounds: [32]u8,
+    };
+
+    /// Only the private receiver generation may make this transition. The
+    /// donor must still own the exact installed effect, including its seal.
+    pub fn stageHead(self: NativeMount, txn: *@import("docstore.zig").DocStore.Txn, mounted: Binding) !void {
+        if (!self.source.namespace.eql(mounted.namespace) or self.source.root == mounted.root)
+            return error.InvalidTimelineOwner;
+        if (self.cut.seal) |seal| if (!std.meta.eql(self.cut.bounds, seal.bounds)) return error.InvalidTimelineOwner;
+        const donor = self.source.domain() orelse return error.InvalidTimelineOwner;
+        const destination = mounted.domain() orelse return error.InvalidTimelineOwner;
+        const receipt = try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn) orelse return error.InvalidTimelinePosition;
+        if (!std.meta.eql(receipt, self.cut.position)) return error.InvalidTimelinePosition;
+        const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
+        const held = try checkReceipt(try decodeHead(bytes, null), receipt);
+        if (!std.meta.eql(held.entry.owner.lineage, self.cut.lineage) or
+            !std.meta.eql(held.entry.owner.incarnation, donor) or
+            !std.meta.eql(held.seal, self.cut.seal)) return error.InvalidTimelineOwner;
+
+        // Keep all visibility clocks, debts and the original authenticated
+        // seal or successor extension. Only the current physical domain moves.
+        var storage: [State.successor_size]u8 = undefined;
+        const rebound = storage[0..bytes.len];
+        @memcpy(rebound, bytes);
+        rebound[20..36].* = destination;
+        const body = rebound[0 .. rebound.len - 8];
+        std.mem.writeInt(u64, rebound[body.len..][0..8], std.hash.XxHash64.hash(0, body), .big);
+        try txn.put(&state_key, rebound);
     }
 };
 

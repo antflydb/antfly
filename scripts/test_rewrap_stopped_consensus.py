@@ -317,11 +317,14 @@ def test_payload_change_after_partial_rotation_blocks_next_write(voter, when):
     [
         "quepaxa-results-prefix.v1",
         "quepaxa-snapshot-download.v1.partial",
+        "quepaxa-voter-snapshot.partial",
         "quepaxa-compaction-snapshot.v1",
     ],
 )
 def test_rotation_rejects_unaccounted_result_or_transfer_before_rewrap(voter, member):
     (voter.root / "group-13/node-4" / member).write_bytes(b"retained")
+    with pytest.raises(ValueError, match="QuePaxa"):
+        rotate.run(voter.command)
     with pytest.raises(ValueError, match="QuePaxa"):
         rotate.run([*voter.approved, "--advance"])
     assert not voter.writes

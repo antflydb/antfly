@@ -373,6 +373,8 @@ pub const LookupNamespaceTableDocumentParams = struct {
     consistency: ?[]const u8 = null,
     /// Return protected fields from a published managed document table. Requires table read permission and the table's live reader and decrypt roles. If false or omitted, protected fields are redacted. Ordinary document tables reject true.
     decrypt: ?[]const u8 = null,
+    /// Optional URL-encoded JSON filter for a managed document key. Use an exact term such as `{"term":{"visits":7}}` or `{"term":{"path":"patient.ward","value":14}}`. Combine up to 16 terms on distinct public paths with `conjuncts`. Values must be strings, booleans or signed 64-bit integers. The decoded JSON may contain at most 2048 bytes. The owner checks all paths before lookup and evaluates the filter before decryption. Protected paths and overlapping paths return 403 even for missing keys. A nonmatch returns 404. Unsupported filters and lookups on other table types return 400.
+    filter_query: ?[]const u8 = null,
 };
 
 /// List a bounded page of entity consumer replay progress
@@ -1464,6 +1466,8 @@ pub const LookupKeyParams = struct {
     consistency: ?[]const u8 = null,
     /// Return protected fields from a published managed document table. Requires table read permission and the table's live reader and decrypt roles. If false or omitted, protected fields are redacted. Ordinary document tables reject true.
     decrypt: ?[]const u8 = null,
+    /// Optional URL-encoded JSON filter for a managed document key. Use an exact term such as `{"term":{"visits":7}}` or `{"term":{"path":"patient.ward","value":14}}`. Combine up to 16 terms on distinct public paths with `conjuncts`. Values must be strings, booleans or signed 64-bit integers. The decoded JSON may contain at most 2048 bytes. The owner checks all paths before lookup and evaluates the filter before decryption. Protected paths and overlapping paths return 403 even for missing keys. A nonmatch returns 404. Unsupported filters and lookups on other table types return 400.
+    filter_query: ?[]const u8 = null,
 };
 
 /// List derived document artifact manifests
@@ -3372,6 +3376,7 @@ pub fn ServerRouter(comptime Impl: type) type {
                 .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
                 .decrypt = try ctx.queryDecoded("decrypt"),
+                .filter_query = try ctx.queryDecoded("filter_query"),
             };
             return impl.lookupNamespaceTableDocument(ctx, database_name, namespace_name, table_name, key, query_params);
         }
@@ -4341,6 +4346,7 @@ pub fn ServerRouter(comptime Impl: type) type {
                 .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
                 .decrypt = try ctx.queryDecoded("decrypt"),
+                .filter_query = try ctx.queryDecoded("filter_query"),
             };
             return impl.lookupKey(ctx, table_name, key, query_params);
         }

@@ -49,6 +49,8 @@ fn Box(comptime T: type) type {
     };
 }
 
+const SnapshotRetention = @import("snapshot_retention.zig");
+
 fn ParentBox(comptime T: type) type {
     return struct {
         allocator: Allocator,
@@ -58,6 +60,9 @@ fn ParentBox(comptime T: type) type {
         owner_closed: bool = false,
         finalizing: bool = false,
         parent_release: ?ParentRelease = null,
+        // Only the immutable root can own a dependency. Its original
+        // destructor already waits for all cursors and transitive forks.
+        retention: SnapshotRetention = .{},
 
         fn retainChild(self: *@This()) !void {
             platform.sync.lockYielding(&self.mutex);
@@ -121,8 +126,12 @@ fn ParentBox(comptime T: type) type {
         fn finalizeAbort(self: *@This()) void {
             const allocator = self.allocator;
             const parent_release = self.parent_release;
+            // The metadata allocator may belong to the storage owner.
+            // Release the owner only after destroying its last allocation.
+            var retention = self.retention;
             self.handle.abort();
             allocator.destroy(self);
+            retention.deinit();
             if (parent_release) |parent| parent.release(parent.ptr);
         }
     };
@@ -644,6 +653,7 @@ pub const ReadTxn = struct {
         get: *const fn (*anyopaque, []const u8) anyerror![]const u8,
         get_many_sorted: ?*const fn (*anyopaque, []const []const u8, []?[]const u8) anyerror!void = null,
         open_cursor: *const fn (Allocator, *anyopaque) anyerror!Cursor,
+        bind_snapshot: ?*const fn (*anyopaque, SnapshotRetention) anyerror!void = null,
         fork_read: ?*const fn (Allocator, *anyopaque) anyerror!ReadTxn = null,
         open_read_scope: ?*const fn (Allocator, *anyopaque) anyerror!ReadScope = null,
         snapshot_prefix_cache_key: ?*const fn (*anyopaque, []const u8, []u8) ?[]const u8 = null,
@@ -651,6 +661,16 @@ pub const ReadTxn = struct {
         count_prefix: ?*const fn (*anyopaque, []const u8) anyerror!u64 = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    /// Consume one dependency before publishing an independent read.
+    /// Forks inherit it from the root and cannot install another one.
+    pub fn bindSnapshot(self: *ReadTxn, dependency: SnapshotRetention) !void {
+        var owned = dependency;
+        if (owned.readers == null) return;
+        errdefer owned.deinit();
+        const bind = self.vtable.bind_snapshot orelse return error.ReadSnapshotForkUnsupported;
+        try BoundaryAbi.call("bind_snapshot", self.boundary_dispatch, bind, .{ self.ptr, owned });
+    }
 
     /// A process-local key for exactly this pinned data and namespace.
     /// Equal keys permit reusing decoded inline values across read handles.
@@ -2190,6 +2210,13 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
             return try cursorFromWithParent(alloc, cursor, parentReleaseFor(parent));
         }
 
+        fn bindSnapshot(ptr: *anyopaque, retention: SnapshotRetention) anyerror!void {
+            const root = unbox(ptr);
+            if (root.parent_release != null or root.retention.readers != null or root.child_count != 0 or
+                root.owner_closed or root.finalizing) return error.InvalidArgument;
+            root.retention = retention;
+        }
+
         pub fn forkRead(alloc: Allocator, ptr: *anyopaque) anyerror!ReadTxn {
             const parent = unbox(ptr);
             try parent.retainChild();
@@ -2228,6 +2255,7 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
             .get = vt.get,
             .get_many_sorted = vt.getManySorted,
             .open_cursor = vt.openCursor,
+            .bind_snapshot = vt.bindSnapshot,
             .fork_read = if (@hasDecl(Handle, "forkBorrowedRead")) vt.forkRead else null,
             .open_read_scope = if (@hasDecl(Handle, "openReadScope")) vt.openReadScope else null,
         },

@@ -538,6 +538,43 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .filters = buildArguments(b) orelse &.{"pgwire"},
     });
     const run_pgwire_tests = addFilteredTestRunArtifact(b, pgwire_tests);
+    // These owners use different test roots. Validate each selection against
+    // its own inventory, so an unimported planner or protocol test fails CI.
+    const protected_plan_step = b.step("sql-protected-plan-test", "Verify protected SQL access plans, cache ownership and prepared statement memory");
+    for ([_]struct { root: *std.Build.Module, filters: []const []const u8, name: []const u8 }{
+        .{ .root = sql_test_mod, .name = "protected-sql-planner", .filters = &.{
+            "SQL relation access",
+            "SQL managed hash join",
+            "SQL managed residual joins",
+            "SQL managed nested build",
+            "SQL managed join bounds",
+            "SQL managed public candidates",
+            "SQL managed direct candidates",
+            "SQL managed qualified top K",
+            "SQL managed transparent",
+            "transparent graph relations forward order",
+            "managed join stars",
+            "SQL streaming joins",
+            "managed SQL primary-key",
+            "protected Lite",
+            "SQL plan cache",
+        } },
+        .{ .root = pgwire_test_mod, .name = "protected-sql-pgwire", .filters = &.{
+            "pgwire retained SQL",
+            "pgwire truncated frontend",
+        } },
+    }) |suite| {
+        const tests = b.addTest(.{
+            .name = suite.name,
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+            .root_module = suite.root,
+            .filters = suite.filters,
+        });
+        tests.step.max_rss = sql_tests.step.max_rss;
+        const run = antfly_tests_build.addCuratedTestRunArtifact(b, tests, suite.filters);
+        run.addArg("--require-no-skips");
+        protected_plan_step.dependOn(&run.step);
+    }
     // Honor stripped CI builds: cold framing/array compiles fit the original
     // 1 GiB reservation. Debugger builds exceeded it, so reserve their larger
     // working set separately.

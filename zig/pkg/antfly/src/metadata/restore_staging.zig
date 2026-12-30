@@ -416,13 +416,10 @@ fn foreignGenerationForTableId(alloc: std.mem.Allocator, child: Target, table_id
 }
 
 pub fn runtimeSchemaDigestForTable(alloc: std.mem.Allocator, schema_json: []const u8) !Digest {
-    const api_tables = @import("../api/tables.zig");
-    const runtime_schema = @import("antfly_local_sources").storage_schema;
-    var schema = try api_tables.parseValidatedTableSchema(alloc, schema_json);
-    defer schema.deinit(alloc);
-    const typed = try api_tables.deriveRuntimeTableSchema(alloc, schema);
-    defer runtime_schema.freeSchema(alloc, typed);
-    const encoded = try runtime_schema.serializeSchema(alloc, typed);
+    const local = @import("antfly_local_sources");
+    var prepared = try local.schema_mod.PreparedSchemaDefinition.init(alloc, schema_json);
+    defer prepared.deinit(alloc);
+    const encoded = try local.storage_schema.serializeSchema(alloc, prepared.runtime_schema);
     defer alloc.free(encoded);
     return @import("antfly_local_sources").storage_db_restore_staging_contract.digest(encoded);
 }
@@ -620,19 +617,36 @@ pub fn prepareNativeLossGenerationsAlloc(a: std.mem.Allocator, targets: []Target
     }
 }
 
+/// Match the generation required by native publication before any hidden
+/// allocation. A replicated or temporary table has no UNLOGGED predecessor.
+pub fn schemaOnlyDestinationGeneration(existing: ?records.TableRecord) !u64 {
+    const table = existing orelse return 1;
+    const previous = table.sql_persistence orelse return error.InvalidRestoreStaging;
+    previous.validate() catch return error.InvalidRestoreStaging;
+    if (previous.kind != .unlogged) return error.InvalidRestoreStaging;
+    return std.math.add(u64, previous.data_generation, 1) catch error.InvalidRestoreStaging;
+}
+
+/// A schema-only backup authenticates an empty destination independently of
+/// any predecessor. Never infer this from empty_generation alone.
+pub fn schemaOnlyOriginForTarget(target: Target) !@import("antfly_local_sources").storage_db_native_empty_origin.Origin {
+    const snapshot = target.schema_only_snapshot orelse return error.InvalidRestoreStaging;
+    const descriptor = target.table.sql_persistence orelse return error.InvalidRestoreStaging;
+    if (descriptor.kind != .unlogged or !target.empty_generation or target.native_reset != null or
+        target.population != null or target.rewrite != null or target.source_artifacts.len != 0 or
+        target.generation_handoffs.len != 0 or target.source_generation_admissions.len != 0 or
+        target.ranges.len != 1 or target.source_table_id != snapshot.source_table_id) return error.InvalidRestoreStaging;
+    const origin: @import("antfly_local_sources").storage_db_native_empty_origin.Origin = .{ .schema_only_snapshot = snapshot };
+    try origin.validate();
+    return origin;
+}
+
 pub fn nativeEmptyOriginForTarget(plan: Plan, plan_digest: Digest, target: Target) !?@import("antfly_local_sources").storage_db_native_empty_origin.Origin {
+    if (target.schema_only_snapshot != null) return try schemaOnlyOriginForTarget(target);
     if (target.native_reset) |guard| {
-        if (target.schema_only_snapshot != null) return error.InvalidRestoreStaging;
         var fence: @import("sql/relation_lifecycle/recovery.zig").LossFence = .{ .metadata_group_id = guard.before.metadata_group_id, .metadata_incarnation = guard.before.identity.metadata_incarnation, .plan_id = plan.id, .plan_digest = plan_digest, .source = guard, .revision = 1, .checkpoint_digest = @splat(0) };
         fence.checkpoint_digest = try fence.checkpointDigest();
         return .{ .lost_source = .{ .checkpoint_digest = fence.checkpoint_digest, .source = try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(guard.before.binding) } };
-    }
-    if (target.schema_only_snapshot) |snapshot| {
-        const descriptor = target.table.sql_persistence orelse return error.InvalidRestoreStaging;
-        if (descriptor.kind != .unlogged or !target.empty_generation or target.population != null or target.rewrite != null or target.source_artifacts.len != 0 or target.generation_handoffs.len != 0 or target.source_generation_admissions.len != 0 or target.ranges.len != 1 or target.source_table_id != snapshot.source_table_id) return error.InvalidRestoreStaging;
-        const origin: @import("antfly_local_sources").storage_db_native_empty_origin.Origin = .{ .schema_only_snapshot = snapshot };
-        try origin.validate();
-        return origin;
     }
     return null;
 }
@@ -782,35 +796,65 @@ pub const Plan = struct {
         }
     }
 
-    /// The exact owner geometry already required by the publication writer.
-    /// Rejoining a burned logical OID must require this same completed phase,
-    /// not assume every restore/CTAS passes through target activation.
-    pub fn catalogPublicationReady(self: Plan, progress: Progress) bool {
-        const phase = self.catalogPublicationPhase() orelse return false;
-        return progress.state == phase.state and progress.completed_owners == phase.owners;
+    /// Each phase reuses the same durable owner counter. The writer, owner
+    /// projections, and logical OID verification must agree on its meaning.
+    pub const OwnerCounts = struct {
+        targets: usize = 0,
+        predecessors: usize = 0,
+        parents: usize = 0,
+        admissions: usize = 0,
+
+        const Publication = struct { state: State, owners: usize };
+
+        fn publicationPhase(self: OwnerCounts) ?Publication {
+            if (self.targets == 0) return null;
+            if (self.parents + self.admissions != 0) return .{ .state = .activating, .owners = self.parents + self.admissions };
+            if (self.predecessors != 0) return .{ .state = .cutover, .owners = self.predecessors };
+            return .{ .state = .validating, .owners = self.targets };
+        }
+
+        /// Called only after visiting every owner in this phase. Apply
+        /// independently requires the exact durable receipt count.
+        pub fn nextPublicationAction(self: OwnerCounts, phase: State) !Command.Action {
+            const publication = self.publicationPhase() orelse return error.InvalidRestoreStaging;
+            if (publication.state == phase) return .publish;
+            if (phase == .validating and (self.predecessors != 0 or self.parents != 0)) return .begin_cutover;
+            if ((phase == .validating or phase == .cutover) and publication.state == .activating) return .begin_activation;
+            return error.InvalidRestoreStaging;
+        }
+
+        pub fn publicationReady(self: OwnerCounts, progress: Progress) bool {
+            const phase = self.publicationPhase() orelse return false;
+            return progress.state == phase.state and progress.completed_owners == phase.owners;
+        }
+    };
+
+    pub fn ownerCounts(self: Plan, schema_only: enum { require_activation, before_activation }) OwnerCounts {
+        var counts: OwnerCounts = .{};
+        for (self.targets) |target| {
+            counts.targets += target.ranges.len;
+            // A lost source has no live predecessor to fence. A schema-only
+            // overwrite needs both the old fence and the new empty receipt.
+            if (target.native_reset == null) {
+                if (target.replace) |before| counts.predecessors += before.ranges.len;
+            }
+            if (target.native_reset != null or (schema_only == .require_activation and target.schema_only_snapshot != null))
+                counts.admissions += target.ranges.len;
+            for (target.source_generation_admissions) |proof| if (proof.entries.len != 0) {
+                counts.admissions += 1;
+            };
+            counts.admissions += target.generation_handoffs.len;
+        }
+        for (self.external_fk_parents) |parent| counts.parents += parent.ranges.len;
+        return counts;
     }
 
-    pub fn catalogPublicationPhase(self: Plan) ?struct { state: State, owners: usize } {
-        var targets: usize = 0;
-        var old: usize = 0;
-        var parents: usize = 0;
-        var admissions: usize = 0;
-        for (self.targets) |target| {
-            targets += target.ranges.len;
-            if (target.native_reset == null) {
-                if (target.replace) |before| old += before.ranges.len;
-            } else admissions += target.ranges.len;
-            for (target.source_generation_admissions) |proof| if (proof.entries.len != 0) {
-                admissions += 1;
-            };
-            admissions += target.generation_handoffs.len;
-        }
-        for (self.external_fk_parents) |parent| parents += parent.ranges.len;
-        if (targets == 0) return null;
-        return .{
-            .state = if (parents + admissions != 0) .activating else if (old != 0) .cutover else .validating,
-            .owners = if (parents + admissions != 0) parents + admissions else if (old != 0) old else targets,
-        };
+    pub fn catalogPublicationReady(self: Plan, progress: Progress) bool {
+        return self.ownerCounts(.require_activation).publicationReady(progress);
+    }
+
+    pub fn catalogPublicationPhase(self: Plan) ?OwnerCounts.Publication {
+        return self.ownerCounts(.require_activation).publicationPhase();
     }
 
     /// Catalog cancellation emits the new-owner prefix in plan order. This
@@ -831,6 +875,31 @@ pub const Plan = struct {
         range: records.RangeRecord,
         fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence,
     };
+
+    /// Delivery to a live UNLOGGED predecessor is distinct from both a
+    /// truncate handoff and an irreversible lost-image reset. The admitted
+    /// old range has no Raft placement. Only its exact fence can be driven.
+    pub fn nativeSnapshotPredecessor(self: Plan, group: u64) !?CatalogPredecessor {
+        if (self.catalog_binding != null or self.preparing_sources or self.expected_incarnation == null or
+            self.source_location.len == 0 or self.source_connection.len == 0) return null;
+        var found: ?CatalogPredecessor = null;
+        for (self.targets) |target| {
+            const old = target.replace orelse continue;
+            if (old.ranges.len != 1 or old.ranges[0].group_id != group) continue;
+            if (found != null or target.schema_only_snapshot == null or target.graph_retirement_digest != null or
+                target.catalog_binding == null or old.fences.len != 1) return null;
+            _ = try schemaOnlyOriginForTarget(target);
+            const descriptor = old.table.sql_persistence orelse return null;
+            const fence = old.fences[0];
+            if (descriptor.kind != .unlogged or target.table.sql_persistence.?.data_generation != try schemaOnlyDestinationGeneration(old.table) or
+                fence.role != .backup_snapshot or fence.owner_group_id != group or fence.peer_group_id != group or
+                fence.attempt != std.mem.readInt(u64, self.id[8..16], .little) or fence.namespace.table_id != old.table.table_id or
+                fence.namespace.shard_id != tables.rangeDocIdentityShardId(old.ranges[0]) or
+                fence.namespace.range_id != tables.rangeDocIdentityRangeId(old.ranges[0])) return null;
+            found = .{ .target = target, .table = old.table, .range = old.ranges[0], .fence = fence };
+        }
+        return found;
+    }
 
     pub fn catalogCancelPredecessor(self: Plan, completed: u32) !?CatalogPredecessor {
         var ordinal: usize = completed;
@@ -1024,10 +1093,7 @@ pub const Plan = struct {
         if (self.targets.len == 0 or self.targets.len > 128 or self.external_fk_parents.len > 128) return error.InvalidRestoreStaging;
         for (self.targets) |target| if (target.catalog_binding) |binding| try binding.validateLogicalRelationId();
         for (self.targets) |target| if (target.schema_only_snapshot != null) {
-            const descriptor = target.table.sql_persistence orelse return error.InvalidRestoreStaging;
-            if (descriptor.kind != .unlogged or !target.empty_generation or target.native_reset != null or target.population != null or target.rewrite != null or target.source_artifacts.len != 0 or target.ranges.len != 1) return error.InvalidRestoreStaging;
-            const origin: @import("antfly_local_sources").storage_db_native_empty_origin.Origin = .{ .schema_only_snapshot = target.schema_only_snapshot.? };
-            try origin.validate();
+            _ = try schemaOnlyOriginForTarget(target);
             if (target.replace) |old| {
                 const expected_graph = try graphRetirementDigest(alloc, old.table.table_id, target.table.table_id, old.table.indexes_json);
                 if (!std.meta.eql(expected_graph, target.graph_retirement_digest)) return error.InvalidRestoreStaging;
@@ -1270,7 +1336,19 @@ pub const Plan = struct {
             if (target.rewrite != null and target.generation_handoffs.len != target.ranges.len)
                 return error.RestoreSourceProofMissing;
             if (target.target_schema_digest) |cached| {
-                if (!std.mem.eql(u8, &cached, &try runtimeSchemaDigestForTable(alloc, table.schema_json))) return error.InvalidRestoreStaging;
+                // Both retained jobs and unapplied entries from a released
+                // Raft log arrive here. Keep the original receipt and scope.
+                const local = @import("antfly_local_sources");
+                const schema_mod = local.storage_schema;
+                var prepared = try local.schema_mod.PreparedSchemaDefinition.init(alloc, table.schema_json);
+                defer prepared.deinit(alloc);
+                const archive = !catalog and self.audience_bindings.len == 0 and
+                    !target.empty_generation and target.rewrite == null and target.population == null and
+                    target.source_artifacts.len != 0 and table.sql_persistence == null and
+                    table.schema_reader_requirements == null and table.storage.primary_key_policy_id == null and
+                    prepared.readerRequirements().semantic_version <= schema_mod.released_restore_schema_version;
+                if (!try schema_mod.matchesRestoreSchemaDigest(alloc, prepared.runtime_schema, cached, if (archive) .released_archive else .current))
+                    return error.InvalidRestoreStaging;
             }
             if ((target.empty_generation and target.schema_only_snapshot == null) or target.generation_handoffs.len != 0) {
                 const old = target.replace orelse return error.InvalidRestoreStaging;
@@ -2441,13 +2519,8 @@ pub const AuthorityResponse = struct {
         }
         if (!request.include_plan or request.owner_group != fence.owner_group_id or fence.role != .truncate_parent or
             self.progress == null or self.progress.?.state != expected or self.job_json == null) return error.RestoreActivationDecisionMissing;
-        var job = try std.json.parseFromSlice(Job, alloc, self.job_json.?, .{});
+        var job = try self.controlJob(alloc, expected);
         errdefer job.deinit();
-        if (job.value.state != expected or job.value.revision != self.progress.?.revision or
-            job.value.completed_owners != self.progress.?.completed_owners or
-            !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
-            !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc))) return error.RestoreActivationDecisionMissing;
-        try job.value.plan.validate(alloc);
         for (job.value.plan.external_fk_parents) |parent| {
             if (parent.table.table_id != fence.namespace.table_id) continue;
             for (parent.fences) |candidate| {
@@ -2455,6 +2528,34 @@ pub const AuthorityResponse = struct {
             }
         }
         return error.RestoreActivationDecisionMissing;
+    }
+
+    fn controlJob(self: AuthorityResponse, alloc: std.mem.Allocator, expected: State) !std.json.Parsed(Job) {
+        const progress = self.progress orelse return error.RestoreActivationDecisionMissing;
+        var job = try std.json.parseFromSlice(Job, alloc, self.job_json orelse return error.RestoreActivationDecisionMissing, .{});
+        errdefer job.deinit();
+        if (progress.state != expected or job.value.state != expected or job.value.revision != progress.revision or
+            job.value.completed_owners != progress.completed_owners or
+            !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
+            !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc))) return error.RestoreActivationDecisionMissing;
+        try job.value.plan.validate(alloc);
+        return job;
+    }
+
+    /// The receiver obtains this response directly from the metadata owner.
+    /// The caller can neither choose a different image nor supply a batch.
+    pub fn nativeSnapshotControl(self: AuthorityResponse, alloc: std.mem.Allocator, request: AuthorityRequest, table: []const u8, descriptor: records.RelationPersistence.Descriptor, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence, expected: State) !Digest {
+        try self.validate(request);
+        if ((expected != .cutover and expected != .canceling) or !request.include_plan or request.receipt != null or
+            request.owner_group != fence.owner_group_id or request.node_id != descriptor.owner_node_id)
+            return error.RestoreActivationDecisionMissing;
+        var job = try self.controlJob(alloc, expected);
+        defer job.deinit();
+        const old = (try job.value.plan.nativeSnapshotPredecessor(fence.owner_group_id)) orelse return error.RestoreActivationDecisionMissing;
+        if (!std.mem.eql(u8, &self.metadata_incarnation, &job.value.plan.expected_incarnation.?) or
+            !std.mem.eql(u8, old.table.name, table) or !descriptor.eql(old.table.sql_persistence.?) or !old.fence.eql(fence))
+            return error.RestoreActivationDecisionMissing;
+        return job.value.plan_digest;
     }
 
     /// Validate a parent activation decision from a *direct*, authenticated
@@ -2774,6 +2875,17 @@ pub fn isProgressCommand(alloc: std.mem.Allocator, bytes: []const u8) !bool {
 pub fn parseSubmission(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
     var parsed = try parseCommand(alloc, bytes);
     errdefer parsed.deinit();
+    // Ordered replay and cleanup can still read prior reservations. New
+    // schema-only destinations must already match the publication fence.
+    if (parsed.value.action == .reserve) {
+        const plan = parsed.value.plan orelse return error.InvalidRestoreStaging;
+        for (plan.targets) |target| {
+            if (target.schema_only_snapshot == null) continue;
+            const descriptor = target.table.sql_persistence orelse return error.InvalidRestoreStaging;
+            const expected = try schemaOnlyDestinationGeneration(if (target.replace) |old| old.table else null);
+            if (descriptor.data_generation != expected) return error.InvalidRestoreStaging;
+        }
+    }
     if (parsed.value.receipt) |*receipt| {
         if (receipt.native_empty_acceptance) |*accepted| {
             if (accepted.native_restore_mldsa87 == null) return error.InvalidRestoreStaging;
@@ -3196,6 +3308,65 @@ test "relational integrity restore staging binds audiences only across a verifie
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(&changed));
     other[0].cohort_seal.?.fence.attempt += 1;
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(plan.audience_bindings));
+}
+
+test "relational integrity restore staging retains released catalog binding with independent public JSON" {
+    const a = std.testing.allocator;
+    const local = @import("antfly_local_sources");
+    const native = local.storage_db_relational_integrity_json;
+    const table: local.system_catalog_domain.Resource = .{ .kind = .table, .id = 7, .parent_id = 2, .name = "t", .storage_name = "p" };
+    const expected =
+        \\{"native_service":null,"kind":"table","id":7,"parent_id":2,"name":[116],"tablespace_id":0,"storage_name":[112],"placement_policy":{"placement_role":null,"desired_replica_count":null,"min_ranges":null},"location_json":[110,117,108,108],"source_json":[110,117,108,108],"graph_tables":[],"graph_indexes":[],"graph_revision":1}
+    ;
+    var target: Target = .{ .source_table_id = 3, .table = .{ .table_id = 7, .name = "p" }, .ranges = &.{}, .catalog_binding = table };
+    var wire: std.Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    var stream: std.json.Stringify = .{ .writer = &wire.writer, .options = .{} };
+    try native.write(target, &stream);
+    try std.testing.expect(std.mem.indexOf(u8, wire.written(), "\"catalog_binding\":" ++ expected) != null);
+    const public = try std.json.Stringify.valueAlloc(a, table, .{});
+    defer a.free(public);
+    try std.testing.expect(std.mem.indexOf(u8, public, "native_service") == null);
+    try std.testing.expect(std.mem.indexOf(u8, public, "graph_") == null);
+    target.catalog_binding.?.sql_relation_id = 13;
+    var current: std.Io.Writer.Allocating = .init(a);
+    defer current.deinit();
+    var writer: std.json.Stringify = .{ .writer = &current.writer, .options = .{} };
+    try native.write(target, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, current.written(), "\"sql_relation_id\":13") != null);
+    try std.testing.expect(!std.mem.eql(u8, current.written(), wire.written()));
+}
+
+test "relational integrity restore staging retains released native table bytes and binds all extensions" {
+    const a = std.testing.allocator;
+    const native = @import("antfly_local_sources").storage_db_relational_integrity_json;
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
+    var record: records.TableRecord = .{ .table_id = 7, .name = "t" };
+    try native.write(record, &stream);
+    // v0.3.12 reflected all 19 fields. In particular the integrity encoding
+    // includes query_indexes_json and the two default object storage fields.
+    const expected =
+        \\{"relational_retirement_json":[],"lake_index_catalog_json":[],"storage":{"engine":"local","dense_embeddings":"primary_lsm"},"object_storage_generation":0,"object_storage_identity":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"storage_migration":null,"table_id":7,"name":[116],"description":[],"schema_json":[],"read_schema_json":[],"indexes_json":[123,125],"query_indexes_json":[],"replication_sources_json":[91,93],"placement_role":[100,97,116,97],"restore_backup_id":[],"restore_location":[],"desired_replica_count":3,"min_ranges":1}
+    ;
+    try std.testing.expectEqualStrings(expected, output.written());
+    const digest = OwnerContract.digest(expected);
+    record.storage.primary_key_policy_id = .{ .bytes = @splat(9) };
+    record.routing_has_dag = true;
+    record.routing_storage_binding = @splat(2);
+    record.sql_materialized_view_id = 12;
+    record.sql_native_indexes_json = "[]";
+    record.full_text_read_index = "text_3";
+    record.schema_reader_requirements = .{ .encoding_version = 25, .semantic_version = 13 };
+    var bound: std.Io.Writer.Allocating = .init(a);
+    defer bound.deinit();
+    var writer: std.json.Stringify = .{ .writer = &bound.writer, .options = .{} };
+    try native.write(record, &writer);
+    try std.testing.expect(!std.mem.eql(u8, &digest, &OwnerContract.digest(bound.written())));
+    var reread = try std.json.parseFromSlice(records.TableRecord, a, bound.written(), .{});
+    defer reread.deinit();
+    try std.testing.expectEqualDeep(record, reread.value);
 }
 
 test "relational integrity restore staging shares one plan across document and typed tables" {

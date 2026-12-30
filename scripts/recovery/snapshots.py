@@ -24,7 +24,8 @@ from collections import Counter, OrderedDict
 from itertools import chain
 from pathlib import Path
 
-from recovery import managed_generations
+from recovery import managed_generations, quepaxa_siblings, raft_transfer
+from recovery.generations import current_generations
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
     SEED_NAMES,
@@ -43,16 +44,23 @@ from recovery.index_controls import (
     posting_authority,
     secondary_envelopes,
 )
+from recovery.native_return import (
+    RETURN_FILES,
+    require_return_coverage,
+    validate_members as validate_return_members,
+)
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
     ORDINARY_STATE_FORMAT,
     ORDINARY_STATE_TREES,
     RAFT_CAPTURE_FILES,
     PHYSICAL_FORMAT,
     RAFT_STATE_LOCAL_ROLES,
     RAFT_DIRECTORY_ROLES,
+    RAFT_TRANSFER_FORMAT,
     ROOT_MEMBERS,
     apply_group_key_path,
     checkpoint_run_ids,
@@ -87,6 +95,7 @@ from recovery.evidence import (
     hash_generation,
     inherited_journal_marker,
     string_set,
+    timestamp,
 )
 
 GCP_DISK = "gcp-disk-retirement"
@@ -107,12 +116,23 @@ def backup_point_identity(owner, arn):
     return VAULTS, arn
 
 
+def _compute_collection(copy):
+    # A region name can itself be "disks" or "snapshots".
+    return copy["resource"].rpartition("/")[0].rpartition("/")[2]
+
+
 def snapshot_identities(report, source):
     """Bind immutable provider identities across independent restore audits."""
     if report["audit"] == GCP_DISK:
+        if _compute_collection(source) != "snapshots":
+            raise ValueError(
+                "a Compute Engine disk cannot attest an immutable snapshot"
+            )
         yield GCP_DISK, report["project"], source["resource"], source["id"]
         return
     if report["audit"] == EBS:
+        if "volume_id" in source:
+            raise ValueError("an EBS volume cannot attest an immutable snapshot")
         yield EBS, report["region"], report["account_id"], source["snapshot_id"]
         return
     yield backup_point_identity(report["account_id"], source["recovery_point_arn"])
@@ -142,7 +162,7 @@ def snapshot_entries(reports):
                     )
         elif entry["audit"] == GCP_DISK:
             for copy in audit["copies"]:
-                if "/snapshots/" in copy["resource"]:
+                if _compute_collection(copy) == "snapshots":
                     yield (
                         (scope, audit["project"], copy["resource"], copy["id"]),
                         (
@@ -156,60 +176,128 @@ def snapshot_inventory(reports):
     return dict(snapshot_entries(reports))
 
 
+def _volume_entries(reports):
+    for scope, (entry, audit, _) in reports.items():
+        if entry["audit"] == EBS:
+            for volume in audit["volumes"]:
+                identity = scope, "volume_id", volume["volume_id"]
+                yield identity, (volume["kms_key_arn"], [])
+        elif entry["audit"] == GCP_DISK:
+            for disk in audit["copies"]:
+                if _compute_collection(disk) == "disks":
+                    identity = scope, audit["project"], disk["resource"], disk["id"]
+                    yield identity, (disk["kms_key_name"], [])
+
+
+def _recovery_source(mode, row):
+    """Use the same provider identity in the approved plan and the cold-read receipt."""
+    scope, source = row["scope_id"], row["source"]
+    if not isinstance(source, dict):
+        raise ValueError("invalid snapshot or volume source")
+    if mode == GCP_DISK and source.keys() == {"project", "resource", "id"}:
+        return scope, source["project"], source["resource"], source["id"]
+    if mode == EBS and source.keys() == {"snapshot_id"}:
+        return scope, source["snapshot_id"]
+    if mode == EBS and source.keys() == {"volume_id"}:
+        return scope, "volume_id", source["volume_id"]
+    if mode == VAULTS and source.keys() == {"vault_arn", "recovery_point_arn"}:
+        return scope, source["vault_arn"], source["recovery_point_arn"]
+    raise ValueError("invalid snapshot or volume source")
+
+
+def match_volume_uses(reports, recovery):
+    """Join every audited disk to live voter stores or one isolated cold restore.
+
+    The trusted voter plan supplies the attachment map. Provider KMS metadata
+    alone cannot distinguish a detached generation from a serving volume.
+    """
+    remaining = dict(_volume_entries(reports))
+    if not remaining and "volume_uses" not in recovery:
+        return {}, {}
+    uses = recovery.get("volume_uses")
+    if not isinstance(uses, list) or not uses or len(uses) != len(remaining):
+        raise ValueError("volume_uses must cover every audited disk and volume")
+    unclaimed = {
+        (voter["scope_id"], ref)
+        for voter in recovery["roster"]
+        for ref in voter["stores"]
+    }
+    live = {}
+    retained = recovery.get("retained_directories", {})
+    destinations = set()
+    restores = {}
+    for row in uses:
+        fields = {"scope_id", "source", "use", "local_scope_id"}
+        if not isinstance(row, dict) or row.keys() - {"stores"} != fields:
+            raise ValueError("invalid volume use")
+        local = row["local_scope_id"]
+        entry, audit, _ = reports[row["scope_id"]]
+        identity = _recovery_source(entry["audit"], row)
+        if identity not in remaining:
+            raise ValueError("duplicate or unaudited disk or volume")
+        keys = remaining.pop(identity)
+        if row["use"] == "live":
+            stores = {(local, ref) for ref in string_set(row.get("stores"))}
+            if not stores or not stores <= unclaimed:
+                raise ValueError("missing or reused live voter store for volume")
+            unclaimed.difference_update(stores)
+            live.update(dict.fromkeys(stores, timestamp(audit["completed_at"])))
+        elif (
+            row["use"] == "retained"
+            and "stores" not in row
+            and local in retained
+            and local not in destinations
+        ):
+            destinations.add(local)
+            restores[identity] = (keys, local)
+        else:
+            raise ValueError("invalid volume use or reused retained volume scope")
+    return live, restores
+
+
 def snapshot_observation(mode, row, fields):
     """Parse the provider-specific fields of a pinned restore receipt."""
-    source = row["source"]
-    scope = row["scope_id"]
-    if not isinstance(source, dict):
-        raise ValueError("invalid snapshot recovery observation")
+    identity = _recovery_source(mode, row)
     if mode == GCP_DISK:
-        if row.keys() != fields | {"kms_key_name"} or source.keys() != {
-            "project",
-            "resource",
-            "id",
-        }:
+        if row.keys() != fields | {"kms_key_name"}:
             raise ValueError("invalid Compute Engine snapshot observation")
-        return (scope, source["project"], source["resource"], source["id"]), (
-            row["kms_key_name"],
-            [],
-        )
+        return identity, (row["kms_key_name"], [])
     if row.keys() != fields | {"kms_key_arn", "associated_kms_key_arns"}:
         raise ValueError("invalid snapshot recovery observation")
-    if mode == EBS and source.keys() == {"snapshot_id"}:
-        identity = scope, source["snapshot_id"]
-    elif mode == VAULTS and source.keys() == {"vault_arn", "recovery_point_arn"}:
-        identity = scope, source["vault_arn"], source["recovery_point_arn"]
-    else:
-        raise ValueError("invalid snapshot source")
     return identity, (
         row["kms_key_arn"],
         sorted(string_set(row["associated_kms_key_arns"])),
     )
 
 
+def retained_copy_identity(copy):
+    """Bind independently changing sidecars to one physical copy."""
+    # A replacement or interrupted restore can change its transfer package,
+    # selector or spool keys while preserving the live directory.key.
+    return (
+        copy["format"],
+        copy["expected_sha256"],
+        copy.get("envelope_sha256"),
+        copy.get("authority_sha256"),
+        copy.get("inherited_journal_marker_sha256"),
+        copy.get("quepaxa_history", {}).get("manifest_sha256"),
+        canonical_json_sha256(copy["quepaxa_generation"])
+        if "quepaxa_generation" in copy
+        else None,
+        copy.get("quepaxa_package_sha256"),
+        tuple(
+            sorted(
+                (scope, proof["sha256"])
+                for scope, proof in copy.get("restore_spools", {}).items()
+            )
+        ),
+    )
+
+
 def restored_contents(copies):
     """An immutable restore preserves each payload and its envelope together."""
     return Counter(
-        # Sidecars can change without changing CURRENT or directory.key.
-        # Compare them with their own parent, not as a separate multiset.
-        (
-            copy["format"],
-            copy["expected_sha256"],
-            copy.get("envelope_sha256"),
-            copy.get("authority_sha256"),
-            copy.get("inherited_journal_marker_sha256"),
-            copy.get("quepaxa_history", {}).get("manifest_sha256"),
-            canonical_json_sha256(copy["quepaxa_generation"])
-            if "quepaxa_generation" in copy
-            else None,
-            copy.get("quepaxa_package_sha256"),
-            tuple(
-                sorted(
-                    (scope, proof["sha256"])
-                    for scope, proof in copy.get("restore_spools", {}).items()
-                )
-            ),
-        )
+        retained_copy_identity(copy)
         for copy in copies
         if copy["status"] != "destruction_confirmed"
     )
@@ -236,6 +324,7 @@ PAYLOAD_FILES = (
     NATIVE_PRIMARY_AFE_FORMAT,
     "aflite",
     "raft_snapshot",
+    RAFT_TRANSFER_FORMAT,
     MANAGED_PRIMARY_FORMAT,
     "raft_cohort_snapshot",
     "raft_cohort_selection",
@@ -392,6 +481,30 @@ class MountedCapture:
             raise ValueError("mounted rotation capture differs from audit")
 
 
+class MountedReturnBundle:
+    """Compare every restored member with the retained return inventory."""
+
+    counter = "verified_native_return_bundles"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.trees = (root,)
+        self.expected = item["sha256"]
+        self.members = {}
+
+    def observe(self, path, size, digest):
+        if (
+            path.parent != self.root
+            or path.name not in RETURN_FILES
+            or path.name in self.members
+        ):
+            raise ValueError("unexpected mounted native return member")
+        self.members[path.name] = {"size_bytes": size, "sha256": digest.hex()}
+
+    def verify(self):
+        validate_return_members(self.members, self.expected)
+
+
 class MountedRaft:
     """Replay retained_physical_generation.zig's scoped, byte-sorted inventory."""
 
@@ -464,7 +577,59 @@ MOUNTED_TREES = {
     PHYSICAL_FORMAT: MountedRaft,
     ORDINARY_STATE_FORMAT: MountedRaft,
     "raft_rotation_capture": MountedCapture,
+    NATIVE_RETURN_BUNDLE_FORMAT: MountedReturnBundle,
 }
+
+
+def retained_path_bindings(base, item, audit, inventory_sha256):
+    """Bind each approved local location to one generation on this audit cut.
+
+    Use the same absolute mount namespace as directory walks. No filesystem
+    probing here. A detached copy under another root is independent, even
+    when the two inventories use the same relative name.
+    """
+    fmt = item["format"]
+    if fmt == "lake_cache_key":
+        # Disposable per-node caches can have identical absolute paths
+        # across different hosts. Their marker digest still binds the key.
+        return
+    path = Path(os.path.abspath(base / item["path"]))
+    if fmt == "native_repository":
+        # Destruction and recovery both apply to one immutable manifest.
+        # A root may legitimately retain multiple backup versions.
+        path = path / "manifests" / item["sha256"]
+    if item.get("disposition") == "destroyed":
+        yield ("retained_absence", path), None
+        return
+    if (fmt == "directory_key" or fmt in PAYLOAD_FILES) and (
+        path.parent.name == "manifests" or path.parent.parts[-2:] == ("blobs", "sha256")
+    ):
+        yield ("repository_member", path), item["sha256"]
+    if fmt in DIRECTORY_REPORTS:
+        # Payload audits can refer to the same path on either side of a
+        # rewrap. One pinned inventory must still agree on the envelope
+        # used for every read. Its digest binds the key and owner across
+        # inventories independently of that path (directory_bindings).
+        if fmt == "directory_key":
+            envelope, digest = path, item["sha256"]
+        else:
+            envelope = (
+                path / "directory.key"
+                if fmt == "directory_primary_checkpoint"
+                else Path(os.path.abspath(base / item["envelope"]))
+            )
+            digest = audit["envelope_sha256"]
+        yield ("retained_envelope", envelope, inventory_sha256), digest
+        # A checkpoint retains its envelope as part of the immutable cut.
+        # A standalone directory.key is itself pinned by retained_path below.
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            yield ("retained_path", envelope), digest
+    elif fmt in ROOT_MEMBERS:
+        yield ("retained_path", path / "artifact.key"), item["envelope_sha256"]
+    elif fmt in SEEDS and "topology_sha256" in item:
+        topology = SEEDS[fmt].content(path) / TOPOLOGY
+        yield ("retained_path", topology), item["topology_sha256"]
+    yield ("retained_path", path), item["sha256"]
 
 
 class SnapshotPaths:
@@ -565,6 +730,11 @@ class SnapshotPaths:
         for root, paths in cuts.items():
             if self.raft_snapshots.setdefault(root, paths) != paths:
                 raise ValueError("conflicting mounted Raft snapshot coverage")
+            # Transfer-only copies need a tree walk even when there is no
+            # enclosing voter WAL in the inventory. Empty voter roots can
+            # still be absent until the first checkpoint is published.
+            if paths:
+                self.paths.add(root)
 
     def check_raft_snapshot(self, path, directory):
         if path in self.raft_snapshots:
@@ -853,6 +1023,7 @@ class MountedGenerations:
         self.roots = frozenset()
         self.observed = {}
         self.idle_locks = set()
+        self.directory_listings = []
 
     def check(self):
         try:
@@ -861,6 +1032,8 @@ class MountedGenerations:
             for path, generation in self.observed.items():
                 if file_generation(path.lstat()) != generation:
                     raise ValueError("mounted snapshot changed during verification")
+            if not current_generations(self.directory_listings):
+                raise ValueError("mounted snapshot changed during verification")
             # Reacquiring an existing owner lock need not change its metadata.
             for path in self.idle_locks:
                 managed_generations.require_idle(path, self.observed[path])
@@ -939,6 +1112,20 @@ def verify_mounted_files(
     historical_metadata = []
     inventory = inventory or SnapshotPaths()
     inventory.vectors.validate()
+    # Recheck publication names at the final decision even on filesystems
+    # where a new entry need not advance the directory timestamps.
+    if len(inventory.raft_snapshots) > max_entries:
+        raise ValueError("mounted snapshot scan limit exceeded")
+    voters = {
+        root
+        for path in envelopes
+        if (root := quepaxa_siblings.voter(path)) in scan.roots
+    }
+    for group in {root.parent for root in voters}:
+        pins, max_entries = quepaxa_siblings.observe(group, voters, max_entries)
+        scan.directory_listings.extend(pins)
+    for root, paths in inventory.raft_snapshots.items():
+        scan.directory_listings.extend(raft_transfer.directory_pins(root, paths))
     payloads = inventory.payloads
     checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
     aggregates = []
@@ -996,6 +1183,8 @@ def verify_mounted_files(
             "artifact.key.lock",
         }:
             raise ValueError("unlisted mounted artifact key")
+        if isinstance(aggregate, MountedReturnBundle) and directory:
+            raise ValueError("unexpected directory in mounted native return")
         if path in trees:
             if aggregate is not None or not directory:
                 raise ValueError("invalid mounted inventory root")
@@ -1128,6 +1317,9 @@ def verify_mounted_files(
                 checkpoints.members[path] = digest
             if aggregate is not None:
                 aggregate.observe(path, info.st_size, digest)
+    require_return_coverage(
+        observed, {a.root for a in aggregates if isinstance(a, MountedReturnBundle)}
+    )
     checkpoints.verify()
     verify_mounted_activations(inventory, observed, envelopes, historical_metadata)
     inventory.verify_generations(observed)

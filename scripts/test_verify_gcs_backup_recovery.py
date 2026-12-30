@@ -718,7 +718,10 @@ def test_no_evidence_if_recovery_changes_after_download(
         elif fault == "executable":
             binary.write_bytes(b"replacement")
         elif fault == "destination":
-            destination.write_bytes(b"replacement")
+            # Replace the inode even when the sizes and timestamps match.
+            candidate = destination.with_name("replacement.aflite")
+            candidate.write_bytes(b"replacement")
+            candidate.replace(destination)
         elif fault == "stale_digest":
             # An inconsistent receipt must fail even if every stat field matches.
             return {"sha256": hashlib.sha256(b"replacement").hexdigest()}

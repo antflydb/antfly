@@ -47,11 +47,15 @@ class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
 
 
+class RecoveryDeadlineExceeded(VerificationError):
+    """An expired recovery budget, distinct from invalid evidence."""
+
+
 def remaining_seconds(deadline):
     """Never start a new step or accept evidence after the monotonic deadline."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise VerificationError("recovery deadline exceeded")
+        raise RecoveryDeadlineExceeded("recovery deadline exceeded")
     return remaining
 
 
@@ -493,7 +497,7 @@ def verify_checkpoint_publication(
     return generation
 
 
-def hash_generation(stream, size, *, prefix=b""):
+def hash_generation(stream, size, *, prefix=b"", deadline=None):
     """Hash a file of exactly the observed size, including any header already read."""
     if len(prefix) > size:
         raise ValueError("pinned recovery file grew")
@@ -501,14 +505,22 @@ def hash_generation(stream, size, *, prefix=b""):
     remaining = size - len(prefix)
     buffer = memoryview(bytearray(min(remaining, 256 * 1024)))
     while remaining:
+        if deadline is not None:
+            remaining_seconds(deadline)
         window = buffer[:remaining]
         count = stream.readinto1(window)
+        if deadline is not None:
+            remaining_seconds(deadline)
         if not count or not 0 < count <= len(window):
             raise ValueError("short pinned recovery file")
         digest.update(window[:count])
         remaining -= count
+    if deadline is not None:
+        remaining_seconds(deadline)
     if stream.read(1) != b"":
         raise ValueError("pinned recovery file grew")
+    if deadline is not None:
+        remaining_seconds(deadline)
     return digest
 
 

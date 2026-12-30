@@ -1,0 +1,911 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Fault-injected contract for the durable maintenance cursor."""
+
+import json
+import os
+import signal
+import stat
+import time
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import replace
+from functools import partial
+
+import pytest
+
+from recovery import operations as ops
+
+
+def test_streamed_plan_needs_eof_before_the_deadline():
+    import encryption_operation as cli
+    from recovery.evidence import RecoveryDeadlineExceeded
+
+    reader, writer = os.pipe()
+    try:
+        os.write(writer, b"{}")
+        with pytest.raises(RecoveryDeadlineExceeded):
+            cli._streamed_plan(reader, time.monotonic() + 0.02)
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def test_waiting_for_streamed_plan_observes_a_stop_request(monkeypatch):
+    import encryption_operation as cli
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    class Poll:
+        def register(self, *args):
+            pass
+
+        def poll(self, timeout):
+            assert 0 < timeout <= 250
+            assert signal.getsignal(signal.SIGTERM) != previous
+            signal.raise_signal(signal.SIGTERM)
+            return []
+
+    monkeypatch.setattr(cli.select, "poll", Poll)
+    with cli._interrupt_checks() as check, pytest.raises(InterruptedError):
+        cli._streamed_plan(-1, time.monotonic() + 60, check)
+    assert signal.getsignal(signal.SIGTERM) == previous
+
+
+def after_receipt_sync(patch, phase, callback, *, dispatch=False):
+    """Inject a change after the receipt file is durable, before replacement."""
+    persist = ops.publish_checkpoint_bytes
+
+    def save(directory, path, expected, **options):
+        state = json.loads(expected)["state"]
+        target = ops._DISPATCH in state["data"] if dispatch else not state["claimed"]
+        if state["phase"] == phase and target:
+            check = options["replace_if"]
+
+            def before_replace():
+                callback()
+                check()
+
+            options["replace_if"] = before_replace
+        return persist(directory, path, expected, **options)
+
+    patch.setattr(ops, "publish_checkpoint_bytes", save)
+
+
+class Crash(BaseException):
+    pass
+
+
+class Owner:
+    def __init__(self):
+        self.term = 1
+        self.serving = True
+        self.started = []
+        self.committed = set()
+        self.interrupt = None
+        self.block = False
+
+    def describe(self):
+        return dict(
+            scope="table:orders",
+            dependencies=["disk:2"],
+            estimated={"rows": 3},
+            prerequisites=["cold recovery"],
+        )
+
+    @contextmanager
+    def admit(self, ctx, data):
+        term = self.term
+
+        class Guard:
+            def check(_self):
+                if not self.serving or self.term != term:
+                    raise BlockingIOError()
+
+        yield Guard()
+
+    def _step(self, ctx, data):
+        self.started.append((ctx.phase, ctx.retry))
+        ctx.check()
+        receipt = (ctx.phase, data.get("rows", 0))
+        self.committed.add(receipt)
+        if ctx.phase == self.interrupt:
+            self.interrupt = None
+            raise Crash()
+        if self.block:
+            self.term += 1
+            ctx.check()
+        if ctx.phase == "execute":
+            count = min(data.get("rows", 0) + ctx.max_rows, 3)
+            return ops.Step(
+                dict(data, rows=count, source_path="private"), done=count == 3
+            )
+        if ctx.phase == "publish":
+            assert ctx.evidence["verify"] == {"verified": True}
+        if ctx.phase == "retire":
+            assert ctx.evidence["publish"] == {"verified": True}
+        evidence = (
+            {"verified": True}
+            if ctx.phase in ("verify", "publish", "retire", "cancel")
+            else None
+        )
+        return ops.Step(data, evidence=evidence)
+
+    validate = prepare = execute = verify = publish = retire = cancel = _step
+
+
+@pytest.fixture
+def case(tmp_path):
+    tmp_path.chmod(0o700)
+    owner = Owner()
+    plan = dict(
+        version=1,
+        operation_id="b" * 32,
+        operation="migrate",
+        backend="local",
+        spec={"object": "orders"},
+        limits=dict(
+            max_rows=2, memory_bytes=64 << 20, max_bytes=512 << 20, concurrency=1
+        ),
+    )
+    pin = tmp_path / (plan["operation_id"] + ".json")
+    return (
+        owner,
+        plan,
+        pin,
+        partial(ops.run, plan, pin, operator_secret=os.urandom(32), adapter=owner),
+    )
+
+
+@pytest.fixture
+def cli_turn(case, monkeypatch, capsys):
+    import encryption_operation as cli
+
+    owner, plan, pin, turn = case
+    route = (plan["backend"], plan["operation"], "")
+    capability = replace(cli.ROUTES[route], factory=lambda *_: owner)
+    monkeypatch.setitem(cli.ROUTES, route, capability)
+    path = pin.parent / "plan.json"
+    path.write_text(json.dumps(plan))
+    key = pin.parent / "controller.key"
+    key.write_bytes(turn.keywords["operator_secret"])
+    key.chmod(0o600)
+
+    def invoke(action, *options, code=0):
+        args = [
+            action,
+            "--plan",
+            str(path),
+            "--state-dir",
+            str(pin.parent),
+            "--controller-secret-file",
+            str(key),
+            *options,
+        ]
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            assert cli.main(args) == code
+        finally:
+            assert all(signal.getsignal(s) == h for s, h in saved.items())
+        output = capsys.readouterr()
+        assert not output.err
+        assert str(pin.parent) not in output.out and "private" not in output.out
+        return json.loads(output.out)
+
+    return invoke
+
+
+def test_cli_redacts_argument_and_setup_failures(cli_turn, case):
+    owner, _, pin, _ = case
+    rejected = {"version": 1, "error": "rejected", "finished": False}
+    assert cli_turn("private-action", code=1) == rejected
+    assert cli_turn("advance", "--max-turns", "private", code=1) == rejected
+
+    def fail():
+        raise RuntimeError("private provider diagnostic")
+
+    owner.describe = fail
+    assert cli_turn("advance", code=1) == dict(rejected, error="adapter")
+    assert not pin.exists()
+
+
+@pytest.mark.parametrize("invalid", [{"backend": []}, {"spec": []}, {"limits": {}}])
+def test_invalid_plan_rejected_before_adapter_or_checkpoint(case, invalid):
+    _, plan, pin, turn = case
+    with pytest.raises(ValueError, match="invalid maintenance"):
+        ops.run(
+            dict(plan, **invalid),
+            pin,
+            operator_secret=turn.keywords["operator_secret"],
+            adapter_factory=lambda: pytest.fail("loaded provider for an invalid plan"),
+        )
+    assert not pin.exists()
+
+
+def test_cli_restores_handlers_and_preserves_unhandled_crash(cli_turn, case):
+    owner, _, _, _ = case
+    owner.interrupt = "validate"
+    with pytest.raises(Crash):
+        cli_turn("advance")
+    saved = cli_turn("status")
+    assert saved["claimed"] and saved["error"] is None
+    assert cli_turn("advance")["turns"] == 1
+    assert owner.started == [("validate", False), ("validate", True)]
+
+
+@pytest.mark.parametrize("signum", (signal.SIGINT, signal.SIGTERM))
+def test_cli_interrupt_during_publication_reconciles_one_writer(cli_turn, case, signum):
+    owner, _, pin, _ = case
+    ready = cli_turn("advance", "--max-turns", "5")
+    assert ready["phase"] == "publish"
+    written = []
+    previous = signal.getsignal(signum)
+
+    def publish(ctx, data):
+        if not ctx.dispatched():
+            assert not ctx.retry
+            ctx.before_dispatch()
+            assert signal.getsignal(signum) != previous
+            signal.raise_signal(signum)
+            # No asynchronous exception may split this simulated mutation.
+            written.append(ctx.operation_id)
+        else:
+            assert ctx.retry and written == [ctx.operation_id]
+        return ops.Step(data, evidence={"published": True})
+
+    owner.publish = publish
+    failed = cli_turn("advance", "--max-turns", "5", code=1)
+    assert failed["error"] == "interrupted" and failed["claimed"]
+    assert failed["turns"] == ready["turns"] and failed["phase"] == "publish"
+    assert failed["progress_sha256"] == ready["progress_sha256"]
+    assert failed["evidence"] == ready["evidence"]
+    assert ops._DISPATCH in json.loads(pin.read_bytes())["state"]["data"]
+    assert cli_turn("cancel", code=1)["error"] == "rejected"
+    assert cli_turn("status") == failed
+    recovered = cli_turn("advance", "--if-match", failed["checkpoint_sha256"])
+    assert recovered["phase"] == "retire" and not recovered["claimed"]
+    assert recovered["evidence"]["publish"] == {"published": True}
+    assert written == [ready["plan"]["operation_id"]]
+
+
+def test_interrupt_after_claim_sync_reports_only_the_adopted_attempt(
+    case, cli_turn, monkeypatch
+):
+    owner, _, pin, _ = case
+    persist = ops.publish_checkpoint_bytes
+    previous = signal.getsignal(signal.SIGINT)
+
+    def save(directory, path, expected, **options):
+        state = json.loads(expected)["state"]
+        if state["claimed"] and not state["error"]:
+            assert signal.getsignal(signal.SIGINT) != previous
+            if state["attempts"] == 1:
+                generation = persist(directory, path, expected, **options)
+                signal.raise_signal(signal.SIGINT)
+                return generation
+            signal.raise_signal(signal.SIGINT)
+        return persist(directory, path, expected, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ops, "publish_checkpoint_bytes", save)
+        failed = cli_turn("advance", code=1)
+        assert failed["error"] == "interrupted" and failed["claimed"]
+        assert failed["attempts"] == 1 and failed["turns"] == 0
+        before = pin.read_bytes()
+        # The second attempt ended before replacement. It cannot claim
+        # the previous failure as its own or advance the journal.
+        assert cli_turn("advance", code=1) == {
+            "version": 1,
+            "error": "interrupted",
+            "finished": False,
+        }
+        assert pin.read_bytes() == before and not owner.started
+    assert cli_turn("status") == failed
+    assert cli_turn("advance")["phase"] == "prepare"
+    assert owner.started == [("validate", True)]
+
+
+@pytest.mark.parametrize("phase", ops.PHASES[1:])
+@pytest.mark.parametrize("backend", ops.BACKENDS)
+def test_crash_during_committed_turn(case, backend, phase):
+    owner, plan, pin, turn = case
+    plan["backend"] = backend
+    owner.interrupt = phase
+    with pytest.raises(Crash):
+        for _ in range(10):
+            turn()
+    cursor = turn(action="status")
+    assert cursor["phase"] == phase and cursor["claimed"]
+    if phase in ("publish", "retire"):
+        with pytest.raises(ValueError, match="authorized"):
+            turn(action="cancel")
+    owner.term += 1
+    result = turn()
+    assert owner.started[-1] == (phase, True)
+    for _ in range(9):
+        if result["finished"]:
+            break
+        result = turn()
+    assert result["phase"] == "complete" and not result["claimed"]
+    assert (
+        len(owner.committed) == 7 and result["attempts"] == 8 and result["turns"] == 7
+    )
+    assert result["progress"] == {"rows": 3} and "private" not in json.dumps(result)
+    assert turn() == result
+    assert set(result["evidence"]) == {"verify", "publish", "retire"}
+    assert pin.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("phase", ("plan", "prepare", "execute", "verify", "publish"))
+def test_control_at_safe_boundaries(case, phase):
+    owner, plan, pin, turn = case
+    preview = turn(action="plan")
+    assert not pin.exists()
+    observed = preview
+    while observed["phase"] != phase:
+        observed = turn()
+    stop = turn(action="pause", expected=observed["checkpoint_sha256"])
+    assert stop["paused"] and turn(action="pause") == stop
+    assert stop["wait_for"] == "resume"
+    with pytest.raises(ValueError, match="paused"):
+        turn()
+    with pytest.raises(ValueError, match="preview"):
+        turn(action="resume", expected=preview["checkpoint_sha256"])
+    assert not turn(action="resume")["paused"]
+    cancelled = turn(action="cancel")
+    assert cancelled["phase"] == "cancelled" and turn(action="cancel") == cancelled
+    assert "publish" not in {phase for phase, _ in owner.started}
+
+
+def test_local_writer_intent_is_private_and_bound_to_the_cut(case):
+    owner, plan, pin, turn = case
+    while (before := turn())["phase"] != "publish":
+        pass
+    original = owner.publish
+
+    def publish(ctx, data):
+        assert ops._DISPATCH not in data
+        if not ctx.retry:
+            raise ops.ObservationUnavailable()
+        if not ctx.dispatched():
+            ctx.before_dispatch()
+            raise Crash
+        return original(ctx, data)
+
+    owner.publish = publish
+    with pytest.raises(ops.OperationFailed) as unavailable:
+        turn()
+    assert unavailable.value.report["claimed"]
+    assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
+    with pytest.raises(Crash):
+        turn()
+    checkpoint = pin.read_bytes()
+    state = json.loads(checkpoint)["state"]
+    assert state["data"][ops._DISPATCH]["member"] == plan["operation_id"]
+    public = turn(action="status")
+    assert public["plan"] == before["plan"]
+    assert public["progress_sha256"] == before["progress_sha256"]
+    assert public["checkpoint_sha256"] != before["checkpoint_sha256"]
+    assert ops._DISPATCH not in json.dumps(public)
+
+    for change in ("name", "member", "evidence", "phase"):
+        other = deepcopy(state)
+        if change == "name":
+            other["data"]["source_path"] = "different"
+        elif change == "member":
+            other["data"][ops._DISPATCH]["member"] = "e" * 32
+        elif change == "evidence":
+            other["evidence"]["verify"]["detail"] = "changed"
+        else:
+            other["phase"] = "retire"
+            other["evidence"]["publish"] = {"published": True}
+        with pytest.raises(ValueError, match="mutation intent"):
+            ops._validate(other, state)
+
+    # An attacker cannot turn an unsent claim into a retry or remove an
+    # existing intent without invalidating the checkpoint authentication.
+    changed = json.loads(checkpoint)
+    del changed["state"]["data"][ops._DISPATCH]
+    pin.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="unauthenticated operation checkpoint"):
+        turn()
+    pin.write_bytes(checkpoint)
+    assert turn()["phase"] == "retire"
+    assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
+
+
+def test_dry_run_rejects_an_unrecordable_plan(case):
+    owner, _, pin, turn = case
+    description = owner.describe()
+    description["dependencies"] = ["x" * 1024] * (ops.MAX_CHECKPOINT // 1024)
+    owner.describe = lambda: description
+    for action in ("plan", "status", "advance"):
+        with pytest.raises(ValueError, match="checkpoint budget"):
+            turn(action=action)
+    assert not pin.exists() and not owner.started
+
+
+def test_verified_progress_must_leave_room_for_writer_and_controls(case):
+    owner, _, pin, turn = case
+    while (before := turn())["phase"] != "verify":
+        pass
+    checkpoint = json.loads(pin.read_bytes())
+    checkpoint["state"].update(
+        phase="publish", data={"private": ""}, evidence={"verify": {"verified": True}}
+    )
+    # The receipt itself fits, but the following writer intent would not.
+    available = ops.MAX_CHECKPOINT - len(ops._json(checkpoint))
+    padding = available - 100
+
+    def verify(ctx, data):
+        return ops.Step({"private": "x" * padding}, evidence={"verified": True})
+
+    owner.verify = verify
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert "checkpoint budget" in str(failure.value.__cause__)
+    assert failure.value.report["phase"] == before["phase"]
+    assert failure.value.report["progress"] == before["progress"]
+
+    padding -= 256
+    assert turn()["phase"] == "publish"
+
+    def interrupted(ctx, data):
+        ctx.before_dispatch()
+        raise ops.ObservationUnavailable
+
+    owner.publish = interrupted
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert failure.value.report["error"] == "observation_unavailable"
+    assert turn(action="pause")["claimed"] and not turn(action="resume")["paused"]
+    owner.publish = owner._step
+    assert turn()["phase"] == "retire"
+
+
+def test_mandatory_recovery_before_publication(case):
+    owner, plan, pin, turn = case
+    owner.verify = lambda ctx, data: ops.Step(data)
+    for _ in range(4):
+        turn()
+    with pytest.raises(ops.OperationFailed, match="rejected") as failed:
+        turn()
+    assert failed.value.report["phase"] == "verify"
+    assert "publish" not in {phase for phase, _ in owner.started}
+    with pytest.raises(ValueError, match="plan"):
+        ops.run(dict(plan, backend="raft"), pin, **turn.keywords)
+
+
+def test_retirement_requires_checkpoint_bound_evidence(case):
+    owner, plan, pin, turn = case
+    plan["operation"] = "retire"
+    for _ in range(6):
+        observed = turn()
+    assert observed["phase"] == "retire"
+    assert observed["wait_for"] == "retirement_approval"
+    assert turn(action="pause")["wait_for"] == "resume"
+    assert turn(action="resume")["wait_for"] == "retirement_approval"
+    for approval in (None, observed["checkpoint_sha256"]):
+        with pytest.raises(ValueError, match="approval"):
+            turn(approval=approval)
+    owner.interrupt = "retire"
+    with pytest.raises(Crash):
+        turn(approval=observed["required_approval"])
+    assert turn(approval=observed["required_approval"])["finished"]
+
+
+def test_controls_require_real_admission_for_new_slots_and_completed_evidence(case):
+    owner, plan, pin, turn = case
+    loaded = []
+
+    def load():
+        loaded.append(True)
+        return owner
+
+    def status():
+        return ops.run(
+            plan,
+            pin,
+            adapter_factory=load,
+            action="status",
+            operator_secret=turn.keywords["operator_secret"],
+        )
+
+    assert status()["phase"] == "plan" and not pin.exists()
+    assert loaded == [True]
+    assert turn()["phase"] == "prepare" and status()["phase"] == "prepare"
+    assert loaded == [True]
+    while not turn()["finished"]:
+        pass
+
+    def stale(*args):
+        raise ValueError("expired evidence")
+
+    owner.check_completed = stale
+    with pytest.raises(ValueError, match="expired evidence"):
+        status()
+    assert loaded == [True, True]
+
+
+def test_leadership_and_quorum_rechecked_on_resume(case):
+    owner, plan, pin, turn = case
+    plan["backend"] = "quepaxa"
+    owner.serving = False
+    with pytest.raises(ops.OperationFailed, match="busy"):
+        turn()
+    assert owner.started == []
+    owner.serving = True
+    owner.block = True
+    with pytest.raises(ops.OperationFailed, match="busy"):
+        turn()
+    assert turn(action="status")["turns"] == 0
+    owner.block = False
+    assert turn()["turns"] == 1
+    assert owner.started[-1] == ("validate", True)
+
+
+@pytest.mark.parametrize("bad_id", ["0" * 32, "AA" * 16, "ab" * 15, "unrelated"])
+def test_controller_validates_slot_identity_before_open(case, monkeypatch, bad_id):
+    _, plan, pin, turn = case
+
+    def unexpected_open(*args):
+        pytest.fail("opened an invalid operation slot")
+
+    monkeypatch.setattr(ops, "_locked", unexpected_open)
+    with pytest.raises(ValueError, match="operation ID"):
+        ops.run(
+            dict(plan, operation_id=bad_id),
+            pin.with_name(bad_id + ".json"),
+            action="status",
+            **turn.keywords,
+        )
+
+
+def test_binds_plan_limits_location_and_secret(case, tmp_path):
+    owner, plan, pin, turn = case
+    turn()
+    with pytest.raises(ValueError, match="unauthenticated"):
+        turn(operator_secret=os.urandom(32))
+    altered = deepcopy(plan)
+    altered["limits"]["max_rows"] = 1
+    with pytest.raises(ValueError, match="plan"):
+        ops.run(altered, pin, **turn.keywords)
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    moved = other / pin.name
+    pin.rename(moved)
+    with pytest.raises(ValueError, match="location"):
+        ops.run(plan, moved, **turn.keywords)
+    moved.rename(pin)
+    pin.chmod(0o640)
+    with pytest.raises(ValueError, match="invalid operation checkpoint"):
+        turn()
+
+
+def test_concurrent_advance_cannot_enter_owner(case):
+    owner, plan, pin, turn = case
+
+    def nested(ctx, data):
+        with pytest.raises(BlockingIOError):
+            turn()
+        return ops.Step(data)
+
+    owner.prepare = nested
+    turn()
+    assert turn()["phase"] == "execute"
+
+
+@pytest.mark.parametrize("fault", ["deadline", "authority", "lost_reply"])
+def test_receipt_rechecks_invocation_across_both_syncs(case, monkeypatch, fault):
+    owner, _, _, turn = case
+    now = time.monotonic()
+    expired = False
+    sync = os.fsync
+
+    def delay(fd):
+        nonlocal expired
+        sync(fd)
+        # Trigger after the adapter has returned, either before replacing
+        # the claim or while flushing the newly published directory entry.
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if owner.started and directory == (fault == "lost_reply"):
+            expired = True
+
+    def current():
+        if expired and fault == "authority":
+            raise ValueError("control input changed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", delay)
+        patch.setattr(
+            time,
+            "monotonic",
+            lambda: now + 10 if expired and fault != "authority" else now,
+        )
+        if fault == "lost_reply":
+            with pytest.raises(ops.RecoveryDeadlineExceeded):
+                turn(deadline=now + 5)
+        else:
+            with pytest.raises(ops.OperationFailed) as caught:
+                turn(deadline=now + 5, check_current=current)
+            reason = "deadline" if fault == "deadline" else "rejected"
+            assert caught.value.report["error"] == reason
+    assert expired
+    observed = turn(action="status")
+    if fault == "lost_reply":
+        assert observed["phase"] == "prepare" and not observed["claimed"]
+        assert turn()["phase"] == "execute"
+        assert owner.started[-1] == ("prepare", False)
+    else:
+        assert observed["phase"] == "validate" and observed["claimed"]
+        assert turn()["phase"] == "prepare"
+        assert owner.started[-1] == ("validate", True)
+
+
+def test_lost_authority_during_receipt_sync_preserves_writer_intent(case, monkeypatch):
+    owner, _, pin, turn = case
+    while turn()["phase"] != "publish":
+        pass
+    writes = []
+
+    def publish(ctx, data):
+        ctx.before_dispatch()
+        if not ctx.dispatched():
+            writes.append(ctx.operation_id)
+        return owner._step(ctx, data)
+
+    owner.publish = publish
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "retire", lambda: setattr(owner, "term", 2))
+        with pytest.raises(ops.OperationFailed) as rejected:
+            turn()
+    report = rejected.value.report
+    assert report["error"] == "busy" and report["claimed"]
+    assert report["phase"] == "publish" and "publish" not in report["evidence"]
+    assert ops._DISPATCH in json.loads(pin.read_bytes())["state"]["data"]
+    assert turn()["phase"] == "retire" and len(writes) == 1
+    assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
+
+
+def test_expired_publish_intent_does_not_close_cancellation(case, monkeypatch):
+    owner, _, _, turn = case
+    for _ in range(5):
+        ready = turn()
+    assert ready["phase"] == "publish" and not ready["publication_started"]
+    now = time.monotonic()
+    sync = os.fsync
+
+    def delay(fd):
+        sync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            monkeypatch.setattr(time, "monotonic", lambda: now + 10)
+
+    monkeypatch.setattr(os, "fsync", delay)
+    with pytest.raises(ops.RecoveryDeadlineExceeded):
+        turn(deadline=now + 5)
+    assert turn(action="status") == ready
+    assert turn(action="cancel")["phase"] == "cancelled"
+    assert not any(phase == "publish" for phase, _ in owner.started)
+
+
+def test_directory_privacy_is_rechecked_after_adapter_work(case):
+    owner, _, pin, turn = case
+
+    def changed(ctx, data):
+        pin.parent.chmod(0o750)
+        return ops.Step(data)
+
+    owner.validate = changed
+    try:
+        with pytest.raises(ValueError, match="private operation directory"):
+            turn()
+    finally:
+        pin.parent.chmod(0o700)
+    assert turn(action="status")["phase"] == "validate"
+    owner.validate = owner._step
+    assert turn()["phase"] == "prepare"
+    assert owner.started[-1] == ("validate", True)
+
+
+def test_timeout_before_or_during_execution_keeps_prior_checkpoint(case):
+    owner, plan, pin, turn = case
+    with pytest.raises(Exception, match="deadline"):
+        turn(deadline=time.monotonic() - 1)
+    assert not pin.exists()
+
+    def expire(ctx, data):
+        raise TimeoutError("sensitive diagnostic")
+
+    owner.validate = expire
+    with pytest.raises(ops.OperationFailed, match="deadline") as failure:
+        turn()
+    assert "sensitive" not in json.dumps(failure.value.report)
+    assert failure.value.report["turns"] == 0
+    owner.validate = owner._step
+    assert turn()["phase"] == "prepare"
+
+
+@pytest.mark.parametrize("phase", ("prepare", "publish"))
+def test_partial_cohort_cancellation_respects_publication_boundary(case, phase):
+    owner, _, _, turn = case
+    setattr(owner, f"incremental_{phase}", True)
+    setattr(owner, phase, lambda ctx, data: ops.Step(dict(data, members=1), done=False))
+    for _ in range(8):
+        if turn()["phase"] == phase:
+            break
+    else:
+        pytest.fail("did not reach incremental phase")
+    progress = turn()
+    assert progress["phase"] == phase and not progress["claimed"]
+    assert not progress["finished"]
+    if phase == "publish":
+        with pytest.raises(ValueError, match="authorized"):
+            turn(action="cancel")
+        owner.publish = owner._step
+        assert turn()["phase"] == "retire"
+    else:
+        assert turn(action="cancel")["phase"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "error,code",
+    [(ops.VerificationError, "rejected"), (ops.RecoveryDeadlineExceeded, "deadline")],
+)
+def test_invalid_evidence_is_not_a_timeout(case, error, code):
+    owner, _, _, turn = case
+
+    def reject(ctx, data):
+        raise error("private provider details")
+
+    owner.validate = reject
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert failure.value.report["error"] == code
+    assert "private" not in json.dumps(failure.value.report)
+    assert turn(action="status")["error"] == code
+
+
+@pytest.mark.parametrize(
+    "backend,operation,job_id,visible",
+    [
+        ("raft", "restore", "9007199254740993", True),
+        ("quepaxa", "migrate", "9223372036854775807", True),
+        ("local", "restore", "1", False),
+        ("hot_standby", "recover", "1", False),
+        ("hot_standby", "restore", "1", True),
+        ("hot_standby", "migrate", "1", True),
+        ("quepaxa", "rewrap", "1", False),
+        ("raft", "restore", 1, False),
+        ("raft", "restore", "007", False),
+        ("quepaxa", "migrate", "9" * 20, False),
+        ("raft", "restore", "/private/input", False),
+    ],
+)
+def test_progress_exposes_only_replicated_restore_job_ids(
+    case, backend, operation, job_id, visible
+):
+    owner, plan, _, turn = case
+    plan.update(backend=backend, operation=operation)
+    owner.validate = lambda ctx, data: ops.Step(
+        dict(data, job_id=job_id, path="private")
+    )
+    report = turn()
+    if report["phase"] == "validate":
+        report = turn()
+    assert report["phase"] == "prepare"
+    assert report["progress"] == ({"job_id": job_id} if visible else {})
+    assert turn(action="status") == report
+    assert "private" not in json.dumps(report)
+
+
+def test_operation_discovery_and_dispatch_are_one_contract(capsys):
+    import encryption_operation as cli
+    from recovery import operation_managed
+
+    assert cli.main(["capabilities"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["version"] == 1
+    assert report["phases"] == list(ops.PHASES)
+    assert report["actions"] == list(ops.ACTIONS)
+    assert report["terminal"] == list(ops.TERMINAL)
+    assert report["gates"] == list(ops.GATES)
+    rows = report["capabilities"]
+    indexed = {(r["backend"], r["operation"], r["spec_scope"] or ""): r for r in rows}
+    assert len(rows) == len(indexed) == len(tuple(cli._capabilities()))
+    assert indexed.keys() == cli.ROUTES.keys()
+    routes = {(b, op): row for (b, op, scope), row in indexed.items() if not scope}
+    explicit = {key for key in indexed if key[2]}
+    assert explicit == {
+        ("raft", "rewrap", "detached_voter"),
+        ("quepaxa", "rewrap", "detached_voter"),
+        ("raft", "recover", "detached_voter"),
+        ("quepaxa", "recover", "detached_voter"),
+        ("local", "rotate", "portable_archive"),
+        ("local", "rewrap", "portable_archive"),
+    }
+    for key in explicit:
+        row = indexed[key]
+        assert row["scope"] == row["spec_scope"]
+        assert not row["cold_rejoin"] and not row["cohort"]
+    assert set(operation_managed.ADAPTERS) | {"restore", "reconcile"} == set(ops.KINDS)
+    for backend, allowed in (
+        ("local", set(ops.KINDS)),
+        ("raft", {"migrate", "restore", "rewrap", "rotate", "retire"}),
+        ("quepaxa", {"migrate", "restore", "rewrap", "rotate", "retire"}),
+        ("hot_standby", {"recover", "rewrap", "retire", "migrate", "restore"}),
+    ):
+        assert {op for b, op in routes if b == backend} == allowed
+        for operation in ops.KINDS:
+            plan = dict(backend=backend, operation=operation, spec={})
+            if operation not in allowed:
+                with pytest.raises(ValueError, match="unsupported replication"):
+                    cli.implementation(plan, None)
+                continue
+            row = routes[backend, operation]
+            assert row["cohort"] == (backend == "local" and operation != "reconcile")
+            assert row["cold_rejoin"] == (
+                backend != "local" and operation not in ("recover", "retire")
+            )
+            if not row["cohort"]:
+                plan["spec"]["members"] = []
+                with pytest.raises(ValueError, match="unsupported operation scope"):
+                    cli.implementation(plan, None)
+    assert {b for b, op in routes} == set(ops.BACKENDS)
+    for operation in ("migrate", "restore", "rewrap"):
+        assert cli.ROUTES["raft", operation, ""] == cli.ROUTES["quepaxa", operation, ""]
+
+
+@pytest.mark.parametrize("backend", ops.BACKENDS)
+@pytest.mark.parametrize("operation", ops.KINDS)
+@pytest.mark.parametrize(
+    "scope",
+    [None, False, 0, "", [], {}, "unknown", "detached_voter", "portable_archive"],
+)
+def test_scope_is_unambiguous_before_opening_any_store(backend, operation, scope):
+    import encryption_operation as cli
+
+    if scope and type(scope) is str and (backend, operation, scope) in cli.ROUTES:
+        spec = dict(scope=scope, members=[])
+    else:
+        spec = dict(scope=scope)
+    with pytest.raises(ValueError, match="scope"):
+        cli.implementation(dict(backend=backend, operation=operation, spec=spec), None)
+
+
+@pytest.mark.parametrize("action", ("status", "plan", "advance"))
+def test_expired_completed_evidence_is_never_reissued(case, action):
+    owner, _, path, turn = case
+    for _ in range(8):
+        result = turn()
+        if result["finished"]:
+            break
+    assert result["phase"] == "complete"
+    receipt = path.read_bytes()
+    verified = []
+
+    def validate(report, deadline, current):
+        current()
+        assert report == result
+        verified.append(deadline)
+        if len(verified) > 1:
+            raise ValueError("external evidence expired")
+
+    owner.check_completed = validate
+    assert turn(action=action) == result
+    with pytest.raises(ValueError, match="external evidence expired"):
+        turn(action=action)
+    assert len(verified) == 2
+    assert path.read_bytes() == receipt
