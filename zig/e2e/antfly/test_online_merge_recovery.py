@@ -1465,8 +1465,11 @@ def test_owner_link_timings_are_bounded_and_group_requests_by_operation():
     )
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 @pytest.mark.parametrize("ready", [False, True])
-def test_group_leader_wait_follows_reports_with_one_deadline(monkeypatch, ready):
+def test_group_leader_wait_follows_reports_with_one_deadline(
+    monkeypatch, ready, backend
+):
     class Clock:
         now = 0.0
 
@@ -1479,8 +1482,9 @@ def test_group_leader_wait_follows_reports_with_one_deadline(monkeypatch, ready)
     clock = Clock()
     monkeypatch.setattr(backups, "time", clock)
 
-    class Cluster:
+    class Cluster(backups.ThreeByThreeBackupCluster):
         def __init__(self):
+            self.backend = backend
             self.polls = 0
             self.leaders = []
 
@@ -1488,9 +1492,17 @@ def test_group_leader_wait_follows_reports_with_one_deadline(monkeypatch, ready)
             pass
 
         def metadata_leader_id_once(self, *, request_timeout_s):
+            assert backend == "raft"
             assert 0 < request_timeout_s <= 0.5 - clock.now + 1e-9
             self.polls += 1
+            clock.sleep(0.025)
             return 1 if self.polls == 1 else 2
+
+        def quepaxa_metadata_work_owner_once(self):
+            assert backend == "quepaxa"
+            self.polls += 1
+            clock.sleep(0.025)
+            return 0 if self.polls == 1 else 1
 
         def metadata_snapshot(self, index, *, request_timeout_s):
             assert 0 < request_timeout_s <= 0.5 - clock.now + 1e-9
@@ -1510,18 +1522,14 @@ def test_group_leader_wait_follows_reports_with_one_deadline(monkeypatch, ready)
 
     cluster = Cluster()
     if ready:
-        row = backups.ThreeByThreeBackupCluster.wait_for_group_leader(
-            cluster, 7, timeout_s=0.5
-        )
+        row = cluster.wait_for_group_leader(7, timeout_s=0.5)
         assert row["leader_store_id"] == 4
         assert cluster.leaders == [0, 1, 1]
     else:
         with pytest.raises(
             AssertionError, match="group 7 has no reported leader.*leader_known.*False"
         ):
-            backups.ThreeByThreeBackupCluster.wait_for_group_leader(
-                cluster, 7, timeout_s=0.5
-            )
+            cluster.wait_for_group_leader(7, timeout_s=0.5)
         assert clock.now == pytest.approx(0.5)
         assert cluster.polls <= 6
 

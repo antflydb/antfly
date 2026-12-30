@@ -4047,13 +4047,9 @@ class ThreeByThreeBackupCluster:
                 break
             observer = catalog
             if observer is None:
-                if self.backend == "quepaxa":
-                    observer = self.quepaxa_metadata_work_owner_once()
-                else:
-                    leader = self.metadata_leader_id_once(
-                        request_timeout_s=min(1.0, remaining)
-                    )
-                    observer = None if leader is None else leader - 1
+                observer = self.metadata_work_owner_once(
+                    request_timeout_s=min(1.0, remaining)
+                )
             remaining = deadline - time.monotonic()
             if observer is not None and remaining > 0:
                 try:
