@@ -2311,6 +2311,7 @@ pub const NativeQuantTimingStats = struct {
     decoder_runtime_frame_gpu_nanos: u128 = 0,
     metal_stage_timing: MetalStageTimingSnapshot = .{},
     metal_dense_causal_hd128_dispatches: u64 = 0,
+    metal_dense_causal_prefill_sg8_dispatches: u64 = 0,
     metal_tensor_device_owned_buffers_created: u64 = 0,
     metal_tensor_device_owned_buffers_released: u64 = 0,
     metal_tensor_device_owned_live_bytes: u64 = 0,

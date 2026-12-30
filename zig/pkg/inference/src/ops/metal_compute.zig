@@ -39925,6 +39925,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
         }
         stats.metal_dense_causal_hd128_dispatches = runtime_stats.dense_causal_hd128_dispatches;
+        stats.metal_dense_causal_prefill_sg8_dispatches = runtime_stats.dense_causal_prefill_sg8_dispatches;
         stats.metal_runtime_buffer_count = runtime_stats.buffer_count +| relative_cache_buffers;
         stats.metal_runtime_total_bytes = runtime_stats.total_bytes +| relative_cache_bytes;
         stats.metal_runtime_private_bytes = runtime_stats.private_bytes +| relative_cache_bytes;
@@ -45649,6 +45650,63 @@ test "metal_compute: dense causal attention identity corrections match native" {
     }
 }
 
+test "metal_compute: dense causal attention rows do not depend on the call's row count" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 64, 128 }) |head_dim| {
+        const short = try denseCausalMetalRows(allocator, 33, head_dim);
+        defer allocator.free(short);
+        const long = try denseCausalMetalRows(allocator, 300, head_dim);
+        defer allocator.free(long);
+        // Causal rows see only earlier keys: the first 33 rows of the longer
+        // call equal the shorter call's bit for bit.
+        try std.testing.expectEqualSlices(f32, short, long[0..short.len]);
+    }
+}
+
+fn denseCausalMetalRows(allocator: std.mem.Allocator, q_len: usize, head_dim: usize) ![]f32 {
+    const num_heads: usize = 16;
+    const num_kv_heads: usize = 8;
+    const hidden_q = num_heads * head_dim;
+    const hidden_kv = num_kv_heads * head_dim;
+    var metal_ws = testMetalWeightStoreInit(allocator);
+    defer metal_ws.lazy_weights.deinit(allocator);
+    var metal_compute = try MetalCompute.init(allocator, &metal_ws, null);
+    defer metal_compute.deinit();
+    var metal_cb = metal_compute.computeBackend();
+    const q_data = try allocator.alloc(f32, q_len * hidden_q);
+    defer allocator.free(q_data);
+    const k_data = try allocator.alloc(f32, q_len * hidden_kv);
+    defer allocator.free(k_data);
+    const v_data = try allocator.alloc(f32, q_len * hidden_kv);
+    defer allocator.free(v_data);
+    for (q_data, 0..) |*value, idx| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 13) % 41)) - 20)) / 19.0;
+    for (k_data, 0..) |*value, idx| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 7) % 31)) - 15)) / 13.0;
+    for (v_data, 0..) |*value, idx| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 11) % 37)) - 18)) / 17.0;
+    const q_shape = [_]i32{ @intCast(q_len), @intCast(hidden_q) };
+    const kv_shape = [_]i32{ @intCast(q_len), @intCast(hidden_kv) };
+    const metal_q = try metal_cb.fromFloat32Shape(q_data, &q_shape);
+    defer metal_cb.free(metal_q);
+    const metal_k = try metal_cb.fromFloat32Shape(k_data, &kv_shape);
+    defer metal_cb.free(metal_k);
+    const metal_v = try metal_cb.fromFloat32Shape(v_data, &kv_shape);
+    defer metal_cb.free(metal_v);
+    try std.testing.expect(try metal_cb.decoderRuntimeBeginFrame());
+    defer metal_cb.decoderRuntimeCancelFrame() catch {};
+    const device_q = (try MetalCompute.makeDeviceResident(&metal_cb, metal_q)).?;
+    defer metal_cb.free(device_q);
+    const device_k = (try MetalCompute.makeDeviceResident(&metal_cb, metal_k)).?;
+    defer metal_cb.free(device_k);
+    const device_v = (try MetalCompute.makeDeviceResident(&metal_cb, metal_v)).?;
+    defer metal_cb.free(device_v);
+    const attention: ops.AttentionContext = .{ .mode = .dense_causal, .total_sequence_len = q_len, .query_sequence_len = q_len, .kv_sequence_len = q_len };
+    const out = try metal_cb.gqaPagedAttention(device_q, device_k, device_v, null, attention, 1, num_heads, num_kv_heads, head_dim);
+    defer metal_cb.free(out);
+    try metal_cb.decoderRuntimeSubmitAndWaitFrame();
+    return metal_cb.toFloat32(out, allocator);
+}
+
 fn expectDenseCausalAttentionMatchesNative(q_len: usize, head_dim: usize, tolerance: f32, uniform_scores: bool) !void {
     const allocator = std.testing.allocator;
     const num_heads: usize = 4;
@@ -45716,13 +45774,18 @@ fn expectDenseCausalAttentionMatchesNative(q_len: usize, head_dim: usize, tolera
     defer metal_cb.free(device_k);
     const device_v = (try MetalCompute.makeDeviceResident(&metal_cb, metal_v)).?;
     defer metal_cb.free(device_v);
-    const before_dispatches = metal_cb.debugTimingSnapshot().provider.metal_dense_causal_hd128_dispatches;
+    const before = metal_cb.debugTimingSnapshot().provider;
     const metal_out = try metal_cb.gqaPagedAttention(device_q, device_k, device_v, null, attention, 1, num_heads, num_kv_heads, head_dim);
     defer metal_cb.free(metal_out);
     try metal_cb.decoderRuntimeSubmitAndWaitFrame();
-    const after_dispatches = metal_cb.debugTimingSnapshot().provider.metal_dense_causal_hd128_dispatches;
-    const expect_specialized = head_dim == 128 and q_len >= 16;
-    try std.testing.expectEqual(before_dispatches + @as(u64, if (expect_specialized) 1 else 0), after_dispatches);
+    const after = metal_cb.debugTimingSnapshot().provider;
+    // F16-staged calls (16 or more rows, head width at most 128) take the
+    // prefill attention description at the widths it covers.
+    const staged = q_len >= 16 and head_dim <= 128;
+    const expect_prefill = staged and (head_dim == 64 or head_dim == 96 or head_dim == 128);
+    const expect_specialized = staged and !expect_prefill and head_dim == 128;
+    try std.testing.expectEqual(before.metal_dense_causal_prefill_sg8_dispatches + @as(u64, if (expect_prefill) 1 else 0), after.metal_dense_causal_prefill_sg8_dispatches);
+    try std.testing.expectEqual(before.metal_dense_causal_hd128_dispatches + @as(u64, if (expect_specialized) 1 else 0), after.metal_dense_causal_hd128_dispatches);
     const native_out = try native_cb.gqaPagedAttention(native_q, native_k, native_v, null, attention, 1, num_heads, num_kv_heads, head_dim);
     defer native_cb.free(native_out);
 

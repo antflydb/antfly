@@ -2883,6 +2883,7 @@ typedef struct antfly_metal_decode_runtime {
     uint64_t florence_window_sdpa_dispatches;
     uint64_t qwen3vl_vision_flash_q32_dispatches;
     uint64_t dense_causal_hd128_dispatches;
+    uint64_t dense_causal_prefill_sg8_dispatches;
     uint64_t q6_k_linear_reduce;
     uint64_t q6_k_linear_reduce_rows_1;
     uint64_t q6_k_linear_reduce_rows_2_8;
@@ -3888,6 +3889,7 @@ typedef struct antfly_metal_decode_runtime_memory_stats {
     uint64_t florence_window_sdpa_dispatches;
     uint64_t qwen3vl_vision_flash_q32_dispatches;
     uint64_t dense_causal_hd128_dispatches;
+    uint64_t dense_causal_prefill_sg8_dispatches;
     uint64_t q6_k_linear_reduce;
     uint64_t q6_k_linear_reduce_rows_1;
     uint64_t q6_k_linear_reduce_rows_2_8;
@@ -49019,6 +49021,60 @@ static int antfly_metal_apply_attention_f32_device(
                     v_buffer, v_offset, stage_v, stage_v_offset, &convert_params);
                 [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
+            // Causal self-attention over the staged contiguous F16 K/V is the
+            // prefill attention description's shape (one contiguous block from
+            // token zero): eight query rows per simdgroup and no threadgroup
+            // barriers in the key walk, the schedule paged prefill takes.
+            if (use_f16kv) {
+                const antfly_metal_paged_attention_params prefill_params = {
+                    .q_len = (uint32_t)q_len,
+                    .kv_tokens = (uint32_t)kv_len,
+                    .num_heads = (uint32_t)num_heads,
+                    .num_kv_heads = (uint32_t)num_kv_heads,
+                    .head_dim = (uint32_t)head_dim,
+                    .key_row_bytes = (uint32_t)(num_kv_heads * head_dim * sizeof(uint16_t)),
+                    .base_key_row_bytes = (uint32_t)(num_kv_heads * head_dim * sizeof(uint16_t)),
+                    .query_position_offset = 0u,
+                    .kv_position_offset = 0u,
+                    .sliding_window = 0u,
+                    .v_row_stride = (uint32_t)(num_kv_heads * head_dim),
+                    .page_size = (uint32_t)kv_len,
+                    .block_count = 1u,
+                    .contiguous_base_token = 0u,
+                    .contiguous_blocks = 1u,
+                    .format = 3u,
+                    .v_element_bytes = 2u,
+                    .has_sinks = 0u,
+                    .softcap = 0.0f,
+                    .swa_scan_clamp = 0u,
+                };
+                id<MTLComputePipelineState> prefill_pipeline = antfly_metal_prefill_sg8_pipeline(runtime, &prefill_params, 0.0f, NULL);
+                if (prefill_pipeline != nil) {
+                    const uint32_t block_table = 0u;
+                    const float zero_sink = 0.0f;
+                    const uint32_t no_spans = 0u;
+                    runtime->dense_causal_prefill_sg8_dispatches += 1;
+                    antfly_metal_set_compute_pipeline(encoder, prefill_pipeline);
+                    [encoder setBuffer:q_buffer offset:q_offset atIndex:0];
+                    [encoder setBuffer:stage_k offset:stage_k_offset atIndex:1];
+                    [encoder setBuffer:stage_v offset:stage_v_offset atIndex:2];
+                    [encoder setBytes:&block_table length:sizeof(block_table) atIndex:3];
+                    [encoder setBytes:&zero_sink length:sizeof(zero_sink) atIndex:4];
+                    [encoder setBuffer:output_buffer offset:output_offset atIndex:5];
+                    [encoder setBytes:&prefill_params length:sizeof(prefill_params) atIndex:6];
+                    [encoder setBytes:&no_spans length:sizeof(no_spans) atIndex:7];
+                    [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
+                    const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
+                    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+                    antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
+                    if (frame_owned) {
+                        antfly_metal_commit(command_buffer);
+                        antfly_metal_wait(command_buffer);
+                        return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -13;
+                    }
+                    return 0;
+                }
+            }
             const BOOL use_gqa2 = (use_f16kv &&
                 runtime->attention_f32_dense_sg_q16_f16kv_gqa2_pipeline != nil &&
                 num_heads == 2u * num_kv_heads);
@@ -85260,6 +85316,7 @@ int antfly_metal_decode_runtime_memory_snapshot(
     snapshot->florence_window_sdpa_dispatches = runtime->florence_window_sdpa_dispatches;
     snapshot->qwen3vl_vision_flash_q32_dispatches = runtime->qwen3vl_vision_flash_q32_dispatches;
     snapshot->dense_causal_hd128_dispatches = runtime->dense_causal_hd128_dispatches;
+    snapshot->dense_causal_prefill_sg8_dispatches = runtime->dense_causal_prefill_sg8_dispatches;
     snapshot->q6_k_linear_reduce = runtime->q6_k_linear_reduce;
     snapshot->q6_k_linear_reduce_rows_1 = runtime->q6_k_linear_reduce_rows_1;
     snapshot->q6_k_linear_reduce_rows_2_8 = runtime->q6_k_linear_reduce_rows_2_8;
