@@ -3186,6 +3186,16 @@ and `finetune/lora_merge.zig`), the Metal trainer
 (`test_cuda_inkling2_decoder.zig`, `test_cuda_inkling2_backward_readout.zig`,
 `finetune/qat_cuda_test.zig`).
 
+Required before the resident sessions go (user decision, 2026-12-30): the
+resident CUDA session's attention-match KV compaction (pairs, FP8 and
+SnapKV; `ops/cuda/attention_match_pairs.zig`, `hybrid_paged_kv.zig`) is an
+in-progress feature to be ported to the ops session, not dropped. The ops
+`Sequence` already keeps its KV in the shared hybrid paged layout
+(`runtime/kv/hybrid_paged.zig`, page tables per full and sliding group, one
+backend plane pair per slot), the layout the resident compaction edits, so
+compaction can rewrite pages and the tables `pagedRelativeAttention` reads;
+it is ordered after the decode and image gaps.
+
 RESULTS-PENDING
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
