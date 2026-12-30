@@ -19,6 +19,8 @@
 //! Optional attestations use pinned metadata authority and the applying lease.
 //! Metadata must still independently validate publication authority.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const publication = @import("../../metadata/relational_index/publication.zig");
 const calls = @import("../../system_catalog/server_call.zig");
@@ -1141,7 +1143,7 @@ pub const ClaimRequest = struct {
     }
 
     pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !ClaimRequest {
-        const wire = try std.json.innerParse(struct { table_id: u64, group_id: u64, id: [16]u8, claims: ?native.ClaimCommand.BoundedClaims = null, closure: ?source_delivery.Request = null, consume: ?ConsumptionRequest = null }, alloc, source, options);
+        const wire = try record_reader.innerParse(struct { table_id: u64, group_id: u64, id: [16]u8, claims: ?native.ClaimCommand.BoundedClaims = null, closure: ?source_delivery.Request = null, consume: ?ConsumptionRequest = null }, alloc, source, options);
         if (wire.consume != null and (wire.claims != null or wire.closure != null)) return error.UnexpectedToken;
         return .{ .table_id = wire.table_id, .group_id = wire.group_id, .id = wire.id, .claims = if (wire.claims) |values| values.items else &.{}, .closure = wire.closure, .consume = wire.consume };
     }
@@ -1602,7 +1604,7 @@ pub fn claimStep(alloc: std.mem.Allocator, source: anytype, metadata: anytype, t
     var group_count: usize = 0;
     if (request.closure) |closure| {
         for (closure.targets.items, groups[0..closure.targets.items.len]) |target, *group| group.* = target.signed.outcome.binding.fence.owner_group_id;
-        std.mem.sort(u64, groups[0..closure.targets.items.len], {}, std.sort.asc(u64));
+        stable_sort.sort(u64, groups[0..closure.targets.items.len], {}, std.sort.asc(u64));
         for (groups[0..closure.targets.items.len]) |group| if (group_count == 0 or groups[group_count - 1] != group) {
             groups[group_count] = group;
             group_count += 1;
@@ -1624,7 +1626,7 @@ pub fn claimStep(alloc: std.mem.Allocator, source: anytype, metadata: anytype, t
         const bytes = try metadata.systemCatalog(alloc, authority, calls.Call{ .relational_index_source_accept_status = query });
         defer alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidPrivateIndexClaimReceipt;
-        var status = try std.json.parseFromSlice(delivery_journal.Status, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var status = try record_reader.parseFromSlice(delivery_journal.Status, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         defer status.deinit();
         try context.ensureActive();
         if (!std.meta.eql(status.value.query, query) or status.value.replication_pending) return error.InvalidPrivateIndexClaimReceipt;
@@ -2024,7 +2026,7 @@ fn decisionForAuthority(alloc: std.mem.Allocator, metadata: anytype, request: pu
     const bytes = try metadata.systemCatalog(alloc, authority, calls.Call{ .relational_index_owner_decision = request });
     defer alloc.free(bytes);
     if (bytes.len == 0 or bytes.len > publication.max_command_bytes) return error.InvalidGenerationPublication;
-    var parsed = try std.json.parseFromSlice(publication.OwnerDecision, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromSlice(publication.OwnerDecision, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     try parsed.value.requireRequest(request);
     if (parsed.value.owner.owner.authority != expected) return error.UnsupportedNativeIndexOwner;
@@ -2404,7 +2406,7 @@ const TestDriver = struct {
     fn parsed(comptime T: type, alloc: std.mem.Allocator, value: T) !std.json.Parsed(T) {
         const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(encoded);
-        return std.json.parseFromSlice(T, alloc, encoded, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(T, alloc, encoded, .{ .allocate = .alloc_always });
     }
 
     pub fn nativeIndexOwnerState(self: *TestDriver, alloc: std.mem.Allocator, _: u64, _: []const u8, _: native.Identity, _: operation.RequestContext) !std.json.Parsed(?jobs.Binding) {
@@ -4003,7 +4005,7 @@ fn testHybridResponse(result: Result, request: Request, root: local.storage_db_r
     const a = std.testing.allocator;
     const bytes = try std.json.Stringify.valueAlloc(a, try enrolled.response(), .{});
     defer a.free(bytes);
-    var wire = try std.json.parseFromSlice(ControlResponse, a, bytes, .{});
+    var wire = try record_reader.parseFromSlice(ControlResponse, a, bytes, .{});
     defer wire.deinit();
     try wire.value.validate(request);
     if (wire.value == .source) {

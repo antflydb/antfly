@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly_client = @import("antfly-client");
 const httpx = antfly_client.httpx;
 const cli = @import("mod.zig");
@@ -796,7 +797,7 @@ const StageFields = struct {
 };
 
 fn parseJsonLeaky(comptime T: type, a: std.mem.Allocator, flag: []const u8, raw: []const u8) T {
-    return std.json.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
+    return record_reader.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
         cli.argumentError("invalid JSON for {s}: {}", .{ flag, err });
     };
 }
@@ -816,7 +817,7 @@ fn buildFullTextSearchValue(allocator: std.mem.Allocator, query: []const u8) std
 }
 
 fn parseJsonArg(comptime T: type, allocator: std.mem.Allocator, flag: []const u8, raw: []const u8) std.json.Parsed(T) {
-    return std.json.parseFromSlice(T, allocator, raw, .{
+    return record_reader.parseFromSlice(T, allocator, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch |err| {

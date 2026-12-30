@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -160,7 +161,7 @@ pub const FsStore = struct {
             const version = std.fmt.parseInt(u64, stem, 10) catch continue;
             try versions.append(alloc, version);
         }
-        std.mem.sort(u64, versions.items, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, versions.items, {}, std.sort.asc(u64));
         return try versions.toOwnedSlice(alloc);
     }
 

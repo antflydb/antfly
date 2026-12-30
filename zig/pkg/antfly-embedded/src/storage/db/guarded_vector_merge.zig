@@ -17,6 +17,7 @@
 //! document mutation and producer activity before pinning, then require
 //! ordinary certified snapshot proof adoption on the receiver.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const inventory = @import("artifact_inventory.zig");
 const publication = @import("artifact_publication.zig");
 const obligations = @import("artifact_producer_obligations.zig");
@@ -29,7 +30,7 @@ const types = @import("types.zig");
 pub fn supports(alloc: std.mem.Allocator, configs: []const types.IndexConfig, raw: []const u8) !bool {
     if (raw.len == 0) return false;
     const catalog = @import("catalog/enrichment_catalog.zig");
-    const producers = try std.json.parseFromSlice([]const catalog.EnrichmentConfig, alloc, raw, .{});
+    const producers = try record_reader.parseFromSlice([]const catalog.EnrichmentConfig, alloc, raw, .{});
     defer producers.deinit();
     var pending: std.StringHashMapUnmanaged(catalog.EnrichmentConfig) = .empty;
     defer pending.deinit(alloc);
@@ -58,7 +59,7 @@ pub fn supports(alloc: std.mem.Allocator, configs: []const types.IndexConfig, ra
             // catalog. Require its complete semantic definition, with no
             // extra producers or references to other artifact namespaces.
             const entry = pending.fetchRemove(cfg.name) orelse return false;
-            const inline_config = try std.json.parseFromSlice(struct {
+            const inline_config = try record_reader.parseFromSlice(struct {
                 semantic_producer: []const u8 = "",
             }, alloc, cfg.config_json, .{ .ignore_unknown_fields = true });
             defer inline_config.deinit();

@@ -298,9 +298,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     };
 
     var hello_buf: [4096]u8 = undefined;
-    const cleartext_header = switch (options.key_exchange_policy) {
-        inline else => |policy| clientHello(policy, &hello_buf, &key_share, options, host_len),
-    };
+    const cleartext_header = clientHello(options.key_exchange_policy, &hello_buf, &key_share, options, host_len);
 
     {
         var iovecs: [2][]const u8 = .{ cleartext_header, host };
@@ -1526,10 +1524,10 @@ test "HTTP ALPN requires one exact offered selection" {
     try std.testing.expectError(error.TlsIllegalParameter, selectHttp11(true, &selected, http11_list));
 }
 
-fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyShare, options: Options, host_len: u16) []const u8 {
-    const client_hello_rand = options.entropy[0..32].*;
-    const legacy_session_id = options.entropy[32..64].*;
-    const extensions_payload = tls.extension(.supported_versions, array(u8, tls.ProtocolVersion, if (policy == .compatible) .{ .tls_1_3, .tls_1_2 } else .{.tls_1_3})) ++ tls.extension(.signature_algorithms, array(u16, tls.SignatureScheme, if (comptime policy.requiresMldsa87()) .{mldsa87} else .{
+// Only the small capability prefix depends on the policy at comptime.
+// Keep the large public keys out of array concatenations in Debug builds.
+fn helloCapabilities(comptime policy: KeyExchangePolicy) []const u8 {
+    return comptime &(tls.extension(.supported_versions, array(u8, tls.ProtocolVersion, if (policy == .compatible) .{ .tls_1_3, .tls_1_2 } else .{.tls_1_3})) ++ tls.extension(.signature_algorithms, array(u16, tls.SignatureScheme, if (policy.requiresMldsa87()) .{mldsa87} else .{
         .ecdsa_secp256r1_sha256,
         .ecdsa_secp384r1_sha384,
         .rsa_pkcs1_sha256,
@@ -1549,20 +1547,69 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
         .require_mlkem1024, .require_mlkem1024_mldsa87 => .{secp384r1_mlkem1024},
     })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
         .psk_dhe_ke,
-    })) ++ tls.extension(.key_share, array(
-        u16,
-        u8,
-        (if (comptime !policy.requiresMlKem1024()) int(u16, @backingInt(tls.NamedGroup.x25519_ml_kem768)) ++
-            array(u16, u8, key_share.ml_kem768_kp.public_key.toBytes() ++ key_share.x25519_kp.public_key) else .{}) ++
-            int(u16, @backingInt(secp384r1_mlkem1024)) ++
-            array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1() ++ key_share.ml_kem1024_kp.public_key.toBytes()) ++
-            (if (comptime policy.offersClassical()) int(u16, @backingInt(tls.NamedGroup.secp256r1)) ++
-                array(u16, u8, key_share.secp256r1_kp.public_key.toUncompressedSec1()) ++
-                int(u16, @backingInt(tls.NamedGroup.secp384r1)) ++
-                array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1()) ++
-                int(u16, @backingInt(tls.NamedGroup.x25519)) ++
-                array(u16, u8, key_share.x25519_kp.public_key) else .{}),
-    ));
+    })));
+}
+
+const HelloBuffer = struct {
+    buf: *[4096]u8,
+    pos: usize = 0,
+
+    fn append(self: *@This(), bytes: []const u8) void {
+        // The hostname is sent separately. Only fixed protocol fields and
+        // library-defined key encodings occupy this buffer.
+        if (self.pos + bytes.len > self.buf.len) @panic("TLS ClientHello exceeds fixed buffer");
+        @memcpy(self.buf[self.pos..][0..bytes.len], bytes);
+        self.pos += bytes.len;
+    }
+
+    fn share(self: *@This(), group: tls.NamedGroup, first: []const u8, second: []const u8) void {
+        self.append(&int(u16, @backingInt(group)));
+        self.append(&int(u16, @intCast(first.len + second.len)));
+        self.append(first);
+        self.append(second);
+    }
+
+    fn length(self: *@This(), comptime T: type, offset: usize, total_len: usize) void {
+        const width = @bitSizeOf(T) / 8;
+        std.mem.writeInt(T, self.buf[offset..][0..width], @intCast(total_len - offset - width), .big);
+    }
+};
+
+fn clientHello(policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyShare, options: Options, host_len: u16) []const u8 {
+    const capabilities = switch (policy) {
+        inline else => |selected| helloCapabilities(selected),
+    };
+    var out = HelloBuffer{ .buf = buf };
+    out.append(&(.{@backingInt(tls.ContentType.handshake)} ++ int(u16, @backingInt(tls.ProtocolVersion.tls_1_0))));
+    const record_len = out.pos;
+    out.pos += 2;
+    out.append(&.{@backingInt(tls.HandshakeType.client_hello)});
+    const handshake_len = out.pos;
+    out.pos += 3;
+    out.append(&int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)));
+    out.append(options.entropy[0..32]);
+    out.append(&.{32});
+    out.append(options.entropy[32..64]);
+    out.append(&cipher_suites);
+    out.append(&array(u8, tls.CompressionMethod, .{.null}));
+    const extensions_len = out.pos;
+    out.pos += 2;
+    out.append(capabilities);
+    out.append(&int(u16, @backingInt(tls.ExtensionType.key_share)));
+    const key_extension_len = out.pos;
+    out.pos += 4; // Extension length and length of the vector inside it.
+    if (!policy.requiresMlKem1024()) {
+        out.share(.x25519_ml_kem768, &key_share.ml_kem768_kp.public_key.toBytes(), &key_share.x25519_kp.public_key);
+    }
+    const p384 = key_share.secp384r1_kp.public_key.toUncompressedSec1();
+    out.share(secp384r1_mlkem1024, &p384, &key_share.ml_kem1024_kp.public_key.toBytes());
+    if (policy.offersClassical()) {
+        out.share(.secp256r1, &key_share.secp256r1_kp.public_key.toUncompressedSec1(), &.{});
+        out.share(.secp384r1, &p384, &.{});
+        out.share(.x25519, &key_share.x25519_kp.public_key, &.{});
+    }
+    out.length(u16, key_extension_len, out.pos);
+    out.length(u16, key_extension_len + 2, out.pos);
     const server_name_extension = int(u16, @backingInt(tls.ExtensionType.server_name)) ++
         int(u16, 2 + 1 + 2 + host_len) ++ // byte length of this extension payload
         int(u16, 1 + 2 + host_len) ++ // server_name_list byte count
@@ -1575,35 +1622,15 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
 
     const alpn = if (options.offer_http11) &http11_extension else &[_]u8{};
     const suffix_len = alpn.len + server_name_extension_len;
-    const extensions_header = int(u16, @intCast(extensions_payload.len + suffix_len)) ++ extensions_payload;
 
-    const client_hello =
-        int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
-        client_hello_rand ++
-        [1]u8{32} ++ legacy_session_id ++
-        cipher_suites ++
-        array(u8, tls.CompressionMethod, .{.null}) ++
-        extensions_header;
-
-    const out_handshake = .{@backingInt(tls.HandshakeType.client_hello)} ++
-        int(u24, @intCast(client_hello.len + suffix_len)) ++
-        client_hello;
-
-    const cleartext_header_buf = .{@backingInt(tls.ContentType.handshake)} ++
-        int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++
-        int(u16, @intCast(out_handshake.len + suffix_len)) ++
-        out_handshake;
-    comptime std.debug.assert(cleartext_header_buf.len + http11_extension.len + server_name_extension.len <= 4096);
-    var pos: usize = cleartext_header_buf.len;
-    @memcpy(buf[0..pos], &cleartext_header_buf);
-    @memcpy(buf[pos..][0..alpn.len], alpn);
-    pos += alpn.len;
-    if (options.host == .explicit) {
-        // The hostname follows in the caller's separate write and transcript update.
-        @memcpy(buf[pos..][0..server_name_extension.len], &server_name_extension);
-        pos += server_name_extension.len;
-    }
-    return buf[0..pos];
+    const total_len = out.pos + suffix_len;
+    out.length(u16, extensions_len, total_len);
+    out.length(u24, handshake_len, total_len);
+    out.length(u16, record_len, total_len);
+    out.append(alpn);
+    // The hostname follows in the caller's separate write and transcript update.
+    if (options.host == .explicit) out.append(&server_name_extension);
+    return buf[0..out.pos];
 }
 
 test "HTTP ALPN preserves ClientHello framing with and without SNI" {
@@ -1612,23 +1639,33 @@ test "HTTP ALPN preserves ClientHello framing with and without SNI" {
     var buf: [4096]u8 = undefined;
     for ([_][]const u8{ "", "localhost" }) |host| {
         for ([_]bool{ false, true }) |offer| {
-            const hello = clientHello(.require_mlkem1024_mldsa87, &buf, &share, .{
-                .entropy = &entropy,
-                .realtime_now = .now(std.testing.io, .real),
-                .read_buffer = &.{},
-                .write_buffer = &.{},
-                .host = if (host.len == 0) .no_verification else .{ .explicit = host },
-                .ca = .no_verification,
-                .offer_http11 = offer,
-            }, @intCast(host.len));
-            const len = hello.len + host.len;
-            try std.testing.expectEqual(len - 5, std.mem.readInt(u16, hello[3..5], .big));
-            try std.testing.expectEqual(len - 9, std.mem.readInt(u24, hello[6..9], .big));
-            // Version, random, length-prefixed session ID, suites and compression.
-            const ext = 9 + 2 + 32 + 33 + cipher_suites.len + 2;
-            try std.testing.expectEqual(len - ext - 2, std.mem.readInt(u16, hello[ext..][0..2], .big));
-            const trailer = if (host.len != 0) @as(usize, 9) else 0;
-            try std.testing.expectEqual(offer, std.mem.endsWith(u8, hello[0 .. hello.len - trailer], "\x00\x10\x00\x0b\x00\x09\x08http/1.1"));
+            for (std.meta.tags(KeyExchangePolicy)) |policy| {
+                const options: Options = .{
+                    .entropy = &entropy,
+                    .realtime_now = .now(std.testing.io, .real),
+                    .read_buffer = &.{},
+                    .write_buffer = &.{},
+                    .host = if (host.len == 0) .no_verification else .{ .explicit = host },
+                    .ca = .no_verification,
+                    .offer_http11 = offer,
+                };
+                const hello = clientHello(policy, &buf, &share, options, @intCast(host.len));
+                const len = hello.len + host.len;
+                try std.testing.expectEqual(len - 5, std.mem.readInt(u16, hello[3..5], .big));
+                try std.testing.expectEqual(len - 9, std.mem.readInt(u24, hello[6..9], .big));
+                // Version, random, length-prefixed session ID, suites and compression.
+                const ext = 9 + 2 + 32 + 33 + cipher_suites.len + 2;
+                try std.testing.expectEqual(len - ext - 2, std.mem.readInt(u16, hello[ext..][0..2], .big));
+                const shares = ext + 2 + switch (policy) {
+                    inline else => |selected| helloCapabilities(selected).len,
+                };
+                try std.testing.expectEqual(@backingInt(tls.ExtensionType.key_share), std.mem.readInt(u16, hello[shares..][0..2], .big));
+                const vector_len = std.mem.readInt(u16, hello[shares + 4 ..][0..2], .big);
+                try std.testing.expectEqual(vector_len + 2, std.mem.readInt(u16, hello[shares + 2 ..][0..2], .big));
+                const trailer = if (host.len != 0) @as(usize, 9) else 0;
+                try std.testing.expectEqual(hello.len, shares + 6 + vector_len + trailer + @as(usize, if (offer) http11_extension.len else 0));
+                try std.testing.expectEqual(offer, std.mem.endsWith(u8, hello[0 .. hello.len - trailer], "\x00\x10\x00\x0b\x00\x09\x08http/1.1"));
+            }
         }
     }
 }

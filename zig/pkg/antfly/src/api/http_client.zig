@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const record_json = @import("antfly-json").internal;
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const platform_time = @import("antfly_platform").time;
 const ant_json = @import("antfly-json");
@@ -48,7 +50,7 @@ const transition_control_rpc_timeout_ms: u32 = 5_000;
 const index_activation_rpc_timeout_ms: u32 = 1_000;
 
 fn parseJsonBody(comptime T: type, alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(T) {
-    return try std.json.parseFromSlice(T, alloc, body, .{});
+    return try record_json.parseFromSlice(T, alloc, body, .{});
 }
 
 fn isUriUnreserved(ch: u8) bool {
@@ -288,7 +290,7 @@ fn tableMutationOutcome(alloc: std.mem.Allocator, status: u16, body: []const u8)
     if (status == 200 or status == 204) return .applied;
     if (status != 202) return error.UnexpectedHttpStatus;
     const Wire = struct { status: []const u8 };
-    var parsed = std.json.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch
+    var parsed = record_reader.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return .committed_unknown;
     defer parsed.deinit();
     if (std.mem.eql(u8, parsed.value.status, "committed_visibility_pending"))
@@ -603,7 +605,7 @@ pub const ApiHttpClient = struct {
         if (self.relation_owner_route) |fence| if (request.header(route_metadata_api.catalog_route_fence_header) == null) {
             if (!internal_service_auth.requestTargetsInternalApi(request.uri)) return error.Forbidden;
             try headers.appendSlice(a, request.headers);
-            try headers.append(a, .{ .name = route_metadata_api.catalog_route_fence_header, .value = try std.json.Stringify.valueAlloc(a, fence, .{}) });
+            try headers.append(a, .{ .name = route_metadata_api.catalog_route_fence_header, .value = try record_json.valueAlloc(a, fence, .{}) });
             if (request.header(route_metadata_api.catalog_route_deadline_ms_header) == null) {
                 const budget = @max(@as(u32, 1), @min(request.timeout_ms orelse route_metadata_api.catalog_route_default_deadline_ms, route_metadata_api.catalog_route_max_deadline_ms));
                 try headers.append(a, .{ .name = route_metadata_api.catalog_route_deadline_ms_header, .value = try std.fmt.allocPrint(a, "{d}", .{budget}) });
@@ -693,7 +695,7 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        return try std.json.parseFromSlice(cluster.ClusterStatus, self.alloc, resp.body, .{ .allocate = .alloc_always });
+        return try record_json.parseFromSlice(cluster.ClusterStatus, self.alloc, resp.body, .{ .allocate = .alloc_always });
     }
 
     pub fn fetchDataRaftBatchProtocolVersion(
@@ -720,7 +722,7 @@ pub const ApiHttpClient = struct {
             "{\"data_raft_batch_protocol_version\":99,\"artifact_effect_protocol\":1}",
             std.fmt.comptimePrint("{{\"data_raft_batch_protocol_version\":31,\"statement_v1\":{d}}}", .{current}),
         }, 0..) |body, i| {
-            const parsed = try std.json.parseFromSlice(DataRaftCapabilities, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
+            const parsed = try record_json.parseFromSlice(DataRaftCapabilities, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try std.testing.expectEqual(if (i == 4) current else @as(u16, @intFromBool(i == 2)), parsed.value.statement_v1);
             try std.testing.expectEqual(@as(u16, @intFromBool(i == 3)), parsed.value.artifact_effect_protocol);
@@ -744,7 +746,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
         const Parsed = DataRaftCapabilities;
-        const parsed = try std.json.parseFromSlice(Parsed, self.alloc, resp.body, .{
+        const parsed = try record_json.parseFromSlice(Parsed, self.alloc, resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -906,7 +908,7 @@ pub const ApiHttpClient = struct {
         };
         const route_header = if (options.catalog_route_fence) |fence| encoded: {
             if (fence.route.group_id != group_id) return error.IdentityNamespaceMismatch;
-            break :encoded try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+            break :encoded try record_json.valueAlloc(self.alloc, fence, .{});
         } else null;
         defer if (route_header) |value| self.alloc.free(value);
         var headers: [5]http_common.RequestHeader = undefined;
@@ -1073,7 +1075,7 @@ pub const ApiHttpClient = struct {
             // An old reader's ordinary document is never accepted as a typed
             // observation. The private envelope preserves exact document bytes.
             const Typed = struct { json: []const u8, json_null_fields: []const []const u8 };
-            var typed = std.json.parseFromSlice(Typed, self.alloc, resp.body, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidResponse;
+            var typed = record_json.parseFromSlice(Typed, self.alloc, resp.body, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidResponse;
             defer typed.deinit();
             try TypedLookup.requireCanonical(typed.value.json, typed.value.json_null_fields);
             const flags = try db_mod.types.cloneJsonNullFields(self.alloc, typed.value.json_null_fields);
@@ -1213,7 +1215,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         try @import("restore_owner_contract.zig").validateRequestSize(body.len);
         const control: backup_contract.BackupOperationControl = .{ .deadline_ns = context.deadline_ns orelse (platform_time.monotonicNs() + 30 * std.time.ns_per_s), .cancellation = context.cancellation };
@@ -1235,7 +1237,7 @@ pub const ApiHttpClient = struct {
             404 => return error.RestoreValidationPending,
             else => return error.UnexpectedHttpStatus,
         }
-        const parsed = try std.json.parseFromSlice(@import("restore_owner.zig").Response, self.alloc, response.body, .{});
+        const parsed = try record_json.parseFromSlice(@import("restore_owner.zig").Response, self.alloc, response.body, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1250,7 +1252,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > 4096) return error.InvalidRestoreStaging;
         const control: backup_contract.BackupOperationControl = .{ .deadline_ns = context.deadline_ns orelse (platform_time.monotonicNs() + 30 * std.time.ns_per_s), .cancellation = context.cancellation };
@@ -1264,7 +1266,7 @@ pub const ApiHttpClient = struct {
             404, 503 => return error.RestoreValidationPending,
             else => return error.UnexpectedHttpStatus,
         }
-        const parsed = try std.json.parseFromSlice(@import("restore_parent_activation.zig").Response, self.alloc, response.body, .{});
+        const parsed = try record_json.parseFromSlice(@import("restore_parent_activation.zig").Response, self.alloc, response.body, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1279,7 +1281,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > 4096) return error.InvalidGenerationPublication;
         const control: backup_contract.BackupOperationControl = .{ .deadline_ns = context.deadline_ns orelse (platform_time.monotonicNs() + 30 * std.time.ns_per_s), .cancellation = context.cancellation };
@@ -1296,7 +1298,7 @@ pub const ApiHttpClient = struct {
             404, 503 => return error.GenerationAdmissionPending,
             else => return error.UnexpectedHttpStatus,
         }
-        const parsed = try std.json.parseFromSlice(Response, self.alloc, response.body, .{});
+        const parsed = try record_json.parseFromSlice(Response, self.alloc, response.body, .{});
         defer parsed.deinit();
         try parsed.value.validate(request);
         return parsed.value;
@@ -1342,7 +1344,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > preparation.max_request_bytes) return error.TransactionTooLarge;
         const control: backup_contract.BackupOperationControl = .{ .deadline_ns = context.deadline_ns orelse platform_time.monotonicNs() +| preparation.max_budget_ms * std.time.ns_per_ms, .cancellation = context.cancellation };
@@ -1433,7 +1435,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > (if (claims) native.max_claim_wire_bytes else execution.max_control_request_bytes)) return error.TransactionTooLarge;
         const control: backup_contract.BackupOperationControl = .{ .deadline_ns = context.deadline_ns orelse (platform_time.monotonicNs() + 30 * std.time.ns_per_s), .cancellation = context.cancellation };
@@ -1461,7 +1463,7 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
         if (response.body.len == 0) return invalid_receipt;
-        var parsed = std.json.parseFromSlice(if (claims) execution.ClaimResponse else execution.ControlResponse, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return switch (err) {
+        var parsed = record_json.parseFromSlice(if (claims) execution.ClaimResponse else execution.ControlResponse, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return switch (err) {
             error.OutOfMemory => err,
             else => invalid_receipt,
         };
@@ -1484,7 +1486,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > 4096) return error.InvalidRowPolicyPublication;
         const control: backup_contract.BackupOperationControl = .{ .deadline_ns = context.deadline_ns orelse (platform_time.monotonicNs() + 30 * std.time.ns_per_s), .cancellation = context.cancellation };
@@ -1498,7 +1500,7 @@ pub const ApiHttpClient = struct {
             404, 503 => return error.RowPolicyInstallationPending,
             else => return error.UnexpectedHttpStatus,
         }
-        const parsed = try std.json.parseFromSlice(@import("row_policy_install.zig").Response, self.alloc, response.body, .{});
+        const parsed = try record_json.parseFromSlice(@import("row_policy_install.zig").Response, self.alloc, response.body, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1542,7 +1544,7 @@ pub const ApiHttpClient = struct {
         const cohort_hex = if (cohort) |value| std.fmt.bytesToHex(try value.encode(), .lower) else null;
         const sealed_handle = try backup_contract.sealedHandleForGroup(control.sealed_handles, group_id);
         if (sealed_handle != null and cohort != null) return error.InvalidBackupFence;
-        const sealed_json = if (sealed_handle) |value| try std.json.Stringify.valueAlloc(self.alloc, value, .{}) else null;
+        const sealed_json = if (sealed_handle) |value| try record_json.valueAlloc(self.alloc, value, .{}) else null;
         defer if (sealed_json) |value| self.alloc.free(value);
         const headers = [_]http_common.RequestHeader{
             .{ .name = backup_contract.backup_fence_metadata_group_id_header, .value = metadata_group_id },
@@ -2150,7 +2152,7 @@ pub const ApiHttpClient = struct {
         else blk: {
             var parsed_query_request = try ant_json.parseFromSlice(ant_json.Value, self.alloc, body, .{ .allocate = .alloc_always });
             defer parsed_query_request.deinit();
-            break :blk try std.json.Stringify.valueAlloc(self.alloc, QueryPreflightRequestWire{
+            break :blk try record_json.valueAlloc(self.alloc, QueryPreflightRequestWire{
                 .query_request = parsed_query_request.value,
                 .max_work = max_work,
             }, .{});
@@ -2177,7 +2179,7 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
 
-        var parsed = try std.json.parseFromSlice(RuntimePreflightSummaryWire, self.alloc, resp.body, .{ .allocate = .alloc_always });
+        var parsed = try record_json.parseFromSlice(RuntimePreflightSummaryWire, self.alloc, resp.body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const result_refs = try dupeStringSlice(self.alloc, parsed.value.result_refs);
         errdefer freeStringSlice(self.alloc, result_refs);
@@ -2798,7 +2800,7 @@ pub const ApiHttpClient = struct {
     }
 
     pub fn fetchGroupSqlMaintenanceRoutedWithCancellation(self: *ApiHttpClient, base_uri: []const u8, fence: route_metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8, cancellation: ?*const http_common.RequestCancellation) !QueryResponse {
-        const encoded = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded);
         const request: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation };
         const timeout = @min(try request.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, route_metadata_api.catalog_route_max_deadline_ms);
@@ -3418,10 +3420,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > contract.max_bytes) return error.InvalidHistoryAdmission;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3443,7 +3445,7 @@ pub const ApiHttpClient = struct {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
             if (response.status == 404) return error.ChangefeedCapabilityUnsupported;
-            var parsed = std.json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -3494,10 +3496,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > contract.max_bytes) return error.InvalidHistoryAdmission;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3519,7 +3521,7 @@ pub const ApiHttpClient = struct {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
             if (response.status == 404) return error.ChangefeedCapabilityUnsupported;
-            var parsed = std.json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -3570,10 +3572,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > contract.max_bytes) return error.InvalidHistoryAdmission;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3595,7 +3597,7 @@ pub const ApiHttpClient = struct {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
             if (response.status == 404) return error.ChangefeedCapabilityUnsupported;
-            var parsed = std.json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -3682,10 +3684,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > contract.max_bytes) return error.InvalidHistoryAdmission;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3707,7 +3709,7 @@ pub const ApiHttpClient = struct {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
             if (response.status == 404) return error.ChangefeedCapabilityUnsupported;
-            var parsed = std.json.parseFromSlice(history.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(history.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -3729,7 +3731,7 @@ pub const ApiHttpClient = struct {
         if (!acknowledged) return error.InvalidRemoteResponse;
         const content_type = response.header("Content-Type") orelse response.content_type orelse return error.InvalidRemoteResponse;
         if (!std.ascii.eqlIgnoreCase(content_type, "application/json")) return error.InvalidRemoteResponse;
-        var decoded = std.json.parseFromSlice(Reply, self.alloc, response.body, .{}) catch |err|
+        var decoded = record_json.parseFromSlice(Reply, self.alloc, response.body, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
         defer decoded.deinit();
         if (comptime Reply == @import("artifact_history_operations.zig").wire.HistoryObservation) {
@@ -3766,10 +3768,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > contract.max_bytes) return error.InvalidHistoryAdmission;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3790,7 +3792,7 @@ pub const ApiHttpClient = struct {
         if (response.status != 200) {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
-            var parsed = std.json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -3837,10 +3839,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > contract.max_bytes) return error.InvalidHistoryAdmission;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3861,7 +3863,7 @@ pub const ApiHttpClient = struct {
         if (response.status != 200) {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
-            var parsed = std.json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -3927,10 +3929,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > (if (bootstrap) contract.max_bootstrap_request_bytes else contract.max_request_bytes)) return error.InvalidHistoryPageRequest;
-        const encoded_fence = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const encoded_fence = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(encoded_fence);
         if (encoded_fence.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -3951,7 +3953,7 @@ pub const ApiHttpClient = struct {
             if (response.status == 401) return error.Unauthorized;
             if (response.status == 403) return error.Forbidden;
             if (response.body.len > contract.max_request_bytes) return error.InvalidRemoteResponse;
-            var parsed = std.json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
+            var parsed = record_json.parseFromSlice(contract.ErrorResponse, self.alloc, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.InvalidRemoteResponse;
             defer parsed.deinit();
             if (parsed.value.version != 1 or parsed.value.status() != response.status) return error.InvalidRemoteResponse;
             return switch (parsed.value.code) {
@@ -4001,7 +4003,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(uri);
         const body = try RetirementWire.encodeRequest(self.alloc, input);
         defer self.alloc.free(body);
-        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const route_json = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(route_json);
         if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -4057,7 +4059,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(uri);
         const body = try LegacyInventoryWire.encodeRequest(self.alloc, input);
         defer self.alloc.free(body);
-        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const route_json = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(route_json);
         if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -4195,7 +4197,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (kind == .legacy_terminal and body.len > LegacyTerminalWire.max_request_bytes) return error.InvalidSourceAdmission;
         if (kind == .producer_control and body.len > ProducerControlWire.max_request_bytes) return error.InvalidSourceAdmission;
@@ -4204,7 +4206,7 @@ pub const ApiHttpClient = struct {
         if (kind == .scope and body.len > ScopeRead.max_bytes) return error.InvalidSourceAdmission;
         if (kind == .checkpoint and body.len > CheckpointRead.max_request_bytes) return error.InvalidSourceAdmission;
         if (body.len > SourcePlanWire.max_bytes) return error.InvalidSourcePlanWire;
-        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const route_json = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(route_json);
         if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
         const timeout = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, 5000);
@@ -4311,10 +4313,10 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > wire.max_bytes) return error.InvalidHistoryControlWire;
-        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        const route_json = try record_json.valueAlloc(self.alloc, fence, .{});
         defer self.alloc.free(route_json);
         if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
         try context.ensureActive();
@@ -4410,7 +4412,7 @@ pub const ApiHttpClient = struct {
             409 => return error.TopologyChanged,
             else => return error.InvalidRemoteResponse,
         }
-        const parsed = try std.json.parseFromSlice(Identity, self.alloc, response.body, .{ .duplicate_field_behavior = .@"error" });
+        const parsed = try record_json.parseFromSlice(Identity, self.alloc, response.body, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         const identity = parsed.value;
         if (identity.group != group or identity.id == 0 or identity.windowed_incarnation == null)
@@ -5446,7 +5448,7 @@ pub const ApiHttpClient = struct {
         const budget = try std.fmt.bufPrint(&budget_buffer, "{d}", .{timeout_ms});
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > maximum) return error.ResourceRequestTooLarge;
         var response = try self.executeRequest(.{
@@ -5477,8 +5479,8 @@ pub const ApiHttpClient = struct {
         if (Result == wire.Receipt or Result == wire.Proofs.CapacityReceipt or
             Result == ?wire.Proofs.OutboxReceipt or Result == ?wire.Proofs.TerminalResult or
             Result == wire.Proofs.CollectionReceipt or Result == ?@import("replication_source_apply_attestation.zig").Observation)
-            return std.json.parseFromSliceLeaky(Result, self.alloc, response.body, .{ .allocate = .alloc_always });
-        const parsed = try std.json.parseFromSlice(Result, self.alloc, response.body, .{});
+            return record_json.parseFromSliceLeaky(Result, self.alloc, response.body, .{ .allocate = .alloc_always });
+        const parsed = try record_json.parseFromSlice(Result, self.alloc, response.body, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -5501,12 +5503,12 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;
         var headers: [2]http_common.RequestHeader = undefined;
         headers[0] = .{ .name = contract.remaining_ms_header, .value = budget };
-        const encoded = if (work) |value| try std.json.Stringify.valueAlloc(self.alloc, value, .{}) else null;
+        const encoded = if (work) |value| try record_json.valueAlloc(self.alloc, value, .{}) else null;
         defer if (encoded) |value| self.alloc.free(value);
         if (encoded) |value| headers[1] = .{ .name = wire.work_header, .value = value };
         var resp = try self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .headers = headers[0..if (encoded != null) 2 else 1], .timeout_ms = timeout_ms, .cancellation = cancellation, .max_response_bytes = contract.max_response_bytes });
@@ -5536,7 +5538,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         if (body.len > wire.max_body_bytes) return error.InvalidOnlineMergeCommand;
         var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
@@ -5749,7 +5751,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(body);
         const response_body = try fetchInternalGroupPost(self, base_uri, group_id, routes.Routes.shard_ops_observe_split_suffix, body);
         defer self.alloc.free(response_body);
-        var parsed = try std.json.parseFromSlice(metadata_transition_state.SplitObservation, self.alloc, response_body, .{ .allocate = .alloc_always });
+        var parsed = try record_json.parseFromSlice(metadata_transition_state.SplitObservation, self.alloc, response_body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -5764,7 +5766,7 @@ pub const ApiHttpClient = struct {
         const Response = struct {
             median_key: ?[]const u8 = null,
         };
-        var parsed = try std.json.parseFromSlice(Response, self.alloc, response_body, .{ .allocate = .alloc_always });
+        var parsed = try record_json.parseFromSlice(Response, self.alloc, response_body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         return if (parsed.value.median_key) |median_key|
             try self.alloc.dupe(u8, median_key)
@@ -5788,7 +5790,7 @@ pub const ApiHttpClient = struct {
             index_activation_rpc_timeout_ms,
         );
         defer self.alloc.free(response_body);
-        const parsed = try std.json.parseFromSlice(
+        const parsed = try record_json.parseFromSlice(
             metadata_mod.IndexActivationProgress,
             self.alloc,
             response_body,
@@ -5808,7 +5810,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(body);
         const response_body = try fetchInternalGroupPost(self, base_uri, group_id, routes.Routes.shard_ops_observe_merge_suffix, body);
         defer self.alloc.free(response_body);
-        var parsed = try std.json.parseFromSlice(metadata_transition_state.MergeObservation, self.alloc, response_body, .{ .allocate = .alloc_always });
+        var parsed = try record_json.parseFromSlice(metadata_transition_state.MergeObservation, self.alloc, response_body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -5819,7 +5821,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
         const timeout = @min((try context.remainingTimeoutMs()) orelse 1500, 1500);
@@ -5840,7 +5842,7 @@ pub const ApiHttpClient = struct {
             408, 504 => return error.Timeout,
             else => return error.UnexpectedHttpStatus,
         }
-        const parsed = try std.json.parseFromSlice(wire.Token.Encoded, self.alloc, response.body, .{});
+        const parsed = try record_json.parseFromSlice(wire.Token.Encoded, self.alloc, response.body, .{});
         defer parsed.deinit();
         const token = wire.Token.decode(parsed.value);
         if (token.group != group or token.node != request.node or token.generation == 0 or token.configuration == 0)
@@ -5882,7 +5884,7 @@ pub const ApiHttpClient = struct {
             .deadline_ns = @min(active.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s),
             .cancellation = active.cancellation,
         };
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         var cancellation = http_common.RequestCancellation{ .borrowed_context = active.cancellation.ptr, .borrowed_is_cancelled = active.cancellation.is_cancelled_fn };
         var response = try self.executeRequest(.{
@@ -5909,7 +5911,7 @@ pub const ApiHttpClient = struct {
             },
             else => return error.UnexpectedHttpStatus,
         }
-        const parsed = try std.json.parseFromSlice(wire.Observation, self.alloc, response.body, .{});
+        const parsed = try record_json.parseFromSlice(wire.Observation, self.alloc, response.body, .{});
         defer parsed.deinit();
         try parsed.value.cut.validate();
         if (request.expected_cut) |expected| {
@@ -6320,7 +6322,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (resp.status != 201) {
             if (resp.status == 400) {
-                const failure = std.json.parseFromSlice(struct { @"error": []const u8 = "" }, self.alloc, resp.body, .{ .ignore_unknown_fields = true }) catch null;
+                const failure = record_reader.parseFromSlice(struct { @"error": []const u8 = "" }, self.alloc, resp.body, .{ .ignore_unknown_fields = true }) catch null;
                 if (failure) |parsed| {
                     defer parsed.deinit();
                     if (std.mem.eql(u8, parsed.value.@"error", "MODEL_RESOURCE_LIMIT")) return error.ResourceLimitExceeded;
@@ -6705,7 +6707,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
         transaction_id: ?[]const u8 = null,
     };
     if ((status == 403 or status == 503) and message.len > 0 and message.len <= 1024 and message[0] == '{') {
-        if (std.json.parseFromSlice(classified, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+        if (record_reader.parseFromSlice(classified, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
             defer parsed.deinit();
             // An ID or a non-abort receipt conflicts with definite rejection.
             // Never turn it into an invitation to replay a stateless batch.
@@ -6730,7 +6732,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
             // these failures must never become generic retryable conflicts.
             if (message.len != 0 and message[0] == '{') {
                 const Problem = struct { @"error": ?[]const u8 = null, code: ?[]const u8 = null };
-                if (std.json.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+                if (record_reader.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
                     // Only the original key holder can reconcile this result.
                     // A retryable flag never licenses a fresh transaction here.
@@ -6809,7 +6811,7 @@ pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[
     const query = parsed.value.object.get("query_request") orelse parsed.value;
     if (query != .object) return null;
     const value = query.object.get(field) orelse return null;
-    var audience = try std.json.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
+    var audience = try record_reader.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
     defer audience.deinit();
     try audience.value.validate();
     return try contextAudienceDigest(a, audience.value);

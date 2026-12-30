@@ -18,6 +18,7 @@
 //! rather than mentions. Curation uses a conditional destination write so a
 //! concurrent source's alias contribution cannot be lost.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("types.zig");
 pub const control_field = "_resolver_curation";
 pub const Control = struct {
@@ -85,7 +86,7 @@ pub fn merge(a: std.mem.Allocator, current: ?[]const u8, incoming: []const u8, k
 pub fn control(a: std.mem.Allocator, value: std.json.Value) !?Control {
     if (value != .object) return error.InvalidEntityPromotionDocument;
     const raw = value.object.get(control_field) orelse return null;
-    const result = try std.json.parseFromSliceLeaky(Control, a, try std.json.Stringify.valueAlloc(a, raw, .{}), .{});
+    const result = try record_reader.parseFromSliceLeaky(Control, a, try std.json.Stringify.valueAlloc(a, raw, .{}), .{});
     for ([_][]const u8{ result.scope, result.owner }) |key| {
         if (key.len != 64) return error.InvalidEntityPromotionDocument;
         for (key) |byte| if (!std.ascii.isHex(byte)) return error.InvalidEntityPromotionDocument;

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const record_reader = @import("antfly-json").records;
 pub const cypher = @import("cypher");
 pub const single_source_cypher = @import("storage/single_source_cypher.zig");
 

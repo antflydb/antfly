@@ -26,6 +26,7 @@
 //! that always mints canonical keys from `key_template`.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const resolver_lib = @import("antfly_resolver");
 const matcher = @import("antfly_matcher");
@@ -512,7 +513,7 @@ pub const ResolverConfig = struct {
                 try normalized.object.put(scratch, "scorer_json", .{ .string = try std.json.Stringify.valueAlloc(scratch, entry.value, .{}) });
             }
         }
-        return std.json.parseFromValue(ResolverConfig, a, normalized, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+        return record_reader.parseFromValue(ResolverConfig, a, normalized, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     }
 
     /// Public identity inspection never exposes a frozen provider credential.
@@ -946,7 +947,7 @@ pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]ResolverConfig 
     const root = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
     defer root.deinit();
     const rows = try catalogRows(root.value);
-    const parsed = try std.json.parseFromValue([]ResolverConfig, alloc, rows, .{
+    const parsed = try record_reader.parseFromValue([]ResolverConfig, alloc, rows, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -974,7 +975,7 @@ pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]ResolverConfig 
             const slot = try shared.getOrPut(alloc, reference.string);
             if (!slot.found_existing) {
                 errdefer _ = shared.remove(reference.string);
-                const decoded = try std.json.parseFromValue(StoredProjection, alloc, projection, .{});
+                const decoded = try record_reader.parseFromValue(StoredProjection, alloc, projection, .{});
                 defer decoded.deinit();
                 const owned = try SharedProjection.create(alloc, decoded.value.merges, decoded.value.curation_json);
                 errdefer owned.release();
@@ -1021,7 +1022,7 @@ const MergeState = struct { name: []const u8, aliases: []const resolver_lib.KeyA
 
 /// Validate a portable metadata record before publishing imported state.
 pub fn validateSerializedMergeState(alloc: Allocator, data: []const u8) !void {
-    var parsed = try std.json.parseFromSlice([]const MergeState, alloc, data, .{});
+    var parsed = try record_reader.parseFromSlice([]const MergeState, alloc, data, .{});
     defer parsed.deinit();
     for (parsed.value, 0..) |state, index| {
         if (state.name.len == 0 or state.aliases.len == 0) return error.InvalidResolverMergeState;
@@ -1040,7 +1041,7 @@ pub fn serializeMergeState(alloc: Allocator, configs: []const ResolverConfig) ![
 }
 
 pub fn applyMergeState(alloc: Allocator, configs: []ResolverConfig, data: []const u8) !void {
-    var parsed = try std.json.parseFromSlice([]MergeState, alloc, data, .{});
+    var parsed = try record_reader.parseFromSlice([]MergeState, alloc, data, .{});
     defer parsed.deinit();
     for (parsed.value) |state| {
         var found = false;

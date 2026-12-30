@@ -17,6 +17,7 @@
 //! A CRC selects potential donors. The original logical artifact identity
 //! authorizes each replacement before any output file can become visible.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const block = @import("antfly_vectorindex").vector_block;
 const payload = @import("artifact_payload.zig");
 const codec = @import("db/enrichment/artifact_codec.zig");
@@ -58,7 +59,7 @@ const Plan = struct {
             };
         }
         self.remaining = self.damage.items.len;
-        std.mem.sort(Damage, self.damage.items, {}, struct {
+        stable_sort.sort(Damage, self.damage.items, {}, struct {
             fn less(_: void, a: Damage, b: Damage) bool {
                 return a.crc < b.crc;
             }

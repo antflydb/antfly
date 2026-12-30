@@ -22,6 +22,7 @@
 //!   - BM25 scoring
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const roaring = @import("../encoding/roaring.zig");
 const chunked = @import("../encoding/chunked_coder.zig");
@@ -6411,7 +6412,7 @@ fn sortPostingAccumulatorByDocIdWithWorkspace(alloc: Allocator, acc: *PostingAcc
         positions_start += acc.storage.many.metas.items[i].position_count;
     }
 
-    std.mem.sort(PostingSortEntry, entries, {}, postingSortEntryLessThan);
+    stable_sort.sort(PostingSortEntry, entries, {}, postingSortEntryLessThan);
 
     try workspace.sort_positions.ensureTotalCapacityPrecise(alloc, acc.storage.many.all_positions.items.len);
     workspace.sort_positions.items.len = acc.storage.many.all_positions.items.len;

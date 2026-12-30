@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = @import("../lite_cli_root.zig");
 const antfly_client = @import("antfly-client");
 const cli = @import("cli/io.zig");
@@ -317,7 +318,7 @@ fn indexCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, arg
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(db_types.IndexConfig, allocator, body, .{
+    var parsed = try record_reader.parseFromSlice(db_types.IndexConfig, allocator, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -388,7 +389,7 @@ fn enrichmentCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var parsed = try std.json.parseFromSlice(db_types.EnrichmentConfig, allocator, body, .{
+    var parsed = try record_reader.parseFromSlice(db_types.EnrichmentConfig, allocator, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1255,7 +1256,7 @@ fn statusJson(allocator: Allocator, lite: *LiteDb, profile: antfly.lite.backend.
 fn parseLookupRequest(alloc: Allocator, body: []const u8) !OwnedLookupRequest {
     if (body.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(ParsedLookupRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(ParsedLookupRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1278,7 +1279,7 @@ fn parseLookupRequest(alloc: Allocator, body: []const u8) !OwnedLookupRequest {
 fn parseScanRequest(alloc: Allocator, body: []const u8) !OwnedScanRequest {
     if (body.len == 0) return .{};
 
-    var parsed = try std.json.parseFromSlice(ParsedScanRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(ParsedScanRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();

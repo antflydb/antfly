@@ -3299,8 +3299,8 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
         fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (!self.observed.signal.load(.acquire)) return .{ .nanoseconds = 0 };
-            const repin = if (self.observed.total_pins > 1) self.repin_ns else 0;
-            return .{ .nanoseconds = 750_000 + repin + (self.requested_ns orelse 0) };
+            const repin_elapsed = if (self.observed.total_pins > 1) self.repin_ns else 0;
+            return .{ .nanoseconds = 750_000 + repin_elapsed + (self.requested_ns orelse 0) };
         }
         fn sleep(raw: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));

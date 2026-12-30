@@ -16,6 +16,7 @@
 //! Builder for serverless algebraic group-by aggregate artifacts.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const algebraic_segment = @import("types.zig");
 const aggregate_math = @import("aggregate_math.zig");
@@ -104,7 +105,7 @@ pub fn buildGroupByAggregateAlloc(
         };
         initialized_groups += 1;
     }
-    std.mem.sort(algebraic_segment.GroupFold, groups, {}, compareGroupFold);
+    stable_sort.sort(algebraic_segment.GroupFold, groups, {}, compareGroupFold);
 
     var segment = algebraic_segment.Segment{
         .source = .{

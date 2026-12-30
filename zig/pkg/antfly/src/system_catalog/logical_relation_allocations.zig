@@ -16,6 +16,7 @@
 //! Rejoin the existing initial-create/restore reservation before installing a
 //! reserved SQL OID. No allocation, actor grant or second journal lives here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const initial = @import("../metadata/fk_generation_publication.zig");
 const stages = @import("../metadata/restore_staging.zig");
@@ -32,7 +33,7 @@ pub const Cache = struct {
         var key: [256]u8 = undefined;
         if (try optional(txn, try initial.initialKey(&key, group, record.id))) |bytes| {
             if (bytes.len > initial.max_bytes) return error.InvalidCatalogRecord;
-            const publication = try std.json.parseFromSliceLeaky(initial.InitialPublication, a, bytes, .{ .allocate = .alloc_always });
+            const publication = try record_reader.parseFromSliceLeaky(initial.InitialPublication, a, bytes, .{ .allocate = .alloc_always });
             if (!std.mem.eql(u8, &publication.plan_digest, &try publication.plan.digest(a))) return error.InvalidCatalogRecord;
             const plan = publication.plan;
             if (publication.phase == .publishing_child and plan.catalog_id == oid and plan.child.table_id == record.id and plan.namespace_id == record.parent_id and std.mem.eql(u8, plan.logical_name, record.name) and std.mem.eql(u8, plan.child.name, record.storage_name)) return true;
@@ -45,10 +46,10 @@ pub const Cache = struct {
             const bytes = (try optional(txn, try stages.jobKey(&key, group, id))) orelse return error.InvalidRestoreStaging;
             if (bytes.len > stages.max_encoded_bytes) return error.InvalidRestoreStaging;
             const stored = try a.create(stages.Job);
-            stored.* = try std.json.parseFromSliceLeaky(stages.Job, a, bytes, .{ .allocate = .alloc_always });
+            stored.* = try record_reader.parseFromSliceLeaky(stages.Job, a, bytes, .{ .allocate = .alloc_always });
             if (!std.mem.eql(u8, &stored.plan.id, &id) or !std.mem.eql(u8, &stored.plan_digest, &try stored.plan.digest(a))) return error.InvalidRestoreStaging;
             const progress_bytes = (try optional(txn, try stages.progressKey(&key, group, id))) orelse return error.InvalidRestoreStaging;
-            const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, progress_bytes, .{});
+            const progress = try record_reader.parseFromSliceLeaky(stages.Progress, a, progress_bytes, .{});
             // Only actual publication can install the new binding. A canceled
             // or merely admitted plan cannot donate its burned counter slot.
             if (!stored.plan.catalogPublicationReady(progress)) return false;
@@ -88,7 +89,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
         var region = std.heap.ArenaAllocator.init(backing);
         defer region.deinit();
         const a = region.allocator();
-        const job = try std.json.parseFromSliceLeaky(stages.Job, a, row.value, .{ .allocate = .alloc_always });
+        const job = try record_reader.parseFromSliceLeaky(stages.Job, a, row.value, .{ .allocate = .alloc_always });
         if (job.plan.targets.len == 0 or job.plan.targets.len > 128) return error.InvalidRestoreStaging;
         const has_oid = for (job.plan.targets) |target| {
             if (target.catalog_binding) |binding| if (binding.sql_relation_id != null) break true;
@@ -99,7 +100,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
         if (!std.mem.eql(u8, row.key, try stages.jobKey(&key, group, job.plan.id)) or !std.mem.eql(u8, &job.plan_digest, &try job.plan.digest(a))) return error.InvalidRestoreStaging;
         const progress_bytes = (try optional(reader, try stages.progressKey(&key, group, job.plan.id))) orelse return error.InvalidRestoreStaging;
         if (progress_bytes.len == 0 or progress_bytes.len > 64 * 1024) return error.InvalidRestoreStaging;
-        const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, progress_bytes, .{});
+        const progress = try record_reader.parseFromSliceLeaky(stages.Progress, a, progress_bytes, .{});
         if (progress.revision == 0) return error.InvalidRestoreStaging;
         for (job.plan.targets) |target| if (target.catalog_binding) |binding| {
             const oid = binding.sql_relation_id orelse continue;

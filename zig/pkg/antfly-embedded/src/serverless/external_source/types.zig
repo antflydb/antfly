@@ -17,6 +17,7 @@
 //! serverless manifests.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Format = enum(u8) {
@@ -144,7 +145,7 @@ pub const FieldMetric = struct {
     field_id: i32,
     value: []u8,
     pub fn normalize(metrics: []FieldMetric) !void {
-        std.mem.sort(FieldMetric, metrics, {}, struct {
+        stable_sort.sort(FieldMetric, metrics, {}, struct {
             fn less(_: void, left: FieldMetric, right: FieldMetric) bool {
                 return left.field_id < right.field_id;
             }

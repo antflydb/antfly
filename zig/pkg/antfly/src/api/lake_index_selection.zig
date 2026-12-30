@@ -16,6 +16,7 @@
 //! Authorized native publication selection. Absence or stale coverage is an
 //! automatic fallback; explicitly requested indexes fail closed.
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
 const sql = local.sql_catalog;
@@ -476,8 +477,8 @@ pub fn preservesDefinitions(backing: A, before: []const u8, after: []const u8) !
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
-    const old = try std.json.parseFromSliceLeaky(std.json.Value, a, before, .{});
-    const next = try std.json.parseFromSliceLeaky(std.json.Value, a, after, .{});
+    const old = try ant_json.parseFromSliceLeaky(ant_json.Value, a, before, .{});
+    const next = try ant_json.parseFromSliceLeaky(ant_json.Value, a, after, .{});
     if (old != .object or next != .object or old.object.count() >= next.object.count()) return false;
     var it = next.object.iterator();
     while (it.next()) |entry| {
@@ -516,7 +517,7 @@ fn coversPublishedDefinition(backing: A, table: local.common_topology_records.Ta
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
-    const definitions = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
+    const definitions = try ant_json.parseFromSliceLeaky(ant_json.Value, a, table.indexes_json, .{});
     if (definitions != .object) return false;
     var names: std.StringHashMapUnmanaged(void) = .empty;
     for (declarations) |entry| try names.put(a, entry.name, {});

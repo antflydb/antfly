@@ -20,6 +20,7 @@
 //! Definition changes and counter replacement must commit together. Merely
 //! importing this contract does not activate public SQL sequence operations.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sequence = @import("sequences.zig");
 const A = std.mem.Allocator;
 
@@ -334,7 +335,7 @@ pub fn Store(comptime Txn: type) type {
 
 fn decode(comptime T: type, a: A, bytes: []const u8) !std.json.Parsed(T) {
     if (bytes.len > 2048) return error.InvalidSequenceState;
-    return std.json.parseFromSlice(T, a, bytes, .{}) catch |err| switch (err) {
+    return record_reader.parseFromSlice(T, a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSequenceState,
     };

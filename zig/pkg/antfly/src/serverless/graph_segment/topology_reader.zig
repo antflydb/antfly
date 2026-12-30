@@ -17,6 +17,7 @@
 //! Scratch and retained data scale with selected edges/endpoints. Unrelated
 //! node strings are visited only within the touched dictionary pages.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const wire = @import("packed.zig");
 const artifacts = @import("../artifacts/store.zig");
@@ -529,7 +530,7 @@ pub fn readPreparedAlloc(alloc: Allocator, context: *Context, configs: anytype, 
             unique += 1;
         }
     } else {
-        std.mem.sort(u32, endpoints, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, endpoints, {}, std.sort.asc(u32));
         try cancellation.check();
         for (endpoints) |ordinal| {
             if (unique != 0 and endpoints[unique - 1] == ordinal) continue;

@@ -20,6 +20,7 @@ pub const storage_root = @import("antfly_source_root");
 pub const antfly = @import("../capi_root.zig");
 const handles = @import("antfly_local_sources").capi_handles;
 pub const std = handles.std;
+const record_reader = @import("antfly-json").records;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 pub const builtin = handles.builtin;
 pub const local_write = handles.local_write;
@@ -1630,12 +1631,12 @@ fn parseRemoteContentSnapshot(version: u32, bytes: kernel_owner_abi.OwnedBytes) 
     const snapshot = try alloc.create(RemoteContentSnapshot);
     errdefer alloc.destroy(snapshot);
     var parsed = if (version == 1) blk: {
-        const legacy = try std.json.parseFromSlice(scraping.ContentSecurityConfig, alloc, bytes.slice(), .{ .allocate = .alloc_always });
+        const legacy = try record_reader.parseFromSlice(scraping.ContentSecurityConfig, alloc, bytes.slice(), .{ .allocate = .alloc_always });
         break :blk std.json.Parsed(scraping.RemoteContentSnapshotData){
             .arena = legacy.arena,
             .value = .{ .security = legacy.value },
         };
-    } else try std.json.parseFromSlice(scraping.RemoteContentSnapshotData, alloc, bytes.slice(), .{ .allocate = .alloc_always });
+    } else try record_reader.parseFromSlice(scraping.RemoteContentSnapshotData, alloc, bytes.slice(), .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     snapshot.* = .{ .parsed = parsed, .config = try parsed.value.configAlloc(alloc) };
     return snapshot;
@@ -1650,7 +1651,7 @@ pub fn storageOwnerContextConfigureRemoteContentSecurity(
     var parsed: ?std.json.Parsed(scraping.ContentSecurityConfig) = if (encoded.len == 0)
         null
     else
-        std.json.parseFromSlice(scraping.ContentSecurityConfig, owner_context.alloc, encoded, .{
+        record_reader.parseFromSlice(scraping.ContentSecurityConfig, owner_context.alloc, encoded, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = false,
         }) catch return .invalid_argument;
@@ -2608,7 +2609,7 @@ pub fn metadataApplyStoreProjection(
         },
         .migrate_standalone_restore_jobs => blk: {
             if (request.key.len > 64 * 1024 * 1024) break :blk .invalid_argument;
-            var rows = std.json.parseFromSlice([]const metadata_raft_apply.RaftApplyStore.RestoreJobRow, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
+            var rows = record_reader.parseFromSlice([]const metadata_raft_apply.RaftApplyStore.RestoreJobRow, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer rows.deinit();
             handle.store.migrateStandaloneRestoreJobs(rows.value) catch |err| break :blk storageOwnerStatusFromError(err);
             break :blk metadataProjectionJson(alloc, out_json, true);
@@ -2736,7 +2737,7 @@ pub fn metadataApplyStoreProjection(
         .replace_standalone_catalog => blk: {
             if (request.key.len > 64 * 1024 * 1024) break :blk .invalid_argument;
             const Input = antfly.capi_dependencies.metadata_storage_raft_apply_contract.StandaloneCatalogUpdate;
-            var input = std.json.parseFromSlice(Input, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
+            var input = record_reader.parseFromSlice(Input, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer input.deinit();
             handle.store.updateStandaloneCatalog(request.group_id, request.arg0, input.value) catch |err| {
                 std.log.warn("standalone catalog update failed bytes={} err={s}", .{ request.key.len, @errorName(err) });
@@ -2755,7 +2756,7 @@ pub fn metadataApplyStoreProjection(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();
-            const input_request = std.json.parseFromSliceLeaky(contract.CatalogProjectionRequest, a, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
+            const input_request = record_reader.parseFromSliceLeaky(contract.CatalogProjectionRequest, a, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             const group_id = request.group_id;
             switch (input_request) {
                 .job_state_get => |key| {
@@ -4184,7 +4185,7 @@ pub fn metadataApplyStoreProjection(
         },
         .resolver_catalog_read => blk: {
             const Read = @import("../metadata/resolver_catalog_read.zig").Request;
-            var parsed = std.json.parseFromSlice(Read, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
+            var parsed = record_reader.parseFromSlice(Read, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer parsed.deinit();
             if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
             const value = handle.store.resolverCatalogReadWithBudget(alloc, request.group_id, parsed.value, .{
@@ -4198,7 +4199,7 @@ pub fn metadataApplyStoreProjection(
             break :blk .ok;
         },
         .resolver_projection_valid => blk: {
-            var parsed = std.json.parseFromSlice(metadata_table_manager.TableRecord, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
+            var parsed = record_reader.parseFromSlice(metadata_table_manager.TableRecord, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer parsed.deinit();
             const value = handle.store.resolverProjectionValid(alloc, request.group_id, parsed.value) catch |err| break :blk storageOwnerStatusFromError(err);
             break :blk metadataProjectionJson(alloc, out_json, value);
@@ -4227,7 +4228,7 @@ pub fn metadataApplyStoreProjection(
         },
         .resolver_namespace_replacement_matches => blk: {
             const Input = struct { current: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, term: u64 = 0, index: u64 = 0 };
-            var parsed = std.json.parseFromSlice(Input, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
+            var parsed = record_reader.parseFromSlice(Input, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer parsed.deinit();
             if (request.arg0 == 1) {
                 const outcome = handle.store.tableDefinitionReplacementOutcome(alloc, request.group_id, parsed.value.term, parsed.value.index, parsed.value.current, parsed.value.replacement) catch |err| break :blk storageOwnerStatusFromError(err);
@@ -4271,7 +4272,7 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .table_restore_admission => blk: {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 metadata_table_manager.TableRecord,
                 alloc,
                 request.key.slice(),
@@ -4293,7 +4294,7 @@ pub fn metadataApplyStoreProjection(
                 table: metadata_table_manager.TableRecord,
                 ranges: []const metadata_table_manager.RangeRecord,
             };
-            var parsed = std.json.parseFromSlice(Payload, alloc, request.key.slice(), .{}) catch |err|
+            var parsed = record_reader.parseFromSlice(Payload, alloc, request.key.slice(), .{}) catch |err|
                 break :blk switch (err) {
                     error.OutOfMemory => .out_of_memory,
                     else => .invalid_argument,
@@ -4415,7 +4416,7 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .extension_lifecycle_delta_applied => blk: {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 metadata_raft_apply.ExtensionLifecycleDelta,
                 alloc,
                 request.key.slice(),
@@ -4735,7 +4736,7 @@ pub fn metadataReconcileReplicaRoot(
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const payload = std.json.parseFromSliceLeaky(Payload, alloc, request.request_json.slice(), .{
+    const payload = record_reader.parseFromSliceLeaky(Payload, alloc, request.request_json.slice(), .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| return switch (err) {
@@ -4916,7 +4917,7 @@ pub fn managedFilePrepare(
     defer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
     const a = std.heap.c_allocator;
-    const parsed = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    const parsed = record_reader.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     const receipt = managed_file_replica.prepareManagedFileWithKeyring(a, io, node, parsed.value, request.operator_secret.slice(), request.field_keyring.slice(), if (request.has_selection_generation == 1) request.selection_generation else null) catch |err| return storageOwnerStatusFromError(err);
     return metadataProjectionJson(a, out_receipt, receipt);
@@ -4927,10 +4928,10 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
     errdefer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
     const a = std.heap.c_allocator;
-    const ticket = try std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{});
+    const ticket = try record_reader.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{});
     defer ticket.deinit();
     const approval = if (incoming) |bytes|
-        try std.json.parseFromSlice(managed_file_replica.IncomingAuthorization, a, bytes, .{ .duplicate_field_behavior = .@"error" })
+        try record_reader.parseFromSlice(managed_file_replica.IncomingAuthorization, a, bytes, .{ .duplicate_field_behavior = .@"error" })
     else
         null;
     defer if (approval) |parsed| parsed.deinit();
@@ -5001,7 +5002,7 @@ pub fn managedFileAcknowledge(owner: ?*anyopaque, request: *const kernel_owner_a
     if (!validManagedFileProofInput(request.ticket, request.operator_secret)) return .invalid_argument;
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     const a = std.heap.c_allocator;
-    const ticket = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    const ticket = record_reader.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer ticket.deinit();
     const receipt = handle.owner.acknowledgment(handle.node, ticket.value, request.operator_secret.slice(), request.selection_generation) catch |err| return storageOwnerStatusFromError(err);
     return metadataProjectionJson(a, out_receipt, receipt);
@@ -5152,9 +5153,9 @@ pub fn managedFileImportLearner(request: *const kernel_owner_abi.ManagedFilePrep
     defer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
     const a = std.heap.c_allocator;
-    const ticket = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    const ticket = record_reader.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
     defer ticket.deinit();
-    const authorization = std.json.parseFromSlice(managed_file_replica.IncomingAuthorization, a, incoming.authorization.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    const authorization = record_reader.parseFromSlice(managed_file_replica.IncomingAuthorization, a, incoming.authorization.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
     defer authorization.deinit();
     node.importIncomingPrimary(a, io, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), &authorization.value, incoming.root.slice(), incoming.sealed_manifest.slice(), incoming.primary_path.slice()) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
@@ -6642,7 +6643,7 @@ const OpeningLookupBridge = struct {
         if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
         if (!std.mem.eql(u8, self.table, request.table_name.slice())) return .invalid_argument;
         const reader = self.reader orelse return storageOwnerStatusFromError(error.StorageReadTemporarilyUnavailable);
-        var parsed = std.json.parseFromSlice(table_reads_api.StorageKernelLookupWireRequest, self.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
+        var parsed = record_reader.parseFromSlice(table_reads_api.StorageKernelLookupWireRequest, self.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
         defer parsed.deinit();
         var result = (reader.lookup(self.alloc, parsed.value.key, parsed.value.options()) catch |err| return storageOwnerStatusFromError(err)) orelse return .not_found;
         defer result.deinit(self.alloc);
@@ -6821,7 +6822,7 @@ fn storageOwnerOpenImpl(
     var restore_bootstrap: ?std.json.Parsed(antfly.capi_dependencies.storage_db_restore_staging_contract.OwnerBootstrap) = null;
     defer if (restore_bootstrap) |*parsed| parsed.deinit();
     if (request.restore_bootstrap_json.len != 0) {
-        restore_bootstrap = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_restore_staging_contract.OwnerBootstrap, alloc, request.restore_bootstrap_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return storageOwnerStatusFromError(err);
+        restore_bootstrap = record_reader.parseFromSlice(antfly.capi_dependencies.storage_db_restore_staging_contract.OwnerBootstrap, alloc, request.restore_bootstrap_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return storageOwnerStatusFromError(err);
         const bootstrap = restore_bootstrap.?.value;
         bootstrap.validate() catch |err| return storageOwnerStatusFromError(err);
         const namespace = identity_namespace orelse return .invalid_argument;
@@ -6842,7 +6843,7 @@ fn storageOwnerOpenImpl(
     var initial_child_bootstrap: ?std.json.Parsed(antfly.capi_dependencies.storage_db_relational_initial_child_publication.Bootstrap) = null;
     defer if (initial_child_bootstrap) |*parsed| parsed.deinit();
     if (request.initial_child_bootstrap_json.len != 0) {
-        initial_child_bootstrap = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_relational_initial_child_publication.Bootstrap, alloc, request.initial_child_bootstrap_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
+        initial_child_bootstrap = record_reader.parseFromSlice(antfly.capi_dependencies.storage_db_relational_initial_child_publication.Bootstrap, alloc, request.initial_child_bootstrap_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
             error.OutOfMemory => return storageOwnerStatusFromError(err),
             else => return .invalid_argument,
         };
@@ -6866,9 +6867,9 @@ fn storageOwnerOpenImpl(
             request.sql_persistence_context_json.len > 2048 or request.persistence_boot_json.len == 0 or
             request.persistence_boot_json.len > 4096 or request.historical_raft_apply != 0 or request.online_source_authority != 2)
             return .invalid_argument;
-        lifetime = std.json.parseFromSlice(persistence.Descriptor, alloc, request.sql_persistence_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
-        lifetime_context = std.json.parseFromSlice(persistence.Context, alloc, request.sql_persistence_context_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
-        lifetime_boot = std.json.parseFromSlice(persistence.Boot, alloc, request.persistence_boot_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+        lifetime = record_reader.parseFromSlice(persistence.Descriptor, alloc, request.sql_persistence_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+        lifetime_context = record_reader.parseFromSlice(persistence.Context, alloc, request.sql_persistence_context_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+        lifetime_boot = record_reader.parseFromSlice(persistence.Boot, alloc, request.persistence_boot_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         if (lifetime_recovery != (lifetime_boot.?.value.adoption != null)) return .invalid_argument;
         if (lifetime_boot.?.value.adoption) |adoption|
             if (adoption.hidden_fk != null and initial_child_bootstrap == null) return .invalid_argument;
@@ -7383,7 +7384,7 @@ pub fn storageOwnerPreflightWriteAdmission(
     if (plan_probe) {
         const local = @import("antfly_local_sources");
         if (request.request_json.len == 0 or request.request_json.len > 512) return .invalid_argument;
-        const expected = std.json.parseFromSlice(local.storage_db_artifact_publication.Authority, handle.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
+        const expected = record_reader.parseFromSlice(local.storage_db_artifact_publication.Authority, handle.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
         defer expected.deinit();
         var read = handle.db.core.store.beginReadTxn() catch |err| return storageOwnerStatusFromError(err);
         defer read.abort();
@@ -7585,7 +7586,7 @@ pub fn storageHotStandbySeedActivateJson(
     const request_json = validateHotStandbySeedRequest(request, operation) catch |err|
         return storageHotStandbySeedFailure(err, operation, out_failure);
     const alloc = std.heap.c_allocator;
-    var parsed = std.json.parseFromSlice(hot_standby_seed_activation.ActivateRequest, alloc, request_json, .{
+    var parsed = record_reader.parseFromSlice(hot_standby_seed_activation.ActivateRequest, alloc, request_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return storageHotStandbySeedFailure(error.InvalidArgument, operation, out_failure);
@@ -7613,7 +7614,7 @@ pub fn storageHotStandbySeedValidateJson(
     const request_json = validateHotStandbySeedRequest(request, operation) catch |err|
         return storageHotStandbySeedFailure(err, operation, out_failure);
     const alloc = std.heap.c_allocator;
-    var parsed = std.json.parseFromSlice(hot_standby_seed_activation.StartupExpectation, alloc, request_json, .{
+    var parsed = record_reader.parseFromSlice(hot_standby_seed_activation.StartupExpectation, alloc, request_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return storageHotStandbySeedFailure(error.InvalidArgument, operation, out_failure);
@@ -7634,7 +7635,7 @@ pub fn storageHotStandbySeedPruneJson(
     const request_json = validateHotStandbySeedRequest(request, operation) catch |err|
         return storageHotStandbySeedFailure(err, operation, out_failure);
     const alloc = std.heap.c_allocator;
-    var parsed = std.json.parseFromSlice(hot_standby_seed_activation.ActivatedGenerationGCRequest, alloc, request_json, .{
+    var parsed = record_reader.parseFromSlice(hot_standby_seed_activation.ActivatedGenerationGCRequest, alloc, request_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch return storageHotStandbySeedFailure(error.InvalidArgument, operation, out_failure);
@@ -8097,7 +8098,7 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
         !borrowedBytesValid(request.fence_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, entry.table_name) orelse return .invalid_argument;
-    const expected = std.json.parseFromSlice(Fence, handle.alloc, request.fence_json.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    const expected = record_reader.parseFromSlice(Fence, handle.alloc, request.fence_json.slice(), .{ .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
     defer expected.deinit();
     const fence = &expected.value;
     if (fence.route.group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -8201,7 +8202,7 @@ pub fn storageOwnerRaftIndexObservationJson(
     context.ensureActive() catch |err| return Failure.result(err, out_failure);
     const handle = asHandle(owner) orelse return Failure.result(error.InvalidArgument, out_failure);
     _ = storageOwnerTableName(handle, request.table_name) orelse return Failure.result(error.InvalidArgument, out_failure);
-    var parsed = std.json.parseFromSlice(contract.Identity, handle.alloc, request.identity_json.slice(), .{ .ignore_unknown_fields = false }) catch |err|
+    var parsed = record_reader.parseFromSlice(contract.Identity, handle.alloc, request.identity_json.slice(), .{ .ignore_unknown_fields = false }) catch |err|
         return Failure.result(if (err == error.OutOfMemory) err else error.InvalidArgument, out_failure);
     defer parsed.deinit();
     const result = handle.db.raftIndexOwnerObservation(handle.storage_owner_group_id, parsed.value) catch |err| return Failure.result(err, out_failure);
@@ -8241,7 +8242,7 @@ pub fn storageOwnerRaftIndexPreparationJson(
     context.ensureActive() catch |err| return Failure.result(err, out_failure);
     const handle = asHandle(owner) orelse return Failure.result(error.InvalidArgument, out_failure);
     _ = storageOwnerTableName(handle, request.table_name) orelse return Failure.result(error.InvalidArgument, out_failure);
-    var parsed = std.json.parseFromSlice(contract.Admission, handle.alloc, request.admission_json.slice(), .{ .ignore_unknown_fields = false }) catch |err|
+    var parsed = record_reader.parseFromSlice(contract.Admission, handle.alloc, request.admission_json.slice(), .{ .ignore_unknown_fields = false }) catch |err|
         return Failure.result(if (err == error.OutOfMemory) err else error.InvalidArgument, out_failure);
     defer parsed.deinit();
     const result = handle.db.raftIndexOwnerAdmissionPreparation(handle.storage_owner_group_id, parsed.value, request.manifest.slice()) catch |err| return Failure.result(err, out_failure);
@@ -8287,7 +8288,7 @@ pub fn storageOwnerRaftIndexBuildJson(owner: ?*anyopaque, request: *const kernel
     var budget = if (handle.db.core.index_manager.resource_manager) |manager| resources.BudgetedAllocator.initReclaiming(manager, .relational_preparation_working_set, handle.alloc, 1) else null;
     defer if (budget) |*value| value.deinit();
     const alloc = if (budget) |*value| value.allocator() else handle.alloc;
-    var parsed = std.json.parseFromSlice(contract.BuildRequest, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| {
+    var parsed = record_reader.parseFromSlice(contract.BuildRequest, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| {
         if (budget) |value| if (value.denied()) return Failure.result(error.ResourceBudgetExceeded, out_failure);
         return Failure.result(if (err == error.OutOfMemory) err else error.InvalidArgument, out_failure);
     };
@@ -8295,7 +8296,7 @@ pub fn storageOwnerRaftIndexBuildJson(owner: ?*anyopaque, request: *const kernel
     if (parsed.value.target_expectation != null) {
         if (request.prepare == 2) {
             const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
-            var root = std.json.parseFromSlice(native.AuditRoot, alloc, request.audit_root_json.slice(), .{ .ignore_unknown_fields = false, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return Failure.result(err, out_failure);
+            var root = record_reader.parseFromSlice(native.AuditRoot, alloc, request.audit_root_json.slice(), .{ .ignore_unknown_fields = false, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return Failure.result(err, out_failure);
             defer root.deinit();
             root.value.validate() catch |err| return Failure.result(err, out_failure);
             const progress = handle.db.raftIndexOwnerValidationProgress(alloc, handle.storage_owner_group_id, table_name, parsed.value, context) catch |err| return Failure.result(err, out_failure);
@@ -8358,7 +8359,7 @@ pub fn storageOwnerRaftIndexSourceJson(owner: ?*anyopaque, request: *const kerne
     var budget = if (handle.db.core.index_manager.resource_manager) |manager| resources.BudgetedAllocator.initReclaiming(manager, .relational_preparation_working_set, handle.alloc, 1) else null;
     defer if (budget) |*value| value.deinit();
     const alloc = if (budget) |*value| value.allocator() else handle.alloc;
-    var parsed = std.json.parseFromSlice(native.Identity, alloc, request.identity_json.slice(), .{ .ignore_unknown_fields = false }) catch |err|
+    var parsed = record_reader.parseFromSlice(native.Identity, alloc, request.identity_json.slice(), .{ .ignore_unknown_fields = false }) catch |err|
         return Failure.result(if (err == error.OutOfMemory) err else error.InvalidArgument, out_failure);
     defer parsed.deinit();
     var result = handle.db.readRaftIndexSourceProjected(alloc, handle.storage_owner_group_id, parsed.value, context, request.consumed_only != 0) catch |err| {
@@ -8404,7 +8405,7 @@ pub fn storageOwnerRaftIndexClaimsJson(owner: ?*anyopaque, request: *const kerne
     var budget = if (handle.db.core.index_manager.resource_manager) |manager| resources.BudgetedAllocator.initReclaiming(manager, .relational_preparation_working_set, handle.alloc, 1) else null;
     defer if (budget) |*value| value.deinit();
     const alloc = if (budget) |*value| value.allocator() else handle.alloc;
-    var parsed = std.json.parseFromSlice(native.ClaimCommand, alloc, request.command_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| {
+    var parsed = record_reader.parseFromSlice(native.ClaimCommand, alloc, request.command_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| {
         if (budget) |value| if (value.denied()) return Failure.result(error.ResourceBudgetExceeded, out_failure);
         return Failure.result(if (err == error.OutOfMemory) err else error.InvalidArgument, out_failure);
     };
@@ -8450,7 +8451,7 @@ pub fn storageOwnerRaftIndexLifecycleJson(owner: ?*anyopaque, request: *const ke
     const alloc = if (budget) |*value| value.allocator() else handle.alloc;
     const Work = struct {
         fn run(a: std.mem.Allocator, h: *Handle, table: []const u8, req: *const kernel_owner_abi.RaftIndexOwnerLifecycleRequest, ctx: local.api_operation.RequestContext, output: *kernel_owner_abi.OwnedBytes) !void {
-            var parsed = std.json.parseFromSlice(contract.LifecycleRequest, a, req.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
+            var parsed = record_reader.parseFromSlice(contract.LifecycleRequest, a, req.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
             defer parsed.deinit();
             try parsed.value.validate();
             const b = parsed.value.binding();
@@ -8472,7 +8473,7 @@ pub fn storageOwnerRaftIndexLifecycleJson(owner: ?*anyopaque, request: *const ke
                         }
                     }
                     if (req.prepare == 1) {
-                        var root = std.json.parseFromSlice(native.AuditRoot, a, req.audit_root_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
+                        var root = record_reader.parseFromSlice(native.AuditRoot, a, req.audit_root_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
                         defer root.deinit();
                         try root.value.validate();
                         const audit = try h.db.stepRaftIndexOwnerInstallationAudit(h.storage_owner_group_id, table, input.intent, input.budget, root.value.root_dir, root.value.root_incarnation, ctx);
@@ -8565,7 +8566,7 @@ pub fn storageOwnerRaftIndexCancellationJson(owner: ?*anyopaque, request: *const
     const alloc = if (budget) |*value| value.allocator() else handle.alloc;
     const Work = struct {
         fn run(a: std.mem.Allocator, h: *Handle, req: *const kernel_owner_abi.RaftIndexOwnerCancellationRequest, ctx: local.api_operation.RequestContext, output: *kernel_owner_abi.OwnedBytes) !void {
-            var parsed = std.json.parseFromSlice(contract.CancellationRequest, a, req.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
+            var parsed = record_reader.parseFromSlice(contract.CancellationRequest, a, req.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArgument;
             defer parsed.deinit();
             try parsed.value.validate();
             const state = try h.db.raftIndexOwnerCancellationState(h.storage_owner_group_id, parsed.value.identity());
@@ -8788,7 +8789,7 @@ pub fn storageOwnerNativeSchemaObservationJson(
     const job = @import("antfly_local_sources").storage_db_relational_nullability_job;
     var scratch: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const binding = std.json.parseFromSliceLeaky(job.Binding, fixed.allocator(), request.binding_json.slice(), .{ .ignore_unknown_fields = false }) catch return .invalid_argument;
+    const binding = record_reader.parseFromSliceLeaky(job.Binding, fixed.allocator(), request.binding_json.slice(), .{ .ignore_unknown_fields = false }) catch return .invalid_argument;
     binding.validate() catch return .invalid_argument;
     if (binding.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
     const result = handle.db.observeNativeSchemaOwner(binding, context) catch |err| return storageOwnerStatusFromError(err);
@@ -8823,7 +8824,7 @@ pub fn storageOwnerRaftSchemaObservationJson(owner: ?*anyopaque, request: *const
     const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
     var scratch: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const binding = std.json.parseFromSliceLeaky(contract.Binding, fixed.allocator(), request.binding_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
+    const binding = record_reader.parseFromSliceLeaky(contract.Binding, fixed.allocator(), request.binding_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
     const result = handle.db.observeRaftSchemaOwner(binding, handle.storage_owner_group_id, context) catch |err| return Failure.result(err, out_failure);
     var response = BoundedOwnerJsonResponse(contract.RaftObservation.max_wire_bytes).init() catch |err| return Failure.result(err, out_failure);
     defer response.deinit();
@@ -8863,7 +8864,7 @@ pub fn storageOwnerSchemaAuditJson(owner: ?*anyopaque, request: *const kernel_ow
     _ = storageOwnerTableName(handle, request.table_name) orelse return Failure.result(error.InvalidArgument, out_failure);
     var scratch: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const binding = std.json.parseFromSliceLeaky(contract.Binding, fixed.allocator(), request.binding_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
+    const binding = record_reader.parseFromSliceLeaky(contract.Binding, fixed.allocator(), request.binding_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
     binding.validate() catch |err| return Failure.result(err, out_failure);
     if (!binding.fence.namespace.eql(handle.db.core.identity_namespace)) return Failure.result(error.IdentityNamespaceMismatch, out_failure);
     if (binding.fence.owner_group_id != handle.storage_owner_group_id) return Failure.result(error.SchemaValidationJobChanged, out_failure);
@@ -8907,7 +8908,7 @@ pub fn storageOwnerSchemaPreparationJson(owner: ?*anyopaque, request: *const ker
     _ = storageOwnerTableName(handle, request.table_name) orelse return Failure.result(error.InvalidArgument, out_failure);
     var scratch: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const descriptor = std.json.parseFromSliceLeaky(contract.PreparationDescriptor, fixed.allocator(), request.descriptor_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
+    const descriptor = record_reader.parseFromSliceLeaky(contract.PreparationDescriptor, fixed.allocator(), request.descriptor_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
     descriptor.validate() catch |err| return Failure.result(err, out_failure);
     if (!descriptor.fence.namespace.eql(handle.db.core.identity_namespace)) return Failure.result(error.IdentityNamespaceMismatch, out_failure);
     if (descriptor.fence.owner_group_id != handle.storage_owner_group_id) return Failure.result(error.SchemaValidationJobChanged, out_failure);
@@ -8963,7 +8964,7 @@ fn prepareSchemaProposal(owner: ?*anyopaque, request: *const kernel_owner_abi.Sc
     _ = storageOwnerTableName(handle, request.table_name) orelse return error.InvalidArgument;
     var scratch: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const descriptor = std.json.parseFromSliceLeaky(contract.CommandDescriptor, fixed.allocator(), request.descriptor_json.slice(), .{ .ignore_unknown_fields = false }) catch return error.InvalidArgument;
+    const descriptor = record_reader.parseFromSliceLeaky(contract.CommandDescriptor, fixed.allocator(), request.descriptor_json.slice(), .{ .ignore_unknown_fields = false }) catch return error.InvalidArgument;
     try descriptor.binding.validate();
     if (descriptor.binding.authority != .raft) return error.InvalidControlReceiptPosition;
     if (descriptor.binding.fence.owner_group_id != handle.storage_owner_group_id) return error.SchemaValidationJobChanged;
@@ -9021,7 +9022,7 @@ pub fn storageOwnerNativeSchemaControlJson(owner: ?*anyopaque, request: *const k
     _ = storageOwnerTableName(handle, request.table_name) orelse return Failure.result(error.InvalidArgument, out_failure);
     var scratch: [64 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const descriptor = std.json.parseFromSliceLeaky(contract.CommandDescriptor, fixed.allocator(), request.descriptor_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
+    const descriptor = record_reader.parseFromSliceLeaky(contract.CommandDescriptor, fixed.allocator(), request.descriptor_json.slice(), .{ .ignore_unknown_fields = false }) catch return Failure.result(error.InvalidArgument, out_failure);
     if (descriptor.binding.fence.owner_group_id != handle.storage_owner_group_id) return Failure.result(error.SchemaValidationJobChanged, out_failure);
     if (descriptor.binding.authority != .native) return Failure.result(error.InvalidControlReceiptPosition, out_failure);
     if (handle.storage_owner_schema_preparing.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return Failure.result(error.StorageBusy, out_failure);
@@ -9049,7 +9050,7 @@ pub fn storageOwnerNativeIndexControlJson(
         const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
         if (request.manifest.len != 0 or request.request_json.len == 0 or request.request_json.ptr == null or
             request.request_json.len > native.max_claim_wire_bytes) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerClaimCommand, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerClaimCommand, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
@@ -9072,7 +9073,7 @@ pub fn storageOwnerNativeIndexControlJson(
         const alloc = if (budget) |*value| value.allocator() else handle.alloc;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null, .cancellation = ownerQueryCancellation(&request.control) };
         context.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-        var parsed = std.json.parseFromSlice(native.ConsumeCommand, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| {
+        var parsed = record_reader.parseFromSlice(native.ConsumeCommand, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| {
             if (budget) |value| if (value.denied()) return storageOwnerStatusFromError(error.ResourceBudgetExceeded);
             return storageOwnerStatusFromError(err);
         };
@@ -9093,7 +9094,7 @@ pub fn storageOwnerNativeIndexControlJson(
         if (request.manifest.len != 0 or request.control.version != kernel_owner_abi.query_abi_version or request.control.has_execution_deadline > 1 or
             request.control.table_name.len != 0 or request.control.request_json.len != 0) return .invalid_argument;
         const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
-        var parsed = std.json.parseFromSlice(native.Identity, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return storageOwnerStatusFromError(err);
+        var parsed = record_reader.parseFromSlice(native.Identity, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
         const resources = @import("antfly_local_sources").storage_resource_manager;
@@ -9126,7 +9127,7 @@ pub fn storageOwnerNativeIndexControlJson(
         const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
         if (request.manifest.len > native.AuditRoot.max_wire_bytes or (request.manifest.len != 0 and request.manifest.ptr == null) or request.control.version != kernel_owner_abi.query_abi_version or request.control.has_execution_deadline > 1 or
             request.control.table_name.len != 0 or request.control.request_json.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerBuildRequest, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerBuildRequest, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
@@ -9136,7 +9137,7 @@ pub fn storageOwnerNativeIndexControlJson(
         defer if (root_scope) |*value| value.deinit();
         if (parsed.value.target_expectation != null) {
             if (request.manifest.len == 0) return .invalid_argument;
-            root_scope = std.json.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
+            root_scope = record_reader.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
                 error.OutOfMemory => .out_of_memory,
                 else => .invalid_argument,
             };
@@ -9169,13 +9170,13 @@ pub fn storageOwnerNativeIndexControlJson(
         if (request.manifest.len == 0 or request.manifest.len > native.AuditRoot.max_wire_bytes or request.manifest.ptr == null or
             request.control.version != kernel_owner_abi.query_abi_version or request.control.has_execution_deadline > 1 or
             request.control.table_name.len != 0 or request.control.request_json.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(native.InstallationRequest, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(native.InstallationRequest, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
         defer parsed.deinit();
         if (parsed.value.intent.validation.command.binding.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
-        var root_scope = std.json.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
+        var root_scope = record_reader.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
@@ -9202,14 +9203,14 @@ pub fn storageOwnerNativeIndexControlJson(
         };
         context.ensureActive() catch |err| return storageOwnerStatusFromError(err);
         const Outcome = if (operation == .release) native.ReleaseOutcome else native.CancellationReleaseOutcome;
-        var parsed = std.json.parseFromSlice(@FieldType(Outcome, "intent"), handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(@FieldType(Outcome, "intent"), handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
         defer parsed.deinit();
         const binding = if (operation == .release) parsed.value.installed.command.validation.command.binding else parsed.value.canceled.binding;
         if (binding.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
-        var root_scope = std.json.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
+        var root_scope = record_reader.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
@@ -9231,14 +9232,14 @@ pub fn storageOwnerNativeIndexControlJson(
             .cancellation = ownerQueryCancellation(&request.control),
         };
         context.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-        var parsed = std.json.parseFromSlice(native.Identity, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 128 }) catch |err| return switch (err) {
+        var parsed = record_reader.parseFromSlice(native.Identity, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 128 }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
         defer parsed.deinit();
         parsed.value.validate() catch return .invalid_argument;
         if (parsed.value.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
-        var root_scope = std.json.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
+        var root_scope = record_reader.parseFromSlice(native.AuditRoot, handle.alloc, request.manifest.slice(), .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = native.AuditRoot.max_wire_bytes }) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .invalid_argument,
         };
@@ -9252,7 +9253,7 @@ pub fn storageOwnerNativeIndexControlJson(
     }
     if (request.operation == .receipt) {
         if (request.manifest.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerReceiptRequest, handle.alloc, request.request_json.slice(), .{}) catch |err|
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerReceiptRequest, handle.alloc, request.request_json.slice(), .{}) catch |err|
             return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.identity.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9263,7 +9264,7 @@ pub fn storageOwnerNativeIndexControlJson(
     }
     if (request.operation == .inspect) {
         if (request.manifest.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
             return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9274,7 +9275,7 @@ pub fn storageOwnerNativeIndexControlJson(
     }
     if (request.operation == .cancel_inspect) {
         if (request.manifest.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
             return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9287,7 +9288,7 @@ pub fn storageOwnerNativeIndexControlJson(
     if (request.operation == .cancel_admit or request.operation == .cancel_fence or request.operation == .cancel_reserve) {
         var prepared = if (request.operation == .cancel_admit) blk: {
             if (request.manifest.len == 0 or request.manifest.len > db_mod.DB.PreparedNativeIndexOwnerControl.max_manifest_bytes) return .invalid_argument;
-            var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerAdmission, handle.alloc, request.request_json.slice(), .{}) catch |err|
+            var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerAdmission, handle.alloc, request.request_json.slice(), .{}) catch |err|
                 return storageOwnerStatusFromError(err);
             defer parsed.deinit();
             if (parsed.value.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9295,7 +9296,7 @@ pub fn storageOwnerNativeIndexControlJson(
                 return storageOwnerStatusFromError(err);
         } else blk: {
             if (request.manifest.len != 0) return .invalid_argument;
-            var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerCommand, handle.alloc, request.request_json.slice(), .{}) catch |err|
+            var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerCommand, handle.alloc, request.request_json.slice(), .{}) catch |err|
                 return storageOwnerStatusFromError(err);
             defer parsed.deinit();
             const effect: @FieldType(db_mod.DB.NativeIndexOwnerCommand, "effect") = if (request.operation == .cancel_fence) .fenced else .reserved;
@@ -9309,7 +9310,7 @@ pub fn storageOwnerNativeIndexControlJson(
     }
     if (request.operation == .cancel_gc_page or request.operation == .cancel_claim_gc_page) {
         if (request.manifest.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
             return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9326,7 +9327,7 @@ pub fn storageOwnerNativeIndexControlJson(
     }
     if (request.operation == .cancel_cleanup) {
         if (request.manifest.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerIdentity, handle.alloc, request.request_json.slice(), .{}) catch |err|
             return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9337,7 +9338,7 @@ pub fn storageOwnerNativeIndexControlJson(
     }
     if (request.operation == .cancel_intent) {
         if (request.manifest.len != 0) return .invalid_argument;
-        var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerAdmission, handle.alloc, request.request_json.slice(), .{}) catch |err|
+        var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerAdmission, handle.alloc, request.request_json.slice(), .{}) catch |err|
             return storageOwnerStatusFromError(err);
         defer parsed.deinit();
         if (parsed.value.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9349,7 +9350,7 @@ pub fn storageOwnerNativeIndexControlJson(
     var prepared = switch (request.operation) {
         .admit => blk: {
             if (request.manifest.len == 0 or request.manifest.len > db_mod.DB.PreparedNativeIndexOwnerControl.max_manifest_bytes) return .invalid_argument;
-            var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerAdmission, handle.alloc, request.request_json.slice(), .{}) catch |err|
+            var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerAdmission, handle.alloc, request.request_json.slice(), .{}) catch |err|
                 return storageOwnerStatusFromError(err);
             defer parsed.deinit();
             if (parsed.value.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -9358,7 +9359,7 @@ pub fn storageOwnerNativeIndexControlJson(
         },
         .fence, .reserve => blk: {
             if (request.manifest.len != 0) return .invalid_argument;
-            var parsed = std.json.parseFromSlice(db_mod.DB.NativeIndexOwnerCommand, handle.alloc, request.request_json.slice(), .{}) catch |err|
+            var parsed = record_reader.parseFromSlice(db_mod.DB.NativeIndexOwnerCommand, handle.alloc, request.request_json.slice(), .{}) catch |err|
                 return storageOwnerStatusFromError(err);
             defer parsed.deinit();
             const effect: @FieldType(db_mod.DB.NativeIndexOwnerCommand, "effect") = if (request.operation == .fence) .fenced else .reserved;
@@ -9554,7 +9555,7 @@ pub fn storageOwnerOrderedSourceProducerClosure(owner: ?*anyopaque, request: *co
     if (request._reserved0 != 0 or request.raft_term == 0 or request.raft_index == 0 or request.request_json.len == 0 or request.request_json.len > 8192 or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(RoutedOwner, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
+    var parsed = record_reader.parseFromSlice(RoutedOwner, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     parsed.value.validate() catch |err| return storageOwnerStatusFromError(err);
     if (parsed.value.group_id != handle.storage_owner_group_id) return storageOwnerStatusFromError(error.HistoryResynchronizationRequired);
@@ -9634,7 +9635,7 @@ pub fn storageOwnerSourceProducerClosureObservation(owner: ?*anyopaque, request:
     if (request._reserved0 != 0 or request.request_json.len == 0 or request.request_json.len > wire.max_query_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.Query, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(if (err == error.OutOfMemory) err else error.InvalidSourceAdmission);
+    var parsed = record_reader.parseFromSlice(wire.Query, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(if (err == error.OutOfMemory) err else error.InvalidSourceAdmission);
     defer parsed.deinit();
     if (parsed.value.owner.group_id != handle.storage_owner_group_id) return storageOwnerStatusFromError(error.HistoryResynchronizationRequired);
     const result = handle.db.sourceProducerClosureObservation(parsed.value) catch |err| return storageOwnerStatusFromError(err);
@@ -9649,7 +9650,7 @@ pub fn storageOwnerSourceScopeObservation(owner: ?*anyopaque, request: *const ke
     if (request._reserved0 != 0 or request.request_json.len > wire.max_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.Query, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(if (err == error.OutOfMemory) err else error.InvalidSourceAdmission);
+    var parsed = record_reader.parseFromSlice(wire.Query, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(if (err == error.OutOfMemory) err else error.InvalidSourceAdmission);
     defer parsed.deinit();
     const result = handle.db.sourceScopeObservation(parsed.value) catch |err| return storageOwnerStatusFromError(err);
     result.validate(parsed.value) catch |err| return storageOwnerStatusFromError(err);
@@ -9662,7 +9663,7 @@ pub fn storageOwnerSourceCheckpointObservation(owner: ?*anyopaque, request: *con
     if (request._reserved0 != 0 or request.request_json.len > wire.max_request_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.Request, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(if (err == error.OutOfMemory) err else error.InvalidSourceAdmission);
+    var parsed = record_reader.parseFromSlice(wire.Request, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return storageOwnerStatusFromError(if (err == error.OutOfMemory) err else error.InvalidSourceAdmission);
     defer parsed.deinit();
     const result = handle.db.sourceCheckpointObservation(parsed.value) catch |err| return storageOwnerStatusFromError(err);
     result.validate(parsed.value) catch |err| return storageOwnerStatusFromError(err);
@@ -9674,7 +9675,7 @@ pub fn storageOwnerSourcePlanObservation(owner: ?*anyopaque, request: *const ker
     if (request._reserved0 != 0 or request.request_json.len > source_plan_wire.max_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(source_plan_control.Query, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return sourcePlanInputStatus(err);
+    var parsed = record_reader.parseFromSlice(source_plan_control.Query, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return sourcePlanInputStatus(err);
     defer parsed.deinit();
     const result = handle.db.sourcePlanObservation(parsed.value) catch |err| return storageOwnerStatusFromError(err);
     result.validate(parsed.value) catch return storageOwnerStatusFromError(error.SourceAdmissionCorrupt);
@@ -9686,7 +9687,7 @@ pub fn storageOwnerSourcePlanChunk(owner: ?*anyopaque, request: *const kernel_ow
     if (request._reserved0 != 0 or request.request_json.len > source_plan_wire.max_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(source_plan_control.ReadRequest, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return sourcePlanInputStatus(err);
+    var parsed = record_reader.parseFromSlice(source_plan_control.ReadRequest, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return sourcePlanInputStatus(err);
     defer parsed.deinit();
     const result = handle.db.sourcePlanChunk(handle.alloc, parsed.value) catch |err| return storageOwnerStatusFromError(err);
     defer handle.alloc.free(result.bytes);
@@ -9702,7 +9703,7 @@ pub fn storageOwnerOrderedSourcePlanOutcome(owner: ?*anyopaque, request: *const 
     if (request._reserved0 != 0 or request.request_json.len > source_plan_wire.max_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(source_plan_wire.Recovery, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return sourcePlanInputStatus(err);
+    var parsed = record_reader.parseFromSlice(source_plan_wire.Recovery, handle.alloc, request.request_json.slice(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return sourcePlanInputStatus(err);
     defer parsed.deinit();
     var decoded = source_plan_wire.fromCommand(handle.alloc, parsed.value.command) catch |err| return sourcePlanInputStatus(err);
     defer decoded.deinit();
@@ -9721,7 +9722,7 @@ pub fn storageOwnerOrderedHistoryControlJson(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     if (request.raft_term == 0 or request.raft_index == 0 or request.request_json.len > 4096 or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const Command = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.Command;
-    var parsed = std.json.parseFromSlice(Command, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(Command, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     const outcome = handle.db.applyOrderedHistoryConsumerControl(parsed.value, .{ .term = request.raft_term, .index = request.raft_index }, true) catch |err| return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
     // Response allocation can fail after commit. The durable entry/result
@@ -9743,7 +9744,7 @@ pub fn storageOwnerOrderedHistoryOutcome(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     if (request.request_json.len > 4096 or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const ordered = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered;
-    var parsed = std.json.parseFromSlice(ordered.Lookup, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(ordered.Lookup, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     const outcome = handle.db.orderedHistoryOutcome(handle.alloc, parsed.value) catch |err| return storageOwnerStatusFromError(err);
     const bytes = std.json.Stringify.valueAlloc(std.heap.c_allocator, outcome, .{}) catch |err| return storageOwnerStatusFromError(err);
@@ -9877,7 +9878,7 @@ pub fn storageOwnerArtifactPublicationHistory(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const wire = @import("antfly_local_sources").storage_db_artifact_publication;
     if (request.request_json.len > wire.max_history_read_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.OrderedHistoryRead, handle.alloc, request.request_json.slice(), .{}) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(wire.OrderedHistoryRead, handle.alloc, request.request_json.slice(), .{}) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     const observed = handle.db.artifactPublicationHistory(handle.alloc, parsed.value.request, parsed.value.minimum_applied_index) catch |err| return storageOwnerStatusFromError(err);
     const bytes = std.json.Stringify.valueAlloc(std.heap.c_allocator, observed, .{}) catch |err| return storageOwnerStatusFromError(err);
@@ -9943,7 +9944,7 @@ pub fn storageOwnerSplitHistoryCut(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const wire = @import("antfly_local_sources").storage_committed_history.SplitCut;
     if (request.request_json.len > wire.max_read_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{}) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{}) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     const observed = handle.db.orderedSplitHistoryCut(parsed.value.request, parsed.value.minimum_applied_index) catch |err| return storageOwnerStatusFromError(err);
     const bytes = std.json.Stringify.valueAlloc(std.heap.c_allocator, observed, .{}) catch |err| return storageOwnerStatusFromError(err);
@@ -9963,7 +9964,7 @@ pub fn storageOwnerMergeHistoryCut(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const wire = @import("antfly_local_sources").storage_committed_history.MergeCut;
     if (request.request_json.len > wire.max_read_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{}) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{}) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     const observed = handle.db.orderedMergeHistoryCut(parsed.value.request, parsed.value.minimum_applied_index) catch |err| return storageOwnerStatusFromError(err);
     const bytes = std.json.Stringify.valueAlloc(std.heap.c_allocator, observed, .{}) catch |err| return storageOwnerStatusFromError(err);
@@ -9983,7 +9984,7 @@ pub fn storageOwnerOrderedHistoryPage(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const wire = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page_wire;
     if (request.request_json.len > wire.max_request_bytes or !borrowedBytesValid(request.request_json)) return .invalid_argument;
-    var parsed = std.json.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     var page = handle.db.orderedHistoryPage(handle.alloc, parsed.value.request, parsed.value.minimum_applied_index) catch |err| return storageOwnerStatusFromError(err);
     defer page.deinit();
@@ -10004,7 +10005,7 @@ pub fn storageOwnerOrderedHistoryBootstrapPage(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     if (request.request_json.len > 4096 or !borrowedBytesValid(request.request_json)) return .invalid_argument;
     const wire = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_bootstrap_wire;
-    var parsed = std.json.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
+    var parsed = record_reader.parseFromSlice(wire.OrderedRead, handle.alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) storageOwnerStatusFromError(err) else .invalid_argument;
     defer parsed.deinit();
     var page = handle.db.historyBootstrapPage(handle.alloc, parsed.value.request, parsed.value.minimum_applied_index) catch |err| return storageOwnerStatusFromError(err);
     defer page.deinit();
@@ -10211,7 +10212,7 @@ pub fn storageOwnerOnlineMergeIoJson(owner: ?*anyopaque, request: *const kernel_
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const wire = antfly.capi_dependencies.storage_db_online_merge_io_contract;
-    var parsed = std.json.parseFromSlice(wire.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    var parsed = record_reader.parseFromSlice(wire.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     parsed.value.validate() catch |err| return storageOwnerStatusFromError(err);
     if (parsed.value.ownerGroup() != handle.storage_owner_group_id) return .invalid_argument;
@@ -10235,7 +10236,7 @@ pub fn storageOwnerSourceArtifactJson(owner: ?*anyopaque, request: *const kernel
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const transfer = antfly.capi_dependencies.storage_db_source_artifact_transfer;
-    var parsed = std.json.parseFromSlice(transfer.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    var parsed = record_reader.parseFromSlice(transfer.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     const scope = parsed.value.scope();
     scope.validate() catch |err| return storageOwnerStatusFromError(err);
@@ -10253,7 +10254,7 @@ pub fn storageOwnerSourcePinPublicationJson(owner: ?*anyopaque, request: *const 
     if (request.request_json.len > 4096) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_online_source_contract.Scope, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    var parsed = record_reader.parseFromSlice(antfly.capi_dependencies.storage_db_online_source_contract.Scope, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     parsed.value.validate() catch |err| return storageOwnerStatusFromError(err);
     if (parsed.value.fence.owner_group_id != handle.storage_owner_group_id) return .invalid_argument;
@@ -10273,7 +10274,7 @@ pub fn storageOwnerBackupPinControlJson(owner: ?*anyopaque, request: *const kern
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     const seal = antfly.capi_dependencies.storage_db_native_backup_seal_contract;
-    var parsed = std.json.parseFromSlice(seal.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    var parsed = record_reader.parseFromSlice(seal.Request, handle.alloc, request.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     const control: backups_api.BackupOperationControl = .{ .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else std.math.maxInt(u64), .cancellation = ownerQueryCancellation(request) };
     const response = antfly.capi_dependencies.storage_db_backup_pin_control.execute(owner_buffer_allocator, &handle.db, handle.storage_owner_group_id, parsed.value, control) catch |err| {
@@ -10295,7 +10296,7 @@ pub fn storageBackupPinReclaimJson(context_ptr: ?*anyopaque, request: *const ker
     const alloc = context.alloc;
     const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
     const seal = antfly.capi_dependencies.storage_db_native_backup_seal;
-    var parsed = std.json.parseFromSlice(seal.Request, alloc, request.control.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    var parsed = record_reader.parseFromSlice(seal.Request, alloc, request.control.request_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
     const fence = switch (parsed.value) {
         .seal => return .invalid_argument,
@@ -10333,8 +10334,8 @@ pub fn storageOwnerBackupJson(
     if (request.cohort_json.len > 4096 or request.sealed_handle_json.len > 8192) return .invalid_argument;
     var arena: std.heap.ArenaAllocator = .init(handle.alloc);
     defer arena.deinit();
-    const cohort = if (request.cohort_json.len != 0) (std.json.parseFromSlice(antfly.capi_dependencies.storage_db_relational_integrity_topology_contract.Fence, arena.allocator(), request.cohort_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err)).value else null;
-    const sealed = if (request.sealed_handle_json.len != 0) (std.json.parseFromSlice(antfly.capi_dependencies.storage_db_native_backup_seal_contract.Handle, arena.allocator(), request.sealed_handle_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err)).value else null;
+    const cohort = if (request.cohort_json.len != 0) (record_reader.parseFromSlice(antfly.capi_dependencies.storage_db_relational_integrity_topology_contract.Fence, arena.allocator(), request.cohort_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err)).value else null;
+    const sealed = if (request.sealed_handle_json.len != 0) (record_reader.parseFromSlice(antfly.capi_dependencies.storage_db_native_backup_seal_contract.Handle, arena.allocator(), request.sealed_handle_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err)).value else null;
     const RequestCancellation = struct {
         pub fn canceled(ptr: *const anyopaque) bool {
             const value: *const kernel_owner_abi.BackupRequest = @ptrCast(@alignCast(ptr));
@@ -10465,7 +10466,7 @@ pub const RestoreRequestScope = struct {
         {
             return error.InvalidArgument;
         }
-        var manifest = try std.json.parseFromSlice(
+        var manifest = try record_reader.parseFromSlice(
             backups_api.TableBackupManifest,
             alloc,
             request.manifest_json.slice(),
@@ -11631,7 +11632,7 @@ pub fn storageOwnerLookupJson(
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerOperationTableName(handle, request) orelse return .invalid_argument;
 
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         table_reads_api.StorageKernelLookupWireRequest,
         handle.alloc,
         request.request_json.slice(),
@@ -11645,7 +11646,7 @@ pub fn storageOwnerLookupJson(
         const raw = lock_query;
         if (raw.len > 32768) return storageOwnerStatusFromError(error.InvalidLockRecord);
         const locks = @import("antfly_local_sources").storage_pessimistic_lock_control;
-        const query = std.json.parseFromSlice(locks.Query, handle.alloc, raw, .{}) catch |err| return storageOwnerStatusFromError(err);
+        const query = record_reader.parseFromSlice(locks.Query, handle.alloc, raw, .{}) catch |err| return storageOwnerStatusFromError(err);
         defer query.deinit();
         query.value.validate() catch |err| return storageOwnerStatusFromError(err);
         if (query.value.admission.binding.namespace.group != handle.storage_owner_group_id)
@@ -11977,7 +11978,7 @@ pub fn storageOwnerScanStream(
     const handle = asHandle(owner) orelse return storageOwnerQueryFailure(error.InvalidArgument, .validate_request, out_failure);
     _ = storageOwnerTableName(handle, request.table_name) orelse return storageOwnerQueryFailure(error.InvalidArgument, .validate_request, out_failure);
 
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         table_reads_api.StorageKernelScanWireRequest,
         handle.alloc,
         request.request_json.slice(),
@@ -12037,7 +12038,7 @@ pub fn storageOwnerScanNdjson(
     const handle = asHandle(owner) orelse return storageOwnerQueryFailure(error.InvalidArgument, .validate_request, out_failure);
     _ = storageOwnerTableName(handle, request.table_name) orelse return storageOwnerQueryFailure(error.InvalidArgument, .validate_request, out_failure);
 
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         table_reads_api.StorageKernelScanWireRequest,
         handle.alloc,
         request.request_json.slice(),
@@ -12241,7 +12242,7 @@ pub fn storageAggregateJson(
     var arena_impl = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    var wire = std.json.parseFromSliceLeaky(
+    var wire = record_reader.parseFromSliceLeaky(
         aggregations_contract.ComputeContextWire,
         arena,
         request.context_json.slice(),
@@ -12422,7 +12423,7 @@ pub fn storageOwnerDocumentArtifactManifestJson(
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerOperationTableName(handle, request) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         table_reads_api.StorageKernelDocumentArtifactManifestWireRequest,
         handle.alloc,
         request.request_json.slice(),
@@ -12452,7 +12453,7 @@ pub fn storageOwnerDocumentArtifactManifestsJson(
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerOperationTableName(handle, request) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         table_reads_api.StorageKernelDocumentArtifactManifestsWireRequest,
         handle.alloc,
         request.request_json.slice(),
@@ -12502,7 +12503,7 @@ pub fn storageOwnerVectorMigrationJson(
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
-    var parsed = std.json.parseFromSlice(antfly.vector_migration.Command, handle.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
+    var parsed = record_reader.parseFromSlice(antfly.vector_migration.Command, handle.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
     defer parsed.deinit();
     // Offline publication owns a separate exclusive root transition; it may
     // never run against a serving compiled owner through this online endpoint.
@@ -12528,7 +12529,7 @@ pub fn storageOwnerArtifactOperationJson(
 
     switch (operation) {
         .corrupt_embedding => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 local_write.StorageKernelEmbeddingCorruptionRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12545,7 +12546,7 @@ pub fn storageOwnerArtifactOperationJson(
             return storageOwnerArtifactJsonResponse(out_response, .{ .handled = true });
         },
         .reprocess_document => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 local_write.StorageKernelArtifactDocumentRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12586,7 +12587,7 @@ pub fn storageOwnerArtifactOperationJson(
             return storageOwnerArtifactJsonResponse(out_response, accepted);
         },
         .reprocess_document_range => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 local_write.StorageKernelArtifactRangeRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12619,7 +12620,7 @@ pub fn storageOwnerArtifactOperationJson(
             return storageOwnerArtifactJsonResponse(out_response, result);
         },
         .list_repair_issues => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 db_mod.types.ArtifactRepairListRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12634,7 +12635,7 @@ pub fn storageOwnerArtifactOperationJson(
             return storageOwnerArtifactJsonResponse(out_response, result);
         },
         .repair_issues => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 db_mod.types.ArtifactRepairRunRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12657,7 +12658,7 @@ pub fn storageOwnerArtifactOperationJson(
             return storageOwnerArtifactJsonResponse(out_response, result);
         },
         .update_child_range_placement => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 local_write.StorageKernelArtifactPlacementRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12673,7 +12674,7 @@ pub fn storageOwnerArtifactOperationJson(
             return storageOwnerArtifactJsonResponse(out_response, .{ .handled = handled });
         },
         .apply_child_range_batch => {
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_reader.parseFromSlice(
                 local_write.StorageKernelArtifactChildRangeBatchRequest,
                 handle.alloc,
                 request.request_json.slice(),
@@ -12759,7 +12760,7 @@ pub fn storageOwnerObservedDynamicFieldCapabilitySetsJson(
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
 
-    var parsed = std.json.parseFromSlice(
+    var parsed = record_reader.parseFromSlice(
         table_reads_api.StorageKernelDynamicFieldObservationWireRequest,
         handle.alloc,
         request.request_json.slice(),
@@ -13098,7 +13099,7 @@ pub fn storageOwnerRestoreControlJson(owner_ptr: ?*anyopaque, request: *const ke
     const handle = asHandle(owner_ptr) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.control.table_name) orelse return .invalid_argument;
     const restore = antfly.capi_dependencies.storage_restore_owner;
-    var input = std.json.parseFromSlice(restore.Request, handle.alloc, request.control.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return storageOwnerStatusFromError(err);
+    var input = record_reader.parseFromSlice(restore.Request, handle.alloc, request.control.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return storageOwnerStatusFromError(err);
     defer input.deinit();
     input.value.validate(handle.storage_owner_group_id) catch |err| return storageOwnerStatusFromError(err);
     const runtime = handle.db.backend_runtime;
@@ -13163,7 +13164,7 @@ pub fn storageOwnerNativePublicationCaptureControl(owner: ?*anyopaque, request: 
     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null, .cancellation = ownerQueryCancellation(&request.control) };
     context.ensureActive() catch |err| return Failure.result(err, out_failure);
     const Capture = @import("antfly_local_sources").system_catalog_logical_replication_capture;
-    const command = std.json.parseFromSlice(Capture.Control, handle.alloc, request.control.request_json.slice(), .{}) catch |err| return Failure.result(err, out_failure);
+    const command = record_reader.parseFromSlice(Capture.Control, handle.alloc, request.control.request_json.slice(), .{}) catch |err| return Failure.result(err, out_failure);
     defer command.deinit();
     if (command.value.binding.owner_group_id != handle.storage_owner_group_id) return Failure.result(error.IdentityNamespaceMismatch, out_failure);
     var response = BoundedOwnerJsonResponse(32 * 1024).init() catch |err| return Failure.result(err, out_failure);
@@ -13185,7 +13186,7 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     const alloc = arena.allocator();
     // Closed metadata requests reject mixed or missing selectors as argument
     // failures; parser implementation names are not a storage failure identity.
-    const command = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_relational_transition_contract.Request, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .invalid_argument;
+    const command = record_reader.parseFromSlice(antfly.capi_dependencies.storage_db_relational_transition_contract.Request, alloc, request.request_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .invalid_argument;
     if (handle.storage_owner_lifetime_recovery and command.value != .sql_relation_binding) return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
     var output: std.Io.Writer.Allocating = .init(owner_buffer_allocator);
     defer output.deinit();
@@ -13255,7 +13256,7 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
             // It never passes through the public JSON lookup decoder.
             var result = (handle.db.lookup(alloc, "", .{ .relational_topology_json = "{\"mode\":\"retirement_status\"}", .fk_generation_source_control = true }) catch |err| return storageOwnerStatusFromError(err)) orelse return storageOwnerStatusFromError(error.InvalidSqlRelationPersistence);
             defer result.deinit(alloc);
-            var observed = std.json.parseFromSlice(db_mod.DB.RelationalTopologyStatus, alloc, result.json, .{}) catch |err| return storageOwnerStatusFromError(err);
+            var observed = record_reader.parseFromSlice(db_mod.DB.RelationalTopologyStatus, alloc, result.json, .{}) catch |err| return storageOwnerStatusFromError(err);
             defer observed.deinit();
             const after_pin = (handle.db.relationPhysicalPin() catch |err| return storageOwnerStatusFromError(err)) orelse return storageOwnerStatusFromError(error.InvalidSqlRelationPersistence);
             if (!after_pin.eql(input.pin) or !std.mem.eql(u8, &native_context.execution_instance, &input.native_instance)) return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);
@@ -13435,7 +13436,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
         return inspectColdRetirementJson(db, try coldInspectionTicket(request), out_result);
     if (request.operation == .cancel_initial_child_retirement) {
         const Record = @typeInfo(@typeInfo(@TypeOf(db.readInitialChildPublicationRecord())).error_union.payload).optional.child;
-        var parsed = try std.json.parseFromSlice(struct { expected: Record, cancel_revision: u64 }, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(struct { expected: Record, cancel_revision: u64 }, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         if (parsed.value.expected.namespace.table_id != request.table_id) return error.InitialChildPublicationChanged;
         return db.cancelColdInitialChildForRetirement(parsed.value.expected, parsed.value.cancel_revision);
@@ -13526,7 +13527,7 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
             attempt_digest: [32]u8,
             previous_root: u128,
         };
-        var input = std.json.parseFromSlice(Input, native.alloc, request.native_image_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+        var input = record_reader.parseFromSlice(Input, native.alloc, request.native_image_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         defer input.deinit();
         if (!std.mem.eql(u8, &native.execution_instance, &input.value.host.execution_instance) or !std.mem.eql(u8, &native.execution_instance, &input.value.boot.instance)) return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);
         input.value.descriptor.requireHost(input.value.host) catch |err| return storageOwnerStatusFromError(err);
@@ -13567,7 +13568,7 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         if (owner_ptr != null or request.path.len == 0 or request.native_inspection_json.len == 0 or request.native_inspection_json.len > 4096) return .invalid_argument;
         const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
         const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
-        var descriptor = std.json.parseFromSlice(?persistence.Descriptor, context.alloc, request.native_inspection_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+        var descriptor = record_reader.parseFromSlice(?persistence.Descriptor, context.alloc, request.native_inspection_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         defer descriptor.deinit();
         var resources: db_mod.OpenOptions = .{};
         var scope: TableDirectoryKeys.Scope = undefined;
@@ -13716,7 +13717,7 @@ pub fn storageOwnerPipelineMetricsJson(context: ?*anyopaque, version: u32, out_j
         const status = compute.antfly_enrichment_pipeline_metrics_json(1, &bytes);
         if (status != .ok) return status;
         defer compute.antfly_enrichment_buffer_destroy(&bytes);
-        const parsed = std.json.parseFromSlice(metrics.Snapshot, std.heap.c_allocator, bytes.slice(), .{}) catch |err| return kernel_error_identity.statusFromError(err);
+        const parsed = record_reader.parseFromSlice(metrics.Snapshot, std.heap.c_allocator, bytes.slice(), .{}) catch |err| return kernel_error_identity.statusFromError(err);
         defer parsed.deinit();
         snapshot.merge(parsed.value) catch return .invalid_abi;
     }

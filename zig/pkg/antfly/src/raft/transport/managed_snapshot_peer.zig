@@ -16,6 +16,8 @@
 //! Per-transfer possession of the enrolled store keys and the group transfer key.
 //! The generation commits the whole v2 manifest, including its payload digest.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("http_common.zig");
 const enrollment = @import("../../metadata/store_root_enrollment.zig");
@@ -204,7 +206,7 @@ pub const CheckpointCredentials = struct {
     /// Decode the single linearizable response for the two selected roots.
     pub fn enrolledPins(a: A, bytes: []const u8) ![2]enrollment.PqPin {
         if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidCheckpointVerifier;
-        const wire = try std.json.parseFromSlice([2]?enrollment.PqPinWire, a, bytes, .{});
+        const wire = try record_reader.parseFromSlice([2]?enrollment.PqPinWire, a, bytes, .{});
         defer wire.deinit();
         var result: [2]enrollment.PqPin = undefined;
         for (wire.value, &result) |item, *pin|
@@ -381,7 +383,7 @@ pub const Authority = struct {
 
     pub fn respond(self: Authority, a: A, bytes: []const u8) !Answer {
         if (bytes.len > limit) return error.RequestTooLarge;
-        var offer = try std.json.parseFromSlice(Offer, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = limit });
+        var offer = try record_reader.parseFromSlice(Offer, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = limit });
         defer offer.deinit();
         const t = offer.value.transfer;
         try t.validate();
@@ -653,7 +655,7 @@ pub fn membershipDigest(voters: []const u64, leader_term: u64) ![32]u8 {
     var sorted: [@import("../storage/snapshot_metadata.zig").max_members_per_set]u64 = undefined;
     if (leader_term == 0 or voters.len < 2 or voters.len > sorted.len) return error.ManagedSnapshotPeerRejected;
     @memcpy(sorted[0..voters.len], voters);
-    std.mem.sort(u64, sorted[0..voters.len], {}, std.sort.asc(u64));
+    stable_sort.sort(u64, sorted[0..voters.len], {}, std.sort.asc(u64));
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("antfly/raft/managed-peer-voters/v1");
     var bytes: [8]u8 = undefined;

@@ -15,6 +15,7 @@
 
 //! Owns the storage and peer registration of one QuePaxa metadata replica.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
@@ -107,7 +108,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 member.* = peer.node_id;
                 try self.resolver.upsert(profile.group, peer.node_id, &.{.{ .protocol = .http, .address = peer.raft_url }});
             }
-            std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+            stable_sort.sort(u64, &members, {}, comptime std.sort.asc(u64));
             const cfg: Log.Config = .{ .node = node, .group = profile.group, .members = members, .epoch = 1, .ordered_membership = true, .incarnation = profile.incarnation, .application = Application.id };
             const parent_path = std.fs.path.dirname(root) orelse ".";
             if (profile.mode == .provision) try fs.createDirPathPortable(io, parent_path);

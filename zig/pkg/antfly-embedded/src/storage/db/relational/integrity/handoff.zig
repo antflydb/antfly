@@ -17,6 +17,7 @@
 //! rows travel through the ordinary split bootstrap; these records must never
 //! be interpreted as primary document keys by its projection/delta codec.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const topology = @import("topology.zig");
 const integrity = @import("integrity.zig");
 const catalog = @import("catalog.zig");
@@ -75,7 +76,7 @@ fn optional(txn: anytype, key: []const u8) !?[]const u8 {
 }
 
 pub fn loadProgress(alloc: Allocator, txn: anytype) !std.json.Parsed(Progress) {
-    return std.json.parseFromSlice(Progress, alloc, (try optional(txn, progress_key)) orelse return error.IntegrityHandoffMissing, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(Progress, alloc, (try optional(txn, progress_key)) orelse return error.IntegrityHandoffMissing, .{ .allocate = .alloc_always });
 }
 
 fn saveProgress(alloc: Allocator, txn: anytype, progress: Progress) !void {
@@ -275,7 +276,7 @@ pub fn apply(alloc: Allocator, txn: anytype, fence: topology.Fence, command: Com
             if (state.value.ready or state.value.exhausted or page.sequence != (std.math.add(u64, state.value.sequence, 1) catch return error.IntegrityHandoffTooLarge) or
                 !std.mem.eql(u8, &state.value.digest, &page.previous_digest) or !std.mem.eql(u8, state.value.cursor, page.after) or
                 std.mem.order(u8, page.next_cursor, page.after) == .lt or (!page.exhausted and std.mem.eql(u8, page.next_cursor, page.after))) return error.IntegrityHandoffSequenceChanged;
-            var manifest = try std.json.parseFromSlice(Manifest, alloc, (try optional(txn, manifest_key)) orelse return error.IntegrityHandoffMissing, .{});
+            var manifest = try record_reader.parseFromSlice(Manifest, alloc, (try optional(txn, manifest_key)) orelse return error.IntegrityHandoffMissing, .{});
             defer manifest.deinit();
             var compiled = try catalog.decode(alloc, manifest.value.catalog_bytes);
             defer compiled.deinit();
@@ -394,7 +395,7 @@ pub fn admitSplitRequest(alloc: Allocator, txn: anytype, req: @import("../../typ
         if (fence.role != .split_destination or fence.transition_id != replication.transition_id or fence.attempt != replication.attempt_epoch or
             fence.owner_group_id != replication.destination_group_id or fence.peer_group_id != replication.source_group_id or
             !fence.namespace.eql(replication.identity_namespace)) return error.IntegrityTopologyChanged;
-        var manifest = try std.json.parseFromSlice(Manifest, alloc, (try optional(txn, manifest_key)) orelse return error.IntegrityHandoffMissing, .{});
+        var manifest = try record_reader.parseFromSlice(Manifest, alloc, (try optional(txn, manifest_key)) orelse return error.IntegrityHandoffMissing, .{});
         defer manifest.deinit();
         if (!manifest.value.destination.eql(fence) or replication.operation == .delta or replication.bootstrap_sequence == null or replication.bootstrap_sequence.? != manifest.value.primary_sequence) return error.IntegrityHandoffSequenceChanged;
         for (req.writes) |write| if (!contains(manifest.value, write.key)) return error.KeyOutOfRange;
@@ -428,7 +429,7 @@ pub fn admitMergeRequest(alloc: Allocator, txn: anytype, req: @import("../../typ
         if (checkpoint.kind == .accept) return true;
         if (checkpoint.kind == .rollback and try optional(txn, manifest_key) == null) return true;
     }
-    var manifest = try std.json.parseFromSlice(Manifest, alloc, (try optional(txn, manifest_key)) orelse return error.IntegrityHandoffMissing, .{});
+    var manifest = try record_reader.parseFromSlice(Manifest, alloc, (try optional(txn, manifest_key)) orelse return error.IntegrityHandoffMissing, .{});
     defer manifest.deinit();
     const proof = manifest.value;
     if (!proof.destination.eql(fence)) return error.IntegrityTopologyChanged;
@@ -485,7 +486,7 @@ pub fn prune(alloc: Allocator, txn: anytype, fence: topology.Fence, range: docst
     defer if (parsed) |*value| value.deinit();
     var progress: PruneProgress = .{ .fence = fence, .lower = range.start, .upper = range.end };
     if (try optional(txn, prune_key)) |bytes| {
-        parsed = try std.json.parseFromSlice(PruneProgress, alloc, bytes, .{ .allocate = .alloc_always });
+        parsed = try record_reader.parseFromSlice(PruneProgress, alloc, bytes, .{ .allocate = .alloc_always });
         if (parsed.?.value.fence.eql(fence)) {
             progress = parsed.?.value;
             if (!std.mem.eql(u8, progress.lower, range.start) or !std.mem.eql(u8, progress.upper, range.end)) return error.IntegrityTopologyChanged;

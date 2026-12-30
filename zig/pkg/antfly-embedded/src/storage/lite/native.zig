@@ -19,6 +19,7 @@
 //! format, checkpoint publication, ownership retirement, and physical page reuse.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const write_stage_profile = @import("../write_stage_profile.zig");
 const builtin = @import("builtin");
 const Crc32 = @import("antfly_hash").Crc32;
@@ -10665,7 +10666,7 @@ pub const NativeFile = struct {
                     .external_value_root_page = h.external_value_root_page,
                     .external_value_len = h.external_value_len,
                 });
-                std.mem.sort(DocumentMutation, docs.items, {}, struct {
+                stable_sort.sort(DocumentMutation, docs.items, {}, struct {
                     fn less(_: void, a: DocumentMutation, b: DocumentMutation) bool {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
@@ -10685,7 +10686,7 @@ pub const NativeFile = struct {
                     .external_value_root_page = h.external_value_root_page,
                     .external_value_len = h.external_value_len,
                 });
-                std.mem.sort(CatalogMutation, batch.items, {}, struct {
+                stable_sort.sort(CatalogMutation, batch.items, {}, struct {
                     fn less(_: void, a: CatalogMutation, b: CatalogMutation) bool {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
@@ -17484,7 +17485,7 @@ pub const NativeFile = struct {
             }
             page_id = entry.previous_page;
         }
-        std.mem.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
+        stable_sort.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
         return try refs.toOwnedSlice(allocator);
     }
 
@@ -17520,7 +17521,7 @@ pub const NativeFile = struct {
             }
             page_id = entry.previous_page;
         }
-        std.mem.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
+        stable_sort.sort(OwnedLiveRecordRef, refs.items, {}, liveRecordRefLessThan);
         return try refs.toOwnedSlice(allocator);
     }
 
@@ -17868,11 +17869,7 @@ pub const NativeFile = struct {
         const keys = try allocator.alloc([]const u8, heads.count());
         var it = heads.keyIterator();
         for (keys) |*key| key.* = it.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys);
         return keys;
     }
 
@@ -18189,7 +18186,7 @@ pub const NativeFile = struct {
             if (bulk_build_initial_index) {
                 // Sorted input has already streamed through the builder. Unsorted
                 // input keeps the ordinal-aware sort and latest-write-wins fallback.
-                std.mem.sort(PendingDocumentIndexEntry, initial_index_entries.items, {}, PendingDocumentIndexEntry.lessThan);
+                stable_sort.sort(PendingDocumentIndexEntry, initial_index_entries.items, {}, PendingDocumentIndexEntry.lessThan);
                 var index: usize = 0;
                 while (index < initial_index_entries.items.len) {
                     var end = index + 1;
@@ -19250,7 +19247,7 @@ pub const NativeFile = struct {
         } else return null;
         const positions = try temporary.alloc(usize, references.len);
         for (positions, 0..) |*position, i| position.* = i;
-        std.mem.sort(usize, positions, references, struct {
+        stable_sort.sort(usize, positions, references, struct {
             fn less(refs: []const u64, lhs: usize, rhs: usize) bool {
                 return if (refs[lhs] == refs[rhs]) lhs < rhs else recordReferenceLessThan(refs[lhs], refs[rhs]);
             }
@@ -19494,7 +19491,7 @@ pub const NativeFile = struct {
             live += 1;
         }
         docs.items.len = live;
-        std.mem.sort(OwnedDocument, docs.items, {}, struct {
+        stable_sort.sort(OwnedDocument, docs.items, {}, struct {
             fn lessThan(_: void, a: OwnedDocument, b: OwnedDocument) bool {
                 return std.mem.lessThan(u8, a.key, b.key);
             }
@@ -20302,11 +20299,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var iter = map.keyIterator();
             for (keys) |*key| key.* = iter.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var reader = RecordPageReader{};
             defer reader.deinit(self.allocator);
             var position: usize = 0;
@@ -22489,11 +22482,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var it = namespace_directory.keyIterator();
             for (keys) |*key| key.* = it.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var counter = DocumentIndexBulkBuilder{ .owner = self, .file = undefined, .next_page_id = &compact_pages, .count_only = true };
             defer counter.deinit();
             var packed_used: usize = 0;
@@ -23172,7 +23161,7 @@ pub const NativeFile = struct {
             try batch.ensureTotalCapacity(self.allocator, map.count());
             var it = map.valueIterator();
             while (it.next()) |mutation| batch.appendAssumeCapacity(mutation.*);
-            std.mem.sort(CatalogMutation, batch.items, {}, struct {
+            stable_sort.sort(CatalogMutation, batch.items, {}, struct {
                 fn less(_: void, a: CatalogMutation, b: CatalogMutation) bool {
                     return std.mem.order(u8, a.key, b.key) == .lt;
                 }
@@ -27601,7 +27590,7 @@ fn encodeManifestPayloadAlloc(allocator: Allocator, entries: []const ManifestEnt
             appended.appendAssumeCapacity(entry);
         }
     }
-    std.mem.sort(ManifestEntry, appended.items, {}, manifestEntryLessThan);
+    stable_sort.sort(ManifestEntry, appended.items, {}, manifestEntryLessThan);
 
     // Greedily merge adjacent (or gap-bridged) appended ids into the fewest
     // runs: this both minimizes payload size and is the only pass needed,

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objectstore = @import("objectstore");
 const artifact_store = @import("store.zig");
 const remote_uri = @import("antfly_local_sources").serverless_remote_uri;
@@ -897,7 +898,7 @@ pub const ObjectStore = struct {
         const Position = struct { key: ?[]const u8 = null, version: ?[]const u8 = null, page_token: ?[]const u8 = null };
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        var position: Position = if (visitor.continuation) |bytes| std.json.parseFromSliceLeaky(Position, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch .{} else .{};
+        var position: Position = if (visitor.continuation) |bytes| record_reader.parseFromSliceLeaky(Position, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch .{} else .{};
         const start = if (visitor.after_suffix) |after| try std.mem.concat(self.alloc, u8, &.{ prefix, after }) else null;
         defer if (start) |value| self.alloc.free(value);
         var visited: usize = 0;
@@ -932,7 +933,7 @@ pub const ObjectStore = struct {
             if (std.mem.eql(u8, encoded, previous)) return error.InvalidContinuationToken;
             // No page-sized strings accumulate in the parent's operation arena.
             _ = arena.reset(.free_all);
-            position = try std.json.parseFromSliceLeaky(Position, arena.allocator(), encoded, .{ .allocate = .alloc_always });
+            position = try record_reader.parseFromSliceLeaky(Position, arena.allocator(), encoded, .{ .allocate = .alloc_always });
             if (visitor.checkpoint) |checkpoint| try checkpoint(visitor.ptr, encoded);
         }
     }

@@ -19,6 +19,8 @@ const aggregation_plan = @import("aggregation_plan.zig");
 const physical_local_query = if (@import("storage_source_options").control_only) struct {} else @import("antfly_source_root").antfly_sources.local_query;
 const CursorCleanup = @import("retained_read_client.zig").Client.SnapshotCleanup;
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const query_authorization = @import("query_authorization.zig");
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const builtin = @import("builtin");
@@ -5002,7 +5004,7 @@ pub const ProvisionedTableReadSource = struct {
         var query_json: ?std.json.Parsed(db_mod.types.RelationalRowQuery) = null;
         defer if (query_json) |*parsed| parsed.deinit();
         const row_query = opts.relational_query orelse blk: {
-            query_json = try std.json.parseFromSlice(db_mod.types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+            query_json = try record_reader.parseFromSlice(db_mod.types.RelationalRowQuery, alloc, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk query_json.?.value;
         };
         if (row_query.index != null) return error.UnsupportedSqlExecution;
@@ -5603,7 +5605,7 @@ pub const ProvisionedTableReadSource = struct {
                 .local;
             routed_count += 1;
             schema_version.* = if (route.* == .remote) schema: {
-                const row_request = input.opts.relational_query orelse try std.json.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
+                const row_request = input.opts.relational_query orelse try record_reader.parseFromSliceLeaky(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .parse_numbers = false });
                 break :schema row_request.schema_version orelse return error.InvalidRetainedReadQuery;
             } else 0;
             if (consistency != .stale) try self.admitStatementParticipant(
@@ -5669,7 +5671,7 @@ pub const ProvisionedTableReadSource = struct {
             var parsed: ?std.json.Parsed(db_mod.types.RelationalRowQuery) = null;
             defer if (parsed) |*owned| owned.deinit();
             const row_query = input.opts.relational_query orelse blk: {
-                parsed = try std.json.parseFromSlice(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+                parsed = try record_reader.parseFromSlice(db_mod.types.RelationalRowQuery, temporary, input.opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
                 break :blk parsed.?.value;
             };
             if (row_query.index != null) {
@@ -11690,7 +11692,7 @@ fn validateDecisionRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchReq
     var empty_registry = @import("antfly_local_sources").common_provider_registry.Registry.init(a);
     defer empty_registry.deinit();
     const configs = registry orelse &empty_registry;
-    const raw = try std.json.parseFromSliceLeaky(std.json.Value, a, req.evaluation_json, .{});
+    const raw = try ant_json.parseFromSliceLeaky(ant_json.Value, a, req.evaluation_json, .{});
     const plan = try @import("antfly_local_sources").functions_expressions.Plan.parse(a, raw);
     if (plan.graph_query) |name| {
         var found = false;
@@ -12070,7 +12072,7 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
         } else try entries.append(alloc, .{ .group = proof.group, .row = row });
     };
     if (entries.items.len == 0) return;
-    std.mem.sort(Entry, entries.items, {}, Entry.less);
+    stable_sort.sort(Entry, entries.items, {}, Entry.less);
     const Source = @typeInfo(@TypeOf(source)).pointer.child;
     const attached_io: ?FanoutIo = if (@hasField(Source, "io_impl")) source.io_impl else null;
     const width: usize = if (attached_io) |io| @min(@as(usize, 4), ioAsyncLimitWidth(io, groups.len)) else 1;
@@ -13079,11 +13081,7 @@ fn collectPinnedBackground(
             const terms = try a.alloc([]const u8, seen.count());
             var keys = seen.keyIterator();
             for (terms) |*term| term.* = try a.dupe(u8, keys.next().?.*);
-            std.mem.sort([]const u8, terms, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.order(u8, l, r) == .lt;
-                }
-            }.less);
+            @import("sort_strings.zig").sort(terms);
             const request = aggregation_contract.BackgroundCandidates{
                 .field = shape.field,
                 .query = shape.background_query orelse .{ .match_all = {} },
@@ -13099,7 +13097,7 @@ fn collectPinnedBackground(
                 try checkQueryDeadline(req);
                 const bytes = try entry.value.backgroundCounts(scratch, payload);
                 defer scratch.free(bytes);
-                var parsed = try std.json.parseFromSlice(aggregation_contract.BackgroundCounts, scratch, bytes, .{});
+                var parsed = try record_reader.parseFromSlice(aggregation_contract.BackgroundCounts, scratch, bytes, .{});
                 defer parsed.deinit();
                 const counts = parsed.value;
                 if (counts.frequencies.len != terms.len) return error.InvalidRemoteResponse;
@@ -13135,7 +13133,7 @@ fn reducePinnedBackground(
             if (!std.mem.eql(u8, expected, bytes)) return error.CatalogGenerationChanged;
         } else recipe = try a.dupe(u8, bytes);
     }
-    const analysis = try std.json.parseFromSliceLeaky(introducer_mod.TextAnalysisConfig, a, recipe orelse return error.InvalidRemoteResponse, .{});
+    const analysis = try record_reader.parseFromSliceLeaky(introducer_mod.TextAnalysisConfig, a, recipe orelse return error.InvalidRemoteResponse, .{});
     var all: std.ArrayListUnmanaged(aggregation_contract.DistributedBackgroundTextStats) = .empty;
     try collectPinnedBackground(a, alloc, req, readers, shapes, domain.hits, &analysis, &all);
     try applyAggregationResults(alloc, req, domain, .{ .text_analysis = &analysis, .statement_background = true, .distributed_background_text_stats = all.items }, meta);
@@ -13727,7 +13725,7 @@ pub fn executeRankedCohort(alloc: std.mem.Allocator, group_ids: []const u64, req
 fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
     if (data.len == 0) return error.InvalidRemoteResponse;
     if (data[0] != '"') return;
-    const decline = try std.json.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, data, .{});
+    const decline = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, data, .{});
     return switch (decline) {
         .scan_missing_temporal_index => error.StatementIndexMissing,
         .scan_temporal_materialization_declined => error.StatementScanRequired,
@@ -13986,7 +13984,7 @@ fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req
     var last: []const u8 = "";
     for (parts, data) |*part, bytes| {
         try checkQueryDeadline(req);
-        part.* = try std.json.parseFromSliceLeaky(PinnedHistogram, a, bytes, .{});
+        part.* = try record_reader.parseFromSliceLeaky(PinnedHistogram, a, bytes, .{});
         for ([_][]const u8{ part.first_hex, part.last_hex }) |key| {
             if ((key.len == 0) != (part.total == 0) or key.len % 2 != 0) return error.InvalidRemoteResponse;
             for (key) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidRemoteResponse;
@@ -14110,7 +14108,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
             },
             else => return err,
         };
-        const shard = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
+        const shard = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
         try checkQueryDeadline(req);
         if ((!unfiltered and shard.primary_total != null) or (!grouped_only and shard.matched_total != null)) return error.InvalidRemoteResponse;
         if (unfiltered or grouped_only) {
@@ -14387,7 +14385,7 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         defer alloc.free(instants);
         var keys = map.keyIterator();
         for (instants) |*instant| instant.* = keys.next().?.*;
-        std.mem.sort(i128, instants, {}, std.sort.asc(i128));
+        stable_sort.sort(i128, instants, {}, std.sort.asc(i128));
         const buckets = try alloc.alloc(Bucket, instants.len);
         for (instants, buckets) |instant, *bucket| bucket.* = map.get(instant).?;
         map.clearRetainingCapacity();
@@ -15746,11 +15744,7 @@ fn canonicalGroupedMatchExpansionPlanAlloc(
         units[initialized] = try internal_keys.documentUnitArtifactKeyAlloc(alloc, ref.document_id, ref.name, unit);
         initialized += 1;
     }
-    std.mem.sort([]const u8, units, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(units);
     const snapshot_req = requestWithResultIdentityGeneration(req, result);
     var request = db_mod.types.canonicalGroupedMatchExpansionRequest(snapshot_req, parent_ids);
     request.hierarchy_unit_keys = units;
@@ -18588,7 +18582,7 @@ fn retainedRecoveryIndexesJson(alloc: std.mem.Allocator, db: *db_mod.DB) ![]u8 {
     var root: std.json.Value = .{ .object = .{} };
     for (db.core.index_manager.dense_indexes.items) |entry| {
         if (!entry.leann_transient) continue;
-        var value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, entry.config.config_json, .{});
+        var value = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, entry.config.config_json, .{});
         if (value != .object) return error.InvalidManagedEmbeddingIndex;
         try value.object.put(scratch, "type", .{ .string = "embeddings" });
         if (value.object.get("dims")) |dims| try value.object.put(scratch, "dimension", dims);
@@ -18718,7 +18712,7 @@ fn loadTableAggregationTextAnalysis(
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
 
-    var parsed_indexes = try std.json.parseFromSlice(std.json.Value, alloc, table.indexes_json, .{});
+    var parsed_indexes = try ant_json.parseFromSlice(ant_json.Value, alloc, table.indexes_json, .{});
     defer parsed_indexes.deinit();
     if (parsed_indexes.value != .object) return error.InvalidTableIndexMetadata;
     const indexes = parsed_indexes.value.object;
@@ -19182,7 +19176,7 @@ fn parseFoldedForStatement(alloc: std.mem.Allocator, response_json: []const u8, 
     // A truncated remote fold can fail after allocating nested buckets.
     // Keep parser scratch separate from caller-owned response allocations.
     const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
-    var parsed = std.json.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, scratch, response_json, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, scratch, response_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.StorageKernelFailure,
     };
@@ -20670,7 +20664,7 @@ fn openCatalogAlgebraicPlannerIndex(
     const indexes_json = (try loadTableIndexesJson(alloc, catalog, table_name)) orelse return null;
     defer alloc.free(indexes_json);
     if (indexes_json.len == 0) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{}) catch return null;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, indexes_json, .{}) catch return null;
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
@@ -20818,11 +20812,11 @@ fn queryNeedsDistributedTextStats(req: db_mod.types.SearchRequest) bool {
 fn withNativeCutEnvelope(a: std.mem.Allocator, req: db_mod.types.SearchRequest, owned: []u8) ![]u8 {
     const cut = req.native_query_cut orelse return owned;
     defer a.free(owned);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, owned, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, owned, .{});
     defer parsed.deinit();
     const pa = parsed.arena.allocator();
     const encoded = try std.json.Stringify.valueAlloc(pa, cut.forDeadline(req.execution_deadline_ns), .{});
-    try parsed.value.object.put(pa, "_native_cut", try std.json.parseFromSliceLeaky(std.json.Value, pa, encoded, .{}));
+    try parsed.value.object.put(pa, "_native_cut", try ant_json.parseFromSliceLeaky(ant_json.Value, pa, encoded, .{}));
     return std.json.Stringify.valueAlloc(a, parsed.value, .{});
 }
 
@@ -21031,7 +21025,7 @@ const parseAlgebraicTensorAccessPathAlloc = local_query_contract.parseAlgebraicT
 const encodeTextStatsResponse = local_query_contract.encodeTextStatsResponse;
 
 fn parseTextStatsResponse(alloc: std.mem.Allocator, body: []const u8) ![]const distributed_stats_mod.TextFieldStats {
-    var parsed = try std.json.parseFromSlice(TextStatsResponseInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(TextStatsResponseInput, alloc, body, .{});
     defer parsed.deinit();
     const fields_value = parsed.value.fields;
     const stats = try alloc.alloc(distributed_stats_mod.TextFieldStats, fields_value.len);
@@ -21073,7 +21067,7 @@ fn parseAlgebraicPartialsResponse(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) ![]db_mod.algebraic.distributed.Partial {
-    var parsed = std.json.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{}) catch |err| switch (err) {
         error.UnknownField, error.MissingField => return error.InvalidQueryRequest,
         else => return err,
     };
@@ -21113,7 +21107,7 @@ fn parseBackgroundTextStatsResponse(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) ![]const db_mod.aggregations.DistributedBackgroundTextStats {
-    var parsed = try std.json.parseFromSlice(BackgroundTextStatsResponseInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(BackgroundTextStatsResponseInput, alloc, body, .{});
     defer parsed.deinit();
     const fields_value = parsed.value.background_fields;
     const stats = try alloc.alloc(db_mod.aggregations.DistributedBackgroundTextStats, fields_value.len);
@@ -21152,7 +21146,7 @@ pub fn parseTextStatsHttpResponse(
     request_body: []const u8,
     response_body: []const u8,
 ) !ParsedTextStatsHttpResponse {
-    var parsed = try std.json.parseFromSlice(TextStatsRequestInput, alloc, request_body, .{});
+    var parsed = try record_reader.parseFromSlice(TextStatsRequestInput, alloc, request_body, .{});
     defer parsed.deinit();
 
     if (parsed.value.background_fields != null) {
@@ -21605,7 +21599,7 @@ fn executeLocalFragment(comptime kind: LocalFragment, alloc: std.mem.Allocator, 
     const Cut = @typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child;
     const Fields = struct { _native_cut: ?Cut = null };
     const Envelope = struct { _native_cut: ?Cut = null, query_request: ?Fields = null };
-    var parsed = try std.json.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const cut = if (parsed.value.query_request) |nested| blk: {
         if (parsed.value._native_cut != null) return error.InvalidQueryRequest;
@@ -22407,7 +22401,7 @@ fn textStatsRemote(
     defer if (bound) |bytes| alloc.free(bytes);
     const unbound_body = bound orelse input;
     const body = if (req.privacy_policy_version) |version| blk: {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, unbound_body, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, unbound_body, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidQueryRequest;
         try parsed.value.object.put(alloc, "_privacy_policy_version", .{ .string = if (std.mem.allEqual(u8, &version, 0)) "none" else &version });
@@ -23307,7 +23301,7 @@ fn parseNdjsonTestRowsAlloc(comptime T: type, alloc: std.mem.Allocator, ndjson: 
     lines = std.mem.splitScalar(u8, ndjson, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(T, alloc, line, .{});
+        var parsed = try record_reader.parseFromSlice(T, alloc, line, .{});
         defer parsed.deinit();
         out[initialized] = parsed.value;
         initialized += 1;
@@ -23513,7 +23507,7 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
-                    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, request.body, .{});
+                    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, request.body, .{});
                     defer parsed.deinit();
                     const envelope = parsed.value.object;
                     const query = (envelope.get("query_request") orelse parsed.value).object;
@@ -25482,7 +25476,7 @@ fn consumerTests() type {
             try http_client.TypedLookup.requireCanonical("{\"a\":null,\"b\":null}", &.{ "a", "b" });
             try std.testing.expectError(error.InvalidResponse, http_client.TypedLookup.requireCanonical("{\"a\":null}", &.{ "a", "a" }));
             try std.testing.expectError(error.InvalidResponse, http_client.TypedLookup.requireCanonical("{\"a\":null,\"b\":null}", &.{ "b", "a" }));
-            var references = try std.json.parseFromSlice(std.json.Value, alloc, "{\"a\":null,\"b\":0}", .{});
+            var references = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"a\":null,\"b\":0}", .{});
             defer references.deinit();
             try @import("sql/triggers/raw.zig").requireNullFieldReferences(references.value, &.{"a"});
             try std.testing.expectError(error.InvalidResponse, @import("sql/triggers/raw.zig").requireNullFieldReferences(references.value, &.{"b"}));
@@ -25635,7 +25629,7 @@ fn consumerTests() type {
                 calls: std.atomic.Value(usize) = .init(0),
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, req.body, .{});
+                    var parsed = try ant_json.parseFromSlice(ant_json.Value, allocator, req.body, .{});
                     defer parsed.deinit();
                     const keys = parsed.value.object.get("native_doc_id_constraints").?.object.get("include_doc_ids").?.array.items;
                     try std.testing.expectEqual(@as(usize, 1), keys.len);
@@ -27802,14 +27796,14 @@ fn consumerTests() type {
             // Explicitly excluding the marker triggers one full-payload validation
             // lookup; the ancestor exclusion retains it and completes in one read.
             try std.testing.expectEqual(@as(usize, 3), source.calls);
-            var stored = try std.json.parseFromSlice(std.json.Value, alloc, result.hits[0].stored_data.?, .{});
+            var stored = try ant_json.parseFromSlice(ant_json.Value, alloc, result.hits[0].stored_data.?, .{});
             defer stored.deinit();
             try std.testing.expect(stored.value.object.get("text") == null);
             try std.testing.expectEqualStrings("current title", stored.value.object.get("title").?.string);
             try std.testing.expectEqualStrings("current secret", stored.value.object.get("secret").?.string);
             try std.testing.expect(stored.value.object.get(hierarchy_navigation_unit_fingerprint_field) == null);
 
-            var ancestor = try std.json.parseFromSlice(std.json.Value, alloc, result.hits[0].ancestor_unit_data.?, .{});
+            var ancestor = try ant_json.parseFromSlice(ant_json.Value, alloc, result.hits[0].ancestor_unit_data.?, .{});
             defer ancestor.deinit();
             try std.testing.expectEqualStrings("current text", ancestor.value.object.get("text").?.string);
             try std.testing.expectEqualStrings("current title", ancestor.value.object.get("title").?.string);
@@ -29964,7 +29958,7 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("missing", graph_result.matches[0].null_aliases[0]);
             try std.testing.expectEqual(@as(usize, 1), graph_result.hits.len);
             try std.testing.expectEqualStrings("people", graph_result.hits[0].source_table.?);
-            var document = try std.json.parseFromSlice(std.json.Value, alloc, graph_result.hits[0].stored_data.?, .{});
+            var document = try ant_json.parseFromSlice(ant_json.Value, alloc, graph_result.hits[0].stored_data.?, .{});
             defer document.deinit();
             try std.testing.expectEqualStrings("Ada", document.value.object.get("title").?.string);
         }
@@ -30652,7 +30646,7 @@ fn consumerTests() type {
                         errdefer page.deinit(a);
                         return .{ .status = 200, .body = page.json, .headers = try ownedRetainedCarrierAckHeaderForTest(a) };
                     }
-                    var body = try std.json.parseFromSlice(std.json.Value, a, req.body, .{});
+                    var body = try ant_json.parseFromSlice(ant_json.Value, a, req.body, .{});
                     defer body.deinit();
                     try std.testing.expect(body.value.object.get("pruner") == null);
                     try std.testing.expect(body.value.object.get("_native_cut") != null);
@@ -30727,7 +30721,7 @@ fn consumerTests() type {
                 var response = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
                 defer response.deinit(alloc);
                 try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{});
                 defer parsed.deinit();
                 const wire = parsed.value.object.get("responses").?.array.items[0].object;
                 try std.testing.expectEqual(@as(i64, 2), wire.get("profile").?.object.get("shards").?.object.get("total").?.integer);
@@ -33124,7 +33118,7 @@ fn consumerTests() type {
                 try std.testing.expect(vector == null);
                 const body = try encodeQueryRequest(alloc, req);
                 defer alloc.free(body);
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
                 defer parsed.deinit();
                 try std.testing.expect(parsed.value.object.contains(key));
                 try std.testing.expect(parsed.value.object.contains("embeddings"));
@@ -37638,7 +37632,7 @@ fn implementationTests() type {
             }.generation };
             var response = (try ProvisionedTableReadSource.queryGroupLocalPhysical(&source, alloc, 7001, "docs", .{ .limit = 1 }, .stale)).?;
             defer response.deinit(alloc);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("responses").?.array.items[0].object.get("took").?.integer);
             try std.testing.expectEqual(resident.leases, resident.releases);
@@ -43162,11 +43156,11 @@ fn implementationTests() type {
             var catalog_arena = std.heap.ArenaAllocator.init(alloc);
             defer catalog_arena.deinit();
             const catalog_alloc = catalog_arena.allocator();
-            var admitted_root = try std.json.parseFromSliceLeaky(std.json.Value, catalog_alloc, indexes, .{});
+            var admitted_root = try ant_json.parseFromSliceLeaky(ant_json.Value, catalog_alloc, indexes, .{});
             const original_config = admitted_root.object.get("semantic").?;
             const admitted_config = (try managed_embedder.normalizeEmbeddingsIndexDimensionJsonForCatalogWithOptions(alloc, "semantic", original_config, admitted_root, .{ .antfly_provider = provider, .io = runtime.ptr().io() })) orelse return error.TestUnexpectedResult;
             defer alloc.free(admitted_config);
-            try admitted_root.object.put(catalog_alloc, "semantic", try std.json.parseFromSliceLeaky(std.json.Value, catalog_alloc, admitted_config, .{}));
+            try admitted_root.object.put(catalog_alloc, "semantic", try ant_json.parseFromSliceLeaky(ant_json.Value, catalog_alloc, admitted_config, .{}));
             const admitted_indexes = try std.json.Stringify.valueAlloc(alloc, admitted_root, .{});
             defer alloc.free(admitted_indexes);
             {
@@ -43175,10 +43169,10 @@ fn implementationTests() type {
                 defer writer.close();
                 _ = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, &writer, admitted_indexes, .{ .drain_resolver_backfill = false, .embedding_options = .{ .antfly_provider = provider, .io = runtime.ptr().io() } });
                 const pinned_config = writer.core.index_manager.denseIndex("semantic").?.config.config_json;
-                var admitted = try std.json.parseFromSlice(std.json.Value, alloc, pinned_config, .{});
+                var admitted = try ant_json.parseFromSlice(ant_json.Value, alloc, pinned_config, .{});
                 defer admitted.deinit();
                 const producer_json = admitted.value.object.get("semantic_producer").?.string;
-                var producer_identity = try std.json.parseFromSlice(std.json.Value, alloc, producer_json, .{});
+                var producer_identity = try ant_json.parseFromSlice(ant_json.Value, alloc, producer_json, .{});
                 defer producer_identity.deinit();
                 try std.testing.expectEqualStrings("antfly:embedded", producer_identity.value.object.get("endpoint").?.string);
                 var writes: [300]db_mod.types.BatchWrite = undefined;
@@ -44088,7 +44082,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(db_mod.OpenMode.query_readonly, db_lease.db.open_mode);
             const raw = (try db_lease.db.get(alloc, "doc:a")) orelse return error.TestExpectedDocument;
             defer alloc.free(raw);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, raw, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("hello", parsed.value.object.get("body").?.string);
             if (parsed.value.object.get("_artifacts")) |artifacts| {
@@ -45775,7 +45769,7 @@ fn jsonValueContainsString(value: std.json.Value, expected: []const u8) bool {
 }
 
 fn expectJsonStringPresence(alloc: std.mem.Allocator, actual_json: []const u8, expected: []const u8, present: bool) !void {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, actual_json, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(present, jsonValueContainsString(parsed.value, expected));
 }
@@ -46528,7 +46522,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
             if (!transfer.acceptBytes(response.json.len)) return temporalAttemptDeclined(meta);
             // Parse in the window arena first: rejected states are never copied
             // into the retained request arena.
-            const parsed = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, slot.arena.allocator(), response.json, .{});
+            const parsed = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalShard, slot.arena.allocator(), response.json, .{});
             var count: usize = 0;
             for (parsed.partials) |partials| count += partials.len;
             if (!transfer.acceptCells(count)) return temporalAttemptDeclined(meta);
@@ -46536,7 +46530,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
                 meta.aggregation_execution = @tagName(local_query_contract.TemporalDecline.scan_temporal_schema_changed);
                 return false;
             }
-            shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, response.json, .{ .allocate = .alloc_always });
+            shards[i] = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalShard, a, response.json, .{ .allocate = .alloc_always });
         }
     }
     const merged_json = try std.json.Stringify.valueAlloc(a, shards, .{});
@@ -46555,7 +46549,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
 
 fn temporalOwnerDeclined(a: std.mem.Allocator, json: []const u8, meta: *query_api.QueryResponseMeta) !bool {
     if (json.len == 0 or json[0] != '"') return false;
-    const reason = try std.json.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, json, .{});
+    const reason = try record_reader.parseFromSliceLeaky(local_query_contract.TemporalDecline, a, json, .{});
     meta.aggregation_execution = @tagName(reason);
     return true;
 }

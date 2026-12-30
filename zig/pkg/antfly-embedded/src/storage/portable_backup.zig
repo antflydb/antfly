@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const platform_time = @import("antfly_platform").time;
@@ -131,7 +133,7 @@ fn sourceGenerationAdmissionSummaryTxnAlloc(alloc: Allocator, read: *DocStore.Tx
             .source_scope_digest = digest,
         });
     }
-    std.mem.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
+    stable_sort.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
         fn less(_: void, lhs: SourceGenerationAdmissionSummaryEntry, rhs: SourceGenerationAdmissionSummaryEntry) bool {
             const order = std.mem.order(u8, lhs.child_table_name, rhs.child_table_name);
             return order == .lt or (order == .eq and std.mem.order(u8, lhs.constraint_name, rhs.constraint_name) == .lt);
@@ -238,7 +240,7 @@ pub fn sourceGenerationAdmissionProofPageAlloc(alloc: Allocator, read: *DocStore
             .value = canonical_value,
         });
     }
-    std.mem.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
+    stable_sort.sort(SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
         fn less(_: void, lhs: SourceGenerationAdmissionSummaryEntry, rhs: SourceGenerationAdmissionSummaryEntry) bool {
             const order = std.mem.order(u8, lhs.child_table_name, rhs.child_table_name);
             return order == .lt or (order == .eq and std.mem.order(u8, lhs.constraint_name, rhs.constraint_name) == .lt);
@@ -742,7 +744,7 @@ fn exportPortableFrom(
         .sha256 = object.sha256,
         .size_bytes = object.size_bytes,
     });
-    std.mem.sort(PortableBlob, unique_blobs.items, {}, struct {
+    stable_sort.sort(PortableBlob, unique_blobs.items, {}, struct {
         fn lessThan(_: void, lhs: PortableBlob, rhs: PortableBlob) bool {
             return std.mem.order(u8, &lhs.sha256, &rhs.sha256) == .lt;
         }
@@ -1246,7 +1248,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
             const catalog = try table_catalog.Catalog.decode(try scan.get(table_catalog.key));
             if (raw.len > policy_bundle.max_bytes or catalog.row_policy_phase != .active) return error.BackupIntegrityFailure;
             const policies = @import("../system_catalog/policies.zig");
-            var parsed = try std.json.parseFromSlice(policies.InstallSnapshot, alloc, raw, .{});
+            var parsed = try record_reader.parseFromSlice(policies.InstallSnapshot, alloc, raw, .{});
             defer parsed.deinit();
             try parsed.value.validateShape();
             if (parsed.value.table_id != proof.namespace.table_id or
@@ -2307,7 +2309,7 @@ fn portableBaseVectorAlloc(alloc: Allocator, key: []const u8, value: []const u8)
     } else |_| {}
     // Old portable imports can leave JSON embeddings. Normalize only this
     // legacy representation; current binary records retain all header bytes.
-    var parsed = try std.json.parseFromSlice(struct { dims: u32, vector: []f32 }, alloc, value, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { dims: u32, vector: []f32 }, alloc, value, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.dims != parsed.value.vector.len) return error.InvalidBackupRequest;
     const raw = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, parsed.value.vector);
@@ -2359,7 +2361,7 @@ fn collectEmbedding(
             dims: u32,
             vector: []f32,
         };
-        const json_parsed = std.json.parseFromSlice(EmbPayload, alloc, value, .{
+        const json_parsed = record_reader.parseFromSlice(EmbPayload, alloc, value, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -2976,7 +2978,7 @@ pub fn restoredAudienceArchiveScope(alloc: Allocator, store: *DocStore, scope: [
         else => return err,
     };
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice(CohortImportCheckpoint, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(CohortImportCheckpoint, alloc, bytes, .{});
     defer parsed.deinit();
     if (!std.mem.eql(u8, &parsed.value.scope, &scope)) return null;
     if (parsed.value.phase != .done) return error.InvalidRestoreSourceCheckpoint;
@@ -3139,7 +3141,7 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
         else => return err,
     };
     const proof_digest = try proof.digest();
-    var state: CohortImportCheckpoint = if (raw_state) |bytes| (try std.json.parseFromSlice(CohortImportCheckpoint, owned, bytes, .{})).value else .{ .scope = scope, .proof_digest = proof_digest };
+    var state: CohortImportCheckpoint = if (raw_state) |bytes| (try record_reader.parseFromSlice(CohortImportCheckpoint, owned, bytes, .{})).value else .{ .scope = scope, .proof_digest = proof_digest };
     if (!std.mem.eql(u8, &state.scope, &scope) or !std.mem.eql(u8, &state.proof_digest, &proof_digest)) return error.RestoreStagingScopeChanged;
     if (state.phase == .done) return true;
     var archive = try loadCohortArchive(alloc, store, proof, state);
@@ -3242,12 +3244,12 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
     }
     if (state.ordinal >= state.object_count or state.footer_offset >= size) return error.InvalidRestoreSourceCheckpoint;
     const locator = try store.get(owned, try cohortObjectKey(owned, state.ordinal));
-    const object = (try std.json.parseFromSlice(CohortObject, owned, locator, .{})).value;
+    const object = (try record_reader.parseFromSlice(CohortObject, owned, locator, .{})).value;
     const cache_bytes = store.get(owned, cohort_import_cache_key) catch |err| switch (err) {
         error.NotFound => null,
         else => return err,
     };
-    const cached = if (cache_bytes) |bytes| (try std.json.parseFromSlice(CohortCachedBlock, owned, bytes, .{})).value else null;
+    const cached = if (cache_bytes) |bytes| (try record_reader.parseFromSlice(CohortCachedBlock, owned, bytes, .{})).value else null;
     const import_artifacts = (proof == .cohort or proof == .repository_snapshot) and isCohortArtifactBlock(object.kind);
     const use_cache = (object.kind == .document_batch or import_artifacts) and cached != null and cached.?.ordinal == state.ordinal;
     const block: backup_codec.Block = .{ .block_type = object.kind, .payload = if (use_cache)
@@ -6589,7 +6591,7 @@ fn validateMetadataEntries(
             const suffix = entry.key[jobs.work_prefix.len..];
             if (suffix.len != 64) return error.InvalidMetadataBatch;
             for (suffix) |c| if (!std.ascii.isHex(c)) return error.InvalidMetadataBatch;
-            const work = try std.json.parseFromSlice(jobs.Work, alloc, entry.value, .{});
+            const work = try record_reader.parseFromSlice(jobs.Work, alloc, entry.value, .{});
             defer work.deinit();
             var work_arena = std.heap.ArenaAllocator.init(alloc);
             defer work_arena.deinit();
@@ -6742,7 +6744,7 @@ fn validateExtractionInventory(alloc: Allocator, prefix: []const u8, name: []con
         defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const key = try std.json.innerParse([]const u8, scratch.allocator(), &keys, opts);
         const expected = if (descriptors != null)
-            (try std.json.innerParse(resources.DocumentExtractionUnitDescriptor, scratch.allocator(), &details, opts)).key
+            (try record_reader.innerParse(resources.DocumentExtractionUnitDescriptor, scratch.allocator(), &details, opts)).key
         else
             key;
         try State.checkUnitKey(unit_prefix, key, expected);

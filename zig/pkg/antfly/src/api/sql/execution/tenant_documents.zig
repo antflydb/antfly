@@ -16,6 +16,7 @@
 //! The public document profile is a separate dispatcher. No rejected or
 //! unsupported operation can fall through to an unrestricted route.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const helpers = @import("../../http_route_helpers.zig");
@@ -350,7 +351,7 @@ pub const Stream = struct {
         var stream: Stream = .{ .name = name, .prefix = prefix, .head = key };
         if (try read(x, name, key)) |doc| {
             if (doc.version == 0) return error.Forbidden;
-            stream.state = try std.json.parseFromSliceLeaky(log.Head, x.a, doc.json, .{});
+            stream.state = try record_reader.parseFromSliceLeaky(log.Head, x.a, doc.json, .{});
             if (stream.state.sequence == 0) return error.Forbidden;
             stream.digest = doc.expected_content_digest orelse return error.Forbidden;
             stream.version = doc.version;
@@ -457,7 +458,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
             (req.attempt orelse return error.Forbidden).record.input.keys
         else page: {
             if (!x.entry.search_index) return error.Forbidden;
-            const page = std.json.parseFromSliceLeaky(struct { keys: []const S }, x.a, body, .{}) catch return error.InvalidQueryRequest;
+            const page = record_reader.parseFromSliceLeaky(struct { keys: []const S }, x.a, body, .{}) catch return error.InvalidQueryRequest;
             break :page page.keys;
         };
         if (keys.len == 0 or keys.len > 128) return error.InvalidQueryRequest;
@@ -466,7 +467,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         var items = try loadGuarded(x, req.table, keys, observed);
         if (req.op == .transform) try jobs.transform(x, req.attempt.?, &items);
         break :blk items;
-    } else std.json.parseFromSliceLeaky(Batch, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    } else record_reader.parseFromSliceLeaky(Batch, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
     return commitBatch(x, cuts, adapter, req, data, guards, try Stream.open(x), &.{});
 }
 
@@ -658,7 +659,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
         std.log.warn("tenant checkpoint read failed err={s}", .{@errorName(err)});
         return err;
     };
-    const pos = if (prior) |doc| (try std.json.parseFromSliceLeaky(struct { cursor: u64 }, x.a, doc.json, .{})).cursor else stream.state.durable_from.? - 1;
+    const pos = if (prior) |doc| (try record_reader.parseFromSliceLeaky(struct { cursor: u64 }, x.a, doc.json, .{})).cursor else stream.state.durable_from.? - 1;
     const ack = poll.ack orelse return pos;
     try ack.validate(stamp.*.?, pos, stream.state.sequence);
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
@@ -679,7 +680,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
 }
 
 fn changes(x: Access, body: S) !Response {
-    const poll = std.json.parseFromSliceLeaky(Poll, x.a, body, .{}) catch return error.InvalidQueryRequest;
+    const poll = record_reader.parseFromSliceLeaky(Poll, x.a, body, .{}) catch return error.InvalidQueryRequest;
     if (poll.limit == 0 or poll.limit > 32 or (poll.job == null and poll.ack != null)) return error.InvalidQueryRequest;
     const stream = try Stream.open(x);
     var stamp: ?S = null;
@@ -689,7 +690,7 @@ fn changes(x: Access, body: S) !Response {
     while (poll.ack == null and pos < stream.state.sequence and events.items.len < poll.limit) {
         pos += 1;
         const doc = try Stream.read(x, stream.name, try stream.state.slot(x.a, stream.prefix, pos)) orelse return error.CursorExpired;
-        const event = try std.json.parseFromSliceLeaky(Stream.Event, x.a, doc.json, .{});
+        const event = try record_reader.parseFromSliceLeaky(Stream.Event, x.a, doc.json, .{});
         if (event.sequence != pos or event.keys.len + (if (event.deleted) |ids| ids.len else 0) > event_keys) return error.CursorExpired;
         var keys: std.ArrayList(S) = .empty;
         var images: Json = .{ .object = .empty };

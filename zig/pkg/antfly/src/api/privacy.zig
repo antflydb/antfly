@@ -17,6 +17,7 @@
 //! definition CAS, so restart/leadership transfer never loses an acknowledged
 //! rescan or acknowledges a pass for a superseded policy.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.privacy_catalog;
 const key_checkpoints = @import("privacy_checkpoints.zig");
@@ -260,7 +261,7 @@ fn localizeProcessingDisclosure(server: anytype, a: A, response: *Response) !voi
     if (tree != .object) return;
     const recorded = tree.object.get("external_processing") orelse return;
     const raw = tree.object.get("resolved_producer") orelse return;
-    const producer = try std.json.parseFromValue(contract.Producer, scratch, raw, .{ .ignore_unknown_fields = true });
+    const producer = try record_reader.parseFromValue(contract.Producer, scratch, raw, .{ .ignore_unknown_fields = true });
     defer producer.deinit();
     const actual = external(server, producer.value);
     if (recorded == .bool and recorded.bool == actual) return;
@@ -316,7 +317,7 @@ const CoverageCensus = struct {
                 defer _ = self.line_arena.reset(.retain_capacity);
                 const scratch = self.line_arena.allocator();
                 const envelope = try std.json.parseFromSliceLeaky(std.json.Value, scratch, self.buffer.items, .{});
-                const parsed = (try std.json.parseFromValue(status.Wire, scratch, envelope, .{ .ignore_unknown_fields = true })).value;
+                const parsed = (try record_reader.parseFromValue(status.Wire, scratch, envelope, .{ .ignore_unknown_fields = true })).value;
                 const id = if (envelope == .object) envelope.object.get("_id") orelse return error.InvalidPrivacyReceipt else return error.InvalidPrivacyReceipt;
                 if (id != .string) return error.InvalidPrivacyReceipt;
                 try self.totals.add(self.a, self.version, parsed);
@@ -485,7 +486,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
     }
     if (action == .preview) return preview(server, out, table, args.body, request);
     if (action == .put) {
-        var policy = try std.json.parseFromSlice(contract.Policy, a, args.body, .{});
+        var policy = try record_reader.parseFromSlice(contract.Policy, a, args.body, .{});
         defer policy.deinit();
         if (policy.value.mode == .redact_before_storage) return error.PrivacySynchronousIngestionRequired;
         try server.ensurePrivacyAdmission(request);
@@ -533,7 +534,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
     }
     if (action == .start_scan) {
         const Start = struct { from_key: []const u8 = "", to_key: []const u8 = "", limit: u32 = 100 };
-        var input = try std.json.parseFromSlice(Start, a, if (args.body.len == 0) "{}" else args.body, .{});
+        var input = try record_reader.parseFromSlice(Start, a, if (args.body.len == 0) "{}" else args.body, .{});
         defer input.deinit();
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -557,7 +558,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         return accepted;
     }
     if (args.body.len != 0) {
-        var input = try std.json.parseFromSlice(FindingsRequest, a, args.body, .{});
+        var input = try record_reader.parseFromSlice(FindingsRequest, a, args.body, .{});
         defer input.deinit();
         return findings(server, out, table, current, .{
             .cursor = input.value.cursor,
@@ -692,7 +693,7 @@ fn preview(server: anytype, a: A, table: []const u8, body: []const u8, request: 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const input = try std.json.parseFromSlice(Preview, scratch, body, .{});
+    const input = try record_reader.parseFromSlice(Preview, scratch, body, .{});
     if (input.value.policy.mode == .redact_before_storage) return error.PrivacySynchronousIngestionRequired;
     try input.value.policy.validate();
     const version = try scratch.dupe(u8, &(try input.value.policy.identity(scratch)));
@@ -785,7 +786,7 @@ fn cursorDecode(a: A, raw: []const u8) !Cursor {
     defer a.free(decoded);
     decoder.decode(decoded, encoded) catch return error.InvalidPrivacyCursor;
     if (!modern) {
-        var parsed = std.json.parseFromSlice(Cursor, a, decoded, .{}) catch return error.InvalidPrivacyCursor;
+        var parsed = record_reader.parseFromSlice(Cursor, a, decoded, .{}) catch return error.InvalidPrivacyCursor;
         defer parsed.deinit();
         if (parsed.value.document.len > cursor_max_key_bytes) return error.InvalidPrivacyCursor;
         var result = parsed.value;
@@ -866,7 +867,7 @@ const FindingsIDs = struct {
                 return error.Canceled;
             }
             defer _ = self.arena.reset(.retain_capacity);
-            const row = try std.json.parseFromSliceLeaky(struct { _id: []const u8 }, self.arena.allocator(), self.buffer.items, .{ .ignore_unknown_fields = true });
+            const row = try record_reader.parseFromSliceLeaky(struct { _id: []const u8 }, self.arena.allocator(), self.buffer.items, .{ .ignore_unknown_fields = true });
             if (row._id.len > cursor_max_key_bytes) return error.InvalidPrivacyCursor;
             try self.keys.append(self.a, try self.a.dupe(u8, row._id));
             self.bytes +|= self.buffer.items.len + 1;
@@ -984,7 +985,7 @@ fn findings(server: anytype, a: A, table: []const u8, resource: catalog.Resource
             const name = field.object.get("field").?.string;
             const source_value = original_value.object.get(name) orelse .null;
             const source_text = if (source_value == .string) source_value.string else "";
-            const proof = try std.json.parseFromValue(contract.Receipt, doc, field.object.get("receipt").?, .{});
+            const proof = try record_reader.parseFromValue(contract.Receipt, doc, field.object.get("receipt").?, .{});
             if (!proof.value.current(resource.policy_version, source_text, try resource.policy.revision())) {
                 pending += 1;
                 break;
@@ -1041,13 +1042,13 @@ fn currentReceipt(a: A, resource: catalog.Resource, original: std.json.Value, re
             matched += 1;
             const source = original.object.get(name) orelse .null;
             if (source != .string and source != .null) return false;
-            const proof = try std.json.parseFromValue(contract.Receipt, a, field.object.get("receipt") orelse return error.InvalidPrivacyReceipt, .{});
+            const proof = try record_reader.parseFromValue(contract.Receipt, a, field.object.get("receipt") orelse return error.InvalidPrivacyReceipt, .{});
             defer proof.deinit();
             if (!proof.value.current(resource.policy_version, if (source == .string) source.string else "", try resource.policy.revision())) return false;
             const findings_value = field.object.get("findings") orelse return error.InvalidPrivacyReceipt;
             if (findings_value != .array) return error.InvalidPrivacyReceipt;
             for (findings_value.array.items) |finding| {
-                const parsed = try std.json.parseFromValue(contract.Finding, a, finding, .{});
+                const parsed = try record_reader.parseFromValue(contract.Finding, a, finding, .{});
                 defer parsed.deinit();
             }
         }
@@ -1175,7 +1176,7 @@ pub fn advanceOnce(server: anytype, a: A) !void {
                 return;
             } else {
                 const Resumes = []const local.storage_db_selected_root.db.types.DocumentArtifactReprocessShardResume;
-                var parsed_resumes = if (scan.shard_cursors == .null) null else try std.json.parseFromValue(Resumes, a, scan.shard_cursors, .{ .ignore_unknown_fields = true });
+                var parsed_resumes = if (scan.shard_cursors == .null) null else try record_reader.parseFromValue(Resumes, a, scan.shard_cursors, .{ .ignore_unknown_fields = true });
                 defer if (parsed_resumes) |*value| value.deinit();
                 const shard_resumes = if (parsed_resumes) |value| value.value else &.{};
                 const result = writes.reprocessDocumentArtifactRange(a, table.name, resource.artifact_name, .{

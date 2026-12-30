@@ -16,6 +16,7 @@
 //! Mounted bootstrap keyring. Reloaded per operation so atomic file replacement
 //! can rotate the active wrapping key while retaining previous decrypt keys.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const record = @import("secret_record.zig");
 const contract = @import("secret_contract.zig");
 const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
@@ -164,7 +165,7 @@ pub const Keyring = struct {
     };
     fn load(self: *Keyring, requested: ?[]const u8) !Loaded {
         const raw = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, self.alloc, .limited(64 * 1024)) catch return error.Unavailable;
-        const parsed = std.json.parseFromSlice(Config, self.alloc, raw, .{ .allocate = .alloc_if_needed }) catch {
+        const parsed = record_reader.parseFromSlice(Config, self.alloc, raw, .{ .allocate = .alloc_if_needed }) catch {
             std.crypto.secureZero(u8, raw);
             self.alloc.free(raw);
             return error.CorruptInput;

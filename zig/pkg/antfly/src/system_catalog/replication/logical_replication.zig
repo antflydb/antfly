@@ -17,6 +17,7 @@
 //! catalog Resources and use its allocator, parent scopes and atomic Delta.
 //! This planner never connects a provider or acknowledges Source/P work.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const records = local.system_catalog_logical_replication_catalog;
@@ -46,7 +47,7 @@ pub const SubscriptionCreateIntent = struct {
         const catalog = @import("../catalog_mutations.zig");
         if (!std.mem.eql(u8, &try catalog.canonicalDigest("subscription-envelope", ordinary), &try catalog.canonicalDigest("subscription-envelope", mutation))) return error.InvalidCatalogMutation;
         if (mutation.source_json.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-        const intent = try std.json.parseFromSliceLeaky(SubscriptionCreateIntent, a, mutation.source_json, .{});
+        const intent = try record_reader.parseFromSliceLeaky(SubscriptionCreateIntent, a, mutation.source_json, .{});
         try intent.options.validateCreation();
         if (intent.options.connect and (!intent.options.enabled or !intent.options.create_slot or
             intent.options.slot_name != .name or intent.options.binary or intent.options.two_phase or
@@ -93,7 +94,7 @@ pub const SubscriptionChangeIntent = struct {
         const catalog = @import("../catalog_mutations.zig");
         if (!std.mem.eql(u8, &try catalog.canonicalDigest("subscription-envelope", ordinary), &try catalog.canonicalDigest("subscription-envelope", mutation))) return error.InvalidCatalogMutation;
         if (mutation.source_json.len > domain.max_command_bytes) return error.CatalogCommandTooLarge;
-        const intent = try std.json.parseFromSliceLeaky(SubscriptionChangeIntent, a, mutation.source_json, .{});
+        const intent = try record_reader.parseFromSliceLeaky(SubscriptionChangeIntent, a, mutation.source_json, .{});
         try intent.actor.validate();
         if (intent.actor.credential_issuer_node != null) return error.InvalidCatalogMutation;
         switch (mutation.action) {

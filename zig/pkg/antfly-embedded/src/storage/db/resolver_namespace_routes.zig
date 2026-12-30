@@ -15,6 +15,7 @@
 
 //! Shared durable namespace-prefix routing for Lite and metadata consumers.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const RouteNode = struct { refs: u64 = 0, terminal: u64 = 0 };
 pub fn digest(a: A, raw: []const u8) ![]const u8 {
@@ -29,7 +30,7 @@ pub fn update(a: A, txn: anytype, root: []const u8, template: []const u8, add: b
     if (exists == add) return;
     for (0..static_prefix.len + 1) |length| {
         const path = try std.fmt.allocPrint(a, "{s}node/{s}", .{ root, try digest(a, static_prefix[0..length]) });
-        var node = if (txn.get(path)) |raw| try std.json.parseFromSliceLeaky(RouteNode, a, raw, .{}) else |err| if (err == error.NotFound and add) RouteNode{} else return err;
+        var node = if (txn.get(path)) |raw| try record_reader.parseFromSliceLeaky(RouteNode, a, raw, .{}) else |err| if (err == error.NotFound and add) RouteNode{} else return err;
         if (add) {
             node.refs = try std.math.add(u64, node.refs, 1);
             if (length == static_prefix.len) node.terminal = try std.math.add(u64, node.terminal, 1);
@@ -59,7 +60,7 @@ pub fn next(a: A, txn: anytype, root: []const u8, key: []const u8, position: *Po
             },
             else => return err,
         };
-        const node = try std.json.parseFromSliceLeaky(RouteNode, a, node_raw, .{});
+        const node = try record_reader.parseFromSliceLeaky(RouteNode, a, node_raw, .{});
         if (node.terminal == 0) {
             position.after = null;
             continue;
@@ -92,7 +93,7 @@ pub fn matching(a: A, txn: anytype, root: []const u8, key: []const u8) ![][]cons
             error.NotFound => break,
             else => return err,
         };
-        const node = try std.json.parseFromSliceLeaky(RouteNode, a, node_raw, .{});
+        const node = try record_reader.parseFromSliceLeaky(RouteNode, a, node_raw, .{});
         if (node.terminal == 0) continue;
         const bucket = try std.fmt.allocPrint(a, "{s}route/{s}/", .{ root, prefix_digest });
         var cursor = try txn.openCursor();

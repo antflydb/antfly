@@ -17,6 +17,7 @@
 //! table under the catalog lock shared with standalone startup. Offline mode
 //! must not run alongside an older binary that does not acquire that lock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = struct {
     const vector_migration = @import("antfly_local_sources").common_vector_migration;
     const migration_files = @import("../common/migration_files.zig");
@@ -281,7 +282,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         const json = try reader.interface.allocRemaining(init.gpa, .limited(physical.descriptor_limit));
         defer init.gpa.free(json);
         const report = if (verify_ordinary_raft) report: {
-            const parsed = try std.json.parseFromSlice(physical.OrdinaryDescriptor, init.gpa, json, .{});
+            const parsed = try record_reader.parseFromSlice(physical.OrdinaryDescriptor, init.gpa, json, .{});
             defer parsed.deinit();
             break :report try physical.verifyOrdinary(init.gpa, init.io, .{
                 .path = path,
@@ -294,7 +295,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .audit_run_ciphers = options.audit_run_ciphers,
             });
         } else report: {
-            const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
+            const parsed = try record_reader.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
             defer parsed.deinit();
             break :report try physical.verify(init.gpa, init.io, .{
                 .path = path,
@@ -469,7 +470,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         std.debug.print("{s}\n", .{table_json});
         return;
     }
-    var table = try std.json.parseFromSlice(antfly.metadata.TableRecord, alloc, table_json, .{ .ignore_unknown_fields = true });
+    var table = try record_reader.parseFromSlice(antfly.metadata.TableRecord, alloc, table_json, .{ .ignore_unknown_fields = true });
     defer table.deinit();
     try table.value.storage.requireServerPrimaryAvailable();
     if (table.value.desired_replica_count != 1 or table.value.min_ranges != 1 or
@@ -478,7 +479,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     defer replication.deinit();
     if (replication.value != .array or replication.value.array.items.len != 0) return error.VectorStoreRequiresLocalSingleShardTable;
     const ranges_json = try std.json.Stringify.valueAlloc(alloc, catalog.document.value.object.get("ranges") orelse return error.InvalidCatalog, .{});
-    var ranges = try std.json.parseFromSlice([]const antfly.metadata.RangeRecord, alloc, ranges_json, .{ .ignore_unknown_fields = true });
+    var ranges = try record_reader.parseFromSlice([]const antfly.metadata.RangeRecord, alloc, ranges_json, .{ .ignore_unknown_fields = true });
     defer ranges.deinit();
     const range = blk: {
         var selected: ?antfly.metadata.RangeRecord = null;
@@ -1169,7 +1170,7 @@ fn runOnline(init: std.process.Init, base: []const u8, table: []const u8, reques
             std.debug.print("{s}\n", .{raw});
             return;
         }
-        var job = try std.json.parseFromSlice(migration.Job, alloc, raw, .{});
+        var job = try record_reader.parseFromSlice(migration.Job, alloc, raw, .{});
         defer job.deinit();
         try job.value.validate();
         std.debug.print("{s}\n", .{raw});

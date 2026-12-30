@@ -17,6 +17,7 @@
 //! hardlinks to immutable files and bounded copied committed WAL prefixes;
 //! they never retain pointers, live paths or process-local descriptor leases.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const backup = @import("native_backup.zig");
 const topology = @import("relational/integrity/topology.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -130,7 +131,7 @@ pub fn validateExportEnvelope(alloc: Allocator, encoded: []const u8, generation_
     if (encoded.len > max_export_receipt_bytes) return error.BackupArtifactIntegrityMismatch;
     const total = std.math.add(u64, generation_bytes, encoded.len) catch return error.BackupArtifactIntegrityMismatch;
     if (total != tree_bytes) return error.BackupArtifactIntegrityMismatch;
-    var parsed = std.json.parseFromSlice(ExportReceipt, alloc, encoded, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(ExportReceipt, alloc, encoded, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.BackupArtifactIntegrityMismatch,
     };
@@ -149,7 +150,7 @@ pub fn exportedBytes(alloc: Allocator, io: std.Io, root: []const u8, handle: Han
 
 pub fn exportedBytesFromReceipt(alloc: Allocator, bytes: []const u8, handle: Handle) !u64 {
     if (bytes.len > max_export_receipt_bytes) return error.BackupArtifactIntegrityMismatch;
-    var parsed = try std.json.parseFromSlice(ExportReceipt, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(ExportReceipt, alloc, bytes, .{});
     defer parsed.deinit();
     if (!parsed.value.handle.fence.eql(handle.fence) or !std.mem.eql(u8, &parsed.value.handle.digest, &handle.digest)) return error.BackupSealMismatch;
     return parsed.value.bytes;
@@ -256,7 +257,7 @@ pub fn open(alloc: Allocator, io: std.Io, root: []const u8, handle: Handle) !Ope
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     if (!std.mem.eql(u8, &digest, &handle.digest)) return error.BackupSealMismatch;
-    var parsed = try std.json.parseFromSlice(Manifest, alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Manifest, alloc, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     if (parsed.value.version != 1 or !parsed.value.fence.eql(handle.fence) or parsed.value.files.len > max_files) return error.InvalidBackupSeal;
     var previous: ?[]const u8 = null;

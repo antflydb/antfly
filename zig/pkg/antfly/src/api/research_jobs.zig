@@ -27,6 +27,8 @@
 //! superseded; its late checkpoint is discarded.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const record_json = @import("antfly-json").internal;
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const platform_time = @import("antfly_platform").time;
@@ -272,9 +274,9 @@ pub const Store = struct {
         var outer: Record = undefined;
         if (authoritative) |bytes| {
             if (expected == null) return false;
-            outer = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
+            outer = try record_json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
             if (!std.mem.eql(u8, outer.owner, next.owner)) return false;
-            const previous = try std.json.parseFromSliceLeaky(@TypeOf(next), a, outer.request, .{});
+            const previous = try record_reader.parseFromSliceLeaky(@TypeOf(next), a, outer.request, .{});
             if (previous.artifact_namespace != null and !std.meta.eql(previous.artifact_namespace, next.artifact_namespace)) return error.DocumentModelRevisionMismatch;
             // Tombstones are permanent fencing records, never reusable IDs.
             if (previous.retired or previous.operation != next.operation or !std.mem.eql(u8, previous.connection, next.connection) or next.retention_until_ms != previous.retention_until_ms) return false;
@@ -348,7 +350,7 @@ pub const Store = struct {
                 self.replicated_page_cursor += 1;
                 if (!std.mem.startsWith(u8, row.key, "documents/") or job_state.isAgentStateKey(row.key)) continue;
                 const encoded = (try source.get(a, row.key)) orelse continue;
-                return try std.json.parseFromSliceLeaky(Record, a, encoded, .{ .allocate = .alloc_always });
+                return try record_json.parseFromSliceLeaky(Record, a, encoded, .{ .allocate = .alloc_always });
             }
             return null;
         }
@@ -357,7 +359,7 @@ pub const Store = struct {
         const key = self.job_keys.items[cursor.*];
         cursor.* += 1;
         const bytes = self.jobs.get(key) orelse return error.InvalidDocumentCheckpoint;
-        return try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
+        return try record_json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
     }
     fn refreshPageLocked(self: *Store, source: @import("../metadata/job_state.zig").Persistence) !void {
         if (self.replicated_page == null or self.replicated_page_cursor >= self.replicated_page.?.value.rows.len) {
@@ -365,7 +367,7 @@ pub const Store = struct {
             self.replicated_page = null;
             const encoded = try source.scan(self.alloc, self.replicated_after);
             defer self.alloc.free(encoded);
-            var parsed = try std.json.parseFromSlice(@import("../metadata/job_state.zig").Page, self.alloc, encoded, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(@import("../metadata/job_state.zig").Page, self.alloc, encoded, .{ .allocate = .alloc_always });
             errdefer parsed.deinit();
             if (parsed.value.rows.len > @import("../metadata/job_state.zig").max_page_rows) return error.InvalidDocumentCheckpoint;
             const after = if (parsed.value.next) |next| try self.alloc.dupe(u8, next) else null;
@@ -399,7 +401,7 @@ pub const Store = struct {
         const a = scratch.allocator();
         var key_buf: [160]u8 = undefined;
         const bytes = if (self.replicated) |source| (try source.get(a, try std.fmt.bufPrint(&key_buf, "documents/{s}", .{id}))) orelse return error.DocumentRunNotFound else self.jobs.get(id) orelse return error.DocumentRunNotFound;
-        var record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
+        var record = try record_json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
         if (!std.mem.eql(u8, record.owner, owner) or !std.mem.eql(u8, record.phase, "document-retired")) return error.InvalidDocumentCheckpoint;
         record.maintenance_not_before_ms = next_ms;
         const hash = @import("../metadata/job_state.zig").digest(bytes);
@@ -422,13 +424,13 @@ pub const Store = struct {
         const key = try std.fmt.bufPrint(&key_buf, "documents/{s}", .{id});
         if (self.replicated) |source| {
             const bytes = (try source.get(a, key)) orelse return true;
-            const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            const record = try record_json.parseFromSliceLeaky(Record, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             if (!std.mem.eql(u8, record.owner, owner) or !std.mem.eql(u8, record.phase, "document-retired")) return false;
             const digest = @import("../metadata/job_state.zig").digest(bytes);
             return source.remove(key, &digest, term);
         }
         const bytes = self.jobs.get(id) orelse return true;
-        const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const record = try record_json.parseFromSliceLeaky(Record, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (!std.mem.eql(u8, record.owner, owner) or !std.mem.eql(u8, record.phase, "document-retired")) return false;
         const durable_key = try std.fmt.allocPrint(a, "{s}{s}", .{ self.keyPrefix(), id });
         if (self.opened_store) |opened| try opened.docstore.putBatch(&.{}, &.{durable_key});
@@ -481,8 +483,8 @@ pub const Store = struct {
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
                 defer scratch.deinit();
                 const a = scratch.allocator();
-                var record = try std.json.parseFromSliceLeaky(Record, a, entry.value_ptr.*, .{ .allocate = .alloc_always });
-                const run = try std.json.parseFromSliceLeaky(@import("antfly_readers").document_runs.Record, a, record.request, .{});
+                var record = try record_json.parseFromSliceLeaky(Record, a, entry.value_ptr.*, .{ .allocate = .alloc_always });
+                const run = try record_reader.parseFromSliceLeaky(@import("antfly_readers").document_runs.Record, a, record.request, .{});
                 record.expires_at_ms = run.retention_until_ms;
                 record.not_before_ms = run.not_before_ms;
                 record.phase = if (run.retired) "document-retired" else "document";
@@ -521,7 +523,7 @@ pub const Store = struct {
         const results = try opened.docstore.scanPrefix(self.alloc, self.keyPrefix());
         defer docstore_mod.DocStore.freeResults(self.alloc, results);
         for (results) |kv| {
-            var parsed = std.json.parseFromSlice(Record, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch continue;
+            var parsed = record_json.parseFromSlice(Record, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch continue;
             defer parsed.deinit();
             var record = parsed.value;
             if (record.state == .running) {
@@ -558,7 +560,7 @@ pub const Store = struct {
             }
         }
         for (rows.items) |value| {
-            var parsed = std.json.parseFromSlice(Record, self.alloc, value, .{ .ignore_unknown_fields = true }) catch continue;
+            var parsed = record_json.parseFromSlice(Record, self.alloc, value, .{ .ignore_unknown_fields = true }) catch continue;
             defer parsed.deinit();
             var record = parsed.value;
             if (record.state == .running) {
@@ -643,7 +645,7 @@ pub const Store = struct {
             if (self.replicated == null and self.document_write_failed) return error.DocumentRunStoreNeedsRecovery;
             var key_buf: [160]u8 = undefined;
             const encoded = if (self.replicated) |source| (try source.get(arena, try std.fmt.bufPrint(&key_buf, "documents/{s}", .{job_id}))) orelse return null else self.jobs.get(job_id) orelse return null;
-            const record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            const record = try record_json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             if (!std.mem.eql(u8, record.owner, owner)) return null;
             return record;
         }
@@ -814,7 +816,7 @@ pub const Store = struct {
             self.agent_cursor += 1;
             const meta = self.meta.get(key).?;
             if ((meta.runnable_at orelse continue) > now or meta.expires_at <= now) continue;
-            const record = try std.json.parseFromSliceLeaky(Record, arena, self.jobs.get(key).?, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            const record = try record_json.parseFromSliceLeaky(Record, arena, self.jobs.get(key).?, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             try out.append(arena, record);
         }
         return out.toOwnedSlice(arena);
@@ -853,7 +855,7 @@ pub const Store = struct {
                     if (contract.active(state)) {
                         // Release the owner quota even if a client never polls again.
                         // A concurrent claim or renewal invalidates this snapshot.
-                        var expired = try std.json.parseFromSliceLeaky(Record, work, bytes, .{ .ignore_unknown_fields = true });
+                        var expired = try record_json.parseFromSliceLeaky(Record, work, bytes, .{ .ignore_unknown_fields = true });
                         expired.state = .cancelled;
                         expired.last_error = "expired";
                         expired.lease_until_ms = 0;
@@ -871,7 +873,7 @@ pub const Store = struct {
                 }
                 if (std.mem.indexOf(u8, row.key[self.agentPrefix().len..], ":") != null) continue; // result chunk
                 if (!contract.active(state)) continue;
-                var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+                var record = try record_json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
                 decodeAgentOwner(&record);
                 try out.append(arena, record);
                 if (out.items.len == limit) return out.toOwnedSlice(arena);
@@ -902,7 +904,7 @@ pub const Store = struct {
             self.cleanup_cursor += 1;
             const job_id = self.job_keys.items[index];
             if (self.meta.get(job_id).?.expires_at > now) {
-                if (std.json.parseFromSlice(Record, self.alloc, self.jobs.get(job_id).?, .{ .ignore_unknown_fields = true })) |parsed| {
+                if (record_json.parseFromSlice(Record, self.alloc, self.jobs.get(job_id).?, .{ .ignore_unknown_fields = true })) |parsed| {
                     parsed.deinit();
                     continue;
                 } else |err| if (err == error.OutOfMemory) continue;
@@ -1000,14 +1002,14 @@ pub const Store = struct {
         if (self.agentSource()) |source| {
             var key_buf: [160]u8 = undefined;
             const bytes = (try source.get(arena, try self.agentKey(&key_buf, job_id))) orelse return null;
-            var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true });
+            var record = try record_json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true });
             decodeAgentOwner(&record);
             if (owner) |expected| if (!std.mem.eql(u8, record.owner, expected)) return null;
             return .{ .record = try self.hydrateResult(arena, source, record), .prior = bytes };
         }
         const encoded = self.jobs.get(job_id) orelse return null;
         if (owner) |expected| if (!std.mem.eql(u8, self.meta.get(job_id).?.owner, expected)) return null;
-        const record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const record = try record_json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         return .{ .record = record, .prior = null };
     }
 
@@ -1036,7 +1038,7 @@ pub const Store = struct {
                 record.result = null;
                 return record;
             };
-            const chunk = std.json.parseFromSliceLeaky(ResultChunk, work, chunk_bytes, .{ .ignore_unknown_fields = true }) catch |err| {
+            const chunk = record_reader.parseFromSliceLeaky(ResultChunk, work, chunk_bytes, .{ .ignore_unknown_fields = true }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 record.result = null;
                 return record;
@@ -1133,7 +1135,7 @@ pub const Store = struct {
                 const key = try self.chunkKey(&key_buf, record.job_id, stored.result_digest, index);
                 const existing = try source.get(work, key);
                 if (existing) |bytes| {
-                    const previous = try std.json.parseFromSliceLeaky(ResultChunk, work, bytes, .{ .ignore_unknown_fields = true });
+                    const previous = try record_reader.parseFromSliceLeaky(ResultChunk, work, bytes, .{ .ignore_unknown_fields = true });
                     if (previous.expires_at_ms >= stored.expires_at_ms and std.mem.eql(u8, previous.data, data)) {
                         offset = end;
                         continue;

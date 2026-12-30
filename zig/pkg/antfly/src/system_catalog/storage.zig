@@ -17,6 +17,7 @@
 //! routing resolves a qualified name with point reads. Derived indexes are rebuilt
 //! from authoritative records at projection initialization and snapshot install.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const docstore = @import("antfly_local_sources").storage_docstore;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const settings = @import("antfly_local_sources").system_catalog_settings;
@@ -161,7 +162,7 @@ fn loadPolicyInstallSnapshotBytesForPhase(alloc: std.mem.Allocator, txn: *docsto
         else => return err,
     };
     if (bytes.len > 4 * 1024 * 1024) return error.RowPolicyLimitExceeded;
-    var parsed = try std.json.parseFromSlice(policies.InstallSnapshot, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(policies.InstallSnapshot, alloc, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validateShape();
     if (parsed.value.table_id != table_id or
@@ -189,7 +190,7 @@ pub fn loadServingPolicyInstallSnapshot(alloc: std.mem.Allocator, txn: *docstore
         else => return err,
     };
     if (bytes.len > policies.max_install_snapshot_bytes) return error.RowPolicyLimitExceeded;
-    var parsed = try std.json.parseFromSlice(policies.InstallSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(policies.InstallSnapshot, alloc, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validateShape();
     if (parsed.value.table_id != table_id or parsed.value.policy_generation != generation or parsed.value.phase != .active or
@@ -220,7 +221,7 @@ fn policyGenerationDependencies(a: std.mem.Allocator, txn: *docstore.DocStore.Tx
     const current = generation == publication.generation;
     const bytes = try loadPolicyInstallSnapshotBytesForPhase(a, txn, group_id, publication.table_id, generation, if (current) publication.catalog_epoch else publication.serving_catalog_epoch orelse return error.InvalidRowPolicyPublication, if (current) publication.phase else .active);
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(policies.InstallSnapshot, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(policies.InstallSnapshot, a, bytes, .{});
     defer parsed.deinit();
     try @import("authorization_storage.zig").policyInstallDependency(a, txn, group_id, parsed.value, adding);
 }
@@ -260,7 +261,7 @@ pub fn loadPolicyPublication(alloc: std.mem.Allocator, txn: *docstore.DocStore.T
         error.NotFound => return null,
         else => return err,
     };
-    var parsed = try std.json.parseFromSlice(policies.Publication, alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(policies.Publication, alloc, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validateShape();
     if (parsed.value.table_id != table_id) return error.InvalidRowPolicyPublication;
@@ -274,7 +275,7 @@ pub fn loadPolicyPublicationStamp(alloc: std.mem.Allocator, txn: *docstore.DocSt
         error.NotFound => return null,
         else => return err,
     };
-    var parsed = try std.json.parseFromSlice(policies.PublicationStamp, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(policies.PublicationStamp, alloc, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validateShape();
     if (parsed.value.table_id != table_id) return error.RowPolicyCatalogChanged;
@@ -320,7 +321,7 @@ pub fn loadPolicyPublications(alloc: std.mem.Allocator, txn: *docstore.DocStore.
     if (kvs.len > 4096) return error.RowPolicyLimitExceeded;
     const out = try alloc.alloc(policies.Publication, kvs.len);
     for (kvs, out, 0..) |kv, *publication, index| {
-        publication.* = try std.json.parseFromSliceLeaky(policies.Publication, alloc, kv.value, .{ .allocate = .alloc_always });
+        publication.* = try record_reader.parseFromSliceLeaky(policies.Publication, alloc, kv.value, .{ .allocate = .alloc_always });
         try publication.validateShape();
         const expected = try policyPublicationKeyAlloc(alloc, group_id, publication.table_id);
         defer alloc.free(expected);
@@ -354,7 +355,7 @@ fn lookupPolicyName(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u6
 
 fn policyById(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, id: u64) !?policies.Record {
     const raw = txn.get(try policyKeyAlloc(a, group, id)) catch |err| return if (err == error.NotFound) null else err;
-    const record = try std.json.parseFromSliceLeaky(policies.Record, a, raw, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(policies.Record, a, raw, .{ .allocate = .alloc_always });
     try record.validateShape();
     if (record.id != id) return error.InvalidRowPolicyRecord;
     return record;
@@ -421,7 +422,7 @@ pub fn loadPolicies(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group
     if (kvs.len > policies.max_stored_definitions) return error.RowPolicyLimitExceeded;
     const records = try alloc.alloc(policies.Record, kvs.len);
     for (kvs, records, 0..) |kv, *record, i| {
-        record.* = try std.json.parseFromSliceLeaky(policies.Record, alloc, kv.value, .{ .allocate = .alloc_always });
+        record.* = try record_reader.parseFromSliceLeaky(policies.Record, alloc, kv.value, .{ .allocate = .alloc_always });
         try record.validateShape();
         const expected_key = try policyKeyAlloc(alloc, group_id, record.id);
         defer alloc.free(expected_key);
@@ -686,7 +687,7 @@ fn applyPolicyPublicationCommandWithNextId(alloc: std.mem.Allocator, txn: *docst
             };
             if (!complete_serving) return error.RowPolicyCatalogChanged;
             const prior_bytes = try loadPolicyInstallSnapshotBytesForPhase(a, txn, group_id, next.table_id, next.generation, next.catalog_epoch, from);
-            var prior = try std.json.parseFromSlice(policies.InstallSnapshot, a, prior_bytes, .{});
+            var prior = try record_reader.parseFromSlice(policies.InstallSnapshot, a, prior_bytes, .{});
             defer prior.deinit();
             prior.value.phase = input.phase;
             try putPolicyInstallSnapshot(a, txn, group_id, prior.value);
@@ -734,7 +735,7 @@ pub fn loadSettings(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group
     if (kvs.len > 1024) return error.SettingLimitExceeded;
     const records = try alloc.alloc(settings.Record, kvs.len);
     for (kvs, records, 0..) |kv, *record, i| {
-        record.* = try std.json.parseFromSliceLeaky(settings.Record, alloc, kv.value, .{ .allocate = .alloc_always });
+        record.* = try record_reader.parseFromSliceLeaky(settings.Record, alloc, kv.value, .{ .allocate = .alloc_always });
         try record.validate();
         const expected_key = try settingKeyAlloc(alloc, group_id, record.identity.id);
         defer alloc.free(expected_key);
@@ -960,7 +961,7 @@ pub fn readSelinuxAuthorityState(a: std.mem.Allocator, txn: anytype, group: u64)
 
 pub fn decodeSelinuxAuthorityState(a: std.mem.Allocator, bytes: []const u8) !SelinuxAuthorityState {
     if (bytes.len > SelinuxAuthorityUpdate.max_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(SelinuxAuthorityState, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(SelinuxAuthorityState, a, bytes, .{});
     defer parsed.deinit();
     if (parsed.value.epoch == 0) return error.InvalidCatalogRecord;
     if (parsed.value.active) |*authority| {
@@ -992,7 +993,7 @@ pub fn readMeta(alloc: std.mem.Allocator, txn: anytype, group_id: u64) !Meta {
     const key = try keyAlloc(alloc, group_id, "meta");
     defer alloc.free(key);
     const bytes = txn.get(key) catch |err| return if (err == error.NotFound) .{} else err;
-    var parsed = try std.json.parseFromSlice(Meta, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Meta, alloc, bytes, .{});
     defer parsed.deinit();
     if (parsed.value.version != 1 or parsed.value.next_id < 3) return error.InvalidCatalogRecord;
     return parsed.value;
@@ -1007,7 +1008,7 @@ pub fn loadState(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id
     const kvs = try docstore.DocStore.scanPrefixTxn(a, txn, prefix);
     const resources = try a.alloc(domain.Resource, kvs.len);
     for (kvs, resources) |kv, *resource| {
-        resource.* = try std.json.parseFromSliceLeaky(domain.Resource, a, kv.value, .{ .allocate = .alloc_always });
+        resource.* = try record_reader.parseFromSliceLeaky(domain.Resource, a, kv.value, .{ .allocate = .alloc_always });
         try domain.validateResourceName(resource.kind, resource.name);
         if (resource.id == 0) return error.InvalidCatalogRecord;
         const expected_key = try recordKeyAlloc(a, group_id, resource.kind, resource.id);
@@ -1081,7 +1082,7 @@ pub fn getByIdLimited(alloc: std.mem.Allocator, txn: anytype, group_id: u64, kin
     defer alloc.free(key);
     const bytes = txn.get(key) catch |err| return if (err == error.NotFound) null else err;
     if (bytes.len > max_bytes) return error.PreflightLimitExceeded;
-    var parsed = try std.json.parseFromSlice(domain.Resource, alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(domain.Resource, alloc, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     if (parsed.value.kind != kind or parsed.value.id != id) return error.InvalidCatalogRecord;
     return parsed;
@@ -1136,7 +1137,7 @@ pub fn graphRevisionMatches(alloc: std.mem.Allocator, txn: *docstore.DocStore.Tx
     const key = try recordKeyAlloc(alloc, group_id, .graph, binding.id);
     defer alloc.free(key);
     const Header = struct { kind: domain.Kind, parent_id: u64 = 0, name: []const u8, id: u64, graph_revision: u64 = 1 };
-    var header = try std.json.parseFromSlice(Header, alloc, try txn.get(key), .{ .ignore_unknown_fields = true });
+    var header = try record_reader.parseFromSlice(Header, alloc, try txn.get(key), .{ .ignore_unknown_fields = true });
     defer header.deinit();
     const row = header.value;
     if (row.kind != .graph or row.parent_id != 0 or row.id != binding.id or !std.mem.eql(u8, row.name, binding.physical)) return error.InvalidCatalogRecord;
@@ -1238,7 +1239,7 @@ pub const View = struct {
             if (!std.mem.startsWith(u8, kv.key, prefix)) break;
             if (byte_limit != null and (out.items.len == limit or kv.value.len > remaining)) return error.SqlProgramLimitExceeded;
             remaining -= @min(remaining, kv.value.len);
-            const record = try std.json.parseFromSliceLeaky(domain.Resource, self.alloc, kv.value, .{ .allocate = .alloc_always });
+            const record = try record_reader.parseFromSliceLeaky(domain.Resource, self.alloc, kv.value, .{ .allocate = .alloc_always });
             if (record.kind != kind or record.parent_id != parent or record.id == 0 or !std.mem.eql(u8, kv.key, try childKey(self.alloc, self.group_id, record))) return error.InvalidCatalogRecord;
             try domain.validateResourceName(record.kind, record.name);
             if (after) |name| if (!std.mem.lessThan(u8, name, record.name)) continue;
@@ -1557,7 +1558,7 @@ pub fn visitFunctionDependents(backing: std.mem.Allocator, txn: anytype, group: 
         if (!std.mem.eql(u8, item.key, try functionDependencyKey(a, group, function, id))) return error.InvalidCatalogRecord;
         const raw = txn.get(try recordKeyAlloc(a, group, kind, id)) catch |err| return if (err == error.NotFound) error.InvalidCatalogRecord else err;
         try visitor.admit(kind, id, raw.len);
-        const resource = try std.json.parseFromSliceLeaky(domain.Resource, a, raw, .{ .allocate = .alloc_always });
+        const resource = try record_reader.parseFromSliceLeaky(domain.Resource, a, raw, .{ .allocate = .alloc_always });
         if (resource.kind != kind or resource.id != id) return error.InvalidCatalogRecord;
         var dependencies = try @import("antfly_local_sources").sql_catalog.callable_dependencies.Set.init(a, resource);
         defer dependencies.deinit(a);
@@ -1660,7 +1661,7 @@ pub fn graphsForTable(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_i
     var entry = try cursor.seekAtOrAfter(prefix);
     while (entry) |kv| : (entry = try cursor.next()) {
         if (!std.mem.startsWith(u8, kv.key, prefix)) break;
-        const record = try std.json.parseFromSliceLeaky(domain.Resource, a, kv.value, .{ .allocate = .alloc_always });
+        const record = try record_reader.parseFromSliceLeaky(domain.Resource, a, kv.value, .{ .allocate = .alloc_always });
         if (record.kind != .graph or !std.mem.eql(u8, kv.key, try graphTableKey(a, group_id, table_id, record.id))) return error.InvalidCatalogRecord;
         try out.append(a, record);
     }
@@ -1694,7 +1695,7 @@ fn writeReferences(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_
         try txn.put(key, child_json);
     };
     if (r.kind == .role) {
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").system_catalog_privileges.Role, alloc, r.source_json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").system_catalog_privileges.Role, alloc, r.source_json, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const role = parsed.value;
         try role.validate();
@@ -1792,7 +1793,7 @@ fn removeReferences(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group
         else => return err,
     };
     if (r.kind == .role) {
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").system_catalog_privileges.Role, alloc, r.source_json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").system_catalog_privileges.Role, alloc, r.source_json, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const role = parsed.value;
         try role.validate();
@@ -2037,7 +2038,7 @@ pub fn nativePrimaryNameReserved(alloc: std.mem.Allocator, txn: anytype, group: 
         error.NotFound => return false,
         else => return err,
     };
-    const parsed = try std.json.parseFromSlice(struct { version: u16 }, alloc, raw, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(struct { version: u16 }, alloc, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return parsed.value.version >= topology.native_primary_public_create_version;
 }
@@ -2305,7 +2306,7 @@ pub fn verifyLogicalRelationDirectory(backing: std.mem.Allocator, reader: anytyp
     while (try rows.next()) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (std.mem.startsWith(u8, row.key, records)) {
-            var resource = try std.json.parseFromSlice(domain.Resource, backing, row.value, .{});
+            var resource = try record_reader.parseFromSlice(domain.Resource, backing, row.value, .{});
             defer resource.deinit();
             try resource.value.validateLogicalRelationId();
             if (resource.value.sql_relation_id) |logical| {

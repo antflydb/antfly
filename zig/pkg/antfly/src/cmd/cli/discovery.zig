@@ -16,6 +16,7 @@
 //! Small deterministic projections of public metadata; no independent schema
 //! or capability inference engine. Field capabilities are server authoritative.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const client_mod = @import("antfly-client");
 const cli = @import("mod.zig");
 const Value = std.json.Value;
@@ -68,13 +69,13 @@ fn concise(a: std.mem.Allocator, client: *client_mod.AntflyClient, input: client
         try indexes.append(a, .{ .name = name, .type = if (kind != null and kind.? == .string) kind.?.string else "unknown" });
     }
     // Metadata order is not a stable discovery contract.
-    std.mem.sort(Column, columns.items, {}, struct {
+    stable_sort.sort(Column, columns.items, {}, struct {
         fn less(_: void, lhs: Column, rhs: Column) bool {
             const order = std.mem.order(u8, lhs.document_type, rhs.document_type);
             return if (order == .eq) std.mem.lessThan(u8, lhs.name, rhs.name) else order == .lt;
         }
     }.less);
-    std.mem.sort(Index, indexes.items, {}, struct {
+    stable_sort.sort(Index, indexes.items, {}, struct {
         fn less(_: void, lhs: Index, rhs: Index) bool {
             return std.mem.lessThan(u8, lhs.name, rhs.name);
         }
@@ -115,7 +116,7 @@ pub fn schema(allocator: std.mem.Allocator, io: std.Io, client: *client_mod.Antf
     cli.expectHttpSuccess(response);
     const data = response.data orelse return error.InvalidApiResponse;
     for (data.value) |value| try result.append(a, try concise(a, client, value));
-    std.mem.sort(Table, result.items, {}, struct {
+    stable_sort.sort(Table, result.items, {}, struct {
         fn less(_: void, lhs: Table, rhs: Table) bool {
             return std.mem.lessThan(u8, lhs.name, rhs.name);
         }

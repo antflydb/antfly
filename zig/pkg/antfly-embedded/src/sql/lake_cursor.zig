@@ -16,6 +16,7 @@
 //! Bounded SQL pages over one pinned external snapshot. Conditions are evaluated
 //! before page limits, so short filtered pages never masquerade as exhaustion.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const catalog = @import("catalog.zig");
 const scalar = @import("scalar.zig");
 const rows = @import("../serverless/query/lake_rows.zig");
@@ -712,7 +713,7 @@ const Owner = struct {
             const count = try self.stream.partitionCount(maximum);
             if (self.stream.work == null or self.stream.work.?.units.len == 0) continue;
             const work = self.stream.work.?;
-            std.mem.sort(@import("../serverless/query/lake_stream.zig").ScanWork.Unit, work.units, {}, struct {
+            stable_sort.sort(@import("../serverless/query/lake_stream.zig").ScanWork.Unit, work.units, {}, struct {
                 fn less(_: void, l: @import("../serverless/query/lake_stream.zig").ScanWork.Unit, r: @import("../serverless/query/lake_stream.zig").ScanWork.Unit) bool {
                     return l.ordinal < r.ordinal;
                 }
@@ -754,7 +755,7 @@ const Owner = struct {
         if (self.stream.files.len >= 2) return try self.splitChildren(a, @min(maximum, self.stream.files.len), true);
         const children = (try splitScan(raw, a, maximum)) orelse return null;
         const work = self.stream.work.?;
-        std.mem.sort(@import("../serverless/query/lake_stream.zig").ScanWork.Unit, work.units, self.stream.source.inventory, struct {
+        stable_sort.sort(@import("../serverless/query/lake_stream.zig").ScanWork.Unit, work.units, self.stream.source.inventory, struct {
             fn less(inventory: @import("../serverless/external_source/types.zig").Inventory, left: @import("../serverless/query/lake_stream.zig").ScanWork.Unit, right: @import("../serverless/query/lake_stream.zig").ScanWork.Unit) bool {
                 if (left.file == right.file) return left.ordinal < right.ordinal;
                 const identities = @import("../storage/rowsource/identity.zig");

@@ -17,6 +17,7 @@
 //! records, and rotation captures without materializing plaintext files.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const snapshot = @import("snapshot_payload_encryption.zig");
 const store = @import("snapshot_payload_store.zig");
@@ -198,7 +199,7 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
     const keys = try KeyringPin.capture(io, input.keyring);
     const intent_bytes = try Artifact.read(intent_file, a, io, managed_file.max_command_bytes);
     defer a.free(intent_bytes);
-    const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, intent_bytes, .{});
+    const parsed = try record_reader.parseFromSlice(managed_file.Rotation, a, intent_bytes, .{});
     defer parsed.deinit();
     const intent = parsed.value;
     const manifest_limit = store.max_application_manifest_bytes;

@@ -15,6 +15,7 @@
 
 //! Drive admitted QuePaxa splits through authenticated data-shard controls.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const planning = @import("reconciler.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
 const ReadCut = @import("quepaxa_catalog.zig").ReadCut;
@@ -390,7 +391,7 @@ pub fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shar
             request.restore = true;
             raw = try store.quepaxaReplicaAdmissionJson(a, group, request);
         }
-        if (try std.json.parseFromSliceLeaky(?placement.Admission, a, raw, .{})) |admission| {
+        if (try record_reader.parseFromSliceLeaky(?placement.Admission, a, raw, .{})) |admission| {
             var current: Assignment = .{ .genesis = admission.genesis };
             if (request.restore) {
                 const owner = admission.restore_owner orelse continue;

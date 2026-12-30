@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const query_authorization = @import("query_authorization.zig");
 const relationship_filter = @import("antfly_local_sources").graph_relationship_filter;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -737,7 +739,7 @@ pub const IncomingSourceGroupCache = struct {
             errdefer self.alloc.free(cache_key);
             const groups = try self.alloc.dupe(u64, entry.source_group_ids);
             errdefer if (groups.len > 0) self.alloc.free(groups);
-            std.mem.sort(u64, groups, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, groups, {}, std.sort.asc(u64));
             if (groups.len > 1) {
                 for (groups[1..], groups[0 .. groups.len - 1]) |group_id, previous| {
                     if (group_id == previous) return error.InvalidGraphIncomingRouteResult;
@@ -833,7 +835,7 @@ pub const IncomingSourceGroupCache = struct {
                 lookup_count += 1;
             }
         }
-        std.mem.sort(DurableLookup, lookups[0..lookup_count], {}, DurableLookup.lessThan);
+        stable_sort.sort(DurableLookup, lookups[0..lookup_count], {}, DurableLookup.lessThan);
 
         const read_keys = try out_alloc.alloc([]const u8, lookup_count);
         defer out_alloc.free(read_keys);
@@ -1210,7 +1212,7 @@ pub const IncomingSourceGroupCache = struct {
                 lookup_count += 1;
             }
         }
-        std.mem.sort(CandidateLookup, lookups[0..lookup_count], {}, CandidateLookup.lessThan);
+        stable_sort.sort(CandidateLookup, lookups[0..lookup_count], {}, CandidateLookup.lessThan);
 
         const read_keys = try self.alloc.alloc([]const u8, lookup_count);
         defer self.alloc.free(read_keys);
@@ -2012,7 +2014,7 @@ pub fn executeCrossRangeGraphRetriever(
     for (result.hits) |*hit| hit.deinit(alloc);
     if (result.hits.len > 0) alloc.free(result.hits);
     result.hits = ranked_hits;
-    std.mem.sort(db_mod.types.SearchHit, result.hits, {}, struct {
+    stable_sort.sort(db_mod.types.SearchHit, result.hits, {}, struct {
         fn less(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
             const l = left.score orelse 0;
             const r = right.score orelse 0;
@@ -5557,7 +5559,7 @@ const CanonicalMetricBatch = struct {
             const groups = if (allowed) try table_catalog.resolveGroupsForSpanPinnedUntil(a, self.admission.catalog, physical, "", "", state.topology_epoch, self.worker.routingDeadline(self.admission.catalog)) else try a.alloc(u64, 0);
             // Epochs are pinned in every hydrate request. A stale route causes
             // the normal whole-query topology retry, rather than partial output.
-            std.mem.sort(u64, groups, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, groups, {}, std.sort.asc(u64));
             self.routes.putAssumeCapacity(key, .{ .table = physical, .admission_key = key, .groups = groups });
             self.pending_tables.appendAssumeCapacity(key);
         }
@@ -5590,7 +5592,7 @@ const CanonicalMetricBatch = struct {
         self.flushWindow() catch |err| return self.failure(err);
     }
     fn flushWindow(self: *@This()) !void {
-        std.mem.sort(Entry, self.entries[0..self.count], {}, less);
+        stable_sort.sort(Entry, self.entries[0..self.count], {}, less);
         var start: usize = 0;
         while (start < self.count) {
             const first = self.entries[start];
@@ -10686,7 +10688,7 @@ pub const parseGraphHydrateRequest = @import("antfly_local_sources").api_local_g
 pub const encodeGraphHydrateResponse = @import("antfly_local_sources").api_local_graph.encodeGraphHydrateResponse;
 
 pub fn parseGraphHydrateResponse(alloc: std.mem.Allocator, body: []const u8) !GraphHydrateResponse {
-    var parsed = try std.json.parseFromSlice(GraphHydrateResponseJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphHydrateResponseJson, alloc, body, .{});
     defer parsed.deinit();
     const hits = if (parsed.value.hits.len > 0)
         try cloneSearchHits(alloc, parsed.value.hits)
@@ -10775,7 +10777,7 @@ pub fn encodeGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest)
 }
 
 pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !GraphEdgesRequest {
-    var parsed = try std.json.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
     defer parsed.deinit();
     // A remote worker must use the coordinator's exact clock and allowance.
     if (parsed.value.ttl_now_ns == null or parsed.value.max_scanned_rows == null) return error.MissingField;
@@ -10875,17 +10877,17 @@ pub fn parseGraphEdgesResponseWithScratch(alloc: std.mem.Allocator, scratch_allo
                 if (try scanner.next() != .array_begin) return error.InvalidGraphEdgesResponse;
                 while (try scanner.peekNextTokenType() != .array_end) {
                     if (!scratch.reset(.{ .retain_with_limit = 64 * 1024 })) _ = scratch.reset(.free_all);
-                    const wire = try std.json.innerParse(GraphEdgeJson, scratch.allocator(), &scanner, options);
+                    const wire = try record_reader.innerParse(GraphEdgeJson, scratch.allocator(), &scanner, options);
                     try output.ensureUnusedCapacity(alloc, 1);
                     output.appendAssumeCapacity(try cloneGraphEdge(alloc, wire));
                 }
                 _ = try scanner.next();
             },
-            1 => scanned_rows = try std.json.innerParse(?u32, scratch.allocator(), &scanner, options),
-            2 => offsets = if (try std.json.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
-            3 => scans = if (try std.json.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
-            5 => partial_key = try std.json.innerParse(?u32, scratch.allocator(), &scanner, options),
-            6 => continuation = if (try std.json.innerParse(?graph_mod.EdgeScanCursor, scratch.allocator(), &scanner, options)) |cursor| try cursor.clone(alloc) else null,
+            1 => scanned_rows = try record_reader.innerParse(?u32, scratch.allocator(), &scanner, options),
+            2 => offsets = if (try record_reader.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
+            3 => scans = if (try record_reader.innerParse(?[]u32, scratch.allocator(), &scanner, options)) |values| try alloc.dupe(u32, values) else null,
+            5 => partial_key = try record_reader.innerParse(?u32, scratch.allocator(), &scanner, options),
+            6 => continuation = if (try record_reader.innerParse(?graph_mod.EdgeScanCursor, scratch.allocator(), &scanner, options)) |cursor| try cursor.clone(alloc) else null,
             else => unreachable,
         }
     }
@@ -15176,7 +15178,7 @@ fn orderDistributedGraphNodesByMetric(
         }
         sortable[i] = .{ .node = node, .original_index = i };
     }
-    std.mem.sort(DistributedGraphMetricSortNode, sortable, DistributedGraphMetricSortContext{
+    stable_sort.sort(DistributedGraphMetricSortNode, sortable, DistributedGraphMetricSortContext{
         .orders = orders,
         .scores = scores,
     }, distributedGraphMetricSortLessThan);
@@ -20864,7 +20866,7 @@ test "distributed graph metric post processing applies max results after filter 
 
 // Retained only for the paired decoder measurement fixture.
 fn parseGraphExpandResponseBeforeStreaming(alloc: std.mem.Allocator, body: []const u8) !GraphExpandResponse {
-    var parsed = try std.json.parseFromSlice(GraphExpandResponseJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphExpandResponseJson, alloc, body, .{});
     defer parsed.deinit();
 
     const expansions = try alloc.alloc(GraphExpansion, parsed.value.expansions.len);

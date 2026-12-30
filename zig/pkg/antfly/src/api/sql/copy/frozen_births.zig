@@ -18,6 +18,7 @@
 //! frozen image, and a deleted key may be frozen again in the same generation.
 //! No field in this module is accepted by the public mutation decoder.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_rows = 4096;
 pub const max_bytes = 8 << 20;
@@ -91,11 +92,7 @@ pub const Row = struct {
             out.* = try a.dupe(u8, name);
             initialized += 1;
         }
-        std.mem.sort([]const u8, names, {}, struct {
-            fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.mem.order(u8, lhs, rhs) == .lt;
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(names);
         for (names, 0..) |name, i| if (i != 0 and std.mem.eql(u8, names[i - 1], name)) return error.InvalidTransactionSessionRecord;
         return .{ .key = key, .document = document, .json_null_fields = names, .superseded = self.superseded };
     }
@@ -209,7 +206,7 @@ pub const Ledger = struct {
             total += rows.array.items.len;
         }
         const Wire = struct { origin: Origin, rows: []const Row };
-        var decoded = try std.json.parseFromValue([]const Wire, a, value, .{});
+        var decoded = try record_reader.parseFromValue([]const Wire, a, value, .{});
         defer decoded.deinit();
         var out: Ledger = .{};
         errdefer out.deinit(a);

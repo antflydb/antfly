@@ -17,6 +17,7 @@
 //! This owner exists only during preparation. The final transaction carries
 //! immutable row evidence and a process-long signer, never these callbacks.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const execution = @import("../execution/execution.zig");
@@ -60,7 +61,7 @@ pub fn requireNullFieldReferences(value: std.json.Value, fields: []const []const
 
 fn readBindings(source: anytype, arena: A, request: operation.RequestContext, lookup: domain.ResolveMany) !domain.ResolvedMany {
     const bytes = try source.systemCatalog(arena, request, .{ .resolve_many = lookup });
-    return std.json.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{ .allocate = .alloc_always });
 }
 
 pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.RequestContext, names: []const []const u8) !domain.ResolvedMany {
@@ -272,11 +273,7 @@ pub const Owner = struct {
         const names = try a.alloc([]const u8, indexes.count());
         var iterator = indexes.keyIterator();
         for (names) |*name| name.* = iterator.next().?.*;
-        std.mem.sort([]const u8, names, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(names);
         return names;
     }
 
@@ -386,11 +383,7 @@ pub const Owner = struct {
             const statement_columns = try a.alloc([]const u8, updated.count());
             var updated_iterator = updated.keyIterator();
             for (statement_columns) |*name| name.* = updated_iterator.next().?.*;
-            std.mem.sort([]const u8, statement_columns, {}, struct {
-                fn less(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(statement_columns);
             if (insert_event) try self.broker.?.begin(record, .insert, &.{});
             if (update_event) try self.broker.?.begin(record, .update, statement_columns);
             if (delete_event) try self.broker.?.begin(record, .delete, &.{});

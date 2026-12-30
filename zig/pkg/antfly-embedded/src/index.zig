@@ -26,6 +26,7 @@
 //!   - Per-query arena allocation for zero-alloc iteration
 
 const std = @import("std");
+const stable_sort = @import("common/stable_sort.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const segment_mod = @import("segment.zig");
@@ -575,7 +576,7 @@ fn buildTypedDocValuesCoverageMetadataAlloc(
         initialized += 1;
     }
     std.debug.assert(initialized == coverage.len);
-    std.mem.sort(TypedDocValuesFieldCoverage, coverage, {}, struct {
+    stable_sort.sort(TypedDocValuesFieldCoverage, coverage, {}, struct {
         fn lessThan(_: void, left: TypedDocValuesFieldCoverage, right: TypedDocValuesFieldCoverage) bool {
             return std.mem.order(u8, left.field, right.field) == .lt;
         }
@@ -2455,7 +2456,7 @@ pub const IndexSnapshot = struct {
             doc_offset = std.math.add(u32, doc_offset, seg.reader.doc_count) catch return error.CountOverflow;
         }
         if (use_segment_bound_planning) {
-            std.mem.sort(TextSegmentPlan, plans, {}, struct {
+            stable_sort.sort(TextSegmentPlan, plans, {}, struct {
                 fn lessThan(_: void, a: TextSegmentPlan, b: TextSegmentPlan) bool {
                     if (a.score_upper_bound == b.score_upper_bound) return a.segment_idx < b.segment_idx;
                     return a.score_upper_bound > b.score_upper_bound;
@@ -2687,7 +2688,7 @@ pub const IndexSnapshot = struct {
         if (ordinals.len == 0) return try alloc.alloc(u32, 0);
         const sorted_ordinals = try alloc.dupe(u32, ordinals);
         defer alloc.free(sorted_ordinals);
-        std.mem.sort(u32, sorted_ordinals, {}, u32LessThan);
+        stable_sort.sort(u32, sorted_ordinals, {}, u32LessThan);
         const unique_ordinals = sorted_ordinals[0..uniqueSortedU32(sorted_ordinals)];
 
         const Membership = struct {
@@ -2765,7 +2766,7 @@ pub const IndexSnapshot = struct {
                 return if (a.ordinal == b.ordinal) a.doc < b.doc else a.ordinal < b.ordinal;
             }
         };
-        std.mem.sort(GraphOrdinalNavigation.Entry, entries, {}, Order.less);
+        stable_sort.sort(GraphOrdinalNavigation.Entry, entries, {}, Order.less);
         try control.check();
         const navigation = alloc.create(GraphOrdinalNavigation) catch return null;
         defer if (owned) alloc.destroy(navigation);
@@ -3136,7 +3137,7 @@ pub const IndexSnapshot = struct {
                 return left.hash < right.hash;
             }
         };
-        std.mem.sort(StoredKeyDirectory.Entry, entries[0..used], {}, Order.less);
+        stable_sort.sort(StoredKeyDirectory.Entry, entries[0..used], {}, Order.less);
         try control.check();
         const directory = alloc.create(StoredKeyDirectory) catch return null;
         directory.* = .{ .entries = entries, .reservation = reservation, .alloc = alloc };
@@ -3455,7 +3456,7 @@ pub const IndexSnapshot = struct {
             try self.ensureSegments(alloc, snapshot.segments.len);
             const sorted = try alloc.dupe(u32, ordinals);
             defer alloc.free(sorted);
-            std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
+            stable_sort.sort(u32, sorted, {}, std.sort.asc(u32));
             var wanted: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer wanted.deinit(alloc);
             var newest_scanned: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -3553,7 +3554,7 @@ pub const IndexSnapshot = struct {
                 }
                 if (cache) |run| {
                     const pairs = run.pairs[0..run.used];
-                    std.mem.sort(u64, pairs, {}, std.sort.asc(u64));
+                    stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
                     try readCachedOrdinals(pairs, sorted, .{
                         .target = &out,
                         .shared = segment.shared,
@@ -3773,7 +3774,7 @@ pub const IndexSnapshot = struct {
                 const entry = it.next().?;
                 item.* = .{ .key = entry.value_ptr.*, .slot = entry.key_ptr.* };
             }
-            std.mem.sort(WantedKey, items, {}, WantedKey.less);
+            stable_sort.sort(WantedKey, items, {}, WantedKey.less);
             return items;
         }
 
@@ -5459,7 +5460,7 @@ pub const IndexWriter = struct {
                 seg.shared = shared;
                 forks_created += 1;
             }
-            std.mem.sort(Fork, forks[0..forks_created], {}, struct {
+            stable_sort.sort(Fork, forks[0..forks_created], {}, struct {
                 fn less(_: void, a: Fork, b: Fork) bool {
                     return a.position < b.position;
                 }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_time = @import("antfly_platform").time;
 const metadata_api = @import("../metadata/api.zig");
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
@@ -288,7 +289,7 @@ const StatementInstallRequest = struct {
 
 pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, budget: table_catalog.RoutingBudget) !InstallationReply {
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
-    const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
+    const parsed = record_reader.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
     try budget.cancellation.check();
@@ -388,7 +389,7 @@ pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const 
     var response = try client.fetchStatementMergePage(base_uri, group, name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
     defer response.deinit(a);
     if (response.body.len > contract.max_merge_page_reply_bytes) return error.InvalidInstallRequest;
-    const parsed = try std.json.parseFromSlice(InstallationReply, a, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(InstallationReply, a, response.body, .{});
     defer parsed.deinit();
     if (parsed.value != .merge_page) return error.InvalidInstallRequest;
     const encoded = parsed.value.merge_page;
@@ -422,7 +423,7 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     defer response.deinit(client.alloc);
     const reply_limit: usize = if (mode == .freeze or mode == .successor) contract.max_split_install_reply_bytes else 1024;
     if (response.body.len > reply_limit) return error.InvalidInstallRequest;
-    const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
     defer parsed.deinit();
     try route.check();
     return parsed.value;
@@ -485,7 +486,7 @@ pub const StatementClockResponse = struct {
 pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64, cancellation: db_mod.types.CancellationToken) !StatementClockResponse {
     try cancellation.check();
     if (body.len > 16384) return error.InvalidParticipantRequest;
-    const parsed = std.json.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     try parsed.value.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
@@ -509,7 +510,7 @@ pub fn fetchStatementClock(client: *http_client_mod.ApiHttpClient, uri: []const 
     defer client.alloc.free(body);
     var response = try client.fetchGroupStatementClock(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline), cancellation);
     defer response.deinit(client.alloc);
-    const parsed = try std.json.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     try cancellation.check();
     _ = try remainingDeadlineTimeoutMs(deadline);
@@ -575,7 +576,7 @@ pub const HandoffReceipt = struct {
 
 pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64) !HandoffReceipt {
     if (body.len > 16384) return error.InvalidParticipantRequest;
-    const parsed = std.json.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const input = parsed.value;
     const id = try input.validate(group, table);
@@ -709,7 +710,7 @@ pub const StatementParticipantResponse = struct {
 };
 
 pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !StatementParticipantResponse {
-    const parsed = std.json.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const id = try parsed.value.validate(group_id, table_name);
     if (parsed.value.external_owner != null) {
@@ -752,7 +753,7 @@ pub fn forwardDecisionHandoff(client: *http_client_mod.ApiHttpClient, uri: []con
     defer client.alloc.free(body);
     var response = try client.submitGroupStatementHandoff(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline));
     defer response.deinit(client.alloc);
-    const parsed = try std.json.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
     defer parsed.deinit();
     _ = try remainingDeadlineTimeoutMs(deadline);
     return parsed.value.decode(body);
@@ -767,7 +768,7 @@ pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_ur
     var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns), cancellation);
     defer response.deinit(client.alloc);
     try cancellation.check();
-    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     const result = try parsed.value.decode(group_id, fence.statement_timeline.?.lineage, body);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
@@ -2220,7 +2221,7 @@ pub const HostedParticipantWorker = struct {
         };
         defer response.deinit(a);
         try cancellation.check();
-        const parsed = std.json.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidParticipantResponse,
         };
@@ -7805,7 +7806,7 @@ fn appendNativeDecisionControl(a: std.mem.Allocator, out: *std.ArrayListUnmanage
 }
 fn parseNativeDecisionControl(a: std.mem.Allocator, object: std.json.ObjectMap) !?NativeDecisionControl {
     const value = object.get("_native_control") orelse return null;
-    var parsed = try std.json.parseFromValue(NativeDecisionControl, a, value, .{});
+    var parsed = try record_reader.parseFromValue(NativeDecisionControl, a, value, .{});
     defer parsed.deinit();
     try parsed.value.route_fence.validate();
     try parsed.value.owner.validate();
@@ -7875,14 +7876,14 @@ pub fn parseTxnBeginRequest(alloc: std.mem.Allocator, body: []const u8) !TxnBegi
     try requireProducerMarker(obj, envelope.producer);
     if (external != obj.contains("external_decision_owner") or revision_begin != obj.contains("document_revision_scope")) return error.InvalidTxnRequest;
     const revision_scope = if (obj.get("document_revision_scope")) |item| held: {
-        const held = try std.json.parseFromValue(@import("antfly_local_sources").storage_document_revision_reservation.Scope, alloc, item, .{ .ignore_unknown_fields = false });
+        const held = try record_reader.parseFromValue(@import("antfly_local_sources").storage_document_revision_reservation.Scope, alloc, item, .{ .ignore_unknown_fields = false });
         defer held.deinit();
         break :held held.value;
     } else null;
-    var owner = if (obj.get("external_decision_owner")) |item| try std.json.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, item, .{}) else null;
+    var owner = if (obj.get("external_decision_owner")) |item| try record_reader.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, item, .{}) else null;
     defer if (owner) |*held| held.deinit();
     if (owner) |held| try held.value.validate();
-    var route = if (obj.get("route_fence")) |item| try std.json.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, item, .{}) else null;
+    var route = if (obj.get("route_fence")) |item| try record_reader.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, item, .{}) else null;
     defer if (route) |*held| held.deinit();
     const txn_id = try parseTxnIdHex(requireString(obj, "txn_id"));
     const begin_timestamp = try requireU64(obj, "begin_timestamp");
@@ -7912,7 +7913,7 @@ pub fn parseTxnBeginRequest(alloc: std.mem.Allocator, body: []const u8) !TxnBegi
         .external_decision_owner = if (owner) |held| held.value else null,
         .sql_locks = if (obj.get("sql_locks")) |value| ref: {
             if (!external) return error.InvalidTxnRequest;
-            const parsed_ref = try std.json.parseFromValue(@import("antfly_local_sources").storage_pessimistic_lock_transaction.Ref, alloc, value, .{});
+            const parsed_ref = try record_reader.parseFromValue(@import("antfly_local_sources").storage_pessimistic_lock_transaction.Ref, alloc, value, .{});
             defer parsed_ref.deinit();
             try parsed_ref.value.validate(txn_id, owner.?.value);
             break :ref parsed_ref.value;
@@ -8006,7 +8007,7 @@ noinline fn parseWrappedNativePrepare(a: std.mem.Allocator, value: std.json.Valu
     const command = owner.req.transaction orelse return error.InvalidTxnRequest;
     if (command != .prepare) return error.InvalidTxnRequest;
     if (publication != (command.prepare.publication_capture != null)) return error.InvalidTxnRequest;
-    var route = try std.json.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
+    var route = try record_reader.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
     defer route.deinit();
     const request: TxnPrepareRequest = .{ .trigger_batch_owner = owner, .txn_id = command.prepare.txn_id, .topology_epoch = command.prepare.topology_epoch, .req = try db_mod.types.TransactionIntentRequest.fromBatch(owner.req), .route_fence = route.value };
     if (publication) try requirePublicationPrepare(a, request) else try requireDocumentRevisionPrepare(request);
@@ -8028,7 +8029,7 @@ noinline fn parseTriggerPrepare(a: std.mem.Allocator, value: std.json.Value) !Tx
     errdefer owner.deinit(a);
     const command = owner.req.transaction orelse return error.InvalidTxnRequest;
     if (command != .prepare or command.prepare.document_revision_handoff != null or command.prepare.publication_capture != null or owner.req.trigger_receipts.len == 0) return error.InvalidTxnRequest;
-    var route = try std.json.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
+    var route = try record_reader.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
     defer route.deinit();
     return .{ .trigger_batch_owner = owner, .txn_id = command.prepare.txn_id, .topology_epoch = command.prepare.topology_epoch, .req = try db_mod.types.TransactionIntentRequest.fromBatch(owner.req), .route_fence = route.value };
 }
@@ -8091,7 +8092,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var external_activation = false;
     if (external) {
         if (envelope.producer != .unlabelled) return error.InvalidTxnRequest;
-        var wire = std.json.parseFromValue(ExternalPrepare, alloc, obj.get("_external_prepare").?, .{}) catch |err| switch (err) {
+        var wire = record_reader.parseFromValue(ExternalPrepare, alloc, obj.get("_external_prepare").?, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTxnRequest,
         };
@@ -8124,7 +8125,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     errdefer alloc.free(owned_proof);
     const owned_database = try alloc.dupe(u8, database);
     errdefer alloc.free(owned_database);
-    var extensions = try std.json.parseFromValue(PrepareExtensions, alloc, root, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var extensions = try record_reader.parseFromValue(PrepareExtensions, alloc, root, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer extensions.deinit();
     const ext = extensions.value;
     if (!dag and gated != (ext.commit_requires == .direct_enrichments)) return error.InvalidTxnRequest;
@@ -8135,7 +8136,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     errdefer if (prepared_domain_owner) |*owner| owner.deinit();
     if (obj.get("_prepared_domain_rows")) |value| {
         const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
-        var wire = try std.json.parseFromValue(handoff.Wire, alloc, value, .{});
+        var wire = try record_reader.parseFromValue(handoff.Wire, alloc, value, .{});
         defer wire.deinit();
         prepared_domain_owner = try handoff.attach(alloc, writes, wire.value);
     }
@@ -8150,14 +8151,14 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     errdefer integrity_wire.free(alloc, integrity);
     var integrity_commands_owner = if (obj.get("integrity_commands")) |value| try integrity_wire.parseCommands(alloc, value) else null;
     errdefer if (integrity_commands_owner) |*owner| owner.deinit();
-    var range_guards_owner = if (obj.get("range_guards")) |value| try std.json.parseFromValue([]const @import("antfly_local_sources").storage_range_protection.Proof, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var range_guards_owner = if (obj.get("range_guards")) |value| try record_reader.parseFromValue([]const @import("antfly_local_sources").storage_range_protection.Proof, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (range_guards_owner) |*owner| owner.deinit();
     if (range_guards_owner) |owner| if (owner.value.len > @import("antfly_local_sources").api_range_read_guards.max_proofs) return error.InvalidTxnRequest;
-    var relational_activation_owner = if (obj.get("relational_activation")) |value| try std.json.parseFromValue(integrity_activation.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var relational_activation_owner = if (obj.get("relational_activation")) |value| try record_reader.parseFromValue(integrity_activation.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (relational_activation_owner) |*owner| owner.deinit();
-    var relational_retirement_owner = if (obj.get("relational_retirement")) |value| try std.json.parseFromValue(integrity_retirement.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var relational_retirement_owner = if (obj.get("relational_retirement")) |value| try record_reader.parseFromValue(integrity_retirement.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (relational_retirement_owner) |*owner| owner.deinit();
-    var relational_index_maintenance_owner = if (obj.get("relational_index_maintenance")) |value| try std.json.parseFromValue(@import("antfly_local_sources").storage_db_relational_index_maintenance_contract.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var relational_index_maintenance_owner = if (obj.get("relational_index_maintenance")) |value| try record_reader.parseFromValue(@import("antfly_local_sources").storage_db_relational_index_maintenance_contract.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (relational_index_maintenance_owner) |*owner| owner.deinit();
     const relational_schema_version: ?u32 = if (obj.get("relational_schema_version")) |_| blk: {
         const version = try optionalU64(obj, "relational_schema_version");
@@ -8174,7 +8175,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         .bool => |flag| flag,
         else => return error.InvalidTxnRequest,
     } else false;
-    var route_fence = if (obj.get("route_fence")) |value| try std.json.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{}) else null;
+    var route_fence = if (obj.get("route_fence")) |value| try record_reader.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{}) else null;
     defer if (route_fence) |*fence| fence.deinit();
     if (range_guards_owner != null and range_guards_owner.?.value.len != 0 and route_fence == null) return error.InvalidTxnRequest;
     const has_guards = range_guards_owner != null and range_guards_owner.?.value.len != 0;
@@ -8569,7 +8570,7 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
     if (external != obj.contains("_external_decision_owner")) return error.InvalidTxnRequest;
     var owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner = null;
     if (external) {
-        var wire = std.json.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, obj.get("_external_decision_owner").?, .{}) catch |err| switch (err) {
+        var wire = record_reader.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, obj.get("_external_decision_owner").?, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTxnRequest,
         };
@@ -8579,7 +8580,7 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
     }
     var route: ?@import("../metadata/api.zig").CatalogRouteFence = null;
     if (obj.get("route_fence")) |value| {
-        const parsed_route = try std.json.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{});
+        const parsed_route = try record_reader.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{});
         defer parsed_route.deinit();
         try parsed_route.value.validate();
         if (parsed_route.value.route.execution == .native_local and owner == null) return error.InvalidTxnRequest;

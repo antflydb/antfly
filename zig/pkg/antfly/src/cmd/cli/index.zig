@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = @import("../../cli_root.zig");
 const antfly_client = @import("antfly-client");
 const cli = @import("mod.zig");
@@ -298,7 +299,7 @@ fn buildIndexCreateConfig(
     if (input.external) try writer.writeAll(",\"external\":true");
     try writer.writeAll("}");
 
-    return std.json.parseFromSlice(antfly_client.types.CreateIndexRequest, allocator, out.written(), .{
+    return record_reader.parseFromSlice(antfly_client.types.CreateIndexRequest, allocator, out.written(), .{
         .allocate = .alloc_always,
     });
 }
@@ -2188,7 +2189,7 @@ fn fakeExternalIndexStatusResponse(
         \\{{"shard_status":{{}},"config":{{"name":"external_idx","type":"embeddings","external":true,"dimension":3}},"status":{{"index_type":"embeddings","rebuilding":{s},"backfill_state":"{s}","total_indexed":1,"query_visible_doc_count":1,"coverage":{{"policy":"external","observation_complete":true,"observation_incomplete_reasons":[],"config_fingerprint":"0123456789abcdef","summary_ready":true,"config_mismatch_group_count":0,"source_total":10,"produced":1,"skipped":0,"terminal_failed":0,"covered":1,"settled":1,"uncovered":9,"pending":9,"complete":false,"healthy":false,"degraded":false}}}}}}
     , .{ if (rebuilding) "true" else "false", state });
     defer allocator.free(body);
-    const parsed = try std.json.parseFromSlice(antfly_client.types.IndexStatus, allocator, body, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(antfly_client.types.IndexStatus, allocator, body, .{ .allocate = .alloc_always });
     return .{ .status_code = status_code, .data = parsed, .allocator = allocator };
 }
 

@@ -27,6 +27,7 @@
 //!   namespaces are opened again.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const h = @import("handles.zig");
 const tables = @import("tables.zig");
 const db_mod = h.db_mod;
@@ -629,7 +630,7 @@ const ImpactRequest = struct {
 /// `max_depth` and `limit`. `complete` is false whenever a budget was hit.
 pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json: []const u8) ![]u8 {
     const root = rootOf(handle);
-    var parsed = try std.json.parseFromSlice(ImpactRequest, alloc, request_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(ImpactRequest, alloc, request_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const req = parsed.value;
     if (req.limit == 0 or req.limit > 10_000 or req.max_depth == 0 or req.max_depth > context_api.ImpactWalk.depth_limit) return error.InvalidArgument;

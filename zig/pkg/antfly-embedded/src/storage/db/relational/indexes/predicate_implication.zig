@@ -18,6 +18,7 @@
 //! tuple fingerprint binds column path, type and collation; comparisons use
 //! the same canonical ordered operands as row evaluation, never JSON/coercion.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const predicate = @import("predicate.zig");
 pub const max_conditions = 256;
 
@@ -167,7 +168,7 @@ pub const Proof = struct {
                 return std.mem.order(u8, plans[a].operand, plans[b].operand) == .lt;
             }
         };
-        std.mem.sort(usize, indices[0..conditions.len], conditions, Order.less);
+        stable_sort.sort(usize, indices[0..conditions.len], conditions, Order.less);
         for (indices[0..conditions.len]) |index| {
             const condition = conditions[index];
             if (result.domain_count == 0 or !std.mem.eql(u8, &result.domains[result.domain_count - 1].identity, &condition.tuple.fingerprint)) {

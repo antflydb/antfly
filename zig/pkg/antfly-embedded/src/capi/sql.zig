@@ -16,6 +16,8 @@
 //! Database catalog SQL binding for Lite/C. Reuses the public compiler and executor;
 //! this is not a second catalog, coordinator, or SQL implementation.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const storage_root = @import("antfly_storage_root");
 const dependencies = (if (@hasDecl(storage_root, "runtime_impl")) storage_root.runtime_impl else storage_root).capi_dependencies;
 const catalog = dependencies.sql_catalog;
@@ -340,7 +342,7 @@ pub fn Adapter(comptime native: type) type {
             var state: catalog.DdlReceipt.State = .ready;
             if (try dependencies.api_relational_integrity_commit.requiresActivation(alloc, schema_json)) {
                 const response = (try self.db.lookup(alloc, "", .{ .relational_activation_json = "{}" })) orelse return error.ConstraintActivationUnavailable;
-                const status = try std.json.parseFromSliceLeaky(struct { schema_version: u32, state: dependencies.storage_db_relational_integrity_activation_contract.State }, alloc, response.json, .{ .ignore_unknown_fields = true });
+                const status = try record_reader.parseFromSliceLeaky(struct { schema_version: u32, state: dependencies.storage_db_relational_integrity_activation_contract.State }, alloc, response.json, .{ .ignore_unknown_fields = true });
                 if (status.schema_version != version) return error.PreparedGenerationChanged;
                 state = switch (status.state) {
                     .enforced => .ready,
@@ -846,7 +848,7 @@ pub fn Adapter(comptime native: type) type {
                 follower_count += 1;
             }
             const followers = follower_order[0..follower_count];
-            std.mem.sort(usize, followers, db_slice, struct {
+            stable_sort.sort(usize, followers, db_slice, struct {
                 fn less(ctx: []const *DB, a: usize, b: usize) bool {
                     return ctx[a].core.identity_namespace.table_id < ctx[b].core.identity_namespace.table_id;
                 }
@@ -1140,7 +1142,7 @@ pub fn Adapter(comptime native: type) type {
             if (has_graph) for (owners[0..owner_count]) |db| {
                 if (!self.read_only) _ = try db.lookup(alloc, "", .{ .cypher_prepare = true }) else try db.waitForCurrentSyncLevel(.full_index);
             };
-            std.mem.sort(*DB, owners[0..owner_count], {}, struct {
+            stable_sort.sort(*DB, owners[0..owner_count], {}, struct {
                 fn less(_: void, a: *DB, b: *DB) bool {
                     return a.core.identity_namespace.table_id < b.core.identity_namespace.table_id;
                 }
@@ -2099,7 +2101,7 @@ pub fn Adapter(comptime native: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             const response = (try selected_adapter.db.lookup(a, "", .{ .relational_activation_json = "{}" })) orelse return false;
-            const status = try std.json.parseFromSliceLeaky(struct { schema_version: u32, state: dependencies.storage_db_relational_integrity_activation_contract.State, failure: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
+            const status = try record_reader.parseFromSliceLeaky(struct { schema_version: u32, state: dependencies.storage_db_relational_integrity_activation_contract.State, failure: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
             if (status.schema_version != version) return error.PreparedGenerationChanged;
             return status.state == .invalid or (status.state == .validating and std.mem.eql(u8, status.failure, "ForeignKeyParentMissing"));
         }

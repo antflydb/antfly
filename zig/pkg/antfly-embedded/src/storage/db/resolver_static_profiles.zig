@@ -16,6 +16,7 @@
 //! Content-addressed static alias profiles and indexed component adjacency.
 //! Source enrollment/refcounts and both edge directions publish atomically.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const records = @import("resolver_authority.zig");
 const resolver = @import("antfly_resolver");
 const A = std.mem.Allocator;
@@ -66,7 +67,7 @@ pub fn synchronize(a: A, txn: anytype, root: []const u8, before: []const Definit
         const id = entry.key_ptr.*;
         const key = try headKey(a, root, id);
         const old = txn.get(key) catch |err| if (err == error.NotFound) null else return err;
-        var head: Head = if (old) |raw| try std.json.parseFromSliceLeaky(Head, a, raw, .{}) else .{ .refs = 0, .key_template = definition.key_template };
+        var head: Head = if (old) |raw| try record_reader.parseFromSliceLeaky(Head, a, raw, .{}) else .{ .refs = 0, .key_template = definition.key_template };
         const prior = head.refs;
         head.refs = if (delta > 0) try std.math.add(u64, head.refs, @intCast(delta)) else try std.math.sub(u64, head.refs, @intCast(-delta));
         if (head.refs == 0) try txn.delete(key) else try txn.put(key, try std.json.Stringify.valueAlloc(a, head, .{}));
@@ -80,13 +81,13 @@ pub fn synchronize(a: A, txn: anytype, root: []const u8, before: []const Definit
         if ((prior == 0) == (head.refs == 0)) continue;
         const summary_key = try std.mem.concat(a, u8, &.{ root, "summary" });
         const summary_raw = txn.get(summary_key) catch |err| if (err == error.NotFound) null else return err;
-        var summary: Summary = if (summary_raw) |raw| try std.json.parseFromSliceLeaky(Summary, a, raw, .{}) else .{};
+        var summary: Summary = if (summary_raw) |raw| try record_reader.parseFromSliceLeaky(Summary, a, raw, .{}) else .{};
         summary.profiles = if (head.refs == 0) try std.math.sub(u64, summary.profiles, 1) else try std.math.add(u64, summary.profiles, 1);
         summary.epoch = try std.math.add(u64, summary.epoch, 1);
         try txn.put(summary_key, try std.json.Stringify.valueAlloc(a, summary, .{}));
         const definition_key = try std.fmt.allocPrint(a, "{s}definition/{s}", .{ root, id });
         if (head.refs == 0) try txn.delete(definition_key) else try txn.put(definition_key, try std.json.Stringify.valueAlloc(a, definition, .{}));
-        const policy = try std.json.parseFromSliceLeaky(struct { keys: []const []const u8 = &.{} }, a, if (definition.suppress_json.len == 0) "{}" else definition.suppress_json, .{ .ignore_unknown_fields = true });
+        const policy = try record_reader.parseFromSliceLeaky(struct { keys: []const []const u8 = &.{} }, a, if (definition.suppress_json.len == 0) "{}" else definition.suppress_json, .{ .ignore_unknown_fields = true });
         for (policy.keys) |entity| {
             const path = try std.fmt.allocPrint(a, "{s}negative/{s}/{s}", .{ root, try routes.digest(a, entity), id });
             if (head.refs == 0) try txn.delete(path) else try txn.put(path, try std.json.Stringify.valueAlloc(a, entity, .{}));
@@ -162,7 +163,7 @@ pub fn queryNodesReady(a: A, txn: anytype, root: []const u8, id: []const u8) !bo
 /// adjacency and never decode this separately stored immutable definition.
 pub fn readDefinition(a: A, txn: anytype, root: []const u8, id: []const u8) !Definition {
     const raw = try txn.get(try std.fmt.allocPrint(a, "{s}definition/{s}", .{ root, id }));
-    return std.json.parseFromSliceLeaky(Definition, a, raw, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(Definition, a, raw, .{ .allocate = .alloc_always });
 }
 pub fn definitionAliases(a: A, txn: anytype, root: []const u8, id: []const u8) ![]const resolver.KeyAlias {
     return (try readDefinition(a, txn, root, id)).aliases;
@@ -173,7 +174,7 @@ pub fn queryReferenceActive(a: A, txn: anytype, root: []const u8, id: []const u8
     if (id.len != 64) return error.InvalidResolverCurationRequest;
     for (id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidResolverCurationRequest;
     const raw = txn.get(try headKey(a, root, id)) catch |err| return if (err == error.NotFound) false else err;
-    const head = try std.json.parseFromSliceLeaky(Head, a, raw, .{});
+    const head = try record_reader.parseFromSliceLeaky(Head, a, raw, .{});
     return head.refs != 0 and std.mem.eql(u8, head.key_template, template);
 }
 pub fn queryAliases(a: A, txn: anytype, root: []const u8, id: []const u8, template: []const u8) ![]const resolver.KeyAlias {
@@ -183,7 +184,7 @@ pub fn queryAliases(a: A, txn: anytype, root: []const u8, id: []const u8, templa
     var digest: [32]u8 = undefined;
     @import("antfly_hash").Sha256.hash(raw, &digest, .{});
     if (!std.mem.eql(u8, id, &std.fmt.bytesToHex(digest, .lower))) return error.InvalidCatalogRecord;
-    const definition = try std.json.parseFromSliceLeaky(struct { key_template: []const u8, aliases: []const resolver.KeyAlias = &.{} }, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const definition = try record_reader.parseFromSliceLeaky(struct { key_template: []const u8, aliases: []const resolver.KeyAlias = &.{} }, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     if (!std.mem.eql(u8, definition.key_template, template)) return error.InvalidCatalogRecord;
     return definition.aliases;
 }
@@ -192,7 +193,7 @@ pub fn queryAliases(a: A, txn: anytype, root: []const u8, id: []const u8, templa
 /// without maintaining this hint; it never qualifies identity or authorization.
 pub fn queryEstimatedBytes(a: A, txn: anytype, root: []const u8, id: []const u8) !usize {
     const raw = txn.get(try std.fmt.allocPrint(a, "{s}query-size/{s}", .{ root, id })) catch |err| return if (err == error.NotFound) std.math.maxInt(usize) else err;
-    return std.json.parseFromSliceLeaky(usize, a, raw, .{});
+    return record_reader.parseFromSliceLeaky(usize, a, raw, .{});
 }
 /// A single immutable profile's adjacency, without decoding its declaration or
 /// mixing aliases from other consumers of this native namespace.
@@ -207,12 +208,12 @@ pub const QueryReader = struct {
     fn profileActive(ptr: *anyopaque, a: A, id: []const u8) !bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const raw = (try self.backend.get(self.backend.ptr, a, try headKey(a, self.root, id))) orelse return false;
-        return (try std.json.parseFromSliceLeaky(Head, a, raw, .{})).refs != 0;
+        return (try record_reader.parseFromSliceLeaky(Head, a, raw, .{})).refs != 0;
     }
     fn profileEpoch(ptr: *anyopaque, a: A) !u64 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const raw = (try self.backend.get(self.backend.ptr, a, try std.mem.concat(a, u8, &.{ self.root, "summary" }))) orelse return 0;
-        return (try std.json.parseFromSliceLeaky(Summary, a, raw, .{})).epoch;
+        return (try record_reader.parseFromSliceLeaky(Summary, a, raw, .{})).epoch;
     }
     /// Only the admitted profile's exact negatives for the returned forward
     /// frontier and mention texts. No directory scans or full-policy cache.
@@ -248,7 +249,7 @@ pub const QueryReader = struct {
     fn node(ptr: *anyopaque, a: A, id: []const u8) !?records.query_context.QueryNode {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const raw = (try self.backend.get(self.backend.ptr, a, try std.fmt.allocPrint(a, "{s}query-node/{s}/{s}", .{ self.root, self.profile, try routes.digest(a, id) }))) orelse return null;
-        var value = try std.json.parseFromSliceLeaky(records.query_context.QueryNode, a, raw, .{ .allocate = .alloc_always });
+        var value = try record_reader.parseFromSliceLeaky(records.query_context.QueryNode, a, raw, .{ .allocate = .alloc_always });
         if (!std.mem.eql(u8, value.key, id)) return error.InvalidCatalogRecord;
         @memcpy(&value.digest, try routes.digest(a, id));
         return value;
@@ -265,7 +266,7 @@ pub const QueryReader = struct {
         if (page.rows.len == 0) return null;
         const row = page.rows[0];
         if (!std.mem.startsWith(u8, row.key, prefix) or row.key.len != prefix.len + 64) return error.InvalidCatalogRecord;
-        var value = try std.json.parseFromSliceLeaky(records.query_context.QueryNode, a, row.value, .{ .allocate = .alloc_always });
+        var value = try record_reader.parseFromSliceLeaky(records.query_context.QueryNode, a, row.value, .{ .allocate = .alloc_always });
         @memcpy(&value.digest, row.key[prefix.len..]);
         if (!std.mem.eql(u8, &value.digest, try routes.digest(a, value.key))) return error.InvalidCatalogRecord;
         if (canonical) |component| if (!std.mem.eql(u8, component, value.canonical)) return error.InvalidCatalogRecord;
@@ -281,7 +282,7 @@ pub const QueryReader = struct {
             while (true) {
                 const page = try self.backend.scan(self.backend.ptr, a, prefix, after, 128);
                 for (page.rows) |row| {
-                    const edge = try std.json.parseFromSliceLeaky(Edge, a, row.value, .{ .allocate = .alloc_always });
+                    const edge = try record_reader.parseFromSliceLeaky(Edge, a, row.value, .{ .allocate = .alloc_always });
                     if (!std.mem.eql(u8, edge.profile, self.profile) or !std.mem.eql(u8, if (i == 0) edge.key else edge.target, id)) return error.InvalidCatalogRecord;
                     if (try mask.enabled(mask.ptr, a, edge.key)) try result.append(a, .{ .key = edge.key, .target = edge.target });
                 }
@@ -326,7 +327,7 @@ pub const Reader = struct {
                         const profile = try self.profiles.getOrPut(self.a, profile_id);
                         if (!profile.found_existing) {
                             const raw = (try self.backend.get(self.backend.ptr, self.a, try headKey(self.a, self.root, profile_id))) orelse return error.InvalidCatalogRecord;
-                            profile.value_ptr.* = .{ .head = try std.json.parseFromSliceLeaky(Head, self.a, raw, .{}) };
+                            profile.value_ptr.* = .{ .head = try record_reader.parseFromSliceLeaky(Head, self.a, raw, .{}) };
                         }
                         try profile.value_ptr.keys.put(self.a, key, {});
                     }
@@ -337,7 +338,7 @@ pub const Reader = struct {
             self.policies_loaded = true;
         }
         const summary_raw = try self.backend.get(self.backend.ptr, self.a, try std.mem.concat(self.a, u8, &.{ self.root, "summary" }));
-        const summary: Summary = if (summary_raw) |raw| try std.json.parseFromSliceLeaky(Summary, self.a, raw, .{}) else .{};
+        const summary: Summary = if (summary_raw) |raw| try record_reader.parseFromSliceLeaky(Summary, self.a, raw, .{}) else .{};
         if (summary.profiles < self.profiles.count()) return error.InvalidCatalogRecord;
         // A profile with no incident declarations still constrains the native
         // graph. Represent all such profiles with one empty overlay, rather
@@ -368,7 +369,7 @@ pub const Reader = struct {
             while (true) {
                 const page = try self.backend.scan(self.backend.ptr, a, prefix, after, 128);
                 for (page.rows) |row| {
-                    const edge = try std.json.parseFromSliceLeaky(Edge, a, row.value, .{ .allocate = .alloc_always });
+                    const edge = try record_reader.parseFromSliceLeaky(Edge, a, row.value, .{ .allocate = .alloc_always });
                     if (!std.mem.eql(u8, if (i == 0) edge.key else edge.target, id)) return error.InvalidCatalogRecord;
                     if (!try mask.enabled(mask.ptr, a, edge.key)) continue;
                     self.visits += 1;
@@ -380,7 +381,7 @@ pub const Reader = struct {
                     const profile = try self.profiles.getOrPut(a, edge.profile);
                     if (!profile.found_existing) {
                         const raw = (try self.backend.get(self.backend.ptr, a, try headKey(a, self.root, edge.profile))) orelse return error.InvalidCatalogRecord;
-                        profile.value_ptr.* = .{ .head = try std.json.parseFromSliceLeaky(Head, a, raw, .{}) };
+                        profile.value_ptr.* = .{ .head = try record_reader.parseFromSliceLeaky(Head, a, raw, .{}) };
                     }
                     try profile.value_ptr.aliases.append(a, alias);
                 }

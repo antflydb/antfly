@@ -5,6 +5,59 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("types.zig");
 
+const response_json = @import("antfly-json").openApi;
+const OpenApiPathPart = union(enum) { literal: []const u8, parameter: []const u8 };
+const OpenApiQueryPart = struct { name: []const u8, value: ?[]const u8 };
+
+// Append encoded components directly to the final URL. Path separators and
+// query names come from the schema, parameter values are always encoded.
+noinline fn openApiUrl(allocator: std.mem.Allocator, base: []const u8, path: []const OpenApiPathPart, query: []const OpenApiQueryPart) error{OutOfMemory}![]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const writer = &output.writer;
+    writer.writeAll(base) catch return error.OutOfMemory;
+    for (path) |part| switch (part) {
+        .literal => |text| writer.writeAll(text) catch return error.OutOfMemory,
+        .parameter => |text| httpx.PercentEncoding.encodeTo(writer, text) catch return error.OutOfMemory,
+    };
+    var separator: u8 = '?';
+    for (query) |part| {
+        const value = part.value orelse continue;
+        writer.writeByte(separator) catch return error.OutOfMemory;
+        writer.writeAll(part.name) catch return error.OutOfMemory;
+        writer.writeByte('=') catch return error.OutOfMemory;
+        httpx.PercentEncoding.encodeTo(writer, value) catch return error.OutOfMemory;
+        separator = '&';
+    }
+    return output.toOwnedSlice();
+}
+
+const OpenApiBody = struct { json: ?[]const u8 = null, failure: ?[]const u8 = null };
+
+// JSON borrows the response until decoding finishes. Error bodies outlive it.
+noinline fn openApiBody(allocator: std.mem.Allocator, resp: *httpx.Response) !OpenApiBody {
+    if (!resp.ok()) return .{ .failure = if (resp.body != null) try resp.takeBodyAlloc(allocator) else null };
+    if (resp.status.code == 204 or resp.status.code == 205) return .{};
+    return .{ .json = resp.body orelse return error.InvalidApiResponse };
+}
+
+noinline fn openApiNegotiatedBytes(allocator: std.mem.Allocator, resp: *httpx.Response, media: []const u8) !struct { []const u8, []const u8 } {
+    const owned_type = try allocator.dupe(u8, media);
+    errdefer allocator.free(owned_type);
+    return .{ try resp.takeBodyAlloc(allocator), owned_type };
+}
+
+// Record fields borrow nothing from the HTTP response after decoding.
+noinline fn openApiRecordResponse(comptime api: type, allocator: std.mem.Allocator, resp: *httpx.Response, layout: *const api.RecordLayout, dest: [*]u8) !struct { arena: ?*std.heap.ArenaAllocator = null, failure: ?[]const u8 = null } {
+    defer resp.deinit();
+    const body = try openApiBody(allocator, resp);
+    const input = body.json orelse return .{ .failure = body.failure };
+    const arena = api.decodeOwnedRecord(layout, dest, allocator, input, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
+    };
+    return .{ .arena = arena };
+}
+
 pub fn ApiResponse(comptime T: type) type {
     return struct {
         status_code: u16,
@@ -24,19 +77,27 @@ pub fn ApiResponse(comptime T: type) type {
         }
 
         pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {
-            defer resp.deinit();
-            if (resp.ok()) {
-                if (resp.status.code == 204 or resp.status.code == 205) return .{ .status_code = resp.status.code, .allocator = allocator };
-                if (resp.body) |body| {
-                    const parse_result = if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) T.parseResponse(allocator, resp.status.code, body) else std.json.parseFromSlice(T, allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
-                    const parsed = parse_result catch |err| {
-                        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
-                    };
-                    return .{ .status_code = resp.status.code, .data = parsed, .allocator = allocator };
+            if (comptime @hasDecl(response_json, "recordLayout") and response_json.supportsRecord(T)) {
+                if (resp.status.code == 204 or resp.status.code == 205) {
+                    const code = resp.status.code;
+                    resp.deinit();
+                    return .{ .status_code = code, .allocator = allocator };
                 }
-                return error.InvalidApiResponse;
+                const code = resp.status.code;
+                var parsed: std.json.Parsed(T) = undefined;
+                const result = try openApiRecordResponse(response_json, allocator, resp, response_json.recordLayout(T), @ptrCast(&parsed.value));
+                parsed.arena = result.arena orelse return .{ .status_code = code, .allocator = allocator, .err_body = result.failure };
+                return .{ .status_code = code, .allocator = allocator, .data = parsed };
             }
-            return .{ .status_code = resp.status.code, .err_body = if (resp.body) |b| try allocator.dupe(u8, b) else null, .allocator = allocator };
+            defer resp.deinit();
+            const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {
+                const other = try openApiBody(allocator, resp);
+                break :blk other.json orelse return .{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator };
+            };
+            const parse_result = if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) T.parseResponse(allocator, resp.status.code, body) else response_json.parseFromSlice(T, allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            return .{ .status_code = resp.status.code, .allocator = allocator, .data = parse_result catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
+            } };
         }
 
         /// Same as `fromResponse`, for an operation whose success response the
@@ -47,9 +108,7 @@ pub fn ApiResponse(comptime T: type) type {
             // An empty or JSON body, and every failure, stay on the typed path.
             if (!resp.ok() or resp.body == null or negotiated == null or isJsonContentType(negotiated.?)) return fromResponse(allocator, resp);
             defer resp.deinit();
-            const owned = try allocator.dupe(u8, resp.body.?);
-            errdefer allocator.free(owned);
-            const owned_type = try allocator.dupe(u8, negotiated.?);
+            const owned, const owned_type = try openApiNegotiatedBytes(allocator, resp, negotiated.?);
             return .{ .status_code = resp.status.code, .bytes = owned, .content_type = owned_type, .allocator = allocator };
         }
     };
@@ -176,8 +235,8 @@ pub const CreateDatabaseResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -194,8 +253,8 @@ pub const CreateNamespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -221,8 +280,8 @@ pub const CreateNamespaceTableResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.TableStatus, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.TableStatus, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -239,8 +298,8 @@ pub const BatchNamespaceTableResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -298,8 +357,8 @@ pub const UpdateNamespaceTableSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -316,8 +375,8 @@ pub const PatchNamespaceTableSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -334,8 +393,8 @@ pub const SetNamespaceTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -352,8 +411,8 @@ pub const ClearNamespaceTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -370,8 +429,8 @@ pub const SetDatabaseTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -388,8 +447,8 @@ pub const ClearDatabaseTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -406,8 +465,8 @@ pub const CreateGraphResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -424,8 +483,8 @@ pub const UpdateGraphResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -450,8 +509,8 @@ pub const CreateQuerySourceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.SavedQuerySource, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.SavedQuerySource, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -479,8 +538,8 @@ pub const CreateTableResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -497,8 +556,8 @@ pub const ReplaceArtifactModelResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.OpenApiReplaceArtifactModelResponse200, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.DocumentArtifactReprocessJob, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.OpenApiReplaceArtifactModelResponse200, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.DocumentArtifactReprocessJob, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -516,9 +575,9 @@ pub const BatchWriteResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -595,8 +654,8 @@ pub const UpdateSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.OpenApiUpdateSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.OpenApiUpdateSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -618,8 +677,8 @@ pub const PatchSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.OpenApiPatchSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.OpenApiPatchSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -641,8 +700,8 @@ pub const CreateTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.TablespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.TablespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -774,7 +833,9 @@ pub const Client = struct {
     /// OpenAI Chat Completions endpoint
     /// POST /ai/v1/chat/completions
     pub fn chatCompletions(self: *@This(), body: types.InferenceGenerateRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/chat/completions", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/chat/completions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -786,7 +847,9 @@ pub const Client = struct {
     /// Chunk content with optional model-aware embeddings
     /// POST /ai/v1/chunk
     pub fn chunkText(self: *@This(), body: types.InferenceChunkRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/chunk", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/chunk" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -798,7 +861,9 @@ pub const Client = struct {
     /// Answer named decision questions (imperative alias)
     /// POST /ai/v1/decide
     pub fn decideAlias(self: *@This(), body: types.DecisionRequest) !ApiResponse(types.InferenceDecideResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/decide", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/decide" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -809,7 +874,9 @@ pub const Client = struct {
     /// Answer named decision questions
     /// POST /ai/v1/decisions
     pub fn decide(self: *@This(), body: types.DecisionRequest) !ApiResponse(types.InferenceDecideResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/decisions", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/decisions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -820,7 +887,9 @@ pub const Client = struct {
     /// Dictate speech into clean written text
     /// POST /ai/v1/dictate
     pub fn dictate(self: *@This(), body: types.InferenceDictateRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/dictate", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/dictate" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -832,7 +901,9 @@ pub const Client = struct {
     /// Create embeddings (alias of `/embeddings`)
     /// POST /ai/v1/embed
     pub fn generateEmbeddings(self: *@This(), body: types.InferenceEmbedRequest, accept: ?[]const u8) !ApiResponse(types.InferenceEmbedResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/embed", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/embed" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -847,7 +918,9 @@ pub const Client = struct {
     /// Create embeddings (OpenAI-compatible)
     /// POST /ai/v1/embeddings
     pub fn createEmbedding(self: *@This(), body: types.InferenceEmbedRequest, accept: ?[]const u8) !ApiResponse(types.InferenceEmbedResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/embeddings", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/embeddings" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -862,7 +935,9 @@ pub const Client = struct {
     /// Extract entities, relations, classifications, and structures
     /// POST /ai/v1/extract
     pub fn extract(self: *@This(), body: types.ExtractionInputRequest) !ApiResponse(types.ExtractionResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -873,7 +948,9 @@ pub const Client = struct {
     /// Execute a durable document task over a duplex persistence channel
     /// POST /ai/v1/extract/execute
     pub fn executeExtractDocumentRemote(self: *@This(), body: []const u8, x_antfly_document_model: []const u8, x_antfly_document_token_budget: []const u8) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/execute", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/execute" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -889,7 +966,9 @@ pub const Client = struct {
     /// Submit a durable extract job
     /// POST /ai/v1/extract/jobs
     pub fn createExtractDocumentJob(self: *@This(), body: types.InferenceDocumentJobRequest) !ApiResponse(types.InferenceDocumentJob) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/jobs", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/jobs" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -900,9 +979,10 @@ pub const Client = struct {
     /// Get principal-scoped document job status
     /// GET /ai/v1/extract/jobs/{job_id}
     pub fn getExtractDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(types.InferenceDocumentJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/jobs/{s}", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceDocumentJob).fromResponse(self.allocator, &resp);
@@ -911,9 +991,11 @@ pub const Client = struct {
     /// Fence the current attempt and cancel the job
     /// POST /ai/v1/extract/jobs/{job_id}/cancel
     pub fn cancelExtractDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(types.InferenceDocumentJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/jobs/{s}/cancel", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/cancel" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceDocumentJob).fromResponse(self.allocator, &resp);
@@ -922,9 +1004,11 @@ pub const Client = struct {
     /// Server-sent committed event groups with stable numeric IDs. Last-Event-ID resumes after that sequence. Disconnecting only detaches the subscriber.
     /// GET /ai/v1/extract/jobs/{job_id}/events
     pub fn eventsExtractDocumentJob(self: *@This(), job_id: []const u8) !RawResponse {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/jobs/{s}/events", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/events" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         defer resp.deinit();
@@ -934,9 +1018,11 @@ pub const Client = struct {
     /// Atomic final response
     /// GET /ai/v1/extract/jobs/{job_id}/result
     pub fn resultExtractDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/jobs/{s}/result", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/result" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
@@ -945,9 +1031,11 @@ pub const Client = struct {
     /// Requeue an interrupted job without resetting its budget or retention
     /// POST /ai/v1/extract/jobs/{job_id}/resume
     pub fn resumeExtractDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(types.InferenceDocumentJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/extract/jobs/{s}/resume", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/extract/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/resume" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceDocumentJob).fromResponse(self.allocator, &resp);
@@ -956,7 +1044,9 @@ pub const Client = struct {
     /// Generate text using LLM (OpenAI-compatible)
     /// POST /ai/v1/generate
     pub fn generateContent(self: *@This(), body: types.InferenceGenerateRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/generate", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/generate" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -968,7 +1058,9 @@ pub const Client = struct {
     /// Generate text for a synchronous batch of requests
     /// POST /ai/v1/generate/batch
     pub fn generateBatchContent(self: *@This(), body: types.InferenceGenerateBatchRequest) !ApiResponse(types.InferenceGenerateBatchResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/generate/batch", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/generate/batch" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -979,7 +1071,9 @@ pub const Client = struct {
     /// Prepare a portable native KV checkpoint
     /// POST /ai/v1/generate/context/checkpoint
     pub fn prepareNativeKvCheckpoint(self: *@This(), body: types.InferenceGenerateRequest, x_antfly_kv_encoding: ?[]const u8) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/generate/context/checkpoint", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/generate/context/checkpoint" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -995,7 +1089,9 @@ pub const Client = struct {
     /// Inspect or prepare bounded chat context
     /// POST /ai/v1/generate/context/prepare
     pub fn prepareChatContext(self: *@This(), body: types.InferenceContextPrepareRequest) !ApiResponse(types.InferenceContextPrepareResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/generate/context/prepare", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/generate/context/prepare" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1006,7 +1102,9 @@ pub const Client = struct {
     /// Generate from a portable native KV checkpoint
     /// POST /ai/v1/generate/context/resume
     pub fn resumeNativeKvCheckpoint(self: *@This(), body: []const u8) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/generate/context/resume", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/generate/context/resume" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -1020,7 +1118,9 @@ pub const Client = struct {
     /// List available models
     /// GET /ai/v1/models
     pub fn listModels(self: *@This()) !ApiResponse(types.InferenceModelsResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/models", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/models" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceModelsResponse).fromResponse(self.allocator, &resp);
@@ -1029,7 +1129,9 @@ pub const Client = struct {
     /// List model instances
     /// GET /ai/v1/models/instances
     pub fn listModelInstances(self: *@This()) !ApiResponse(types.InferenceModelInstanceList) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/models/instances", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/models/instances" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceModelInstanceList).fromResponse(self.allocator, &resp);
@@ -1038,7 +1140,9 @@ pub const Client = struct {
     /// Load a model instance
     /// POST /ai/v1/models/instances
     pub fn loadModelInstance(self: *@This(), body: types.InferenceModelInstanceLoadRequest) !ApiResponse(types.InferenceModelInstance) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/models/instances", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/models/instances" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1049,9 +1153,10 @@ pub const Client = struct {
     /// Unload a model instance
     /// DELETE /ai/v1/models/instances/{instance_id}
     pub fn unloadModelInstance(self: *@This(), instance_id: []const u8) !ApiResponse(types.InferenceModelInstanceUnloadResponse) {
-        const encoded_instance_id = try httpx.PercentEncoding.encode(self.allocator, instance_id);
-        defer self.allocator.free(encoded_instance_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/models/instances/{s}", .{ self.base_url, encoded_instance_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/models/instances/" },
+            .{ .parameter = instance_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceModelInstanceUnloadResponse).fromResponse(self.allocator, &resp);
@@ -1060,7 +1165,9 @@ pub const Client = struct {
     /// Read text from images, documents, or audio
     /// POST /ai/v1/read
     pub fn readImages(self: *@This(), body: types.InferenceReadRequest) !ApiResponse(types.InferenceReadResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1071,7 +1178,9 @@ pub const Client = struct {
     /// Execute a durable document task over a duplex persistence channel
     /// POST /ai/v1/read/execute
     pub fn executeReadDocumentRemote(self: *@This(), body: []const u8, x_antfly_document_model: []const u8, x_antfly_document_token_budget: []const u8) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/execute", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/execute" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -1087,7 +1196,9 @@ pub const Client = struct {
     /// Submit a durable read job
     /// POST /ai/v1/read/jobs
     pub fn createReadDocumentJob(self: *@This(), body: types.InferenceDocumentJobRequest) !ApiResponse(types.InferenceDocumentJob) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/jobs", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/jobs" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1098,9 +1209,10 @@ pub const Client = struct {
     /// Get principal-scoped document job status
     /// GET /ai/v1/read/jobs/{job_id}
     pub fn getReadDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(types.InferenceDocumentJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/jobs/{s}", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceDocumentJob).fromResponse(self.allocator, &resp);
@@ -1109,9 +1221,11 @@ pub const Client = struct {
     /// Fence the current attempt and cancel the job
     /// POST /ai/v1/read/jobs/{job_id}/cancel
     pub fn cancelReadDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(types.InferenceDocumentJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/jobs/{s}/cancel", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/cancel" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceDocumentJob).fromResponse(self.allocator, &resp);
@@ -1120,9 +1234,11 @@ pub const Client = struct {
     /// Server-sent committed event groups with stable numeric IDs. Last-Event-ID resumes after that sequence. Disconnecting only detaches the subscriber.
     /// GET /ai/v1/read/jobs/{job_id}/events
     pub fn eventsReadDocumentJob(self: *@This(), job_id: []const u8) !RawResponse {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/jobs/{s}/events", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/events" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         defer resp.deinit();
@@ -1132,9 +1248,11 @@ pub const Client = struct {
     /// Atomic final response
     /// GET /ai/v1/read/jobs/{job_id}/result
     pub fn resultReadDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/jobs/{s}/result", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/result" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
@@ -1143,9 +1261,11 @@ pub const Client = struct {
     /// Requeue an interrupted job without resetting its budget or retention
     /// POST /ai/v1/read/jobs/{job_id}/resume
     pub fn resumeReadDocumentJob(self: *@This(), job_id: []const u8) !ApiResponse(types.InferenceDocumentJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/read/jobs/{s}/resume", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/read/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/resume" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceDocumentJob).fromResponse(self.allocator, &resp);
@@ -1154,7 +1274,9 @@ pub const Client = struct {
     /// Rerank documents by relevance
     /// POST /ai/v1/rerank
     pub fn rerankDocuments(self: *@This(), body: types.InferenceRerankRequest, accept: ?[]const u8) !ApiResponse(types.InferenceRerankResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/rerank", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/rerank" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1169,7 +1291,9 @@ pub const Client = struct {
     /// Rewrite text using Seq2Seq models
     /// POST /ai/v1/rewrite
     pub fn rewriteText(self: *@This(), body: types.InferenceRewriteRequest) !ApiResponse(types.InferenceRewriteResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/rewrite", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/rewrite" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1180,7 +1304,9 @@ pub const Client = struct {
     /// Synthesize speech using a named text-to-speech configuration
     /// POST /ai/v1/synthesize
     pub fn synthesizeSpeech(self: *@This(), body: types.InferenceSynthesisRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/synthesize", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/synthesize" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1192,7 +1318,9 @@ pub const Client = struct {
     /// Open a streaming transcription session
     /// POST /ai/v1/transcription/sessions
     pub fn createTranscriptionSession(self: *@This(), body: types.InferenceTranscriptionSessionRequest) !ApiResponse(types.InferenceTranscriptionSession) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/transcription/sessions", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/transcription/sessions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1203,9 +1331,10 @@ pub const Client = struct {
     /// Inspect a streaming transcription session
     /// GET /ai/v1/transcription/sessions/{session_id}
     pub fn getTranscriptionSession(self: *@This(), session_id: []const u8) !ApiResponse(types.InferenceTranscriptionSession) {
-        const encoded_session_id = try httpx.PercentEncoding.encode(self.allocator, session_id);
-        defer self.allocator.free(encoded_session_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/transcription/sessions/{s}", .{ self.base_url, encoded_session_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/transcription/sessions/" },
+            .{ .parameter = session_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceTranscriptionSession).fromResponse(self.allocator, &resp);
@@ -1214,9 +1343,10 @@ pub const Client = struct {
     /// Close a streaming transcription session
     /// DELETE /ai/v1/transcription/sessions/{session_id}
     pub fn deleteTranscriptionSession(self: *@This(), session_id: []const u8) !ApiResponse(types.InferenceTranscriptionSessionDeleted) {
-        const encoded_session_id = try httpx.PercentEncoding.encode(self.allocator, session_id);
-        defer self.allocator.free(encoded_session_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/transcription/sessions/{s}", .{ self.base_url, encoded_session_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/transcription/sessions/" },
+            .{ .parameter = session_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferenceTranscriptionSessionDeleted).fromResponse(self.allocator, &resp);
@@ -1225,9 +1355,11 @@ pub const Client = struct {
     /// Append audio to a streaming transcription session
     /// POST /ai/v1/transcription/sessions/{session_id}/audio
     pub fn appendTranscriptionAudio(self: *@This(), session_id: []const u8, body: types.InferenceTranscriptionAudioAppend) !ApiResponse(types.InferenceTranscriptionEventList) {
-        const encoded_session_id = try httpx.PercentEncoding.encode(self.allocator, session_id);
-        defer self.allocator.free(encoded_session_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/transcription/sessions/{s}/audio", .{ self.base_url, encoded_session_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/transcription/sessions/" },
+            .{ .parameter = session_id },
+            .{ .literal = "/audio" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1238,9 +1370,11 @@ pub const Client = struct {
     /// Subscribe to a session's transcript events
     /// GET /ai/v1/transcription/sessions/{session_id}/events
     pub fn streamTranscriptionSessionEvents(self: *@This(), session_id: []const u8) !RawResponse {
-        const encoded_session_id = try httpx.PercentEncoding.encode(self.allocator, session_id);
-        defer self.allocator.free(encoded_session_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/transcription/sessions/{s}/events", .{ self.base_url, encoded_session_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/transcription/sessions/" },
+            .{ .parameter = session_id },
+            .{ .literal = "/events" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         defer resp.deinit();
@@ -1250,42 +1384,16 @@ pub const Client = struct {
     /// Stream raw audio into a session and receive events as they occur
     /// POST /ai/v1/transcription/sessions/{session_id}/stream
     pub fn streamTranscriptionAudio(self: *@This(), session_id: []const u8, body: []const u8, params: StreamTranscriptionAudioParams) !RawResponse {
-        const encoded_session_id = try httpx.PercentEncoding.encode(self.allocator, session_id);
-        defer self.allocator.free(encoded_session_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/transcription/sessions/{s}/stream", .{ self.base_url, encoded_session_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ai/v1/transcription/sessions/" },
+            .{ .parameter = session_id },
+            .{ .literal = "/stream" },
+        }, &.{
+            .{ .name = "format", .value = params.format },
+            .{ .name = "sample_rate", .value = params.sample_rate },
+            .{ .name = "commit", .value = params.commit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.format) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "format=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.sample_rate) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "sample_rate=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.commit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "commit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -1298,7 +1406,9 @@ pub const Client = struct {
     /// Get current authenticated user
     /// GET /auth/v1/me
     pub fn getCurrentUser(self: *@This()) !ApiResponse(std.json.Value) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/me", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/me" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -1307,7 +1417,9 @@ pub const Client = struct {
     /// List auth subjects
     /// GET /auth/v1/subjects
     pub fn listAuthSubjects(self: *@This()) !ApiResponse([]const types.AuthSubject) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/subjects", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/subjects" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.AuthSubject).fromResponse(self.allocator, &resp);
@@ -1316,9 +1428,11 @@ pub const Client = struct {
     /// List row filters for an auth subject
     /// GET /auth/v1/subjects/{subject}/row-filters
     pub fn listSubjectRowFilters(self: *@This(), subject: []const u8) !ApiResponse([]const types.RowFilterEntry) {
-        const encoded_subject = try httpx.PercentEncoding.encode(self.allocator, subject);
-        defer self.allocator.free(encoded_subject);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/subjects/{s}/row-filters", .{ self.base_url, encoded_subject });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/subjects/" },
+            .{ .parameter = subject },
+            .{ .literal = "/row-filters" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.RowFilterEntry).fromResponse(self.allocator, &resp);
@@ -1327,44 +1441,17 @@ pub const Client = struct {
     /// Get row filter for an auth subject on a table
     /// GET /auth/v1/subjects/{subject}/row-filters/{table}
     pub fn getSubjectRowFilter(self: *@This(), subject: []const u8, table: []const u8, params: GetSubjectRowFilterParams) !ApiResponse(types.RowFilterEntry) {
-        const encoded_subject = try httpx.PercentEncoding.encode(self.allocator, subject);
-        defer self.allocator.free(encoded_subject);
-        const encoded_table = try httpx.PercentEncoding.encode(self.allocator, table);
-        defer self.allocator.free(encoded_table);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/subjects/{s}/row-filters/{s}", .{ self.base_url, encoded_subject, encoded_table });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/subjects/" },
+            .{ .parameter = subject },
+            .{ .literal = "/row-filters/" },
+            .{ .parameter = table },
+        }, &.{
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.RowFilterEntry).fromResponse(self.allocator, &resp);
     }
@@ -1372,44 +1459,17 @@ pub const Client = struct {
     /// Set row filter for an auth subject on a table
     /// PUT /auth/v1/subjects/{subject}/row-filters/{table}
     pub fn setSubjectRowFilter(self: *@This(), subject: []const u8, table: []const u8, body: std.json.ArrayHashMap(std.json.Value), params: SetSubjectRowFilterParams) !ApiResponse(types.RowFilterEntry) {
-        const encoded_subject = try httpx.PercentEncoding.encode(self.allocator, subject);
-        defer self.allocator.free(encoded_subject);
-        const encoded_table = try httpx.PercentEncoding.encode(self.allocator, table);
-        defer self.allocator.free(encoded_table);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/subjects/{s}/row-filters/{s}", .{ self.base_url, encoded_subject, encoded_table });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/subjects/" },
+            .{ .parameter = subject },
+            .{ .literal = "/row-filters/" },
+            .{ .parameter = table },
+        }, &.{
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.put(url, .{ .json = json_body, .headers = self.authHeaders() });
@@ -1419,44 +1479,17 @@ pub const Client = struct {
     /// Remove row filter for an auth subject on a table
     /// DELETE /auth/v1/subjects/{subject}/row-filters/{table}
     pub fn removeSubjectRowFilter(self: *@This(), subject: []const u8, table: []const u8, params: RemoveSubjectRowFilterParams) !ApiResponse(std.json.Value) {
-        const encoded_subject = try httpx.PercentEncoding.encode(self.allocator, subject);
-        defer self.allocator.free(encoded_subject);
-        const encoded_table = try httpx.PercentEncoding.encode(self.allocator, table);
-        defer self.allocator.free(encoded_table);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/subjects/{s}/row-filters/{s}", .{ self.base_url, encoded_subject, encoded_table });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/subjects/" },
+            .{ .parameter = subject },
+            .{ .literal = "/row-filters/" },
+            .{ .parameter = table },
+        }, &.{
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
@@ -1464,7 +1497,9 @@ pub const Client = struct {
     /// List all users
     /// GET /auth/v1/users
     pub fn listUsers(self: *@This()) !ApiResponse([]const std.json.Value) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const std.json.Value).fromResponse(self.allocator, &resp);
@@ -1473,9 +1508,10 @@ pub const Client = struct {
     /// Get user details
     /// GET /auth/v1/users/{userName}
     pub fn getUserByName(self: *@This(), user_name: []const u8) !ApiResponse(types.User) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.User).fromResponse(self.allocator, &resp);
@@ -1484,9 +1520,10 @@ pub const Client = struct {
     /// Create a new user
     /// POST /auth/v1/users/{userName}
     pub fn createUser(self: *@This(), user_name: []const u8, body: types.CreateUserRequest) !ApiResponse(types.User) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1497,9 +1534,10 @@ pub const Client = struct {
     /// Delete a user
     /// DELETE /auth/v1/users/{userName}
     pub fn deleteUser(self: *@This(), user_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -1508,9 +1546,11 @@ pub const Client = struct {
     /// List API keys for a user
     /// GET /auth/v1/users/{userName}/api-keys
     pub fn listApiKeys(self: *@This(), user_name: []const u8) !ApiResponse([]const types.ApiKey) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/api-keys", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/api-keys" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.ApiKey).fromResponse(self.allocator, &resp);
@@ -1519,9 +1559,11 @@ pub const Client = struct {
     /// Create a new API key
     /// POST /auth/v1/users/{userName}/api-keys
     pub fn createApiKey(self: *@This(), user_name: []const u8, body: types.CreateApiKeyRequest) !ApiResponse(types.ApiKeyWithSecret) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/api-keys", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/api-keys" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1532,11 +1574,12 @@ pub const Client = struct {
     /// Delete an API key
     /// DELETE /auth/v1/users/{userName}/api-keys/{keyId}
     pub fn deleteApiKey(self: *@This(), user_name: []const u8, key_id: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const encoded_key_id = try httpx.PercentEncoding.encode(self.allocator, key_id);
-        defer self.allocator.free(encoded_key_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/api-keys/{s}", .{ self.base_url, encoded_user_name, encoded_key_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/api-keys/" },
+            .{ .parameter = key_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -1545,9 +1588,11 @@ pub const Client = struct {
     /// Update user password
     /// PUT /auth/v1/users/{userName}/password
     pub fn updateUserPassword(self: *@This(), user_name: []const u8, body: types.UpdatePasswordRequest) !ApiResponse(types.SuccessMessage) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/password", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/password" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1558,9 +1603,11 @@ pub const Client = struct {
     /// Get user permissions
     /// GET /auth/v1/users/{userName}/permissions
     pub fn getUserPermissions(self: *@This(), user_name: []const u8) !ApiResponse([]const types.Permission) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/permissions", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/permissions" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.Permission).fromResponse(self.allocator, &resp);
@@ -1569,9 +1616,11 @@ pub const Client = struct {
     /// Add permission to user
     /// POST /auth/v1/users/{userName}/permissions
     pub fn addPermissionToUser(self: *@This(), user_name: []const u8, body: types.Permission) !ApiResponse(types.SuccessMessage) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/permissions", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/permissions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1582,54 +1631,18 @@ pub const Client = struct {
     /// Remove permission from user
     /// DELETE /auth/v1/users/{userName}/permissions
     pub fn removePermissionFromUser(self: *@This(), user_name: []const u8, params: RemovePermissionFromUserParams) !ApiResponse(std.json.Value) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/permissions", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/permissions" },
+        }, &.{
+            .{ .name = "resource", .value = params.resource },
+            .{ .name = "resourceType", .value = params.resource_type },
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        const encoded_query_value_resource = try httpx.PercentEncoding.encode(self.allocator, params.resource);
-        defer self.allocator.free(encoded_query_value_resource);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "resource=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_resource);
-        sep = '&';
-        const encoded_query_value_resource_type = try httpx.PercentEncoding.encode(self.allocator, params.resource_type);
-        defer self.allocator.free(encoded_query_value_resource_type);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "resourceType=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_resource_type);
-        sep = '&';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
@@ -1637,9 +1650,11 @@ pub const Client = struct {
     /// List user roles
     /// GET /auth/v1/users/{userName}/roles
     pub fn listUserRoles(self: *@This(), user_name: []const u8) !ApiResponse([]const []const u8) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/roles", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/roles" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const []const u8).fromResponse(self.allocator, &resp);
@@ -1648,9 +1663,11 @@ pub const Client = struct {
     /// Add role to user
     /// POST /auth/v1/users/{userName}/roles
     pub fn addRoleToUser(self: *@This(), user_name: []const u8, body: types.RoleAssignment) !ApiResponse(types.SuccessMessage) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/roles", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/roles" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1661,24 +1678,14 @@ pub const Client = struct {
     /// Remove role from user
     /// DELETE /auth/v1/users/{userName}/roles
     pub fn removeRoleFromUser(self: *@This(), user_name: []const u8, params: RemoveRoleFromUserParams) !ApiResponse(std.json.Value) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/roles", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/roles" },
+        }, &.{
+            .{ .name = "role", .value = params.role },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        const encoded_query_value_role = try httpx.PercentEncoding.encode(self.allocator, params.role);
-        defer self.allocator.free(encoded_query_value_role);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "role=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_role);
-        sep = '&';
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
@@ -1686,9 +1693,11 @@ pub const Client = struct {
     /// List row filters for a user
     /// GET /auth/v1/users/{userName}/row-filters
     pub fn listRowFilters(self: *@This(), user_name: []const u8) !ApiResponse([]const types.RowFilterEntry) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/row-filters", .{ self.base_url, encoded_user_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/row-filters" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.RowFilterEntry).fromResponse(self.allocator, &resp);
@@ -1697,44 +1706,17 @@ pub const Client = struct {
     /// Get row filter for a user on a table
     /// GET /auth/v1/users/{userName}/row-filters/{table}
     pub fn getRowFilter(self: *@This(), user_name: []const u8, table: []const u8, params: GetRowFilterParams) !ApiResponse(types.RowFilterEntry) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const encoded_table = try httpx.PercentEncoding.encode(self.allocator, table);
-        defer self.allocator.free(encoded_table);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/row-filters/{s}", .{ self.base_url, encoded_user_name, encoded_table });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/row-filters/" },
+            .{ .parameter = table },
+        }, &.{
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.RowFilterEntry).fromResponse(self.allocator, &resp);
     }
@@ -1742,44 +1724,17 @@ pub const Client = struct {
     /// Set row filter for a user on a table
     /// PUT /auth/v1/users/{userName}/row-filters/{table}
     pub fn setRowFilter(self: *@This(), user_name: []const u8, table: []const u8, body: std.json.ArrayHashMap(std.json.Value), params: SetRowFilterParams) !ApiResponse(types.RowFilterEntry) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const encoded_table = try httpx.PercentEncoding.encode(self.allocator, table);
-        defer self.allocator.free(encoded_table);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/row-filters/{s}", .{ self.base_url, encoded_user_name, encoded_table });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/row-filters/" },
+            .{ .parameter = table },
+        }, &.{
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.put(url, .{ .json = json_body, .headers = self.authHeaders() });
@@ -1789,44 +1744,17 @@ pub const Client = struct {
     /// Remove row filter for a user on a table
     /// DELETE /auth/v1/users/{userName}/row-filters/{table}
     pub fn removeRowFilter(self: *@This(), user_name: []const u8, table: []const u8, params: RemoveRowFilterParams) !ApiResponse(std.json.Value) {
-        const encoded_user_name = try httpx.PercentEncoding.encode(self.allocator, user_name);
-        defer self.allocator.free(encoded_user_name);
-        const encoded_table = try httpx.PercentEncoding.encode(self.allocator, table);
-        defer self.allocator.free(encoded_table);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/auth/v1/users/{s}/row-filters/{s}", .{ self.base_url, encoded_user_name, encoded_table });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/auth/v1/users/" },
+            .{ .parameter = user_name },
+            .{ .literal = "/row-filters/" },
+            .{ .parameter = table },
+        }, &.{
+            .{ .name = "database", .value = params.database },
+            .{ .name = "namespace", .value = params.namespace },
+            .{ .name = "all_tables", .value = params.all_tables },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.database) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "database=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.namespace) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "namespace=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.all_tables) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "all_tables=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
@@ -1834,7 +1762,9 @@ pub const Client = struct {
     /// Build a search query from natural language
     /// POST /db/v1/agents/query-builder
     pub fn queryBuilderAgent(self: *@This(), body: types.QueryBuilderRequest) !ApiResponse(types.QueryBuilderResult) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/query-builder", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/query-builder" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1845,7 +1775,9 @@ pub const Client = struct {
     /// Research Agent - Bounded multi-phase research with a cited report
     /// POST /db/v1/agents/research
     pub fn researchAgent(self: *@This(), body: types.ResearchAgentRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/research", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/research" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1857,7 +1789,9 @@ pub const Client = struct {
     /// Start a durable research job
     /// POST /db/v1/agents/research/jobs
     pub fn startResearchJob(self: *@This(), body: types.ResearchJobStartRequest) !ApiResponse(types.ResearchJob) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/research/jobs", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/research/jobs" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1868,9 +1802,10 @@ pub const Client = struct {
     /// Get a durable research job
     /// GET /db/v1/agents/research/jobs/{jobId}
     pub fn getResearchJob(self: *@This(), job_id: []const u8) !ApiResponse(types.ResearchJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/research/jobs/{s}", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/research/jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResearchJob).fromResponse(self.allocator, &resp);
@@ -1879,9 +1814,11 @@ pub const Client = struct {
     /// Advance a durable research job
     /// POST /db/v1/agents/research/jobs/{jobId}/advance
     pub fn advanceResearchJob(self: *@This(), job_id: []const u8, body: ?types.ResearchJobAdvanceRequest) !ApiResponse(types.ResearchJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/research/jobs/{s}/advance", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/research/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/advance" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -1895,9 +1832,11 @@ pub const Client = struct {
     /// Cancel a durable research job
     /// POST /db/v1/agents/research/jobs/{jobId}/cancel
     pub fn cancelResearchJob(self: *@This(), job_id: []const u8) !ApiResponse(types.ResearchJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/research/jobs/{s}/cancel", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/research/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/cancel" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResearchJob).fromResponse(self.allocator, &resp);
@@ -1906,7 +1845,9 @@ pub const Client = struct {
     /// Retrieval Agent - Agentic document retrieval with tool calling
     /// POST /db/v1/agents/retrieval
     pub fn retrievalAgent(self: *@This(), body: types.RetrievalAgentRequest) !RawResponse {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/agents/retrieval", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/agents/retrieval" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1918,7 +1859,9 @@ pub const Client = struct {
     /// Backup all tables or selected tables
     /// POST /db/v1/backup
     pub fn backup(self: *@This(), body: types.ClusterBackupRequest) !ApiResponse(types.ClusterBackupResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/backup", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/backup" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1929,44 +1872,15 @@ pub const Client = struct {
     /// List available backups
     /// GET /db/v1/backups
     pub fn listBackups(self: *@This(), params: ListBackupsParams) !ApiResponse(types.BackupListResponse) {
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/backups", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/backups" },
+        }, &.{
+            .{ .name = "location", .value = params.location },
+            .{ .name = "connection", .value = params.connection },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "cursor", .value = params.cursor },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        const encoded_query_value_location = try httpx.PercentEncoding.encode(self.allocator, params.location);
-        defer self.allocator.free(encoded_query_value_location);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "location=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_location);
-        sep = '&';
-        const encoded_query_value_connection = try httpx.PercentEncoding.encode(self.allocator, params.connection);
-        defer self.allocator.free(encoded_query_value_connection);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "connection=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_connection);
-        sep = '&';
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.BackupListResponse).fromResponse(self.allocator, &resp);
     }
@@ -1974,7 +1888,9 @@ pub const Client = struct {
     /// Cross-table batch operations
     /// POST /db/v1/batch
     pub fn multiBatchWrite(self: *@This(), body: types.MultiBatchRequest) !ApiResponse(types.MultiBatchResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/batch", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/batch" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -1985,7 +1901,9 @@ pub const Client = struct {
     /// Create or resume enrollment for a durable changefeed
     /// POST /db/v1/changefeeds
     pub fn createChangefeed(self: *@This(), body: types.ChangefeedCreate, idempotency_key: []const u8) !ApiResponse(types.ChangefeedCreated) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/changefeeds" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2000,9 +1918,10 @@ pub const Client = struct {
     /// Inspect a changefeed's lease and acknowledged progress
     /// GET /db/v1/changefeeds/{feed_id}
     pub fn inspectChangefeed(self: *@This(), feed_id: []const u8) !ApiResponse(types.ChangefeedProgress) {
-        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
-        defer self.allocator.free(encoded_feed_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}", .{ self.base_url, encoded_feed_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/changefeeds/" },
+            .{ .parameter = feed_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ChangefeedProgress).fromResponse(self.allocator, &resp);
@@ -2011,9 +1930,10 @@ pub const Client = struct {
     /// Close a feed and release its retention grants
     /// DELETE /db/v1/changefeeds/{feed_id}
     pub fn closeChangefeed(self: *@This(), feed_id: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
-        defer self.allocator.free(encoded_feed_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}", .{ self.base_url, encoded_feed_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/changefeeds/" },
+            .{ .parameter = feed_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -2022,9 +1942,11 @@ pub const Client = struct {
     /// Acknowledge a successfully applied page
     /// POST /db/v1/changefeeds/{feed_id}/ack
     pub fn acknowledgeChangefeed(self: *@This(), feed_id: []const u8, body: types.ChangefeedCheckpoint) !ApiResponse(types.ChangefeedCheckpoint) {
-        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
-        defer self.allocator.free(encoded_feed_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}/ack", .{ self.base_url, encoded_feed_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/changefeeds/" },
+            .{ .parameter = feed_id },
+            .{ .literal = "/ack" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2035,40 +1957,16 @@ pub const Client = struct {
     /// Read or replay a bounded changefeed page
     /// GET /db/v1/changefeeds/{feed_id}/events
     pub fn pullChangefeed(self: *@This(), feed_id: []const u8, params: PullChangefeedParams) !ApiResponse(types.ChangefeedPage) {
-        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
-        defer self.allocator.free(encoded_feed_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}/events", .{ self.base_url, encoded_feed_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/changefeeds/" },
+            .{ .parameter = feed_id },
+            .{ .literal = "/events" },
+        }, &.{
+            .{ .name = "after", .value = params.after },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "max_bytes", .value = params.max_bytes },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        const encoded_query_value_after = try httpx.PercentEncoding.encode(self.allocator, params.after);
-        defer self.allocator.free(encoded_query_value_after);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "after=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_after);
-        sep = '&';
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.max_bytes) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "max_bytes=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ChangefeedPage).fromResponse(self.allocator, &resp);
     }
@@ -2076,9 +1974,11 @@ pub const Client = struct {
     /// Extend the retention lease for a streaming feed
     /// POST /db/v1/changefeeds/{feed_id}/renew
     pub fn renewChangefeed(self: *@This(), feed_id: []const u8, body: types.ChangefeedLease) !ApiResponse(types.ChangefeedLease) {
-        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
-        defer self.allocator.free(encoded_feed_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}/renew", .{ self.base_url, encoded_feed_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/changefeeds/" },
+            .{ .parameter = feed_id },
+            .{ .literal = "/renew" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2089,7 +1989,9 @@ pub const Client = struct {
     /// Get cluster topology
     /// GET /db/v1/cluster
     pub fn getCluster(self: *@This()) !ApiResponse(types.ClusterTopology) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/cluster", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/cluster" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ClusterTopology).fromResponse(self.allocator, &resp);
@@ -2098,40 +2000,14 @@ pub const Client = struct {
     /// List configured external connections
     /// GET /db/v1/connections
     pub fn listConnections(self: *@This(), params: ListConnectionsParams) !ApiResponse(types.ConnectionsResponse) {
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections" },
+        }, &.{
+            .{ .name = "types", .value = params.types },
+            .{ .name = "include", .value = params.include },
+            .{ .name = "refresh", .value = params.refresh },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.types) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "types=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.include) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "include=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.refresh) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "refresh=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ConnectionsResponse).fromResponse(self.allocator, &resp);
     }
@@ -2139,7 +2015,9 @@ pub const Client = struct {
     /// listChatGPTAccounts
     /// GET /db/v1/connections/chatgpt/accounts
     pub fn listChatGPTAccounts(self: *@This()) !ApiResponse(types.ChatGPTAccounts) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections/chatgpt/accounts", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections/chatgpt/accounts" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ChatGPTAccounts).fromResponse(self.allocator, &resp);
@@ -2148,9 +2026,10 @@ pub const Client = struct {
     /// getChatGPTAttempt
     /// GET /db/v1/connections/chatgpt/attempts/{attempt_id}
     pub fn getChatGPTAttempt(self: *@This(), attempt_id: []const u8) !ApiResponse(types.ChatGPTOutcome) {
-        const encoded_attempt_id = try httpx.PercentEncoding.encode(self.allocator, attempt_id);
-        defer self.allocator.free(encoded_attempt_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections/chatgpt/attempts/{s}", .{ self.base_url, encoded_attempt_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections/chatgpt/attempts/" },
+            .{ .parameter = attempt_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ChatGPTOutcome).fromResponse(self.allocator, &resp);
@@ -2159,7 +2038,9 @@ pub const Client = struct {
     /// authorizeChatGPT
     /// POST /db/v1/connections/chatgpt/authorize
     pub fn authorizeChatGPT(self: *@This(), body: ?types.ChatGPTAuthorize) !ApiResponse(types.ChatGPTBegin) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections/chatgpt/authorize", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections/chatgpt/authorize" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -2173,9 +2054,11 @@ pub const Client = struct {
     /// disconnectChatGPT
     /// POST /db/v1/connections/{connection_id}/chatgpt/disconnect
     pub fn disconnectChatGPT(self: *@This(), connection_id: []const u8) !ApiResponse(types.ChatGPTDisconnect) {
-        const encoded_connection_id = try httpx.PercentEncoding.encode(self.allocator, connection_id);
-        defer self.allocator.free(encoded_connection_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections/{s}/chatgpt/disconnect", .{ self.base_url, encoded_connection_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections/" },
+            .{ .parameter = connection_id },
+            .{ .literal = "/chatgpt/disconnect" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ChatGPTDisconnect).fromResponse(self.allocator, &resp);
@@ -2184,9 +2067,11 @@ pub const Client = struct {
     /// listChatGPTModels
     /// GET /db/v1/connections/{connection_id}/chatgpt/models
     pub fn listChatGPTModels(self: *@This(), connection_id: []const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_connection_id = try httpx.PercentEncoding.encode(self.allocator, connection_id);
-        defer self.allocator.free(encoded_connection_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections/{s}/chatgpt/models", .{ self.base_url, encoded_connection_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections/" },
+            .{ .parameter = connection_id },
+            .{ .literal = "/chatgpt/models" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
@@ -2195,11 +2080,12 @@ pub const Client = struct {
     /// Invoke an Antfly-compatible inference connection
     /// POST /db/v1/connections/{connection_id}/inference/{operation}
     pub fn invokeInferenceConnection(self: *@This(), connection_id: []const u8, operation: []const u8, body: std.json.ArrayHashMap(std.json.Value)) !RawResponse {
-        const encoded_connection_id = try httpx.PercentEncoding.encode(self.allocator, connection_id);
-        defer self.allocator.free(encoded_connection_id);
-        const encoded_operation = try httpx.PercentEncoding.encode(self.allocator, operation);
-        defer self.allocator.free(encoded_operation);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/connections/{s}/inference/{s}", .{ self.base_url, encoded_connection_id, encoded_operation });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/connections/" },
+            .{ .parameter = connection_id },
+            .{ .literal = "/inference/" },
+            .{ .parameter = operation },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2211,7 +2097,9 @@ pub const Client = struct {
     /// List databases
     /// GET /db/v1/databases
     pub fn listDatabases(self: *@This()) !ApiResponse([]const types.DatabaseCatalogRecord) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.DatabaseCatalogRecord).fromResponse(self.allocator, &resp);
@@ -2220,9 +2108,10 @@ pub const Client = struct {
     /// Get database
     /// GET /db/v1/databases/{databaseName}
     pub fn getDatabase(self: *@This(), database_name: []const u8) !ApiResponse(types.DatabaseCatalogRecord) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DatabaseCatalogRecord).fromResponse(self.allocator, &resp);
@@ -2231,9 +2120,10 @@ pub const Client = struct {
     /// Create database
     /// POST /db/v1/databases/{databaseName}
     pub fn createDatabase(self: *@This(), database_name: []const u8) !ApiResponse(CreateDatabaseResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(CreateDatabaseResponse).fromResponse(self.allocator, &resp);
@@ -2242,9 +2132,10 @@ pub const Client = struct {
     /// Drop database
     /// DELETE /db/v1/databases/{databaseName}
     pub fn dropDatabase(self: *@This(), database_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -2253,9 +2144,11 @@ pub const Client = struct {
     /// List namespaces
     /// GET /db/v1/databases/{databaseName}/namespaces
     pub fn listNamespaces(self: *@This(), database_name: []const u8) !ApiResponse([]const types.NamespaceCatalogRecord) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.NamespaceCatalogRecord).fromResponse(self.allocator, &resp);
@@ -2264,11 +2157,12 @@ pub const Client = struct {
     /// Create namespace
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}
     pub fn createNamespace(self: *@This(), database_name: []const u8, namespace_name: []const u8) !ApiResponse(CreateNamespaceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(CreateNamespaceResponse).fromResponse(self.allocator, &resp);
@@ -2277,11 +2171,12 @@ pub const Client = struct {
     /// Drop namespace
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}
     pub fn dropNamespace(self: *@This(), database_name: []const u8, namespace_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -2290,11 +2185,13 @@ pub const Client = struct {
     /// Rename catalog resource
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/rename
     pub fn renameNamespace(self: *@This(), database_name: []const u8, namespace_name: []const u8, body: types.RenameCatalogResourceRequest) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/rename", .{ self.base_url, encoded_database_name, encoded_namespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/rename" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2305,44 +2202,18 @@ pub const Client = struct {
     /// List tables in namespace
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables
     pub fn listNamespaceTables(self: *@This(), database_name: []const u8, namespace_name: []const u8, params: ListNamespaceTablesParams) !ApiResponse([]const types.TableStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables", .{ self.base_url, encoded_database_name, encoded_namespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables" },
+        }, &.{
+            .{ .name = "prefix", .value = params.prefix },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "cursor", .value = params.cursor },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.prefix) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "prefix=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.TableStatus).fromResponse(self.allocator, &resp);
     }
@@ -2350,13 +2221,14 @@ pub const Client = struct {
     /// Get namespace table details
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}
     pub fn getNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse(types.TableStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TableStatus).fromResponse(self.allocator, &resp);
@@ -2365,13 +2237,14 @@ pub const Client = struct {
     /// Create namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}
     pub fn createNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.CreateTableRequest) !ApiResponse(CreateNamespaceTableResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2382,13 +2255,14 @@ pub const Client = struct {
     /// Drop namespace table
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}
     pub fn dropNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse(types.CommittedMutationOutcome) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.CommittedMutationOutcome).fromResponse(self.allocator, &resp);
@@ -2397,13 +2271,15 @@ pub const Client = struct {
     /// Backup an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/backup
     pub fn backupNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.BackupRequest) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/backup", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/backup" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2414,13 +2290,15 @@ pub const Client = struct {
     /// Perform batch inserts and deletes on an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/batch
     pub fn batchNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.BatchRequest) !ApiResponse(BatchNamespaceTableResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/batch", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/batch" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2431,13 +2309,15 @@ pub const Client = struct {
     /// Repair version-conditional rows after failed or diagnosed constraint activation
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/repair
     pub fn repairNamespaceRelationalConstraints(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RelationalRowMutationRequest) !ApiResponse(types.BatchResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/constraints/repair", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/repair" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2448,13 +2328,15 @@ pub const Client = struct {
     /// Retire unique and foreign-key definitions safely
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retire
     pub fn retireNamespaceRelationalConstraints(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RelationalConstraintRetirementRequest) !ApiResponse(types.RelationalConstraintRetryResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/constraints/retire", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/retire" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2465,13 +2347,15 @@ pub const Client = struct {
     /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retry
     pub fn retryNamespaceRelationalConstraints(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RelationalConstraintRetryRequest) !ApiResponse(types.RelationalConstraintRetryResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/constraints/retry", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/retry" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2482,13 +2366,15 @@ pub const Client = struct {
     /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/status
     pub fn getNamespaceRelationalConstraintStatus(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse(types.RelationalConstraintStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/constraints/status", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/status" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.RelationalConstraintStatus).fromResponse(self.allocator, &resp);
@@ -2497,54 +2383,21 @@ pub const Client = struct {
     /// listCurationProposals
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals
     pub fn namespaceListCurationProposals(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, params: NamespaceListCurationProposalsParams) !ApiResponse(types.CurationProposalPage) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/curation/proposals", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals" },
+        }, &.{
+            .{ .name = "state", .value = params.state },
+            .{ .name = "action", .value = params.action },
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.state) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "state=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.action) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "action=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.CurationProposalPage).fromResponse(self.allocator, &resp);
     }
@@ -2552,13 +2405,15 @@ pub const Client = struct {
     /// proposeCuration
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals
     pub fn namespaceProposeCuration(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.CurationProposalRequest) !ApiResponse(types.CurationProposal) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/curation/proposals", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2569,15 +2424,16 @@ pub const Client = struct {
     /// getCurationProposal
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}
     pub fn namespaceGetCurationProposal(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, proposal_id: []const u8) !ApiResponse(types.CurationProposal) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_proposal_id = try httpx.PercentEncoding.encode(self.allocator, proposal_id);
-        defer self.allocator.free(encoded_proposal_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/curation/proposals/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_proposal_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals/" },
+            .{ .parameter = proposal_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.CurationProposal).fromResponse(self.allocator, &resp);
@@ -2586,15 +2442,17 @@ pub const Client = struct {
     /// acceptCurationProposal
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:accept
     pub fn namespaceAcceptCurationProposal(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, proposal_id: []const u8, body: types.CurationProposalDecisionRequest) !ApiResponse(types.CurationProposalDecisionResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_proposal_id = try httpx.PercentEncoding.encode(self.allocator, proposal_id);
-        defer self.allocator.free(encoded_proposal_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/curation/proposals/{s}:accept", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_proposal_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals/" },
+            .{ .parameter = proposal_id },
+            .{ .literal = ":accept" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2605,15 +2463,17 @@ pub const Client = struct {
     /// rejectCurationProposal
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:reject
     pub fn namespaceRejectCurationProposal(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, proposal_id: []const u8, body: types.CurationProposalDecisionRequest) !ApiResponse(types.CurationProposalDecisionResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_proposal_id = try httpx.PercentEncoding.encode(self.allocator, proposal_id);
-        defer self.allocator.free(encoded_proposal_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/curation/proposals/{s}:reject", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_proposal_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals/" },
+            .{ .parameter = proposal_id },
+            .{ .literal = ":reject" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2624,56 +2484,22 @@ pub const Client = struct {
     /// Retrieve a document by key from an explicit namespace table
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/documents/{key}
     pub fn lookupNamespaceTableDocument(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, params: LookupNamespaceTableDocumentParams) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/documents/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents/" },
+            .{ .parameter = key },
+        }, &.{
+            .{ .name = "fields", .value = params.fields },
+            .{ .name = "artifact_view", .value = params.artifact_view },
+            .{ .name = "consistency", .value = params.consistency },
+            .{ .name = "decrypt", .value = params.decrypt },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.fields) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "fields=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.artifact_view) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "artifact_view=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.consistency) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "consistency=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.decrypt) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "decrypt=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
     }
@@ -2681,40 +2507,21 @@ pub const Client = struct {
     /// List a bounded page of entity consumer replay progress
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}/progress
     pub fn namespaceListEntityResolverProgress(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, params: NamespaceListEntityResolverProgressParams) !ApiResponse(types.EntityConsumerProgressPage) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}/progress", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = "/progress" },
+        }, &.{
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "cursor", .value = params.cursor },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.EntityConsumerProgressPage).fromResponse(self.allocator, &resp);
     }
@@ -2722,15 +2529,17 @@ pub const Client = struct {
     /// list entity resolver state
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}/redirects
     pub fn namespaceListEntityResolverState(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8) !ApiResponse(types.EntityCurationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}/redirects", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = "/redirects" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.EntityCurationResult).fromResponse(self.allocator, &resp);
@@ -2739,15 +2548,17 @@ pub const Client = struct {
     /// pinEntitiesDistinct
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:distinct
     pub fn namespacePinEntitiesDistinct(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, body: types.EntityDistinctRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}:distinct", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":distinct" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2758,15 +2569,17 @@ pub const Client = struct {
     /// merge entity
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:merge
     pub fn namespaceMergeEntity(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, body: types.EntityMergeRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}:merge", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":merge" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2777,15 +2590,17 @@ pub const Client = struct {
     /// suppress entity
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:suppress
     pub fn namespaceSuppressEntity(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, body: types.EntitySuppressRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}:suppress", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":suppress" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2796,15 +2611,17 @@ pub const Client = struct {
     /// unmerge entity
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unmerge
     pub fn namespaceUnmergeEntity(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, body: types.ResolverUnmergeRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}:unmerge", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":unmerge" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2815,15 +2632,17 @@ pub const Client = struct {
     /// unsuppress entity
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unsuppress
     pub fn namespaceUnsuppressEntity(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8, body: types.ResolverUnmergeRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/entities/{s}:unsuppress", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":unsuppress" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2834,15 +2653,16 @@ pub const Client = struct {
     /// Inspect an index alias
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
     pub fn getNamespaceTableIndexAlias(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8) !ApiResponse(types.IndexAlias) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
-        defer self.allocator.free(encoded_alias_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_alias_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/index-aliases/" },
+            .{ .parameter = alias_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.IndexAlias).fromResponse(self.allocator, &resp);
@@ -2851,15 +2671,16 @@ pub const Client = struct {
     /// Atomically create or swap an index alias
     /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
     pub fn putNamespaceTableIndexAlias(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8, body: types.IndexAliasRequest) !ApiResponse(types.IndexAlias) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
-        defer self.allocator.free(encoded_alias_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_alias_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/index-aliases/" },
+            .{ .parameter = alias_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2870,15 +2691,16 @@ pub const Client = struct {
     /// Conditionally delete an index alias
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
     pub fn deleteNamespaceTableIndexAlias(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8, if_match: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
-        defer self.allocator.free(encoded_alias_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_alias_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/index-aliases/" },
+            .{ .parameter = alias_name },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -2891,13 +2713,15 @@ pub const Client = struct {
     /// List indexes for an explicit namespace table
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes
     pub fn listNamespaceTableIndexes(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse([]const types.IndexStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.IndexStatus).fromResponse(self.allocator, &resp);
@@ -2906,15 +2730,16 @@ pub const Client = struct {
     /// Get index details for an explicit namespace table
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}
     pub fn getNamespaceTableIndex(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !ApiResponse(types.IndexStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.IndexStatus).fromResponse(self.allocator, &resp);
@@ -2923,15 +2748,16 @@ pub const Client = struct {
     /// Add an index to an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}
     pub fn createNamespaceTableIndex(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, body: types.CreateIndexRequest) !ApiResponse(types.CreatedIndex) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -2942,15 +2768,16 @@ pub const Client = struct {
     /// Drop an index from an explicit namespace table
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}
     pub fn dropNamespaceTableIndex(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -2959,19 +2786,20 @@ pub const Client = struct {
     /// Execute a graph metric operational action
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}
     pub fn executeNamespaceTableGraphMetricAction(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8) !ApiResponse(types.GraphMetricActionResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const encoded_metric_name = try httpx.PercentEncoding.encode(self.allocator, metric_name);
-        defer self.allocator.free(encoded_metric_name);
-        const encoded_action = try httpx.PercentEncoding.encode(self.allocator, action);
-        defer self.allocator.free(encoded_action);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}/graph-metrics/{s}:{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name, encoded_metric_name, encoded_action });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/graph-metrics/" },
+            .{ .parameter = metric_name },
+            .{ .literal = ":" },
+            .{ .parameter = action },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.GraphMetricActionResponse).fromResponse(self.allocator, &resp);
@@ -2980,15 +2808,17 @@ pub const Client = struct {
     /// Observe an exact index publication in an explicit namespace
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication
     pub fn getNamespaceTableIndexPublication(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, x_antfly_index_publication_token: []const u8) !ApiResponse(types.IndexPublicationStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}/publication", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/publication" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -3001,15 +2831,17 @@ pub const Client = struct {
     /// Repair an index generation
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/repair
     pub fn repairNamespaceIndex(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, body: types.IndexMaintenanceRequest) !ApiResponse(types.IndexMaintenanceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}/repair", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/repair" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3020,15 +2852,17 @@ pub const Client = struct {
     /// Retry a failed index build
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/retry
     pub fn retryNamespaceIndex(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, body: types.IndexMaintenanceRequest) !ApiResponse(types.IndexMaintenanceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}/retry", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/retry" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3039,13 +2873,15 @@ pub const Client = struct {
     /// Read table privacy policy and coverage
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy
     pub fn getNamespaceTablePrivacy(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse(types.PrivacyStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PrivacyStatus).fromResponse(self.allocator, &resp);
@@ -3054,13 +2890,15 @@ pub const Client = struct {
     /// Apply table privacy policy
     /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy
     pub fn putNamespaceTablePrivacy(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.PrivacyPolicy, if_match: ?[]const u8) !ApiResponse(types.PrivacyStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3075,70 +2913,23 @@ pub const Client = struct {
     /// List current privacy findings
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings
     pub fn listNamespaceTablePrivacyFindings(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, params: ListNamespaceTablePrivacyFindingsParams) !ApiResponse(types.PrivacyFindingsPage) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy/findings", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/findings" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "document", .value = params.document },
+            .{ .name = "field", .value = params.field },
+            .{ .name = "category", .value = params.category },
+            .{ .name = "policy_version", .value = params.policy_version },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.document) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "document=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.field) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "field=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.category) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "category=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.policy_version) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "policy_version=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PrivacyFindingsPage).fromResponse(self.allocator, &resp);
     }
@@ -3146,13 +2937,15 @@ pub const Client = struct {
     /// List current privacy findings with body filters
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings
     pub fn queryNamespaceTablePrivacyFindings(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.PrivacyFindingsRequest) !ApiResponse(types.PrivacyFindingsPage) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy/findings", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/findings" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3163,13 +2956,15 @@ pub const Client = struct {
     /// Inspect a bounded sample without saving the policy
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/preview
     pub fn previewNamespaceTablePrivacy(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.PrivacyPreviewRequest) !ApiResponse(types.PrivacyPreview) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy/preview", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/preview" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3180,13 +2975,15 @@ pub const Client = struct {
     /// Start a durable privacy rescan
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans
     pub fn startNamespaceTablePrivacyScan(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.PrivacyScanRequest) !ApiResponse(types.PrivacyScan) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy/scans", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/scans" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3197,15 +2994,16 @@ pub const Client = struct {
     /// Read privacy scan progress
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans/{scanId}
     pub fn getNamespaceTablePrivacyScan(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, scan_id: []const u8) !ApiResponse(types.PrivacyScan) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_scan_id = try httpx.PercentEncoding.encode(self.allocator, scan_id);
-        defer self.allocator.free(encoded_scan_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/privacy/scans/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_scan_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/scans/" },
+            .{ .parameter = scan_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PrivacyScan).fromResponse(self.allocator, &resp);
@@ -3214,13 +3012,15 @@ pub const Client = struct {
     /// Query an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/query
     pub fn queryNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.QueryRequest) !ApiResponse(types.QueryResponses) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/query", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/query" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3231,13 +3031,15 @@ pub const Client = struct {
     /// Rename catalog resource
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rename
     pub fn renameNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RenameCatalogResourceRequest) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/rename", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/rename" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3248,13 +3050,15 @@ pub const Client = struct {
     /// list resolvers
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers
     pub fn namespaceListResolvers(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse(types.ResolverList) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverList).fromResponse(self.allocator, &resp);
@@ -3263,15 +3067,16 @@ pub const Client = struct {
     /// get resolver
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}
     pub fn namespaceGetResolver(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverSummary) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverSummary).fromResponse(self.allocator, &resp);
@@ -3280,15 +3085,16 @@ pub const Client = struct {
     /// drop resolver identity
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}
     pub fn namespaceDropResolverIdentity(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverMutationResult).fromResponse(self.allocator, &resp);
@@ -3297,15 +3103,17 @@ pub const Client = struct {
     /// list resolver redirects
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects
     pub fn namespaceListResolverRedirects(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverRedirectList) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/redirects", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/redirects" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverRedirectList).fromResponse(self.allocator, &resp);
@@ -3314,15 +3122,17 @@ pub const Client = struct {
     /// merge resolver keys
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects
     pub fn namespaceMergeResolverKeys(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, body: types.ResolverMergeRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/redirects", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/redirects" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3333,34 +3143,21 @@ pub const Client = struct {
     /// unmerge resolver key
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects/{key}
     pub fn namespaceUnmergeResolverKey(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: ?types.ResolverUnmergeRequest, params: NamespaceUnmergeResolverKeyParams) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/redirects/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/redirects/" },
+            .{ .parameter = key },
+        }, &.{
+            .{ .name = "pin_distinct", .value = params.pin_distinct },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.pin_distinct) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "pin_distinct=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
         var resp = if (json_body) |value|
@@ -3373,40 +3170,21 @@ pub const Client = struct {
     /// list resolver reviews
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews
     pub fn namespaceListResolverReviews(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, params: NamespaceListResolverReviewsParams) !ApiResponse(types.ResolverReviewPage) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/reviews", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/reviews" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverReviewPage).fromResponse(self.allocator, &resp);
     }
@@ -3414,17 +3192,18 @@ pub const Client = struct {
     /// review resolver mention
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId}
     pub fn namespaceReviewResolverMention(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, review_id: []const u8, body: types.ResolverReviewDecision) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const encoded_review_id = try httpx.PercentEncoding.encode(self.allocator, review_id);
-        defer self.allocator.free(encoded_review_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/reviews/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name, encoded_review_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/reviews/" },
+            .{ .parameter = review_id },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3435,15 +3214,17 @@ pub const Client = struct {
     /// list resolver suppressions
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions
     pub fn namespaceListResolverSuppressions(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverSuppressionList) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/suppressions", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/suppressions" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverSuppressionList).fromResponse(self.allocator, &resp);
@@ -3452,15 +3233,17 @@ pub const Client = struct {
     /// suppress resolver keys
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions
     pub fn namespaceSuppressResolverKeys(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, body: types.ResolverSuppressionRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/suppressions", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/suppressions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3471,17 +3254,18 @@ pub const Client = struct {
     /// unsuppress resolver key
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions/{key}
     pub fn namespaceUnsuppressResolverKey(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, key: []const u8, body: ?types.ResolverUnmergeRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}/suppressions/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/suppressions/" },
+            .{ .parameter = key },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -3495,15 +3279,17 @@ pub const Client = struct {
     /// set resolver namespace
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:namespace
     pub fn namespaceSetResolverNamespace(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, body: types.ResolverNamespaceRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}:namespace", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = ":namespace" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3514,15 +3300,17 @@ pub const Client = struct {
     /// render resolver key
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:render
     pub fn namespaceRenderResolverKey(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, body: types.ResolverRenderRequest) !ApiResponse(types.ResolverRenderResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}:render", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = ":render" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3533,15 +3321,17 @@ pub const Client = struct {
     /// resolve resolver query
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:resolve
     pub fn namespaceResolveResolverQuery(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, resolver_name: []const u8, body: types.ResolverResolveRequest) !ApiResponse(types.ResolverResolveResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/resolvers/{s}:resolve", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = ":resolve" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3552,13 +3342,15 @@ pub const Client = struct {
     /// Restore an explicit namespace table from backup
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/restore
     pub fn restoreNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RestoreRequest, idempotency_key: ?[]const u8) !ApiResponse(types.RestoreJob) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/restore", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/restore" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3573,13 +3365,15 @@ pub const Client = struct {
     /// Atomically replace or delete version-conditional typed rows
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/mutate
     pub fn mutateNamespaceRelationalRows(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RelationalRowMutationRequest) !ApiResponse(types.BatchResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/rows/mutate", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/rows/mutate" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3590,13 +3384,15 @@ pub const Client = struct {
     /// Query projected typed relational rows
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/query
     pub fn queryNamespaceRelationalRows(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.RelationalRowQueryRequest) !RawResponse {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/rows/query", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/rows/query" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3608,13 +3404,15 @@ pub const Client = struct {
     /// Replace a table's schema
     /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema
     pub fn updateNamespaceTableSchema(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.TableSchema, if_match: ?[]const u8) !ApiResponse(UpdateNamespaceTableSchemaResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/schema", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/schema" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3629,13 +3427,15 @@ pub const Client = struct {
     /// Patch a table's schema
     /// PATCH /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema
     pub fn patchNamespaceTableSchema(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.TableSchemaPatch, if_match: ?[]const u8) !ApiResponse(PatchNamespaceTableSchemaResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/schema", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/schema" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3650,13 +3450,15 @@ pub const Client = struct {
     /// Observe an exact namespaced validation-only schema publication
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication
     pub fn getNamespaceSchemaValidationPublication(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, x_antfly_schema_validation_token: []const u8) !ApiResponse(types.SchemaValidationStatus) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/schema/publication", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/schema/publication" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -3669,13 +3471,15 @@ pub const Client = struct {
     /// Set namespace tablespace
     /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace
     pub fn setNamespaceTableTablespace(self: *@This(), table_name: []const u8, database_name: []const u8, namespace_name: []const u8, body: types.CatalogTablespaceBindingRequest) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/tablespace", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/tablespace" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3686,13 +3490,15 @@ pub const Client = struct {
     /// Clear namespace tablespace
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace
     pub fn clearNamespaceTableTablespace(self: *@This(), table_name: []const u8, database_name: []const u8, namespace_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/tablespace", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/tablespace" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -3701,11 +3507,13 @@ pub const Client = struct {
     /// Set namespace tablespace
     /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tablespace
     pub fn setNamespaceTablespace(self: *@This(), database_name: []const u8, namespace_name: []const u8, body: types.CatalogTablespaceBindingRequest) !ApiResponse(SetNamespaceTablespaceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tablespace", .{ self.base_url, encoded_database_name, encoded_namespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tablespace" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3716,11 +3524,13 @@ pub const Client = struct {
     /// Clear namespace tablespace
     /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tablespace
     pub fn clearNamespaceTablespace(self: *@This(), database_name: []const u8, namespace_name: []const u8) !ApiResponse(ClearNamespaceTablespaceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
-        defer self.allocator.free(encoded_namespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tablespace", .{ self.base_url, encoded_database_name, encoded_namespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/namespaces/" },
+            .{ .parameter = namespace_name },
+            .{ .literal = "/tablespace" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(ClearNamespaceTablespaceResponse).fromResponse(self.allocator, &resp);
@@ -3729,9 +3539,11 @@ pub const Client = struct {
     /// Rename catalog resource
     /// POST /db/v1/databases/{databaseName}/rename
     pub fn renameDatabase(self: *@This(), database_name: []const u8, body: types.RenameCatalogResourceRequest) !ApiResponse(std.json.Value) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/rename", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/rename" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3742,9 +3554,11 @@ pub const Client = struct {
     /// Set database tablespace
     /// PUT /db/v1/databases/{databaseName}/tablespace
     pub fn setDatabaseTablespace(self: *@This(), database_name: []const u8, body: types.CatalogTablespaceBindingRequest) !ApiResponse(SetDatabaseTablespaceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/tablespace", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/tablespace" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3755,9 +3569,11 @@ pub const Client = struct {
     /// Clear database tablespace
     /// DELETE /db/v1/databases/{databaseName}/tablespace
     pub fn clearDatabaseTablespace(self: *@This(), database_name: []const u8) !ApiResponse(ClearDatabaseTablespaceResponse) {
-        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
-        defer self.allocator.free(encoded_database_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/tablespace", .{ self.base_url, encoded_database_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/databases/" },
+            .{ .parameter = database_name },
+            .{ .literal = "/tablespace" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(ClearDatabaseTablespaceResponse).fromResponse(self.allocator, &resp);
@@ -3766,7 +3582,9 @@ pub const Client = struct {
     /// Standalone evaluation endpoint
     /// POST /db/v1/eval
     pub fn evaluate(self: *@This(), body: types.EvalRequest) !ApiResponse(types.EvalResult) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/eval", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/eval" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3777,7 +3595,9 @@ pub const Client = struct {
     /// List graphs
     /// GET /db/v1/graphs
     pub fn listGraphs(self: *@This()) !ApiResponse([]const types.GraphCatalogEntry) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/graphs", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.GraphCatalogEntry).fromResponse(self.allocator, &resp);
@@ -3786,9 +3606,10 @@ pub const Client = struct {
     /// Get graph
     /// GET /db/v1/graphs/{graphName}
     pub fn getGraph(self: *@This(), graph_name: []const u8) !ApiResponse(types.GraphCatalogEntry) {
-        const encoded_graph_name = try httpx.PercentEncoding.encode(self.allocator, graph_name);
-        defer self.allocator.free(encoded_graph_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/graphs/{s}", .{ self.base_url, encoded_graph_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs/" },
+            .{ .parameter = graph_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.GraphCatalogEntry).fromResponse(self.allocator, &resp);
@@ -3797,9 +3618,10 @@ pub const Client = struct {
     /// Create graph
     /// POST /db/v1/graphs/{graphName}
     pub fn createGraph(self: *@This(), graph_name: []const u8, body: types.GraphDefinition) !ApiResponse(CreateGraphResponse) {
-        const encoded_graph_name = try httpx.PercentEncoding.encode(self.allocator, graph_name);
-        defer self.allocator.free(encoded_graph_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/graphs/{s}", .{ self.base_url, encoded_graph_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs/" },
+            .{ .parameter = graph_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3810,9 +3632,10 @@ pub const Client = struct {
     /// Update graph definition
     /// PUT /db/v1/graphs/{graphName}
     pub fn updateGraph(self: *@This(), graph_name: []const u8, body: types.GraphDefinitionUpdate) !ApiResponse(UpdateGraphResponse) {
-        const encoded_graph_name = try httpx.PercentEncoding.encode(self.allocator, graph_name);
-        defer self.allocator.free(encoded_graph_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/graphs/{s}", .{ self.base_url, encoded_graph_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs/" },
+            .{ .parameter = graph_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3823,9 +3646,10 @@ pub const Client = struct {
     /// Drop graph
     /// DELETE /db/v1/graphs/{graphName}
     pub fn dropGraph(self: *@This(), graph_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_graph_name = try httpx.PercentEncoding.encode(self.allocator, graph_name);
-        defer self.allocator.free(encoded_graph_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/graphs/{s}", .{ self.base_url, encoded_graph_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs/" },
+            .{ .parameter = graph_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -3834,9 +3658,11 @@ pub const Client = struct {
     /// Execute Cypher against a named graph
     /// POST /db/v1/graphs/{graphName}/query
     pub fn executeGraphQuery(self: *@This(), graph_name: []const u8, body: types.GraphQueryRequest) !ApiResponse(types.GraphQueryResult) {
-        const encoded_graph_name = try httpx.PercentEncoding.encode(self.allocator, graph_name);
-        defer self.allocator.free(encoded_graph_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/graphs/{s}/query", .{ self.base_url, encoded_graph_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/graphs/" },
+            .{ .parameter = graph_name },
+            .{ .literal = "/query" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3847,7 +3673,9 @@ pub const Client = struct {
     /// Perform a global query
     /// POST /db/v1/query
     pub fn globalQuery(self: *@This(), body: types.GlobalStatefulQueryRequest) !ApiResponse(types.QueryResponses) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/query", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/query" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3858,7 +3686,9 @@ pub const Client = struct {
     /// Restore multiple tables from a backup
     /// POST /db/v1/restore
     pub fn restore(self: *@This(), body: types.ClusterRestoreRequest, idempotency_key: ?[]const u8) !ApiResponse(types.RestoreJob) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/restore" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3873,48 +3703,15 @@ pub const Client = struct {
     /// List durable restore jobs
     /// GET /db/v1/restore/jobs
     pub fn listRestoreJobs(self: *@This(), params: ListRestoreJobsParams) !ApiResponse(types.RestoreJobList) {
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/restore/jobs" },
+        }, &.{
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "phase", .value = params.phase },
+            .{ .name = "scope", .value = params.scope },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.phase) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "phase=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.scope) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "scope=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJobList).fromResponse(self.allocator, &resp);
     }
@@ -3922,9 +3719,10 @@ pub const Client = struct {
     /// Get durable restore job status
     /// GET /db/v1/restore/jobs/{job_id}
     pub fn getRestoreJob(self: *@This(), job_id: []const u8) !ApiResponse(types.RestoreJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs/{s}", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/restore/jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
@@ -3933,9 +3731,10 @@ pub const Client = struct {
     /// Request cooperative restore cancellation
     /// DELETE /db/v1/restore/jobs/{job_id}
     pub fn cancelRestoreJob(self: *@This(), job_id: []const u8) !ApiResponse(types.RestoreJob) {
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/restore/jobs/{s}", .{ self.base_url, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/restore/jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
         return ApiResponse(types.RestoreJob).fromResponse(self.allocator, &resp);
@@ -3944,7 +3743,9 @@ pub const Client = struct {
     /// List secrets status
     /// GET /db/v1/secrets
     pub fn listSecrets(self: *@This()) !ApiResponse(types.SecretList) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/secrets", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/secrets" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.SecretList).fromResponse(self.allocator, &resp);
@@ -3953,9 +3754,10 @@ pub const Client = struct {
     /// Store a secret
     /// PUT /db/v1/secrets/{key}
     pub fn putSecret(self: *@This(), key: []const u8, body: types.SecretWriteRequest) !ApiResponse(types.SecretEntry) {
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/secrets/{s}", .{ self.base_url, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/secrets/" },
+            .{ .parameter = key },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3966,9 +3768,10 @@ pub const Client = struct {
     /// Delete a secret
     /// DELETE /db/v1/secrets/{key}
     pub fn deleteSecret(self: *@This(), key: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/secrets/{s}", .{ self.base_url, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/secrets/" },
+            .{ .parameter = key },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -3977,7 +3780,9 @@ pub const Client = struct {
     /// Publish or remove a durable SQL setting
     /// POST /db/v1/settings
     pub fn administerSqlSettings(self: *@This(), body: types.SqlSettingMutationRequest) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/settings", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/settings" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -3988,7 +3793,9 @@ pub const Client = struct {
     /// List saved query sources
     /// GET /db/v1/sources
     pub fn listQuerySources(self: *@This()) !ApiResponse([]const types.SavedQuerySource) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sources", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sources" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.SavedQuerySource).fromResponse(self.allocator, &resp);
@@ -3997,9 +3804,10 @@ pub const Client = struct {
     /// Get saved query source
     /// GET /db/v1/sources/{sourceName}
     pub fn getQuerySource(self: *@This(), source_name: []const u8) !ApiResponse(types.SavedQuerySource) {
-        const encoded_source_name = try httpx.PercentEncoding.encode(self.allocator, source_name);
-        defer self.allocator.free(encoded_source_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sources/{s}", .{ self.base_url, encoded_source_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sources/" },
+            .{ .parameter = source_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.SavedQuerySource).fromResponse(self.allocator, &resp);
@@ -4008,9 +3816,10 @@ pub const Client = struct {
     /// Create saved query source
     /// POST /db/v1/sources/{sourceName}
     pub fn createQuerySource(self: *@This(), source_name: []const u8, body: std.json.Value) !ApiResponse(CreateQuerySourceResponse) {
-        const encoded_source_name = try httpx.PercentEncoding.encode(self.allocator, source_name);
-        defer self.allocator.free(encoded_source_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sources/{s}", .{ self.base_url, encoded_source_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sources/" },
+            .{ .parameter = source_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4021,9 +3830,10 @@ pub const Client = struct {
     /// Drop saved query source
     /// DELETE /db/v1/sources/{sourceName}
     pub fn dropQuerySource(self: *@This(), source_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_source_name = try httpx.PercentEncoding.encode(self.allocator, source_name);
-        defer self.allocator.free(encoded_source_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sources/{s}", .{ self.base_url, encoded_source_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sources/" },
+            .{ .parameter = source_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -4032,7 +3842,9 @@ pub const Client = struct {
     /// Execute a SQL statement
     /// POST /db/v1/sql
     pub fn executeSQL(self: *@This(), body: types.SQLRequest) !ApiResponse(types.SQLResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4043,7 +3855,9 @@ pub const Client = struct {
     /// Open a durable idle HTTP SQL connection
     /// POST /db/v1/sql/connections
     pub fn openSQLConnection(self: *@This(), body: ?types.SQLConnectionOpenRequest) !ApiResponse(types.SQLConnectionResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/connections", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/connections" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -4057,9 +3871,10 @@ pub const Client = struct {
     /// Close an idle SQL connection and its prepared resources
     /// DELETE /db/v1/sql/connections/{connection_id}
     pub fn closeSQLConnection(self: *@This(), connection_id: []const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_connection_id = try httpx.PercentEncoding.encode(self.allocator, connection_id);
-        defer self.allocator.free(encoded_connection_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/connections/{s}", .{ self.base_url, encoded_connection_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/connections/" },
+            .{ .parameter = connection_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .max_response_size = 16777216 });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
@@ -4068,9 +3883,11 @@ pub const Client = struct {
     /// Receive and acknowledge committed SQL notifications
     /// POST /db/v1/sql/connections/{connection_id}/notifications
     pub fn pollSQLNotifications(self: *@This(), connection_id: []const u8, body: types.SQLNotificationPollRequest) !ApiResponse(types.SQLNotificationPage) {
-        const encoded_connection_id = try httpx.PercentEncoding.encode(self.allocator, connection_id);
-        defer self.allocator.free(encoded_connection_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/connections/{s}/notifications", .{ self.base_url, encoded_connection_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/connections/" },
+            .{ .parameter = connection_id },
+            .{ .literal = "/notifications" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4081,7 +3898,9 @@ pub const Client = struct {
     /// Observe an exact retained SQL catalog operation
     /// POST /db/v1/sql/operations/status
     pub fn getSQLCatalogOperation(self: *@This(), body: types.SQLCatalogRecoveryRequest) !ApiResponse(types.SQLCatalogOperationReceipt) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/operations/status", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/operations/status" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4092,7 +3911,9 @@ pub const Client = struct {
     /// Create a durable prepared SQL resource
     /// POST /db/v1/sql/prepared
     pub fn prepareSQL(self: *@This(), body: types.SQLPrepareRequest) !ApiResponse(types.SQLPreparedResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/prepared", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/prepared" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4103,9 +3924,10 @@ pub const Client = struct {
     /// Release a durable prepared SQL resource
     /// DELETE /db/v1/sql/prepared/{prepared_id}
     pub fn closePreparedSQL(self: *@This(), prepared_id: []const u8, x_antfly_sql_connection_id: ?[]const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_prepared_id = try httpx.PercentEncoding.encode(self.allocator, prepared_id);
-        defer self.allocator.free(encoded_prepared_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/prepared/{s}", .{ self.base_url, encoded_prepared_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/prepared/" },
+            .{ .parameter = prepared_id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -4118,9 +3940,11 @@ pub const Client = struct {
     /// Execute a durable prepared SQL resource
     /// POST /db/v1/sql/prepared/{prepared_id}/execute
     pub fn executePreparedSQL(self: *@This(), prepared_id: []const u8, body: types.SQLPreparedExecutionRequest) !ApiResponse(types.SQLResponse) {
-        const encoded_prepared_id = try httpx.PercentEncoding.encode(self.allocator, prepared_id);
-        defer self.allocator.free(encoded_prepared_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/prepared/{s}/execute", .{ self.base_url, encoded_prepared_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/sql/prepared/" },
+            .{ .parameter = prepared_id },
+            .{ .literal = "/execute" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4131,7 +3955,9 @@ pub const Client = struct {
     /// Get cluster status
     /// GET /db/v1/status
     pub fn getStatus(self: *@This()) !ApiResponse(types.ClusterStatus) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/status", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/status" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ClusterStatus).fromResponse(self.allocator, &resp);
@@ -4140,7 +3966,9 @@ pub const Client = struct {
     /// Approve a physical store-root signing identity
     /// POST /db/v1/store-roots/enroll
     pub fn enrollStoreRoot(self: *@This(), body: types.StoreRootEnrollmentRequest) !ApiResponse(types.StoreRootEnrollmentIdentity) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/store-roots/enroll", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/store-roots/enroll" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4151,7 +3979,9 @@ pub const Client = struct {
     /// Check one exact physical store-root enrollment
     /// POST /db/v1/store-roots/enrollment-status
     pub fn getStoreRootEnrollmentStatus(self: *@This(), body: types.StoreRootEnrollmentIdentity) !ApiResponse(types.StoreRootEnrollmentIdentity) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/store-roots/enrollment-status", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/store-roots/enrollment-status" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4162,48 +3992,15 @@ pub const Client = struct {
     /// List all tables
     /// GET /db/v1/tables
     pub fn listTables(self: *@This(), params: ListTablesParams) !ApiResponse([]const types.TableStatus) {
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables" },
+        }, &.{
+            .{ .name = "prefix", .value = params.prefix },
+            .{ .name = "pattern", .value = params.pattern },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "cursor", .value = params.cursor },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.prefix) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "prefix=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.pattern) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "pattern=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.TableStatus).fromResponse(self.allocator, &resp);
     }
@@ -4211,9 +4008,10 @@ pub const Client = struct {
     /// Get table details
     /// GET /db/v1/tables/{tableName}
     pub fn getTable(self: *@This(), table_name: []const u8) !ApiResponse(types.TableStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TableStatus).fromResponse(self.allocator, &resp);
@@ -4222,9 +4020,10 @@ pub const Client = struct {
     /// Create a new table
     /// POST /db/v1/tables/{tableName}
     pub fn createTable(self: *@This(), table_name: []const u8, body: types.CreateTableRequest) !ApiResponse(CreateTableResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4235,9 +4034,10 @@ pub const Client = struct {
     /// Drop a table
     /// DELETE /db/v1/tables/{tableName}
     pub fn dropTable(self: *@This(), table_name: []const u8) !ApiResponse(types.CommittedMutationOutcome) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.CommittedMutationOutcome).fromResponse(self.allocator, &resp);
@@ -4246,9 +4046,11 @@ pub const Client = struct {
     /// List table artifact enrichments
     /// GET /db/v1/tables/{tableName}/artifacts
     pub fn listArtifactEnrichments(self: *@This(), table_name: []const u8) !ApiResponse(types.TableArtifactEnrichmentList) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TableArtifactEnrichmentList).fromResponse(self.allocator, &resp);
@@ -4257,11 +4059,13 @@ pub const Client = struct {
     /// Register or replace an artifact enrichment
     /// PUT /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment
     pub fn putArtifactEnrichment(self: *@This(), table_name: []const u8, artifact_name: []const u8, body: types.EnrichmentConfig) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/enrichment", .{ self.base_url, encoded_table_name, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/enrichment" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4272,11 +4076,13 @@ pub const Client = struct {
     /// Delete an artifact enrichment
     /// DELETE /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment
     pub fn deleteArtifactEnrichment(self: *@This(), table_name: []const u8, artifact_name: []const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/enrichment", .{ self.base_url, encoded_table_name, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/enrichment" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
@@ -4285,11 +4091,13 @@ pub const Client = struct {
     /// Replace a compatible artifact model
     /// PATCH /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment
     pub fn replaceArtifactModel(self: *@This(), table_name: []const u8, artifact_name: []const u8, body: types.ArtifactModelReplacement) !ApiResponse(ReplaceArtifactModelResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/enrichment", .{ self.base_url, encoded_table_name, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/enrichment" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4300,11 +4108,13 @@ pub const Client = struct {
     /// Reprocess a derived artifact across a table range
     /// POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess
     pub fn reprocessDocumentArtifactRange(self: *@This(), table_name: []const u8, artifact_name: []const u8, body: ?types.DocumentArtifactTableReprocessRequest) !ApiResponse(types.DocumentArtifactTableReprocessResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/reprocess", .{ self.base_url, encoded_table_name, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/reprocess" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -4318,11 +4128,13 @@ pub const Client = struct {
     /// Create a derived document artifact reprocess job
     /// POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs
     pub fn startDocumentArtifactReprocessJob(self: *@This(), table_name: []const u8, artifact_name: []const u8, body: ?types.DocumentArtifactReprocessJobStartRequest) !ApiResponse(types.DocumentArtifactReprocessJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/reprocess-jobs", .{ self.base_url, encoded_table_name, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/reprocess-jobs" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -4336,13 +4148,14 @@ pub const Client = struct {
     /// Get derived document artifact reprocess job status
     /// GET /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}
     pub fn getDocumentArtifactReprocessJob(self: *@This(), table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !ApiResponse(types.DocumentArtifactReprocessJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/reprocess-jobs/{s}", .{ self.base_url, encoded_table_name, encoded_artifact_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/reprocess-jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactReprocessJob).fromResponse(self.allocator, &resp);
@@ -4351,13 +4164,15 @@ pub const Client = struct {
     /// Advance a derived document artifact reprocess job
     /// POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance
     pub fn advanceDocumentArtifactReprocessJob(self: *@This(), table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !ApiResponse(types.DocumentArtifactReprocessJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/reprocess-jobs/{s}/advance", .{ self.base_url, encoded_table_name, encoded_artifact_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/reprocess-jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/advance" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactReprocessJob).fromResponse(self.allocator, &resp);
@@ -4366,13 +4181,15 @@ pub const Client = struct {
     /// Cancel a derived document artifact reprocess job
     /// POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/cancel
     pub fn cancelDocumentArtifactReprocessJob(self: *@This(), table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !ApiResponse(types.DocumentArtifactReprocessJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/artifacts/{s}/reprocess-jobs/{s}/cancel", .{ self.base_url, encoded_table_name, encoded_artifact_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/reprocess-jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/cancel" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactReprocessJob).fromResponse(self.allocator, &resp);
@@ -4381,9 +4198,11 @@ pub const Client = struct {
     /// Backup a table
     /// POST /db/v1/tables/{tableName}/backup
     pub fn backupTable(self: *@This(), table_name: []const u8, body: types.BackupRequest) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/backup", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/backup" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4394,9 +4213,11 @@ pub const Client = struct {
     /// Perform batch inserts and deletes on a table
     /// POST /db/v1/tables/{tableName}/batch
     pub fn batchWrite(self: *@This(), table_name: []const u8, body: types.BatchRequest) !ApiResponse(BatchWriteResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/batch", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/batch" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4407,9 +4228,11 @@ pub const Client = struct {
     /// Repair version-conditional rows after failed or diagnosed constraint activation
     /// POST /db/v1/tables/{tableName}/constraints/repair
     pub fn repairRelationalConstraints(self: *@This(), table_name: []const u8, body: types.RelationalRowMutationRequest) !ApiResponse(types.BatchResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/constraints/repair", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/repair" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4420,9 +4243,11 @@ pub const Client = struct {
     /// Retire unique and foreign-key definitions safely
     /// POST /db/v1/tables/{tableName}/constraints/retire
     pub fn retireRelationalConstraints(self: *@This(), table_name: []const u8, body: types.RelationalConstraintRetirementRequest) !ApiResponse(types.RelationalConstraintRetryResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/constraints/retire", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/retire" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4433,9 +4258,11 @@ pub const Client = struct {
     /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
     /// POST /db/v1/tables/{tableName}/constraints/retry
     pub fn retryRelationalConstraints(self: *@This(), table_name: []const u8, body: types.RelationalConstraintRetryRequest) !ApiResponse(types.RelationalConstraintRetryResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/constraints/retry", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/retry" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4446,9 +4273,11 @@ pub const Client = struct {
     /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
     /// GET /db/v1/tables/{tableName}/constraints/status
     pub fn getRelationalConstraintStatus(self: *@This(), table_name: []const u8) !ApiResponse(types.RelationalConstraintStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/constraints/status", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/constraints/status" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.RelationalConstraintStatus).fromResponse(self.allocator, &resp);
@@ -4457,50 +4286,17 @@ pub const Client = struct {
     /// listCurationProposals
     /// GET /db/v1/tables/{tableName}/curation/proposals
     pub fn listCurationProposals(self: *@This(), table_name: []const u8, params: ListCurationProposalsParams) !ApiResponse(types.CurationProposalPage) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/curation/proposals", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals" },
+        }, &.{
+            .{ .name = "state", .value = params.state },
+            .{ .name = "action", .value = params.action },
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.state) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "state=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.action) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "action=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.CurationProposalPage).fromResponse(self.allocator, &resp);
     }
@@ -4508,9 +4304,11 @@ pub const Client = struct {
     /// proposeCuration
     /// POST /db/v1/tables/{tableName}/curation/proposals
     pub fn proposeCuration(self: *@This(), table_name: []const u8, body: types.CurationProposalRequest) !ApiResponse(types.CurationProposal) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/curation/proposals", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4521,11 +4319,12 @@ pub const Client = struct {
     /// getCurationProposal
     /// GET /db/v1/tables/{tableName}/curation/proposals/{proposalId}
     pub fn getCurationProposal(self: *@This(), table_name: []const u8, proposal_id: []const u8) !ApiResponse(types.CurationProposal) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_proposal_id = try httpx.PercentEncoding.encode(self.allocator, proposal_id);
-        defer self.allocator.free(encoded_proposal_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/curation/proposals/{s}", .{ self.base_url, encoded_table_name, encoded_proposal_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals/" },
+            .{ .parameter = proposal_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.CurationProposal).fromResponse(self.allocator, &resp);
@@ -4534,11 +4333,13 @@ pub const Client = struct {
     /// acceptCurationProposal
     /// POST /db/v1/tables/{tableName}/curation/proposals/{proposalId}:accept
     pub fn acceptCurationProposal(self: *@This(), table_name: []const u8, proposal_id: []const u8, body: types.CurationProposalDecisionRequest) !ApiResponse(types.CurationProposalDecisionResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_proposal_id = try httpx.PercentEncoding.encode(self.allocator, proposal_id);
-        defer self.allocator.free(encoded_proposal_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/curation/proposals/{s}:accept", .{ self.base_url, encoded_table_name, encoded_proposal_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals/" },
+            .{ .parameter = proposal_id },
+            .{ .literal = ":accept" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4549,11 +4350,13 @@ pub const Client = struct {
     /// rejectCurationProposal
     /// POST /db/v1/tables/{tableName}/curation/proposals/{proposalId}:reject
     pub fn rejectCurationProposal(self: *@This(), table_name: []const u8, proposal_id: []const u8, body: types.CurationProposalDecisionRequest) !ApiResponse(types.CurationProposalDecisionResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_proposal_id = try httpx.PercentEncoding.encode(self.allocator, proposal_id);
-        defer self.allocator.free(encoded_proposal_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/curation/proposals/{s}:reject", .{ self.base_url, encoded_table_name, encoded_proposal_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/curation/proposals/" },
+            .{ .parameter = proposal_id },
+            .{ .literal = ":reject" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4564,9 +4367,11 @@ pub const Client = struct {
     /// Find generated artifacts that consumed a source document
     /// POST /db/v1/tables/{tableName}/dependencies/impact
     pub fn analyzeDependencyImpact(self: *@This(), table_name: []const u8, body: types.DependencyImpactRequest) !ApiResponse(types.DependencyImpactResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/dependencies/impact", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/dependencies/impact" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4577,9 +4382,11 @@ pub const Client = struct {
     /// Adopt stored write destinations with the current credential
     /// POST /db/v1/tables/{tableName}/destination-authorization
     pub fn reauthorizeTableDestinations(self: *@This(), table_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/destination-authorization", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/destination-authorization" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -4588,9 +4395,11 @@ pub const Client = struct {
     /// Scan documents in a table within a key range
     /// POST /db/v1/tables/{tableName}/documents
     pub fn scanKeys(self: *@This(), table_name: []const u8, body: ?types.ScanKeysRequest) !RawResponse {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -4605,52 +4414,18 @@ pub const Client = struct {
     /// Retrieve a document by key
     /// GET /db/v1/tables/{tableName}/documents/{key}
     pub fn lookupKey(self: *@This(), table_name: []const u8, key: []const u8, params: LookupKeyParams) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents/{s}", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents/" },
+            .{ .parameter = key },
+        }, &.{
+            .{ .name = "fields", .value = params.fields },
+            .{ .name = "artifact_view", .value = params.artifact_view },
+            .{ .name = "consistency", .value = params.consistency },
+            .{ .name = "decrypt", .value = params.decrypt },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.fields) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "fields=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.artifact_view) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "artifact_view=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.consistency) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "consistency=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.decrypt) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "decrypt=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
     }
@@ -4658,28 +4433,16 @@ pub const Client = struct {
     /// List derived document artifact manifests
     /// GET /db/v1/tables/{tableName}/documents/{key}/artifacts
     pub fn listDocumentArtifactManifests(self: *@This(), table_name: []const u8, key: []const u8, params: ListDocumentArtifactManifestsParams) !ApiResponse(types.DocumentArtifactManifestList) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents/{s}/artifacts", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents/" },
+            .{ .parameter = key },
+            .{ .literal = "/artifacts" },
+        }, &.{
+            .{ .name = "detail", .value = params.detail },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.detail) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "detail=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactManifestList).fromResponse(self.allocator, &resp);
     }
@@ -4687,30 +4450,17 @@ pub const Client = struct {
     /// Inspect a derived document artifact manifest
     /// GET /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}
     pub fn getDocumentArtifactManifest(self: *@This(), table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetDocumentArtifactManifestParams) !ApiResponse(types.DocumentArtifactManifest) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents/{s}/artifacts/{s}", .{ self.base_url, encoded_table_name, encoded_key, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents/" },
+            .{ .parameter = key },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+        }, &.{
+            .{ .name = "detail", .value = params.detail },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.detail) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "detail=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactManifest).fromResponse(self.allocator, &resp);
     }
@@ -4718,38 +4468,19 @@ pub const Client = struct {
     /// Inspect an artifact's context dependencies and freshness
     /// GET /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies
     pub fn getArtifactDependencies(self: *@This(), table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetArtifactDependenciesParams) !ApiResponse(types.ArtifactDependencies) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents/{s}/artifacts/{s}/dependencies", .{ self.base_url, encoded_table_name, encoded_key, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents/" },
+            .{ .parameter = key },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/dependencies" },
+        }, &.{
+            .{ .name = "freshness", .value = params.freshness },
+            .{ .name = "wait_timeout_ms", .value = params.wait_timeout_ms },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.freshness) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "freshness=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.wait_timeout_ms) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "wait_timeout_ms=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ArtifactDependencies).fromResponse(self.allocator, &resp);
     }
@@ -4757,13 +4488,15 @@ pub const Client = struct {
     /// Reprocess a derived artifact
     /// POST /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess
     pub fn reprocessDocumentArtifact(self: *@This(), table_name: []const u8, key: []const u8, artifact_name: []const u8) !ApiResponse(types.DocumentArtifactReprocessResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
-        defer self.allocator.free(encoded_artifact_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents/{s}/artifacts/{s}/reprocess", .{ self.base_url, encoded_table_name, encoded_key, encoded_artifact_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/documents/" },
+            .{ .parameter = key },
+            .{ .literal = "/artifacts/" },
+            .{ .parameter = artifact_name },
+            .{ .literal = "/reprocess" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactReprocessResponse).fromResponse(self.allocator, &resp);
@@ -4772,9 +4505,11 @@ pub const Client = struct {
     /// Count enrichment outputs by origin
     /// POST /db/v1/tables/{tableName}/enrichments/counts
     pub fn countEnrichmentOutputs(self: *@This(), table_name: []const u8, body: ?types.EnrichmentCountsRequest) !ApiResponse(types.EnrichmentCounts) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/enrichments/counts", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/enrichments/counts" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -4788,36 +4523,17 @@ pub const Client = struct {
     /// List a bounded page of entity consumer replay progress
     /// GET /db/v1/tables/{tableName}/entities/{key}/progress
     pub fn listEntityResolverProgress(self: *@This(), table_name: []const u8, key: []const u8, params: ListEntityResolverProgressParams) !ApiResponse(types.EntityConsumerProgressPage) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}/progress", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = "/progress" },
+        }, &.{
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "cursor", .value = params.cursor },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.EntityConsumerProgressPage).fromResponse(self.allocator, &resp);
     }
@@ -4825,11 +4541,13 @@ pub const Client = struct {
     /// list entity resolver state
     /// GET /db/v1/tables/{tableName}/entities/{key}/redirects
     pub fn listEntityResolverState(self: *@This(), table_name: []const u8, key: []const u8) !ApiResponse(types.EntityCurationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}/redirects", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = "/redirects" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.EntityCurationResult).fromResponse(self.allocator, &resp);
@@ -4838,11 +4556,13 @@ pub const Client = struct {
     /// pinEntitiesDistinct
     /// POST /db/v1/tables/{tableName}/entities/{key}:distinct
     pub fn pinEntitiesDistinct(self: *@This(), table_name: []const u8, key: []const u8, body: types.EntityDistinctRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}:distinct", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":distinct" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4853,11 +4573,13 @@ pub const Client = struct {
     /// merge entity
     /// POST /db/v1/tables/{tableName}/entities/{key}:merge
     pub fn mergeEntity(self: *@This(), table_name: []const u8, key: []const u8, body: types.EntityMergeRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}:merge", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":merge" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4868,11 +4590,13 @@ pub const Client = struct {
     /// suppress entity
     /// POST /db/v1/tables/{tableName}/entities/{key}:suppress
     pub fn suppressEntity(self: *@This(), table_name: []const u8, key: []const u8, body: types.EntitySuppressRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}:suppress", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":suppress" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4883,11 +4607,13 @@ pub const Client = struct {
     /// unmerge entity
     /// POST /db/v1/tables/{tableName}/entities/{key}:unmerge
     pub fn unmergeEntity(self: *@This(), table_name: []const u8, key: []const u8, body: types.ResolverUnmergeRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}:unmerge", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":unmerge" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4898,11 +4624,13 @@ pub const Client = struct {
     /// unsuppress entity
     /// POST /db/v1/tables/{tableName}/entities/{key}:unsuppress
     pub fn unsuppressEntity(self: *@This(), table_name: []const u8, key: []const u8, body: types.ResolverUnmergeRequest) !ApiResponse(types.EntityCurationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/entities/{s}:unsuppress", .{ self.base_url, encoded_table_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/entities/" },
+            .{ .parameter = key },
+            .{ .literal = ":unsuppress" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4913,11 +4641,12 @@ pub const Client = struct {
     /// Inspect an index alias
     /// GET /db/v1/tables/{tableName}/index-aliases/{aliasName}
     pub fn getTableIndexAlias(self: *@This(), table_name: []const u8, alias_name: []const u8) !ApiResponse(types.IndexAlias) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
-        defer self.allocator.free(encoded_alias_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_table_name, encoded_alias_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/index-aliases/" },
+            .{ .parameter = alias_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.IndexAlias).fromResponse(self.allocator, &resp);
@@ -4926,11 +4655,12 @@ pub const Client = struct {
     /// Atomically create or swap an index alias
     /// PUT /db/v1/tables/{tableName}/index-aliases/{aliasName}
     pub fn putTableIndexAlias(self: *@This(), table_name: []const u8, alias_name: []const u8, body: types.IndexAliasRequest) !ApiResponse(types.IndexAlias) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
-        defer self.allocator.free(encoded_alias_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_table_name, encoded_alias_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/index-aliases/" },
+            .{ .parameter = alias_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4941,11 +4671,12 @@ pub const Client = struct {
     /// Conditionally delete an index alias
     /// DELETE /db/v1/tables/{tableName}/index-aliases/{aliasName}
     pub fn deleteTableIndexAlias(self: *@This(), table_name: []const u8, alias_name: []const u8, if_match: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
-        defer self.allocator.free(encoded_alias_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_table_name, encoded_alias_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/index-aliases/" },
+            .{ .parameter = alias_name },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -4958,9 +4689,11 @@ pub const Client = struct {
     /// List all indexes for a table
     /// GET /db/v1/tables/{tableName}/indexes
     pub fn listIndexes(self: *@This(), table_name: []const u8) !ApiResponse([]const types.IndexStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.IndexStatus).fromResponse(self.allocator, &resp);
@@ -4969,11 +4702,12 @@ pub const Client = struct {
     /// Get index details
     /// GET /db/v1/tables/{tableName}/indexes/{indexName}
     pub fn getIndex(self: *@This(), table_name: []const u8, index_name: []const u8) !ApiResponse(types.IndexStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}", .{ self.base_url, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.IndexStatus).fromResponse(self.allocator, &resp);
@@ -4982,11 +4716,12 @@ pub const Client = struct {
     /// Add an index to a table
     /// POST /db/v1/tables/{tableName}/indexes/{indexName}
     pub fn createIndex(self: *@This(), table_name: []const u8, index_name: []const u8, body: types.CreateIndexRequest) !ApiResponse(types.CreatedIndex) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}", .{ self.base_url, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -4997,11 +4732,12 @@ pub const Client = struct {
     /// Drop an index from a table
     /// DELETE /db/v1/tables/{tableName}/indexes/{indexName}
     pub fn dropIndex(self: *@This(), table_name: []const u8, index_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}", .{ self.base_url, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -5010,15 +4746,16 @@ pub const Client = struct {
     /// Execute a graph metric operational action
     /// POST /db/v1/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}
     pub fn executeGraphMetricAction(self: *@This(), table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8) !ApiResponse(types.GraphMetricActionResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const encoded_metric_name = try httpx.PercentEncoding.encode(self.allocator, metric_name);
-        defer self.allocator.free(encoded_metric_name);
-        const encoded_action = try httpx.PercentEncoding.encode(self.allocator, action);
-        defer self.allocator.free(encoded_action);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}/graph-metrics/{s}:{s}", .{ self.base_url, encoded_table_name, encoded_index_name, encoded_metric_name, encoded_action });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/graph-metrics/" },
+            .{ .parameter = metric_name },
+            .{ .literal = ":" },
+            .{ .parameter = action },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.GraphMetricActionResponse).fromResponse(self.allocator, &resp);
@@ -5027,11 +4764,13 @@ pub const Client = struct {
     /// Observe an exact index publication
     /// GET /db/v1/tables/{tableName}/indexes/{indexName}/publication
     pub fn getIndexPublication(self: *@This(), table_name: []const u8, index_name: []const u8, x_antfly_index_publication_token: []const u8) !ApiResponse(types.IndexPublicationStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}/publication", .{ self.base_url, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/publication" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -5044,11 +4783,13 @@ pub const Client = struct {
     /// Repair an index generation
     /// POST /db/v1/tables/{tableName}/indexes/{indexName}/repair
     pub fn repairIndex(self: *@This(), table_name: []const u8, index_name: []const u8, body: types.IndexMaintenanceRequest) !ApiResponse(types.IndexMaintenanceResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}/repair", .{ self.base_url, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/repair" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5059,11 +4800,13 @@ pub const Client = struct {
     /// Retry a failed index build
     /// POST /db/v1/tables/{tableName}/indexes/{indexName}/retry
     pub fn retryIndex(self: *@This(), table_name: []const u8, index_name: []const u8, body: types.IndexMaintenanceRequest) !ApiResponse(types.IndexMaintenanceResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
-        defer self.allocator.free(encoded_index_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}/retry", .{ self.base_url, encoded_table_name, encoded_index_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/indexes/" },
+            .{ .parameter = index_name },
+            .{ .literal = "/retry" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5074,9 +4817,11 @@ pub const Client = struct {
     /// getLakeCatalog
     /// GET /db/v1/tables/{tableName}/lake/catalog
     pub fn getLakeCatalog(self: *@This(), table_name: []const u8) !ApiResponse(types.LakeCatalogResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/lake/catalog", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/lake/catalog" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.LakeCatalogResponse).fromResponse(self.allocator, &resp);
@@ -5085,9 +4830,11 @@ pub const Client = struct {
     /// initializeLakeCatalog
     /// POST /db/v1/tables/{tableName}/lake/catalog
     pub fn initializeLakeCatalog(self: *@This(), table_name: []const u8, body: types.LakeCatalogCreateRequest) !ApiResponse(types.LakeCatalogResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/lake/catalog", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/lake/catalog" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5098,9 +4845,11 @@ pub const Client = struct {
     /// ingestLakeChanges
     /// POST /db/v1/tables/{tableName}/lake/changes
     pub fn ingestLakeChanges(self: *@This(), table_name: []const u8, body: std.json.Value) !ApiResponse(std.json.Value) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/lake/changes", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/lake/changes" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5111,9 +4860,11 @@ pub const Client = struct {
     /// commitLakeCatalog
     /// POST /db/v1/tables/{tableName}/lake/commits
     pub fn commitLakeCatalog(self: *@This(), table_name: []const u8, body: types.LakeCatalogCommitRequest) !ApiResponse(types.LakeCatalogResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/lake/commits", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/lake/commits" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5124,26 +4875,15 @@ pub const Client = struct {
     /// getLakeCommitOutcome
     /// GET /db/v1/tables/{tableName}/lake/commits/{commitId}
     pub fn getLakeCommitOutcome(self: *@This(), table_name: []const u8, commit_id: []const u8, params: GetLakeCommitOutcomeParams) !ApiResponse(types.LakeCatalogResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_commit_id = try httpx.PercentEncoding.encode(self.allocator, commit_id);
-        defer self.allocator.free(encoded_commit_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/lake/commits/{s}", .{ self.base_url, encoded_table_name, encoded_commit_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/lake/commits/" },
+            .{ .parameter = commit_id },
+        }, &.{
+            .{ .name = "request_hash", .value = params.request_hash },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        const encoded_query_value_request_hash = try httpx.PercentEncoding.encode(self.allocator, params.request_hash);
-        defer self.allocator.free(encoded_query_value_request_hash);
-        try query_buf.appendSlice(self.allocator, &.{sep});
-        try query_buf.appendSlice(self.allocator, "request_hash=");
-        try query_buf.appendSlice(self.allocator, encoded_query_value_request_hash);
-        sep = '&';
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.LakeCatalogResponse).fromResponse(self.allocator, &resp);
     }
@@ -5151,9 +4891,11 @@ pub const Client = struct {
     /// Maintain a writable Iceberg table
     /// POST /db/v1/tables/{tableName}/lake/maintenance
     pub fn maintainLakeTable(self: *@This(), table_name: []const u8, body: std.json.Value) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/lake/maintenance", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/lake/maintenance" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5164,9 +4906,11 @@ pub const Client = struct {
     /// Synchronize data from external sources (Shopify, Postgres, S3) using a linear merge
     /// POST /db/v1/tables/{tableName}/merge
     pub fn linearMerge(self: *@This(), table_name: []const u8, body: types.LinearMergeRequest) !ApiResponse(types.LinearMergeResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/merge", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/merge" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5177,9 +4921,11 @@ pub const Client = struct {
     /// Read table privacy policy and coverage
     /// GET /db/v1/tables/{tableName}/privacy
     pub fn getTablePrivacy(self: *@This(), table_name: []const u8) !ApiResponse(types.PrivacyStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PrivacyStatus).fromResponse(self.allocator, &resp);
@@ -5188,9 +4934,11 @@ pub const Client = struct {
     /// Apply table privacy policy
     /// PUT /db/v1/tables/{tableName}/privacy
     pub fn putTablePrivacy(self: *@This(), table_name: []const u8, body: types.PrivacyPolicy, if_match: ?[]const u8) !ApiResponse(types.PrivacyStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5205,66 +4953,19 @@ pub const Client = struct {
     /// List current privacy findings
     /// GET /db/v1/tables/{tableName}/privacy/findings
     pub fn listTablePrivacyFindings(self: *@This(), table_name: []const u8, params: ListTablePrivacyFindingsParams) !ApiResponse(types.PrivacyFindingsPage) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy/findings", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/findings" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "document", .value = params.document },
+            .{ .name = "field", .value = params.field },
+            .{ .name = "category", .value = params.category },
+            .{ .name = "policy_version", .value = params.policy_version },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.document) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "document=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.field) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "field=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.category) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "category=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.policy_version) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "policy_version=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PrivacyFindingsPage).fromResponse(self.allocator, &resp);
     }
@@ -5272,9 +4973,11 @@ pub const Client = struct {
     /// List current privacy findings with body filters
     /// POST /db/v1/tables/{tableName}/privacy/findings
     pub fn queryTablePrivacyFindings(self: *@This(), table_name: []const u8, body: types.PrivacyFindingsRequest) !ApiResponse(types.PrivacyFindingsPage) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy/findings", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/findings" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5285,9 +4988,11 @@ pub const Client = struct {
     /// Inspect a bounded sample without saving the policy
     /// POST /db/v1/tables/{tableName}/privacy/preview
     pub fn previewTablePrivacy(self: *@This(), table_name: []const u8, body: types.PrivacyPreviewRequest) !ApiResponse(types.PrivacyPreview) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy/preview", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/preview" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5298,9 +5003,11 @@ pub const Client = struct {
     /// Start a durable privacy rescan
     /// POST /db/v1/tables/{tableName}/privacy/scans
     pub fn startTablePrivacyScan(self: *@This(), table_name: []const u8, body: types.PrivacyScanRequest) !ApiResponse(types.PrivacyScan) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy/scans", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/scans" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5311,11 +5018,12 @@ pub const Client = struct {
     /// Read privacy scan progress
     /// GET /db/v1/tables/{tableName}/privacy/scans/{scanId}
     pub fn getTablePrivacyScan(self: *@This(), table_name: []const u8, scan_id: []const u8) !ApiResponse(types.PrivacyScan) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_scan_id = try httpx.PercentEncoding.encode(self.allocator, scan_id);
-        defer self.allocator.free(encoded_scan_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/privacy/scans/{s}", .{ self.base_url, encoded_table_name, encoded_scan_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/privacy/scans/" },
+            .{ .parameter = scan_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PrivacyScan).fromResponse(self.allocator, &resp);
@@ -5324,9 +5032,11 @@ pub const Client = struct {
     /// Query a specific table
     /// POST /db/v1/tables/{tableName}/query
     pub fn queryTable(self: *@This(), table_name: []const u8, body: types.QueryRequest) !ApiResponse(types.QueryResponses) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/query", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/query" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5337,9 +5047,11 @@ pub const Client = struct {
     /// Start a durable index control job
     /// POST /db/v1/tables/{tableName}/repair/control-jobs
     pub fn startTableRepairControlJob(self: *@This(), table_name: []const u8, body: types.TableRepairControlJobStartRequest) !ApiResponse(types.TableRepairJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/control-jobs", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/control-jobs" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5350,9 +5062,11 @@ pub const Client = struct {
     /// List table repair issues
     /// POST /db/v1/tables/{tableName}/repair/issues
     pub fn listTableRepairIssues(self: *@This(), table_name: []const u8, body: ?types.RepairIssueListRequest) !ApiResponse(types.TableRepairIssueList) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/issues", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/issues" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -5366,9 +5080,11 @@ pub const Client = struct {
     /// Start a durable table repair job
     /// POST /db/v1/tables/{tableName}/repair/jobs
     pub fn startTableRepairJob(self: *@This(), table_name: []const u8, body: ?types.TableRepairJobStartRequest) !ApiResponse(types.TableRepairJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/jobs", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/jobs" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -5382,11 +5098,12 @@ pub const Client = struct {
     /// Get a table repair job
     /// GET /db/v1/tables/{tableName}/repair/jobs/{jobId}
     pub fn getTableRepairJob(self: *@This(), table_name: []const u8, job_id: []const u8) !ApiResponse(types.TableRepairJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/jobs/{s}", .{ self.base_url, encoded_table_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/jobs/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TableRepairJob).fromResponse(self.allocator, &resp);
@@ -5395,11 +5112,13 @@ pub const Client = struct {
     /// Advance a table repair job
     /// POST /db/v1/tables/{tableName}/repair/jobs/{jobId}/advance
     pub fn advanceTableRepairJob(self: *@This(), table_name: []const u8, job_id: []const u8) !ApiResponse(types.TableRepairJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/jobs/{s}/advance", .{ self.base_url, encoded_table_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/advance" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TableRepairJob).fromResponse(self.allocator, &resp);
@@ -5408,11 +5127,13 @@ pub const Client = struct {
     /// Cancel a table repair job
     /// POST /db/v1/tables/{tableName}/repair/jobs/{jobId}/cancel
     pub fn cancelTableRepairJob(self: *@This(), table_name: []const u8, job_id: []const u8) !ApiResponse(types.TableRepairJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/jobs/{s}/cancel", .{ self.base_url, encoded_table_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/jobs/" },
+            .{ .parameter = job_id },
+            .{ .literal = "/cancel" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TableRepairJob).fromResponse(self.allocator, &resp);
@@ -5421,9 +5142,11 @@ pub const Client = struct {
     /// Run a bounded table repair pass
     /// POST /db/v1/tables/{tableName}/repair/run
     pub fn runTableRepair(self: *@This(), table_name: []const u8, body: ?types.RepairRunRequest) !ApiResponse(types.TableRepairRunResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/repair/run", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/repair/run" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -5437,9 +5160,11 @@ pub const Client = struct {
     /// list resolvers
     /// GET /db/v1/tables/{tableName}/resolvers
     pub fn listResolvers(self: *@This(), table_name: []const u8) !ApiResponse(types.ResolverList) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverList).fromResponse(self.allocator, &resp);
@@ -5448,11 +5173,12 @@ pub const Client = struct {
     /// get resolver
     /// GET /db/v1/tables/{tableName}/resolvers/{resolverName}
     pub fn getResolver(self: *@This(), table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverSummary) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverSummary).fromResponse(self.allocator, &resp);
@@ -5461,11 +5187,12 @@ pub const Client = struct {
     /// drop resolver identity
     /// DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}
     pub fn dropResolverIdentity(self: *@This(), table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverMutationResult).fromResponse(self.allocator, &resp);
@@ -5474,11 +5201,13 @@ pub const Client = struct {
     /// list resolver redirects
     /// GET /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects
     pub fn listResolverRedirects(self: *@This(), table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverRedirectList) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/redirects", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/redirects" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverRedirectList).fromResponse(self.allocator, &resp);
@@ -5487,11 +5216,13 @@ pub const Client = struct {
     /// merge resolver keys
     /// POST /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects
     pub fn mergeResolverKeys(self: *@This(), table_name: []const u8, resolver_name: []const u8, body: types.ResolverMergeRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/redirects", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/redirects" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5502,30 +5233,17 @@ pub const Client = struct {
     /// unmerge resolver key
     /// DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects/{key}
     pub fn unmergeResolverKey(self: *@This(), table_name: []const u8, resolver_name: []const u8, key: []const u8, body: ?types.ResolverUnmergeRequest, params: UnmergeResolverKeyParams) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/redirects/{s}", .{ self.base_url, encoded_table_name, encoded_resolver_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/redirects/" },
+            .{ .parameter = key },
+        }, &.{
+            .{ .name = "pin_distinct", .value = params.pin_distinct },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.pin_distinct) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "pin_distinct=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
         var resp = if (json_body) |value|
@@ -5538,36 +5256,17 @@ pub const Client = struct {
     /// list resolver reviews
     /// GET /db/v1/tables/{tableName}/resolvers/{resolverName}/reviews
     pub fn listResolverReviews(self: *@This(), table_name: []const u8, resolver_name: []const u8, params: ListResolverReviewsParams) !ApiResponse(types.ResolverReviewPage) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/reviews", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/reviews" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverReviewPage).fromResponse(self.allocator, &resp);
     }
@@ -5575,13 +5274,14 @@ pub const Client = struct {
     /// review resolver mention
     /// POST /db/v1/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId}
     pub fn reviewResolverMention(self: *@This(), table_name: []const u8, resolver_name: []const u8, review_id: []const u8, body: types.ResolverReviewDecision) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const encoded_review_id = try httpx.PercentEncoding.encode(self.allocator, review_id);
-        defer self.allocator.free(encoded_review_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/reviews/{s}", .{ self.base_url, encoded_table_name, encoded_resolver_name, encoded_review_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/reviews/" },
+            .{ .parameter = review_id },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5592,11 +5292,13 @@ pub const Client = struct {
     /// list resolver suppressions
     /// GET /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions
     pub fn listResolverSuppressions(self: *@This(), table_name: []const u8, resolver_name: []const u8) !ApiResponse(types.ResolverSuppressionList) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/suppressions", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/suppressions" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ResolverSuppressionList).fromResponse(self.allocator, &resp);
@@ -5605,11 +5307,13 @@ pub const Client = struct {
     /// suppress resolver keys
     /// POST /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions
     pub fn suppressResolverKeys(self: *@This(), table_name: []const u8, resolver_name: []const u8, body: types.ResolverSuppressionRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/suppressions", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/suppressions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5620,13 +5324,14 @@ pub const Client = struct {
     /// unsuppress resolver key
     /// DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions/{key}
     pub fn unsuppressResolverKey(self: *@This(), table_name: []const u8, resolver_name: []const u8, key: []const u8, body: ?types.ResolverUnmergeRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
-        defer self.allocator.free(encoded_key);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}/suppressions/{s}", .{ self.base_url, encoded_table_name, encoded_resolver_name, encoded_key });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = "/suppressions/" },
+            .{ .parameter = key },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -5640,11 +5345,13 @@ pub const Client = struct {
     /// set resolver namespace
     /// POST /db/v1/tables/{tableName}/resolvers/{resolverName}:namespace
     pub fn setResolverNamespace(self: *@This(), table_name: []const u8, resolver_name: []const u8, body: types.ResolverNamespaceRequest) !ApiResponse(types.ResolverMutationResult) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}:namespace", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = ":namespace" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5655,11 +5362,13 @@ pub const Client = struct {
     /// render resolver key
     /// POST /db/v1/tables/{tableName}/resolvers/{resolverName}:render
     pub fn renderResolverKey(self: *@This(), table_name: []const u8, resolver_name: []const u8, body: types.ResolverRenderRequest) !ApiResponse(types.ResolverRenderResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}:render", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = ":render" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5670,11 +5379,13 @@ pub const Client = struct {
     /// resolve resolver query
     /// POST /db/v1/tables/{tableName}/resolvers/{resolverName}:resolve
     pub fn resolveResolverQuery(self: *@This(), table_name: []const u8, resolver_name: []const u8, body: types.ResolverResolveRequest) !ApiResponse(types.ResolverResolveResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_resolver_name = try httpx.PercentEncoding.encode(self.allocator, resolver_name);
-        defer self.allocator.free(encoded_resolver_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/resolvers/{s}:resolve", .{ self.base_url, encoded_table_name, encoded_resolver_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/resolvers/" },
+            .{ .parameter = resolver_name },
+            .{ .literal = ":resolve" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5685,9 +5396,11 @@ pub const Client = struct {
     /// Restore a table from backup
     /// POST /db/v1/tables/{tableName}/restore
     pub fn restoreTable(self: *@This(), table_name: []const u8, body: types.RestoreRequest, idempotency_key: ?[]const u8) !ApiResponse(types.RestoreJob) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/restore", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/restore" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5702,9 +5415,11 @@ pub const Client = struct {
     /// Atomically replace or delete version-conditional typed rows
     /// POST /db/v1/tables/{tableName}/rows/mutate
     pub fn mutateRelationalRows(self: *@This(), table_name: []const u8, body: types.RelationalRowMutationRequest) !ApiResponse(types.BatchResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/rows/mutate", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/rows/mutate" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5715,9 +5430,11 @@ pub const Client = struct {
     /// Query projected typed relational rows
     /// POST /db/v1/tables/{tableName}/rows/query
     pub fn queryRelationalRows(self: *@This(), table_name: []const u8, body: types.RelationalRowQueryRequest) !RawResponse {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/rows/query", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/rows/query" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5729,26 +5446,14 @@ pub const Client = struct {
     /// Replace a table's schema
     /// PUT /db/v1/tables/{tableName}/schema
     pub fn updateSchema(self: *@This(), table_name: []const u8, body: types.TableSchema, idempotency_key: ?[]const u8, if_match: ?[]const u8, params: UpdateSchemaParams) !ApiResponse(UpdateSchemaResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/schema", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/schema" },
+        }, &.{
+            .{ .name = "rewrite", .value = params.rewrite },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.rewrite) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "rewrite=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
@@ -5763,26 +5468,14 @@ pub const Client = struct {
     /// Patch a table's schema
     /// PATCH /db/v1/tables/{tableName}/schema
     pub fn patchSchema(self: *@This(), table_name: []const u8, body: types.TableSchemaPatch, idempotency_key: ?[]const u8, if_match: ?[]const u8, params: PatchSchemaParams) !ApiResponse(PatchSchemaResponse) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/schema", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/schema" },
+        }, &.{
+            .{ .name = "rewrite", .value = params.rewrite },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.rewrite) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "rewrite=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
@@ -5797,9 +5490,11 @@ pub const Client = struct {
     /// Observe an exact validation-only schema publication
     /// GET /db/v1/tables/{tableName}/schema/publication
     pub fn getSchemaValidationPublication(self: *@This(), table_name: []const u8, x_antfly_schema_validation_token: []const u8) !ApiResponse(types.SchemaValidationStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/schema/publication", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/schema/publication" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -5812,9 +5507,11 @@ pub const Client = struct {
     /// Read managed-source configuration, progress, and destination capabilities
     /// GET /db/v1/tables/{tableName}/sources/managed
     pub fn getManagedSources(self: *@This(), table_name: []const u8) !ApiResponse(types.ManagedSourceStatus) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/sources/managed", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/sources/managed" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.ManagedSourceStatus).fromResponse(self.allocator, &resp);
@@ -5823,9 +5520,11 @@ pub const Client = struct {
     /// Replace managed-source configuration using the current table ID and source hash
     /// POST /db/v1/tables/{tableName}/sources/managed
     pub fn replaceManagedSources(self: *@This(), table_name: []const u8, body: types.ManagedSourceReplacement) !ApiResponse(types.ManagedSourceConfigured) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/sources/managed", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/sources/managed" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5836,9 +5535,11 @@ pub const Client = struct {
     /// Create or resume a table storage migration job
     /// POST /db/v1/tables/{tableName}/storage/migrations
     pub fn createTableStorageMigration(self: *@This(), table_name: []const u8, body: std.json.Value) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/storage/migrations", .{ self.base_url, encoded_table_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/storage/migrations" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5849,11 +5550,12 @@ pub const Client = struct {
     /// Read a table storage migration receipt
     /// GET /db/v1/tables/{tableName}/storage/migrations/{jobId}
     pub fn getTableStorageMigration(self: *@This(), table_name: []const u8, job_id: []const u8) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/storage/migrations/{s}", .{ self.base_url, encoded_table_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/storage/migrations/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
@@ -5862,11 +5564,12 @@ pub const Client = struct {
     /// Advance, publish or cancel a table storage migration job
     /// POST /db/v1/tables/{tableName}/storage/migrations/{jobId}
     pub fn advanceTableStorageMigration(self: *@This(), table_name: []const u8, job_id: []const u8, body: std.json.Value) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
-        defer self.allocator.free(encoded_table_name);
-        const encoded_job_id = try httpx.PercentEncoding.encode(self.allocator, job_id);
-        defer self.allocator.free(encoded_job_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/storage/migrations/{s}", .{ self.base_url, encoded_table_name, encoded_job_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tables/" },
+            .{ .parameter = table_name },
+            .{ .literal = "/storage/migrations/" },
+            .{ .parameter = job_id },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5877,7 +5580,9 @@ pub const Client = struct {
     /// List tablespaces
     /// GET /db/v1/tablespaces
     pub fn listTablespaces(self: *@This()) !ApiResponse([]const types.TablespaceCatalogRecord) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tablespaces", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tablespaces" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.TablespaceCatalogRecord).fromResponse(self.allocator, &resp);
@@ -5886,9 +5591,10 @@ pub const Client = struct {
     /// Get tablespace
     /// GET /db/v1/tablespaces/{tablespaceName}
     pub fn getTablespace(self: *@This(), tablespace_name: []const u8) !ApiResponse(types.TablespaceCatalogRecord) {
-        const encoded_tablespace_name = try httpx.PercentEncoding.encode(self.allocator, tablespace_name);
-        defer self.allocator.free(encoded_tablespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tablespaces/{s}", .{ self.base_url, encoded_tablespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tablespaces/" },
+            .{ .parameter = tablespace_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TablespaceCatalogRecord).fromResponse(self.allocator, &resp);
@@ -5897,9 +5603,10 @@ pub const Client = struct {
     /// Create tablespace
     /// POST /db/v1/tablespaces/{tablespaceName}
     pub fn createTablespace(self: *@This(), tablespace_name: []const u8, body: ?types.CreateTablespaceRequest) !ApiResponse(CreateTablespaceResponse) {
-        const encoded_tablespace_name = try httpx.PercentEncoding.encode(self.allocator, tablespace_name);
-        defer self.allocator.free(encoded_tablespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tablespaces/{s}", .{ self.base_url, encoded_tablespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tablespaces/" },
+            .{ .parameter = tablespace_name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -5913,9 +5620,10 @@ pub const Client = struct {
     /// Drop tablespace
     /// DELETE /db/v1/tablespaces/{tablespaceName}
     pub fn dropTablespace(self: *@This(), tablespace_name: []const u8) !ApiResponse(std.json.Value) {
-        const encoded_tablespace_name = try httpx.PercentEncoding.encode(self.allocator, tablespace_name);
-        defer self.allocator.free(encoded_tablespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tablespaces/{s}", .{ self.base_url, encoded_tablespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tablespaces/" },
+            .{ .parameter = tablespace_name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
         return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
@@ -5924,9 +5632,11 @@ pub const Client = struct {
     /// Rename catalog resource
     /// POST /db/v1/tablespaces/{tablespaceName}/rename
     pub fn renameTablespace(self: *@This(), tablespace_name: []const u8, body: types.RenameCatalogResourceRequest) !ApiResponse(std.json.Value) {
-        const encoded_tablespace_name = try httpx.PercentEncoding.encode(self.allocator, tablespace_name);
-        defer self.allocator.free(encoded_tablespace_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tablespaces/{s}/rename", .{ self.base_url, encoded_tablespace_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/tablespaces/" },
+            .{ .parameter = tablespace_name },
+            .{ .literal = "/rename" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5937,7 +5647,9 @@ pub const Client = struct {
     /// List transaction sessions
     /// GET /db/v1/transactions
     pub fn listTransactionSessions(self: *@This()) !ApiResponse(types.TransactionSessionListResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionSessionListResponse).fromResponse(self.allocator, &resp);
@@ -5946,7 +5658,9 @@ pub const Client = struct {
     /// Begin a transaction session
     /// POST /db/v1/transactions/begin
     pub fn beginTransaction(self: *@This(), body: ?types.TransactionBeginRequest) !ApiResponse(types.TransactionBeginResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/begin", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/begin" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -5960,24 +5674,12 @@ pub const Client = struct {
     /// Clean up expired transaction sessions
     /// POST /db/v1/transactions/cleanup
     pub fn cleanupTransactionSessions(self: *@This(), params: CleanupTransactionSessionsParams) !ApiResponse(types.TransactionSessionCleanupResponse) {
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/cleanup", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/cleanup" },
+        }, &.{
+            .{ .name = "cutoff_ns", .value = params.cutoff_ns },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cutoff_ns) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cutoff_ns=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionSessionCleanupResponse).fromResponse(self.allocator, &resp);
     }
@@ -5985,7 +5687,9 @@ pub const Client = struct {
     /// Commit an OCC transaction
     /// POST /db/v1/transactions/commit
     pub fn commitTransaction(self: *@This(), body: types.TransactionCommitRequest) !ApiResponse(types.TransactionCommitResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/commit", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/commit" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -5996,9 +5700,10 @@ pub const Client = struct {
     /// Get transaction session details
     /// GET /db/v1/transactions/{transaction_id}
     pub fn getTransactionSession(self: *@This(), transaction_id: []const u8) !ApiResponse(types.TransactionSessionDetailsResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionSessionDetailsResponse).fromResponse(self.allocator, &resp);
@@ -6007,9 +5712,11 @@ pub const Client = struct {
     /// Abort a transaction session
     /// POST /db/v1/transactions/{transaction_id}/abort
     pub fn abortTransactionSession(self: *@This(), transaction_id: []const u8) !ApiResponse(types.TransactionStatusResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/abort", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/abort" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionStatusResponse).fromResponse(self.allocator, &resp);
@@ -6018,9 +5725,11 @@ pub const Client = struct {
     /// Commit a transaction session
     /// POST /db/v1/transactions/{transaction_id}/commit
     pub fn commitTransactionSession(self: *@This(), transaction_id: []const u8, body: ?types.TransactionCommitRequest) !ApiResponse(types.TransactionSessionCommitResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/commit", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/commit" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -6034,9 +5743,11 @@ pub const Client = struct {
     /// Stage a transaction delete
     /// POST /db/v1/transactions/{transaction_id}/delete
     pub fn stageTransactionDelete(self: *@This(), transaction_id: []const u8, body: types.TransactionStageDeleteRequest) !ApiResponse(types.TransactionStatusResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/delete", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/delete" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6047,9 +5758,11 @@ pub const Client = struct {
     /// Stage a transaction read version
     /// POST /db/v1/transactions/{transaction_id}/read
     pub fn stageTransactionRead(self: *@This(), transaction_id: []const u8, body: types.TransactionStageReadRequest) !ApiResponse(types.TransactionStageReadResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/read", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/read" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6060,9 +5773,11 @@ pub const Client = struct {
     /// Create a transaction savepoint
     /// POST /db/v1/transactions/{transaction_id}/savepoints
     pub fn createTransactionSavepoint(self: *@This(), transaction_id: []const u8) !ApiResponse(types.TransactionSavepointResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/savepoints", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/savepoints" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionSavepointResponse).fromResponse(self.allocator, &resp);
@@ -6071,11 +5786,13 @@ pub const Client = struct {
     /// Roll back a transaction session to a savepoint
     /// POST /db/v1/transactions/{transaction_id}/savepoints/{savepoint_id}/rollback
     pub fn rollbackTransactionSavepoint(self: *@This(), transaction_id: []const u8, savepoint_id: []const u8) !ApiResponse(types.TransactionSavepointResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const encoded_savepoint_id = try httpx.PercentEncoding.encode(self.allocator, savepoint_id);
-        defer self.allocator.free(encoded_savepoint_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/savepoints/{s}/rollback", .{ self.base_url, encoded_transaction_id, encoded_savepoint_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/savepoints/" },
+            .{ .parameter = savepoint_id },
+            .{ .literal = "/rollback" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionSavepointResponse).fromResponse(self.allocator, &resp);
@@ -6084,9 +5801,11 @@ pub const Client = struct {
     /// Stage a transaction commit request
     /// POST /db/v1/transactions/{transaction_id}/stage
     pub fn stageTransactionSession(self: *@This(), transaction_id: []const u8, body: types.TransactionCommitRequest) !ApiResponse(types.TransactionStatusResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/stage", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/stage" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6097,9 +5816,11 @@ pub const Client = struct {
     /// Inspect your transaction receipt
     /// GET /db/v1/transactions/{transaction_id}/status
     pub fn getTransactionStatus(self: *@This(), transaction_id: []const u8) !ApiResponse(types.TransactionSessionStatus) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/status", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/status" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.TransactionSessionStatus).fromResponse(self.allocator, &resp);
@@ -6108,9 +5829,11 @@ pub const Client = struct {
     /// Stage a transaction write
     /// POST /db/v1/transactions/{transaction_id}/write
     pub fn stageTransactionWrite(self: *@This(), transaction_id: []const u8, body: types.TransactionStageWriteRequest) !ApiResponse(types.TransactionStatusResponse) {
-        const encoded_transaction_id = try httpx.PercentEncoding.encode(self.allocator, transaction_id);
-        defer self.allocator.free(encoded_transaction_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/transactions/{s}/write", .{ self.base_url, encoded_transaction_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/db/v1/transactions/" },
+            .{ .parameter = transaction_id },
+            .{ .literal = "/write" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6121,7 +5844,9 @@ pub const Client = struct {
     /// List installed extensions.
     /// GET /extensions/v1/installed
     pub fn listInstalledExtensions(self: *@This()) !ApiResponse([]const types.InstalledExtension) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.InstalledExtension).fromResponse(self.allocator, &resp);
@@ -6130,9 +5855,10 @@ pub const Client = struct {
     /// Get an installed extension.
     /// GET /extensions/v1/installed/{name}
     pub fn getInstalledExtension(self: *@This(), name: []const u8) !ApiResponse(types.InstalledExtension) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InstalledExtension).fromResponse(self.allocator, &resp);
@@ -6141,9 +5867,10 @@ pub const Client = struct {
     /// Install a package as an extension.
     /// POST /extensions/v1/installed/{name}
     pub fn installExtension(self: *@This(), name: []const u8, body: types.InstallExtensionRequest) !ApiResponse(types.InstalledExtension) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6154,9 +5881,11 @@ pub const Client = struct {
     /// Replace installed extension configuration.
     /// PUT /extensions/v1/installed/{name}/config
     pub fn configureInstalledExtension(self: *@This(), name: []const u8, body: types.ConfigureExtensionRequest) !ApiResponse(types.InstalledExtension) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}/config", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+            .{ .literal = "/config" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6167,9 +5896,11 @@ pub const Client = struct {
     /// Disable an installed extension without dropping owned state.
     /// POST /extensions/v1/installed/{name}/disable
     pub fn disableInstalledExtension(self: *@This(), name: []const u8) !ApiResponse(types.InstalledExtension) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}/disable", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+            .{ .literal = "/disable" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InstalledExtension).fromResponse(self.allocator, &resp);
@@ -6178,9 +5909,11 @@ pub const Client = struct {
     /// Drop an installed extension.
     /// POST /extensions/v1/installed/{name}/drop
     pub fn dropInstalledExtension(self: *@This(), name: []const u8, body: ?types.DropExtensionRequest) !ApiResponse(types.DropExtensionResponse) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}/drop", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+            .{ .literal = "/drop" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -6194,9 +5927,11 @@ pub const Client = struct {
     /// Enable a disabled installed extension.
     /// POST /extensions/v1/installed/{name}/enable
     pub fn enableInstalledExtension(self: *@This(), name: []const u8) !ApiResponse(types.InstalledExtension) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}/enable", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+            .{ .literal = "/enable" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InstalledExtension).fromResponse(self.allocator, &resp);
@@ -6205,9 +5940,11 @@ pub const Client = struct {
     /// List objects owned by an installed extension.
     /// GET /extensions/v1/installed/{name}/objects
     pub fn listInstalledExtensionObjects(self: *@This(), name: []const u8) !ApiResponse([]const types.ExtensionMember) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}/objects", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+            .{ .literal = "/objects" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.ExtensionMember).fromResponse(self.allocator, &resp);
@@ -6216,9 +5953,11 @@ pub const Client = struct {
     /// Update an installed extension.
     /// POST /extensions/v1/installed/{name}/update
     pub fn updateInstalledExtension(self: *@This(), name: []const u8, body: ?types.UpdateExtensionRequest) !ApiResponse(types.InstalledExtension) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/installed/{s}/update", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/installed/" },
+            .{ .parameter = name },
+            .{ .literal = "/update" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
         defer if (json_body) |value| self.allocator.free(value);
@@ -6232,7 +5971,9 @@ pub const Client = struct {
     /// List available packages.
     /// GET /extensions/v1/packages
     pub fn listExtensionPackages(self: *@This()) !ApiResponse([]const types.PackageManifest) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/packages", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/packages" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse([]const types.PackageManifest).fromResponse(self.allocator, &resp);
@@ -6241,9 +5982,10 @@ pub const Client = struct {
     /// Get available package metadata.
     /// GET /extensions/v1/packages/{name}
     pub fn getExtensionPackage(self: *@This(), name: []const u8) !ApiResponse(types.PackageManifest) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/packages/{s}", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/packages/" },
+            .{ .parameter = name },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PackageManifest).fromResponse(self.allocator, &resp);
@@ -6252,9 +5994,11 @@ pub const Client = struct {
     /// Get the explicit global SQL package default.
     /// GET /extensions/v1/packages/{name}/sql-control
     pub fn getExtensionSqlPackageControl(self: *@This(), name: []const u8) !ApiResponse(types.SQLPackageDefaultControl) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/packages/{s}/sql-control", .{ self.base_url, encoded_name });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/packages/" },
+            .{ .parameter = name },
+            .{ .literal = "/sql-control" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.SQLPackageDefaultControl).fromResponse(self.allocator, &resp);
@@ -6263,11 +6007,12 @@ pub const Client = struct {
     /// Get a specific immutable package version.
     /// GET /extensions/v1/packages/{name}/versions/{version}
     pub fn getExtensionPackageVersion(self: *@This(), name: []const u8, version: []const u8) !ApiResponse(types.PackageManifest) {
-        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
-        defer self.allocator.free(encoded_name);
-        const encoded_version = try httpx.PercentEncoding.encode(self.allocator, version);
-        defer self.allocator.free(encoded_version);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/packages/{s}/versions/{s}", .{ self.base_url, encoded_name, encoded_version });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/extensions/v1/packages/" },
+            .{ .parameter = name },
+            .{ .literal = "/versions/" },
+            .{ .parameter = version },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.PackageManifest).fromResponse(self.allocator, &resp);
@@ -6275,7 +6020,9 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces
     pub fn createMemorySpace(self: *@This(), body: types.MemoryCreateSpaceRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6292,34 +6039,14 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}
     pub fn getMemorySpace(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemorySpaceParams) !ApiResponse(types.MemoryInspection) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -6332,9 +6059,10 @@ pub const Client = struct {
 
     /// PUT /memory/v1/spaces/{space}
     pub fn putMemorySpace(self: *@This(), space: []const u8, body: types.MemorySpaceConfig, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6351,9 +6079,10 @@ pub const Client = struct {
 
     /// DELETE /memory/v1/spaces/{space}
     pub fn deleteMemorySpace(self: *@This(), space: []const u8, body: types.MemoryDeleteSpaceRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryDeleteSpaceResult) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6370,9 +6099,10 @@ pub const Client = struct {
 
     /// PATCH /memory/v1/spaces/{space}
     pub fn configureMemorySpace(self: *@This(), space: []const u8, body: types.MemoryConfigureRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6389,9 +6119,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/accesses
     pub fn recordMemoryAccess(self: *@This(), space: []const u8, body: types.MemoryAccess, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/accesses", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/accesses" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6408,9 +6140,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/assertions
     pub fn storeMemoryAssertions(self: *@This(), space: []const u8, body: types.MemoryAssertionRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/assertions", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/assertions" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6427,66 +6161,19 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/brief
     pub fn getMemoryBrief(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemoryBriefParams) !ApiResponse(types.MemoryBrief) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/brief", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/brief" },
+        }, &.{
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "token_budget", .value = params.token_budget },
+            .{ .name = "scope", .value = params.scope },
+            .{ .name = "task", .value = params.task },
+            .{ .name = "environment", .value = params.environment },
+            .{ .name = "include_provisional", .value = params.include_provisional },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.token_budget) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "token_budget=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.scope) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "scope=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.task) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "task=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.environment) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "environment=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.include_provisional) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "include_provisional=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -6499,9 +6186,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/brief
     pub fn briefMemory(self: *@This(), space: []const u8, body: types.MemoryBriefRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryBrief) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/brief", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/brief" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6517,42 +6206,16 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/changes
     pub fn followMemoryChanges(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: FollowMemoryChangesParams) !ApiResponse(types.MemoryChangePage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/changes", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/changes" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "start", .value = params.start },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.start) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "start=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -6565,9 +6228,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/changes
     pub fn pollMemoryChanges(self: *@This(), space: []const u8, body: types.MemoryChangeRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryChangePage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/changes", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/changes" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6583,9 +6248,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/checkpoints
     pub fn checkpointMemoryLineage(self: *@This(), space: []const u8, body: types.MemoryLineageCheckpointRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/checkpoints", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/checkpoints" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6602,11 +6269,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/configurations/{id}
     pub fn getMemoryConfiguration(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemorySpaceConfig) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/configurations/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/configurations/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -6620,9 +6288,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/consolidation
     pub fn consolidateMemory(self: *@This(), space: []const u8, body: types.MemoryConsolidationRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryConsolidation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/consolidation", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/consolidation" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6638,9 +6308,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/consolidation-proposals
     pub fn prepareMemoryConsolidation(self: *@This(), space: []const u8, body: types.MemoryConsolidationRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/consolidation-proposals", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/consolidation-proposals" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6657,9 +6329,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/corrections
     pub fn correctMemory(self: *@This(), space: []const u8, body: types.MemoryCorrection, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/corrections", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/corrections" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6676,9 +6350,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/embeddings
     pub fn stageMemoryEmbeddings(self: *@This(), space: []const u8, body: types.MemoryEmbeddingBatch, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/embeddings", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/embeddings" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6695,34 +6371,15 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/entities
     pub fn listMemoryEntities(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: ListMemoryEntitiesParams) !ApiResponse(types.MemoryEntityPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entities", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entities" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -6735,11 +6392,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/entities/{id}
     pub fn resolveMemoryEntity(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryResolvedEntity) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entities/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entities/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -6753,11 +6411,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/entities/{id}/candidates
     pub fn getMemoryEntityCandidates(self: *@This(), space: []const u8, id: []const u8, body: types.MemoryEntityCandidateRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryEntityCandidatePage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entities/{s}/candidates", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entities/" },
+            .{ .parameter = id },
+            .{ .literal = "/candidates" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6773,11 +6433,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/entities/{id}/view
     pub fn getMemoryEntityView(self: *@This(), space: []const u8, id: []const u8, body: types.MemoryEntityViewRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryEntityView) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entities/{s}/view", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entities/" },
+            .{ .parameter = id },
+            .{ .literal = "/view" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6793,9 +6455,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/entity-corrections
     pub fn curateMemoryEntity(self: *@This(), space: []const u8, body: types.MemoryEntityCorrection, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entity-corrections", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entity-corrections" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6812,34 +6476,15 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/entity-proposals
     pub fn listMemoryEntityProposals(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: ListMemoryEntityProposalsParams) !ApiResponse(types.MemoryEntityProposalPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entity-proposals", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entity-proposals" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -6852,9 +6497,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/entity-proposals
     pub fn proposeMemoryEntity(self: *@This(), space: []const u8, body: types.MemoryEntityProposalRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entity-proposals", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entity-proposals" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6871,11 +6518,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/entity-proposals/{id}
     pub fn getMemoryEntityProposal(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryEntityProposalDetail) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entity-proposals/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entity-proposals/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -6889,11 +6537,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/entity-proposals/{id}/verdict
     pub fn reviewMemoryEntityProposal(self: *@This(), space: []const u8, id: []const u8, body: types.MemoryEntityVerdict, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/entity-proposals/{s}/verdict", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/entity-proposals/" },
+            .{ .parameter = id },
+            .{ .literal = "/verdict" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -6910,42 +6560,16 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/episodes
     pub fn listMemoryEpisodes(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: ListMemoryEpisodesParams) !ApiResponse(types.MemoryEpisodePage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/episodes", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/episodes" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "known_at", .value = params.known_at },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.known_at) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "known_at=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -6958,44 +6582,17 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/episodes/{id}
     pub fn getMemoryEpisode(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemoryEpisodeParams) !ApiResponse(types.MemoryEpisode) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/episodes/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/episodes/" },
+            .{ .parameter = id },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "known_at", .value = params.known_at },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.known_at) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "known_at=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7008,9 +6605,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/evaluation-datasets
     pub fn putMemoryEvaluationDataset(self: *@This(), space: []const u8, body: types.MemoryEvaluationDatasetRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluation-datasets", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluation-datasets" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7027,11 +6626,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/evaluation-datasets/{id}
     pub fn getMemoryEvaluationDataset(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryEvaluationDataset) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluation-datasets/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluation-datasets/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7045,36 +6645,17 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/evaluation-datasets/{id}/cases
     pub fn getMemoryEvaluationCases(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemoryEvaluationCasesParams) !ApiResponse(types.MemoryEvaluationCasePage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluation-datasets/{s}/cases", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluation-datasets/" },
+            .{ .parameter = id },
+            .{ .literal = "/cases" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7087,9 +6668,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/evaluations
     pub fn startMemoryEvaluation(self: *@This(), space: []const u8, body: types.MemoryEvaluationStart, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluations", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluations" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7106,11 +6689,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/evaluations/{id}
     pub fn getMemoryEvaluation(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryEvaluationStatus) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluations/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluations/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7124,36 +6708,17 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/evaluations/{id}/results
     pub fn getMemoryEvaluationResults(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemoryEvaluationResultsParams) !ApiResponse(types.MemoryEvaluationResultPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluations/{s}/results", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluations/" },
+            .{ .parameter = id },
+            .{ .literal = "/results" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7166,36 +6731,17 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/evaluations/{id}/tasks
     pub fn getMemoryEvaluationTasks(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemoryEvaluationTasksParams) !ApiResponse(types.MemoryEvaluationTaskPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluations/{s}/tasks", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluations/" },
+            .{ .parameter = id },
+            .{ .literal = "/tasks" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7208,11 +6754,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/evaluations/{id}/verdicts
     pub fn submitMemoryEvaluationVerdicts(self: *@This(), space: []const u8, id: []const u8, body: types.MemoryEvaluationSubmit, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evaluations/{s}/verdicts", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evaluations/" },
+            .{ .parameter = id },
+            .{ .literal = "/verdicts" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7229,11 +6777,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/evidence/{id}
     pub fn getMemoryEvidence(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryStoredEvidence) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/evidence/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/evidence/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7247,9 +6796,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/explain
     pub fn explainMemoryResource(self: *@This(), space: []const u8, body: types.MemoryExplainRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryExplanation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/explain", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/explain" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7265,9 +6816,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/forget
     pub fn forgetMemory(self: *@This(), space: []const u8, body: types.MemoryForgetRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/forget", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/forget" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7284,9 +6837,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/forks
     pub fn forkMemoryLineage(self: *@This(), space: []const u8, body: types.MemoryLineageFork, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/forks", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/forks" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7303,9 +6858,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/join
     pub fn joinMemoryClaims(self: *@This(), space: []const u8, body: types.MemoryJoinRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryJoinResult) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/join", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/join" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7321,9 +6878,11 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/lineage
     pub fn getMemoryLineage(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryLineageHead) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/lineage", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/lineage" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7337,9 +6896,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/maintenance
     pub fn maintainMemorySpace(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/maintenance", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/maintenance" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7354,146 +6915,29 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/memories
     pub fn listMemories(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: ListMemoriesParams) !ApiResponse(types.MemoryRecordPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/memories", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/memories" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+            .{ .name = "lifecycle", .value = params.lifecycle },
+            .{ .name = "subject", .value = params.subject },
+            .{ .name = "predicate", .value = params.predicate },
+            .{ .name = "scope", .value = params.scope },
+            .{ .name = "task", .value = params.task },
+            .{ .name = "environment", .value = params.environment },
+            .{ .name = "kind", .value = params.kind },
+            .{ .name = "relationship", .value = params.relationship },
+            .{ .name = "target_id", .value = params.target_id },
+            .{ .name = "missing_relationship", .value = params.missing_relationship },
+            .{ .name = "include_history", .value = params.include_history },
+            .{ .name = "include_provisional", .value = params.include_provisional },
+            .{ .name = "valid_at", .value = params.valid_at },
+            .{ .name = "known_at", .value = params.known_at },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.lifecycle) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "lifecycle=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.subject) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "subject=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.predicate) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "predicate=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.scope) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "scope=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.task) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "task=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.environment) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "environment=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.kind) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "kind=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.relationship) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "relationship=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.target_id) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "target_id=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.missing_relationship) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "missing_relationship=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.include_history) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "include_history=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.include_provisional) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "include_provisional=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.valid_at) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "valid_at=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.known_at) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "known_at=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7506,11 +6950,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/memories/{id}
     pub fn getMemory(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryRecord) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/memories/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/memories/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7524,11 +6969,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/memories/{id}/explain
     pub fn explainMemory(self: *@This(), space: []const u8, id: []const u8, body: types.MemoryExplainRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryExplanation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/memories/{s}/explain", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/memories/" },
+            .{ .parameter = id },
+            .{ .literal = "/explain" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7544,36 +6991,17 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/memories/{id}/history
     pub fn getMemoryHistory(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: GetMemoryHistoryParams) !ApiResponse(types.MemoryRecordPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/memories/{s}/history", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/memories/" },
+            .{ .parameter = id },
+            .{ .literal = "/history" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7586,11 +7014,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/memories/{id}/supersession-candidates
     pub fn getMemorySupersessionCandidates(self: *@This(), space: []const u8, id: []const u8, body: types.MemorySupersessionCandidateRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemorySupersessionCandidatePage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/memories/{s}/supersession-candidates", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/memories/" },
+            .{ .parameter = id },
+            .{ .literal = "/supersession-candidates" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7606,11 +7036,13 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/memories/{id}/usage
     pub fn getMemoryUsage(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryUsage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/memories/{s}/usage", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/memories/" },
+            .{ .parameter = id },
+            .{ .literal = "/usage" },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7624,9 +7056,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/observations
     pub fn observeMemory(self: *@This(), space: []const u8, body: types.MemoryObservationRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/observations", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/observations" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7643,11 +7077,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/operations/{id}
     pub fn getMemoryOperation(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/operations/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/operations/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7661,11 +7096,12 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/operations/{id}
     pub fn advanceMemoryOperation(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/operations/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/operations/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7680,9 +7116,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/outcomes
     pub fn recordMemoryOutcome(self: *@This(), space: []const u8, body: types.MemoryOutcome, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/outcomes", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/outcomes" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7699,9 +7137,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/pins
     pub fn pinMemory(self: *@This(), space: []const u8, body: types.MemoryPin, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/pins", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/pins" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7718,9 +7158,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/recall
     pub fn recallMemory(self: *@This(), space: []const u8, body: types.MemoryRecallRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryRecallResult) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/recall", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/recall" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7736,9 +7178,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/relationship-proposals
     pub fn proposeMemoryRelationship(self: *@This(), space: []const u8, body: types.MemoryRelationshipProposalRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/relationship-proposals", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/relationship-proposals" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7755,11 +7199,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/relationship-proposals/{id}
     pub fn getMemoryRelationshipProposal(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryRelationshipProposal) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/relationship-proposals/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/relationship-proposals/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7773,11 +7218,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/relationship-proposals/{id}/verdict
     pub fn reviewMemoryRelationshipProposal(self: *@This(), space: []const u8, id: []const u8, body: types.MemoryEntityVerdict, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/relationship-proposals/{s}/verdict", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/relationship-proposals/" },
+            .{ .parameter = id },
+            .{ .literal = "/verdict" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7794,9 +7241,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/reverts
     pub fn revertMemoryLineage(self: *@This(), space: []const u8, body: types.MemoryLineageRevert, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/reverts", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/reverts" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7813,34 +7262,15 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/supersession-proposals
     pub fn listMemorySupersessionProposals(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, params: ListMemorySupersessionProposalsParams) !ApiResponse(types.MemorySupersessionProposalPage) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        var url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/supersession-proposals", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/supersession-proposals" },
+        }, &.{
+            .{ .name = "cursor", .value = params.cursor },
+            .{ .name = "limit", .value = params.limit },
+        });
         defer self.allocator.free(url);
-        var query_buf = std.ArrayListUnmanaged(u8).empty;
-        defer query_buf.deinit(self.allocator);
-        var sep: u8 = '?';
-        if (params.cursor) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "cursor=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (params.limit) |v| {
-            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
-            defer self.allocator.free(encoded_query_value);
-            try query_buf.appendSlice(self.allocator, &.{sep});
-            try query_buf.appendSlice(self.allocator, "limit=");
-            try query_buf.appendSlice(self.allocator, encoded_query_value);
-            sep = '&';
-        }
-        if (query_buf.items.len > 0) {
-            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
-            self.allocator.free(url);
-            url = new_url;
-        }
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
         if (self.auth_header) |header| try request_headers.append(self.allocator, header);
@@ -7853,9 +7283,11 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/supersession-proposals
     pub fn proposeMemorySupersession(self: *@This(), space: []const u8, body: types.MemorySupersessionProposalRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/supersession-proposals", .{ self.base_url, encoded_space });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/supersession-proposals" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7872,11 +7304,12 @@ pub const Client = struct {
 
     /// GET /memory/v1/spaces/{space}/supersession-proposals/{id}
     pub fn getMemorySupersessionProposal(self: *@This(), space: []const u8, id: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemorySupersessionProposalDetail) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/supersession-proposals/{s}", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/supersession-proposals/" },
+            .{ .parameter = id },
+        }, &.{});
         defer self.allocator.free(url);
         var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
         defer request_headers.deinit(self.allocator);
@@ -7890,11 +7323,13 @@ pub const Client = struct {
 
     /// POST /memory/v1/spaces/{space}/supersession-proposals/{id}/verdict
     pub fn reviewMemorySupersessionProposal(self: *@This(), space: []const u8, id: []const u8, body: types.MemorySupersessionVerdict, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryOperation) {
-        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
-        defer self.allocator.free(encoded_space);
-        const encoded_id = try httpx.PercentEncoding.encode(self.allocator, id);
-        defer self.allocator.free(encoded_id);
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/supersession-proposals/{s}/verdict", .{ self.base_url, encoded_space, encoded_id });
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/memory/v1/spaces/" },
+            .{ .parameter = space },
+            .{ .literal = "/supersession-proposals/" },
+            .{ .parameter = id },
+            .{ .literal = "/verdict" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7912,7 +7347,9 @@ pub const Client = struct {
     /// List Traditional ML predictors
     /// GET /ml/v1/models
     pub fn listPredictors(self: *@This()) !ApiResponse(types.InferencePredictorsResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ml/v1/models", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ml/v1/models" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferencePredictorsResponse).fromResponse(self.allocator, &resp);
@@ -7921,7 +7358,9 @@ pub const Client = struct {
     /// Run a traditional ML predictor
     /// POST /ml/v1/predict
     pub fn predict(self: *@This(), body: types.InferencePredictRequest) !ApiResponse(types.InferencePredictResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ml/v1/predict", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ml/v1/predict" },
+        }, &.{});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
@@ -7932,7 +7371,9 @@ pub const Client = struct {
     /// List predictor feature schemas through the gateway
     /// GET /ml/v1/predictors
     pub fn listGatewayPredictors(self: *@This()) !ApiResponse(types.InferencePredictorsResponse) {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/ml/v1/predictors", .{self.base_url});
+        const url = try openApiUrl(self.allocator, self.base_url, &.{
+            .{ .literal = "/ml/v1/predictors" },
+        }, &.{});
         defer self.allocator.free(url);
         var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.InferencePredictorsResponse).fromResponse(self.allocator, &resp);

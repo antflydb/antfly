@@ -16,6 +16,7 @@
 //! Statement-owned temporary storage and bounded external merge runs. Files
 //! are private, quota-controlled, snapshot-local and deleted on every unwind.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const operators = @import("operators.zig");
 const scalar = @import("scalar.zig");
 const Datum = scalar.Datum;
@@ -5193,7 +5194,7 @@ pub const PayloadReader = struct {
         std.debug.assert(output.len == references.len and references.len <= capacity);
         var order: [capacity]usize = undefined;
         for (order[0..references.len], 0..) |*index, i| index.* = i;
-        std.mem.sort(usize, order[0..references.len], references, struct {
+        stable_sort.sort(usize, order[0..references.len], references, struct {
             fn less(refs: []const Reference, left: usize, right: usize) bool {
                 return refs[left].offset < refs[right].offset;
             }
@@ -5954,7 +5955,7 @@ pub const Sort = struct {
             indices[count] = i;
             count += 1;
         };
-        std.mem.sort(usize, indices[0..count], self, struct {
+        stable_sort.sort(usize, indices[0..count], self, struct {
             fn less(owner: *Sort, l: usize, r: usize) bool {
                 return owner.runSlice()[l].?.file.size < owner.runSlice()[r].?.file.size;
             }
@@ -6001,7 +6002,7 @@ pub const Sort = struct {
                 count = 0;
                 var order: [32]usize = undefined;
                 for (order[0..self.run_limit], 0..) |*index, i| index.* = i;
-                std.mem.sort(usize, order[0..self.run_limit], self, struct {
+                stable_sort.sort(usize, order[0..self.run_limit], self, struct {
                     fn less(sort: *Sort, a: usize, b: usize) bool {
                         return sort.levelSlice()[a] < sort.levelSlice()[b];
                     }

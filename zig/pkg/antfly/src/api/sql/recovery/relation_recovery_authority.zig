@@ -17,6 +17,7 @@
 //! fabricated SQL principal. Ordinary empty-generation jobs retain their
 //! original credential checks.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const staging = @import("../../../metadata/restore_staging.zig");
 const boots = @import("../../../metadata/sql/relation_lifecycle/boots.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -36,7 +37,7 @@ pub fn requireAdmitted(server: anytype, a: std.mem.Allocator, plan: staging.Plan
     const digest = try plan.digest(a);
     const encoded = (try server.source.getRestoreStaging(a, plan.id, context)) orelse return error.SqlRelationRecoveryIncomplete;
     defer a.free(encoded);
-    var stored = try std.json.parseFromSlice(staging.Job, a, encoded, .{});
+    var stored = try record_reader.parseFromSlice(staging.Job, a, encoded, .{});
     defer stored.deinit();
     if (!std.mem.eql(u8, &stored.value.plan_digest, &digest) or !std.mem.eql(u8, &try stored.value.plan.digest(a), &digest)) return error.RestoreStagingScopeChanged;
     var internal = context;
@@ -45,7 +46,7 @@ pub fn requireAdmitted(server: anytype, a: std.mem.Allocator, plan: staging.Plan
         const pin = try @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.fromBinding(guard.before.binding);
         const bytes = try server.source.systemCatalog(a, internal, .{ .sql_relation_boot_read = .{ .lost_generation = .{ .table_id = pin.table_id, .physical_pin = pin } } });
         defer a.free(bytes);
-        var observed = try std.json.parseFromSlice(boots.Observation, a, bytes, .{});
+        var observed = try record_reader.parseFromSlice(boots.Observation, a, bytes, .{});
         defer observed.deinit();
         const actual = observed.value.lost_generation orelse return error.SqlRelationRecoveryIncomplete;
         try actual.requireCaptured(guard.before.metadata_group_id, guard.before.identity.metadata_incarnation, guard.source_group_id, pin);

@@ -22,6 +22,8 @@
 //!   - k_shortest_paths: via paths.findKShortestPaths()
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const relationship_filter = @import("relationship_filter.zig");
 const Allocator = std.mem.Allocator;
 const platform_time = @import("antfly_platform").time;
@@ -784,10 +786,10 @@ pub const GraphResultNode = struct {
         return .{ .key = wire.key, .depth = wire.depth, .distance = wire.distance, .path = wire.path, .path_tables = wire.path_tables, .path_edges = wire.path_edges, .provenance = wire.provenance, .table = wire.table, .metrics = wire.metrics };
     }
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return fromWire(try std.json.innerParse(Wire, alloc, source, options));
+        return fromWire(try record_reader.innerParse(Wire, alloc, source, options));
     }
     pub fn jsonParseFromValue(alloc: Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return fromWire(try std.json.innerParseFromValue(Wire, alloc, source, options));
+        return fromWire(try record_reader.innerParseFromValue(Wire, alloc, source, options));
     }
     /// Keep the existing internal wire shape, excluding ownership metadata
     /// added for columnar transport. Scores are emitted directly from columns.
@@ -1305,7 +1307,7 @@ pub const GraphQueryEngine = struct {
         const keep = @min(candidates.len, keep_count);
         if (keep == 0) return candidates[0..0];
         if (keep == candidates.len) {
-            std.mem.sort(usize, candidates, context, metricColumnCandidateLessThan);
+            stable_sort.sort(usize, candidates, context, metricColumnCandidateLessThan);
             return candidates;
         }
         const heap = candidates[0..keep];
@@ -1315,7 +1317,7 @@ pub const GraphQueryEngine = struct {
             heap[0] = candidate;
             siftWorstMetricCandidateDown(context, heap, 0);
         }
-        std.mem.sort(usize, heap, context, metricColumnCandidateLessThan);
+        stable_sort.sort(usize, heap, context, metricColumnCandidateLessThan);
         return heap;
     }
 
@@ -1459,7 +1461,7 @@ pub const GraphQueryEngine = struct {
         }
         if (candidates.len == 0) return .{ .identity_count = count };
         const selected = candidates[0..count];
-        if (query.order_by.len != 0) std.mem.sort(usize, selected, context, metricColumnCandidateLessThan);
+        if (query.order_by.len != 0) stable_sort.sort(usize, selected, context, metricColumnCandidateLessThan);
         return .{ .rows = try alloc.realloc(candidates, count) };
     }
 
@@ -1893,7 +1895,7 @@ pub const GraphQueryEngine = struct {
                 return std.mem.order(u8, ctx.nodes[left].key, ctx.nodes[right].key) == .lt;
             }
         };
-        std.mem.sort(usize, rows, Order{ .nodes = nodes }, Order.less);
+        stable_sort.sort(usize, rows, Order{ .nodes = nodes }, Order.less);
     }
 
     /// Scores are kept by heap slot; heap maintenance moves only slot indexes.
@@ -2077,11 +2079,11 @@ pub const GraphQueryEngine = struct {
                             .row_mask = owner.row_capacity - 1,
                             .row_ordinals = self.rows,
                         };
-                        std.mem.sort(usize, self.slots[0..self.count], sort_context, pagedMetricCandidateLessThan);
+                        stable_sort.sort(usize, self.slots[0..self.count], sort_context, pagedMetricCandidateLessThan);
                         return;
                     }
                 }
-                std.mem.sort(usize, self.slots[0..self.count], self.context(), metricColumnCandidateLessThan);
+                stable_sort.sort(usize, self.slots[0..self.count], self.context(), metricColumnCandidateLessThan);
             }
         }
         fn takeRows(self: *@This()) []usize {
@@ -2309,7 +2311,7 @@ pub const GraphQueryEngine = struct {
                             return order == .lt or (order == .eq and a < b);
                         }
                     };
-                    std.mem.sort(usize, rows, Order{ .workspace = self, .nodes = nodes }, Order.less);
+                    stable_sort.sort(usize, rows, Order{ .workspace = self, .nodes = nodes }, Order.less);
                 }
                 const batch_rows = @min(local_count, 4096 / published_names.len);
                 const gather: []usize = if (sorted) try self.alloc.alloc(usize, batch_rows) else &.{};

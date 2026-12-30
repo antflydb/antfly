@@ -15,6 +15,7 @@
 
 //! Persisted source-artifact ownership, independent of ANN serving options.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const Engine = enum { local, object };
 
@@ -76,7 +77,7 @@ pub const Settings = struct {
         };
         var strict = options;
         strict.ignore_unknown_fields = false;
-        const wire = try std.json.innerParse(Wire, a, source, strict);
+        const wire = try record_reader.innerParse(Wire, a, source, strict);
         if (wire.engine == .object and wire.dense_embeddings == .vector_store) return error.UnexpectedToken;
         return .{ .engine = wire.engine, .dense_embeddings = wire.dense_embeddings, .primary_key_policy_id = wire.primary_key_policy_id.id };
     }

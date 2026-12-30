@@ -16,6 +16,7 @@
 //! Durable tenant work. Submission, recovery and status can start
 //! an attempt. Workers only retain private row keys and reload all authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const docs = @import("tenant_documents.zig");
@@ -314,7 +315,7 @@ pub fn transform(x: docs.Access, attempt: Attempt, data: *docs.Batch) !void {
     defer instance.deinit();
     const raw = instance.invoke(x.a, payload) catch return error.InvalidQueryRequest;
     try x.context.ensureActive();
-    const result = std.json.parseFromSliceLeaky(struct { patches: []const std.json.Value }, x.a, raw, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    const result = record_reader.parseFromSliceLeaky(struct { patches: []const std.json.Value }, x.a, raw, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
     try applyPatches(x, data, result.patches);
 }
 
@@ -331,7 +332,7 @@ pub fn applyPatches(x: docs.Access, data: *docs.Batch, patches: []const std.json
 }
 
 pub fn command(x: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
-    const input = std.json.parseFromSliceLeaky(Input, x.a, body, job_json) catch return error.InvalidQueryRequest;
+    const input = record_reader.parseFromSliceLeaky(Input, x.a, body, job_json) catch return error.InvalidQueryRequest;
     const id = try key(x, input.id);
     const stream = try docs.Stream.open(x);
     if (req.op != .submit_job) {
@@ -367,7 +368,7 @@ fn existing(x: docs.Access, stream: docs.Stream, id: S, cancel: bool) !docs.Resp
         const prior = (try docs.Stream.read(page, stream.name, id)) orelse return error.Forbidden;
         var tx = try docs.Control.init(page);
         try tx.observe(page.a, id, prior);
-        var record = try std.json.parseFromSliceLeaky(Record, page.a, prior.json, job_json);
+        var record = try record_reader.parseFromSliceLeaky(Record, page.a, prior.json, job_json);
         if (cancel and record.status == .pending) {
             record.status = .canceled;
             if (record.queued) tx.deletes = try clearMarker(page.a, id);
@@ -450,7 +451,7 @@ pub const Recovery = struct {
         var batch: [8]Marker = undefined;
         var count: usize = 0;
         while (lines.next()) |line| {
-            const row = try std.json.parseFromSliceLeaky(struct { _id: S }, a, line, .{ .ignore_unknown_fields = true });
+            const row = try record_reader.parseFromSliceLeaky(struct { _id: S }, a, line, .{ .ignore_unknown_fields = true });
             if (row._id.len > self.cursor.len or count >= batch.len or !std.mem.lessThan(u8, self.cursor[0..self.len], row._id)) return error.InvalidSqlBackendResponse;
             self.len = row._id.len;
             @memcpy(self.cursor[0..self.len], row._id);
@@ -526,7 +527,7 @@ const Work = struct {
         const name = try grants.controlTable(a, server, ctx, profile.grants_table_id orelse return error.Forbidden);
         const row = (try (server.table_reads orelse return error.ReadUnavailable).lookup(a, name, self.id, .{ .include_primary_digest = true, .preserve_json_numbers = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns }, .read_index)) orelse return error.ReadUnavailable;
         if (managed.managed(self.id)) return managed.perform(a, server, ctx, name, self.id, self.tenant, row, budget);
-        var record = try std.json.parseFromSliceLeaky(Record, a, row.json, job_json);
+        var record = try record_reader.parseFromSliceLeaky(Record, a, row.json, job_json);
         if (record.status != .pending) return;
         const revision = manager.authorization_revision.load(.acquire);
         var identity = try server.delegatedAgentIdentity(.{ .principal = record.principal, .username = record.username, .instance = record.instance });

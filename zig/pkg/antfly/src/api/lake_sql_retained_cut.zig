@@ -16,6 +16,8 @@
 //! Session-owned accepted cuts: immutable metadata plus a copied WAL suffix.
 //! The native session stores only the authenticated artifact capability.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const artifacts = @import("../serverless/artifacts/store.zig");
 const catalog = local.sql_catalog;
@@ -141,7 +143,7 @@ fn publishDistributed(a: A, store: *artifacts.ArtifactStore, identity: [32]u8, i
         _ = key_arena.reset(.retain_capacity);
         key.* = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.digestHex(try @import("antfly_local_sources").serverless_external_source_mod.lake_catalog.row_commit.stable_key.identity(key_arena.allocator(), pending.key_fields, change.row, normalized.kinds));
     }
-    std.mem.sort([64]u8, digests, {}, struct {
+    stable_sort.sort([64]u8, digests, {}, struct {
         fn less(_: void, l: [64]u8, r: [64]u8) bool {
             return std.mem.order(u8, &l, &r) == .lt;
         }
@@ -216,7 +218,7 @@ pub fn load(a: A, store: *artifacts.ArtifactStore, identity: [32]u8, token: []co
         for (index.changes) |page| {
             if (page.begin != cursor) return error.CatalogGenerationChanged;
             const bytes = try readPage(a, store, identity, value, page.token, cancellation);
-            const rows = try std.json.parseFromSliceLeaky([]const @import("../serverless/lake_ingestion.zig").Batch.Change, a, bytes, .{ .allocate = .alloc_always });
+            const rows = try record_reader.parseFromSliceLeaky([]const @import("../serverless/lake_ingestion.zig").Batch.Change, a, bytes, .{ .allocate = .alloc_always });
             if (rows.len != page.count or page.begin > changes.len or rows.len > changes.len - page.begin) return error.CatalogGenerationChanged;
             @memcpy(changes[page.begin..][0..rows.len], rows);
             cursor += rows.len;
@@ -236,7 +238,7 @@ pub fn loadDescriptor(a: A, store: *artifacts.ArtifactStore, identity: [32]u8, t
     if (!std.mem.eql(u8, &scope.domain, &domain(table_id, identity))) return error.CatalogGenerationChanged;
     const bytes = try @import("lake_generation_envelope.zig").read(store, envelope, cancellation);
     defer store.allocator.free(bytes);
-    const value = try std.json.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always });
+    const value = try record_reader.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always });
     if (value.paged) |index| if (index.key_bytes != 32) return error.CatalogGenerationChanged;
     if (value.version != 1 or value.table_id != table_id or value.expires_ms <= now or value.expires_ms != scope.fencingToken()) return error.CatalogGenerationChanged;
     return value;

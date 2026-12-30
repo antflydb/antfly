@@ -17,6 +17,7 @@
 //! standalone use one implementation for cancellation, progress, binary media,
 //! numeric results, and invocation lifetime; the inference node stays opaque.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
 const platform_time = platform.time;
@@ -722,7 +723,7 @@ pub fn invokeInferenceProviderWithBinaryContext(
     if (comptime Result == []u8) {
         if (operation == .document_read or operation == .document_extract) return alloc.dupe(u8, response_json.slice());
     }
-    return try std.json.parseFromSliceLeaky(Result, alloc, response_json.slice(), .{
+    return try record_reader.parseFromSliceLeaky(Result, alloc, response_json.slice(), .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });

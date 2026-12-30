@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 
@@ -170,7 +171,7 @@ pub fn documentArtifactChildRangesFromManifestJsonAlloc(alloc: Allocator, manife
     // Routing only consumes child_ranges. Skip potentially much larger
     // merge operations, provenance and OCR details in the same manifest.
     const Header = struct { child_ranges: std.json.Value = .null };
-    const parsed = std.json.parseFromSlice(Header, alloc, manifest_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Header, alloc, manifest_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.UnexpectedToken => {
             // An arbitrary JSON asset may have a non-object root.
             var raw = try std.json.parseFromSlice(std.json.Value, alloc, manifest_json, .{});

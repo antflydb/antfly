@@ -15,6 +15,7 @@
 
 const restore_persistence = @import("restore_job_persistence.zig");
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const catalog_maintenance = @import("catalog_maintenance.zig");
 const restore_dispatch = @import("restore_dispatch.zig");
 const httpx = @import("httpx");
@@ -1206,7 +1207,7 @@ fn metadataDataBearingStoreRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Al
         const candidate = dataBearingStoreCandidate(store, snapshot.placements, group_id) orelse continue;
         try candidates.append(alloc, candidate);
     }
-    std.mem.sort(DataBearingStoreCandidate, candidates.items, {}, struct {
+    stable_sort.sort(DataBearingStoreCandidate, candidates.items, {}, struct {
         fn lessThan(_: void, a: DataBearingStoreCandidate, b: DataBearingStoreCandidate) bool {
             return dataBearingStoreCandidateLessThan(a, b);
         }

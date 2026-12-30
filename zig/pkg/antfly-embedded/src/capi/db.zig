@@ -25,6 +25,7 @@ const write_stage_profile = @import("../storage/write_stage_profile.zig");
 pub const testMaintenanceCaptureAdmission = @import("lite_connection.zig").testMaintenanceCaptureAdmission;
 pub const testPathReplacementAdmission = @import("lite_connection.zig").testPathReplacementAdmission;
 pub const std = handles.std;
+const record_reader = @import("antfly-json").records;
 pub const builtin = handles.builtin;
 pub const local_write = handles.local_write;
 pub const capi = handles.capi;
@@ -2859,7 +2860,7 @@ pub fn decodeBatchWritesRequest(alloc: Allocator, request_json: []const u8) ![]d
         },
     };
 
-    var parsed = try std.json.parseFromSlice(Request, alloc, request_json, .{});
+    var parsed = try record_reader.parseFromSlice(Request, alloc, request_json, .{});
     defer parsed.deinit();
 
     const writes = try alloc.alloc(db_mod.types.BatchWrite, parsed.value.writes.len);
@@ -4735,7 +4736,7 @@ pub fn antfly_db_backup_json(handle_ptr: ?*anyopaque, options: capi.Slice, out_b
     var out = std.ArrayList(u8).empty;
     defer out.deinit(handle.alloc);
     const Request = struct { tables: ?[]const []const u8 = null };
-    const request = std.json.parseFromSlice(Request, handle.alloc, options.bytes(), .{}) catch |err| return capi.mapError(err);
+    const request = record_reader.parseFromSlice(Request, handle.alloc, options.bytes(), .{}) catch |err| return capi.mapError(err);
     defer request.deinit();
     @import("database_backup.zig").exportTables(handle, &out, request.value.tables) catch |err| return capi.mapError(err);
     const bytes = out.toOwnedSlice(handle.alloc) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -4786,7 +4787,7 @@ fn exportArchiveFile(handle_ptr: ?*anyopaque, output: []const u8, protection: Ar
     const handle = guard.handle;
     @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
     const Request = struct { tables: ?[]const []const u8 = null };
-    const request = std.json.parseFromSlice(Request, handle.alloc, if (options.len == 0) "{}" else options.bytes(), .{}) catch |err| return capi.mapError(err);
+    const request = record_reader.parseFromSlice(Request, handle.alloc, if (options.len == 0) "{}" else options.bytes(), .{}) catch |err| return capi.mapError(err);
     defer request.deinit();
     const backup = @import("database_backup.zig");
     switch (protection) {
@@ -6832,7 +6833,7 @@ pub fn antfly_db_memory_json(
     capi.clearLastError();
     const out = out_buf orelse return capi.mapErrorContext(error.InvalidArgument, "memory: output pointer must not be null");
     out.* = .{};
-    var parsed = std.json.parseFromSlice(@import("memory.zig").Request, std.heap.c_allocator, request_json.bytes(), .{ .ignore_unknown_fields = false }) catch |err| return capi.mapError(err);
+    var parsed = record_reader.parseFromSlice(@import("memory.zig").Request, std.heap.c_allocator, request_json.bytes(), .{ .ignore_unknown_fields = false }) catch |err| return capi.mapError(err);
     defer parsed.deinit();
     const access: HandleAccess = if (@import("../memory/service.zig").mutates(parsed.value.action)) .exclusive else .read;
     var guard = enterHandle(handle_ptr, access) orelse return capi.mapErrorContext(error.InvalidArgument, "memory: invalid database handle");
@@ -7346,7 +7347,7 @@ pub fn antfly_db_set_split_state_json(
         started_at: u64,
         original_range_end_b64: []const u8,
     };
-    var parsed = std.json.parseFromSlice(ParsedState, handle.alloc, state_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(ParsedState, handle.alloc, state_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const split_key = decodeBase64Alloc(handle.alloc, parsed.value.split_key_b64) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer handle.alloc.free(split_key);
@@ -7579,7 +7580,7 @@ pub fn antfly_db_scan_json(
         include_all_fields: bool = true,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     const from_key = decodeBase64Alloc(handle.alloc, parsed.value.from_key_b64) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -7652,7 +7653,7 @@ pub fn antfly_db_scan_hashes(
         include_all_fields: bool = true,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .ignore_unknown_fields = true }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     const from_key = decodeBase64Alloc(handle.alloc, parsed.value.from_key_b64) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -7862,7 +7863,7 @@ pub fn requestLooksLikePublicQueryJson(alloc: Allocator, bytes: []const u8) !boo
     // Only the legacy search envelope requires a top-level mode. Nested
     // property names and text values have no bearing on dispatch.
     const raw = @import("antfly-json").rawAtPath(bytes, "mode", '.') catch {
-        const envelope = try std.json.parseFromSlice(struct { mode: ?[]const u8 = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
+        const envelope = try record_reader.parseFromSlice(struct { mode: ?[]const u8 = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer envelope.deinit();
         return envelope.value.mode == null;
     };
@@ -8225,7 +8226,7 @@ const PreparedEmbeddedSql = struct {
     fn init(budget: *EmbeddedSqlBudget, request_json: []const u8) !PreparedEmbeddedSql {
         if (request_json.len > @import("sql.zig").runtime.resource_limits.request_bytes) return error.SqlRequestTooLarge;
         const a = budget.allocator();
-        var parsed = std.json.parseFromSlice(EmbeddedSqlRequest, a, request_json, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
+        var parsed = record_reader.parseFromSlice(EmbeddedSqlRequest, a, request_json, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
             if (err == error.OutOfMemory) {
                 // A request-local program limit is distinct from shared
                 // preparation pressure (or a backing allocator failure).
@@ -8442,7 +8443,7 @@ pub fn antfly_db_search_json(
         identity_read_generation: ?u64 = null,
         aggregations: []const JsonSearchAggregationRequest = &.{},
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| {
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| {
         return capi.mapError(err);
     };
     defer parsed.deinit();
@@ -8948,7 +8949,7 @@ pub fn antfly_db_search_hits_json(
         identity_read_generation: ?u64 = null,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.include_stored) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": ID-only search does not support include_stored");
@@ -9528,7 +9529,7 @@ pub fn antfly_db_execute_graph_queries_json(
         identity_read_generation: ?u64 = null,
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.identity_read_generation == null) {
@@ -9597,7 +9598,7 @@ pub fn antfly_db_aggregate_hits_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var parsed = std.json.parseFromSlice(JsonAggregateHitsRequest, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(JsonAggregateHitsRequest, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     if (parsed.value.hit_ids_b64.len > 0 and parsed.value.identity_read_generation == null) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": hit IDs require identity_read_generation");
@@ -9868,7 +9869,7 @@ pub fn antfly_db_render_resolver_key_json(handle_ptr: ?*anyopaque, resolver_name
         if (!std.mem.eql(u8, cfg.name, resolver_name.bytes())) continue;
         if (@import("../storage/db/resolver_domain.zig").isShared(cfg.candidate_key_prefix)) return capi.mapErrorContext(error.InvalidArgument, "shared resolution requires a source record");
         const Mention = struct { text: []const u8, label: []const u8, local_id: []const u8 = "query" };
-        var parsed = std.json.parseFromSlice(Mention, handle.alloc, mention_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver mention JSON");
+        var parsed = record_reader.parseFromSlice(Mention, handle.alloc, mention_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver mention JSON");
         defer parsed.deinit();
         const resolver_lib = @import("antfly_resolver");
         const routing = @import("../storage/db/resolution_runtime.zig");
@@ -10077,7 +10078,7 @@ fn curateResolverWithProposals(handle: *Handle, name: []const u8, request_json: 
     if (manifest.pending_id != null) return error.ResolverCurationConflict;
     const pure = @import("antfly_resolver").curation;
     const owner = @import("../storage/db/resolver_curation.zig");
-    const intent = try std.json.parseFromSliceLeaky(pure.Request, a, request_json, .{});
+    const intent = try record_reader.parseFromSliceLeaky(pure.Request, a, request_json, .{});
     if (intent.expected_revision) |expected| if (expected != cfg.curation_revision) return error.ResolverCurationConflict;
     const origin = owner.manualOrigin(intent, try std.math.add(u64, cfg.curation_revision, 1));
     const state = pure.bindReceiptScope(try pure.parseState(a, cfg.curation_json), manifest.queue.receipt_scope);
@@ -10549,7 +10550,7 @@ pub fn antfly_db_curate_entity_json(handle_ptr: ?*anyopaque, entity_table: capi.
     const authority = @import("resolver_authority.zig");
     var request_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer request_arena.deinit();
-    const input = std.json.parseFromSliceLeaky(authority.Input, request_arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapError(err);
+    const input = record_reader.parseFromSliceLeaky(authority.Input, request_arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapError(err);
     const guard = enterHandle(handle_ptr, if (input.action == .redirects) .read else .exclusive) orelse return capi.mapError(error.InvalidArgument);
     var admitted = true;
     defer if (admitted) guard.leave();
@@ -10832,7 +10833,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
         const response = authority.proposals(handle, a, operation, table.bytes(), id.bytes(), request.bytes(), if (migration) |old| old.queue else .{}) catch |err| return capi.mapError(err);
         out.* = copyJsonBuffer(response) catch |err| return capi.mapError(err);
         if (operation_name != .decide) return .ok;
-        const decision = std.json.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
+        const decision = record_reader.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
         const wait_timeout = if (decision.wait) |wait| wait.timeout_ms else 0;
         const wait_targets = captureCurationWait(guard.handle, a, wait_timeout, out) catch &.{};
         admitted = false;
@@ -10849,7 +10850,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
     if (operation_name == .list) {
         // JSON options are converted to the same keyset query used by HTTP.
         const Query = struct { state: enum { open, accepted, rejected, superseded, all } = .open, action: ?pure.EntityAction = null, cursor: []const u8 = "", limit: u16 = 64 };
-        const query = std.json.parseFromSliceLeaky(Query, a, if (request.len == 0) "{}" else request.bytes(), .{}) catch |err| return capi.mapError(err);
+        const query = record_reader.parseFromSliceLeaky(Query, a, if (request.len == 0) "{}" else request.bytes(), .{}) catch |err| return capi.mapError(err);
         const bytes = std.fmt.allocPrint(a, "state={s}&cursor={s}&limit={d}{s}", .{ @tagName(query.state), query.cursor, query.limit, if (query.action) |action| std.fmt.allocPrint(a, "&action={s}", .{@tagName(action)}) catch |err| return capi.mapError(err) else "" }) catch |err| return capi.mapError(err);
         policy_lease.checkAt(@intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) catch |err| return capi.mapError(err);
         out.* = stringifyJson(pure.proposalPage(a, manifest.queue, bytes) catch |err| return capi.mapError(err)) catch |err| return capi.mapError(err);
@@ -10858,7 +10859,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
     var proposal_id = id.bytes();
     var creation: ?pure.ProposalRequest = null;
     if (operation_name == .create) {
-        const input = std.json.parseFromSliceLeaky(pure.ProposalRequest, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
+        const input = record_reader.parseFromSliceLeaky(pure.ProposalRequest, a, request.bytes(), .{}) catch |err| return capi.mapError(err);
         proposal_id = pure.proposalId(a, input) catch |err| return capi.mapError(err);
         creation = input;
     }
@@ -10874,7 +10875,7 @@ fn proposalOperation(handle_ptr: ?*anyopaque, table: capi.Slice, id: capi.Slice,
         return .ok;
     }
     if (manifest.pending_id) |pending| if (!std.mem.eql(u8, pending, proposal_id)) return capi.mapError(error.ResolverCurationConflict);
-    const input_decision = if (operation_name == .decide) std.json.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err) else pure.ProposalDecision{ .accept = false };
+    const input_decision = if (operation_name == .decide) record_reader.parseFromSliceLeaky(pure.ProposalDecision, a, request.bytes(), .{}) catch |err| return capi.mapError(err) else pure.ProposalDecision{ .accept = false };
     const proposal = if (selected) |i| manifest.queue.proposals[i] else if (creation) |input| blk: {
         if (manifest.queue.proposals.len == 0 and manifest.queue.receipt_scope == null) {
             var entropy: [16]u8 = undefined;
@@ -11069,7 +11070,7 @@ pub fn antfly_db_resolver_reviews_json(handle_ptr: ?*anyopaque, request_json: ca
     capi.clearLastError();
     const out = resetOutBuffer(out_buf) orelse return capi.mapError(error.InvalidArgument);
     if (request_json.len > 4 * 1024 * 1024) return capi.mapError(error.ResolverCurationLimitExceeded);
-    const input = std.json.parseFromSlice(@import("../storage/db/resolver_curation.zig").ReviewRequest, std.heap.c_allocator, request_json.bytes(), .{}) catch |err| return capi.mapError(err);
+    const input = record_reader.parseFromSlice(@import("../storage/db/resolver_curation.zig").ReviewRequest, std.heap.c_allocator, request_json.bytes(), .{}) catch |err| return capi.mapError(err);
     defer input.deinit();
     const guard = enterHandle(handle_ptr, if (input.value.operation == .review) .exclusive else .read) orelse return capi.mapError(error.InvalidArgument);
     var admitted = true;
@@ -11140,7 +11141,7 @@ pub fn antfly_db_set_resolver_namespace_json(handle_ptr: ?*anyopaque, resolver_n
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const curation = @import("../storage/db/resolver_curation.zig");
-    const request = std.json.parseFromSliceLeaky(curation.NamespaceRequest, arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver namespace request");
+    const request = record_reader.parseFromSliceLeaky(curation.NamespaceRequest, arena.allocator(), request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, "invalid resolver namespace request");
     if (request.key_map != null and request.aliases != null) return capi.mapErrorContext(error.InvalidArgument, "explicit aliases require reset_merges:true");
     if (request.reset_merges == (request.key_map != null)) return capi.mapErrorContext(error.InvalidArgument, "choose reset_merges:true or an explicit key_map, exclusively");
     const configs = handle.database().core.index_manager.listResolverIdentities(handle.alloc) catch |err| return capi.mapError(err);
@@ -11600,7 +11601,7 @@ pub fn antfly_db_traverse_edges_json(
         deduplicate_nodes: bool = true,
         include_paths: bool = false,
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const edge_filter = parseEmbeddedRelationshipFilter(handle.alloc, parsed.value.edge_filter) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer edge_filter.deinit(handle.alloc);
@@ -11705,7 +11706,7 @@ pub fn antfly_db_find_shortest_path_json(
         min_weight: f64 = 0.0,
         max_weight: f64 = 0.0,
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const edge_filter = parseEmbeddedRelationshipFilter(handle.alloc, parsed.value.edge_filter) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer edge_filter.deinit(handle.alloc);
@@ -11770,7 +11771,7 @@ pub fn antfly_db_find_k_shortest_paths_json(
         max_weight: f64 = 0.0,
         k: u32 = 1,
     };
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
     const edge_filter = parseEmbeddedRelationshipFilter(handle.alloc, parsed.value.edge_filter) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer edge_filter.deinit(handle.alloc);
@@ -11854,7 +11855,7 @@ pub fn antfly_db_match_pattern_json(
         return_aliases: []const []const u8 = &.{},
     };
 
-    var parsed = std.json.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    var parsed = record_reader.parseFromSlice(Request, handle.alloc, request_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
 
     var start_nodes = handle.alloc.alloc([]const u8, parsed.value.start_nodes_b64.len) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -14118,7 +14119,7 @@ test "capi native memory refreshed proposal attempts retain immutable explanatio
         try std.testing.expect(std.mem.indexOf(u8, current, "\"state\":\"rejected\"") != null);
         for ([_]memory.types.OperationStatus{ first, second }, [_][]const u8{ "old-judge", "new-judge" }) |operation, actor| {
             const context = try std.json.parseFromSliceLeaky(std.json.Value, temporary, current, .{});
-            const resource = try std.json.parseFromValueLeaky(memory.types.provenance.Resource, temporary, context.object.get("inputs").?.object.get("operation").?, .{});
+            const resource = try record_reader.parseFromValueLeaky(memory.types.provenance.Resource, temporary, context.object.get("inputs").?.object.get("operation").?, .{});
             var reference = resource;
             reference.id = operation.id;
             reference.revision = operation.revision;

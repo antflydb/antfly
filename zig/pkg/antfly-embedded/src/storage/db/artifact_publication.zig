@@ -18,6 +18,8 @@
 //! values and a committed producer epoch. Payloads contain final values, never
 //! local staging paths or promotion keys.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const keys = @import("../internal_keys.zig");
 
 pub const max_mutations = 4096;
@@ -937,7 +939,7 @@ pub fn historyAfter(a: std.mem.Allocator, txn: anytype, after: u64) !?HistoryEve
         error.NotFound => return error.ArtifactCatalogCorrupt,
         else => return err,
     };
-    const event = std.json.parseFromSliceLeaky(HistoryEvent, a, encoded, .{}) catch |err| switch (err) {
+    const event = record_reader.parseFromSliceLeaky(HistoryEvent, a, encoded, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ArtifactCatalogCorrupt,
     };
@@ -2113,7 +2115,7 @@ pub const LocalDagBinding = struct {
             return err;
         };
         if (raw.len > local_dag_max_bytes) return error.InvalidDagAuthority;
-        const parsed = std.json.parseFromSlice(LocalDagBinding, alloc, raw, .{ .allocate = .alloc_always }) catch |err| {
+        const parsed = record_reader.parseFromSlice(LocalDagBinding, alloc, raw, .{ .allocate = .alloc_always }) catch |err| {
             if (err == error.OutOfMemory) return err;
             return error.InvalidDagAuthority;
         };
@@ -2241,11 +2243,7 @@ pub const LocalDagBinding = struct {
         }
         if (edge_types.items.len != activations.len) return error.InvalidDagMutation;
         if (edge_types.items.len == 0) return;
-        std.mem.sort([]const u8, edge_types.items, {}, struct {
-            fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.lessThan);
+        @import("../sort_strings.zig").sort(edge_types.items);
         if (command.producer_kind != .graph or command.producer_generation == 0) return error.InvalidDagDomain;
         for (edge_types.items, activations) |edge_type, activation| {
             if (!std.mem.eql(u8, edge_type, activation.edge_type)) return error.InvalidDagMutation;
@@ -2264,7 +2262,7 @@ pub const LocalDagBinding = struct {
             if (edge.topology != .dag) continue;
             if (edge.field_name) |field| try fields.append(alloc, .{ .edge_type = edge.name, .field_name = field });
         }
-        std.mem.sort(Field, fields.items, {}, Field.before);
+        stable_sort.sort(Field, fields.items, {}, Field.before);
         try (LocalDagBinding{ .table_identity = table_identity, .edge_types = edge_types.items, .fields = if (fields.items.len != 0) fields.items else null }).stage(alloc, txn, command);
     }
 

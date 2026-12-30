@@ -15,6 +15,7 @@
 
 //! Bounded authenticated source metadata captured under a pinned read transaction.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const A = std.mem.Allocator;
 const projection = @import("document_projection.zig");
 const revision = @import("document_mutation_revision.zig");
@@ -62,7 +63,7 @@ pub const Window = struct {
             entries[count + 1] = .{ .key = &certificates[i], .row = i, .certificate = true };
             count += 2;
         }
-        std.mem.sort(Entry, entries[0..count], {}, Entry.less);
+        stable_sort.sort(Entry, entries[0..count], {}, Entry.less);
         var keys: [128][]const u8 = undefined;
         var values: [128]?[]const u8 = undefined;
         var slots: [128]usize = undefined;

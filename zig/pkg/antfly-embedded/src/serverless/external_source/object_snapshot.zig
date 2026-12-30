@@ -21,6 +21,7 @@
 //! returned inventory with row-group and column-chunk metadata.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const external_source = @import("types.zig");
@@ -234,7 +235,7 @@ fn planParquetPrefixInventoryWithObjectUriBaseAlloc(
         sorted_indexes[next_index] = idx;
         next_index += 1;
     }
-    std.mem.sort(usize, sorted_indexes, objects, struct {
+    stable_sort.sort(usize, sorted_indexes, objects, struct {
         fn lessThan(ctx: []const ListedObject, a: usize, b: usize) bool {
             const left = ctx[a];
             const right = ctx[b];

@@ -16,6 +16,8 @@
 //! Attest the result of pre-serving native replica preparation. Metadata
 //! reconstructs the group plan and resolves each verifier from enrollment.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const metadata = @import("api.zig");
 const placement = @import("managed_primary_placement.zig");
@@ -119,7 +121,7 @@ pub const Plan = struct {
             };
             count += 1;
         }
-        std.mem.sort(Member, members, {}, Member.lessThan);
+        stable_sort.sort(Member, members, {}, Member.lessThan);
 
         var hash = Sha384.init(.{});
         hash.update("antfly/native-primary-readiness/plan/v1\x00");
@@ -408,7 +410,7 @@ pub const MountedRange = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(MountedRange) {
         if (bytes.len == 0 or bytes.len > max_mount_command_bytes) return error.InvalidNativePrimaryReadiness;
-        const parsed = std.json.parseFromSlice(MountedRange, a, bytes, .{}) catch |err|
+        const parsed = record_reader.parseFromSlice(MountedRange, a, bytes, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
         errdefer parsed.deinit();
         const proof = parsed.value;
@@ -500,7 +502,7 @@ pub const RetirementApplied = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(RetirementApplied) {
         if (bytes.len == 0 or bytes.len > max_mount_command_bytes) return error.CatalogCommandTooLarge;
-        const parsed = std.json.parseFromSlice(RetirementApplied, a, bytes, .{}) catch |err|
+        const parsed = record_reader.parseFromSlice(RetirementApplied, a, bytes, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
         errdefer parsed.deinit();
         try parsed.value.validate();
@@ -598,7 +600,7 @@ pub const Admission = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Admission) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidNativePrimaryReadiness;
-        const parsed = std.json.parseFromSlice(Admission, a, bytes, .{}) catch |err|
+        const parsed = record_reader.parseFromSlice(Admission, a, bytes, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
         errdefer parsed.deinit();
         if (!local.common_group_ids.isDataGroupId(parsed.value.data_group) or

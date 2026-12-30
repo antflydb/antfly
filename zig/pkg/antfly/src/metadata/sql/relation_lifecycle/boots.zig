@@ -17,6 +17,7 @@
 //! no row payloads. The caller authenticates the registered native context
 //! instance before the same metadata transaction changes this boot record.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
 const enrollment = @import("../../store_root_enrollment.zig");
 const A = std.mem.Allocator;
@@ -372,7 +373,7 @@ pub fn read(a: A, reader: anytype, group: u64, node: u64) !?Record {
     var buffer: [192]u8 = undefined;
     const raw = reader.get(try key(&buffer, group, node)) catch |err| return if (err == error.NotFound) null else err;
     if (raw.len > 2048) return error.InvalidSqlRelationPersistence;
-    var parsed = try std.json.parseFromSlice(Record, a, raw, .{});
+    var parsed = try record_reader.parseFromSlice(Record, a, raw, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     if (parsed.value.node_id != node) return error.InvalidSqlRelationPersistence;

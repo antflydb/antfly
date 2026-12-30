@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 
 pub const topology_records = @import("../common/topology_records.zig");
 pub const TableRecord = topology_records.TableRecord;
@@ -21,7 +22,7 @@ pub const TableRecord = topology_records.TableRecord;
 // TableDefinition is the preferred product/control-plane name. TableRecord
 // remains as the current storage/runtime name during the migration.
 pub fn sortKeyspaceRanges(comptime Range: type, ranges: []Range) void {
-    std.mem.sort(Range, ranges, {}, struct {
+    stable_sort.sort(Range, ranges, {}, struct {
         pub fn lessThan(_: void, lhs: Range, rhs: Range) bool {
             return std.mem.order(u8, lhs.start_key, rhs.start_key) == .lt;
         }

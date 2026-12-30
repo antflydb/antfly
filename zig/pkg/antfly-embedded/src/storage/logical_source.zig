@@ -17,6 +17,7 @@
 //! The authenticated scope pins bodies, directories and revision proofs together.
 //! Missing/old authorities fall back to full bytes; invalid selected bytes fail.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const A = std.mem.Allocator;
 const projection = @import("document_projection.zig");
 const revision = @import("document_mutation_revision.zig");
@@ -83,7 +84,7 @@ fn many(scope: anytype, keys: []const []const u8, output: []?[]const u8) !void {
     var fetched: [64]?[]const u8 = undefined;
     var slots: [64]usize = undefined;
     for (order[0..keys.len], 0..) |*slot, i| slot.* = i;
-    std.mem.sort(usize, order[0..keys.len], keys, struct {
+    stable_sort.sort(usize, order[0..keys.len], keys, struct {
         fn less(k: []const []const u8, left: usize, right: usize) bool {
             return std.mem.order(u8, k[left], k[right]) == .lt;
         }
@@ -232,7 +233,7 @@ fn loadInternal(comptime borrow_full: bool, a: A, scratch: A, scope: anytype, ph
             request_count += 1;
         }
     }
-    std.mem.sort(ranges_mod.Request, requests[0..request_count], {}, struct {
+    stable_sort.sort(ranges_mod.Request, requests[0..request_count], {}, struct {
         fn less(_: void, left: ranges_mod.Request, right: ranges_mod.Request) bool {
             return std.mem.order(u8, left.key, right.key) == .lt;
         }

@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const record_json = @import("antfly-json").internal;
 const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const store_report_update = @import("store_report_update.zig");
@@ -213,7 +215,7 @@ pub const MetadataHttpClient = struct {
             return self.getJsonValueWithBudget(metadata_api.MetadataRuntimeTopology, base_uri, routes.Routes.status, budget);
         }
         if (response.status < 200 or response.status >= 300) return error.UnexpectedHttpStatus;
-        const topology = try std.json.parseFromSlice(metadata_api.MetadataRuntimeTopology, self.alloc, response.body, .{ .ignore_unknown_fields = true });
+        const topology = try record_json.parseFromSlice(metadata_api.MetadataRuntimeTopology, self.alloc, response.body, .{ .ignore_unknown_fields = true });
         defer topology.deinit();
         try ensureRequestBudget(budget);
         return metadata_api.stabilizeMetadataRuntimeTopology(topology.value);
@@ -251,7 +253,7 @@ pub const MetadataHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        const capabilities = try std.json.parseFromSliceLeaky(metadata_api.MetadataCapabilities, self.alloc, resp.body, .{ .ignore_unknown_fields = true });
+        const capabilities = try record_json.parseFromSliceLeaky(metadata_api.MetadataCapabilities, self.alloc, resp.body, .{ .ignore_unknown_fields = true });
         try ensureRequestBudget(budget);
         return capabilities;
     }
@@ -332,7 +334,7 @@ pub const MetadataHttpClient = struct {
         var request: snapshot_transfer.Request = .{ .control = control, .linearizable = linearizable };
         defer if (request.token != 0) {
             request.release = true;
-            const body = std.json.Stringify.valueAlloc(self.alloc, request, .{}) catch null;
+            const body = record_json.valueAlloc(self.alloc, request, .{}) catch null;
             if (body) |bytes| {
                 defer self.alloc.free(bytes);
                 // Releasing a retained transfer is cleanup, not a continuation of
@@ -349,7 +351,7 @@ pub const MetadataHttpClient = struct {
         var total: ?usize = null;
         var admission_retries: usize = 0;
         while (true) {
-            const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+            const body = try record_json.valueAlloc(self.alloc, request, .{});
             defer self.alloc.free(body);
             const headers = [_]http_common.RequestHeader{.{
                 .name = runtime_status_protocol.snapshot_profile_header,
@@ -390,7 +392,7 @@ pub const MetadataHttpClient = struct {
     pub fn fetchProvisioningSnapshot(self: *MetadataHttpClient, base_uri: []const u8, node_id: u64, budget: ?RequestBudget) !std.json.Parsed(@import("restore_staging.zig").ProvisioningSnapshot) {
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_provisioning_snapshot);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, @import("restore_staging.zig").ProvisioningRequest{ .node_id = node_id }, .{});
+        const body = try record_json.valueAlloc(self.alloc, @import("restore_staging.zig").ProvisioningRequest{ .node_id = node_id }, .{});
         defer self.alloc.free(body);
         var resp = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .timeout_ms = linearizable_snapshot_request_timeout_ms }, budget);
         defer resp.deinit(self.alloc);
@@ -409,7 +411,7 @@ pub const MetadataHttpClient = struct {
         try request.validate();
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_restore_staging_authority);
         defer self.alloc.free(uri);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         const max_bytes: usize = if (request.include_plan) staging.max_encoded_bytes * 2 + 4096 else 4096;
         var resp = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .timeout_ms = linearizable_snapshot_request_timeout_ms, .max_response_bytes = max_bytes }, budget);
@@ -490,7 +492,7 @@ pub const MetadataHttpClient = struct {
         path: []const u8,
         budget: ?RequestBudget,
     ) !std.json.Parsed(metadata_api.CatalogRoutingSnapshot) {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{
+        const body = try record_json.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{
             .table_name = table_name,
         }, .{});
         defer self.alloc.free(body);
@@ -511,7 +513,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         try input.validate();
         const round = input.barrier_round orelse return error.InvalidTableTransitionFence;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        const body = try record_json.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementBarrierGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
@@ -527,7 +529,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         try input.validate();
         const step = input.source_step orelse return error.InvalidTableTransitionFence;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        const body = try record_json.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementSourceGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
@@ -544,7 +546,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group, .parent = if (retire) .retire else .freeze };
         try input.validate();
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        const body = try record_json.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementParentReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
@@ -567,7 +569,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group };
         try input.validate();
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        const body = try record_json.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementSplitReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
@@ -591,7 +593,7 @@ pub const MetadataHttpClient = struct {
         try ensureRoutingBudget(budget);
         const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest };
         try input.validate();
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        const body = try record_json.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         var plan = try self.fetchCatalogReadAt(Intent, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         errdefer plan.deinit();
@@ -601,7 +603,7 @@ pub const MetadataHttpClient = struct {
     }
 
     pub fn fetchOwnerReadiness(self: *MetadataHttpClient, base_uri: []const u8, request: metadata_api.OwnerReadinessRequest, budget: ?RequestBudget) !std.json.Parsed(metadata_api.OwnerReadiness) {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         return self.fetchCatalogReadAt(metadata_api.OwnerReadiness, base_uri, .POST, routes.Routes.internal_owner_readiness, body, budget) catch |err| switch (err) {
             error.OutOfMemory, error.CatalogRoutingSnapshotTimeout, error.Canceled, error.DeadlineExceeded, error.UnsupportedOperation => return err,
@@ -685,7 +687,7 @@ pub const MetadataHttpClient = struct {
 
     fn accessFencedCatalog(self: *MetadataHttpClient, comptime Reply: type, base_uri: []const u8, path: []const u8, wire_limit: usize, mutates: bool, conflict: ?anyerror, input: anytype, request: @import("antfly_local_sources").api_operation.RequestContext) !std.json.Parsed(Reply) {
         try request.ensureActive();
-        const bytes = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        const bytes = try record_json.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(bytes);
         if (bytes.len > wire_limit) return error.InvalidChangefeed;
         const uri = try join(self.alloc, base_uri, path);
@@ -714,14 +716,14 @@ pub const MetadataHttpClient = struct {
             if (response.status != 200 or !std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return error.MetadataMutationOutcomeUnknown;
         }
         if (response.status != 200) return error.StorageReadTemporarilyUnavailable;
-        var parsed = std.json.parseFromSlice(Reply, self.alloc, response.body, .{ .allocate = .alloc_always }) catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
+        var parsed = record_json.parseFromSlice(Reply, self.alloc, response.body, .{ .allocate = .alloc_always }) catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
         errdefer parsed.deinit();
         request.ensureActive() catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
         return parsed;
     }
 
     pub fn fetchDecisionAdmission(self: *MetadataHttpClient, base_uri: []const u8, request: metadata_api.DecisionAdmissionRequest, budget: ?RequestBudget) !std.json.Parsed(metadata_api.DecisionAdmission) {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{ .emit_null_optional_fields = false });
+        const body = try record_json.valueAlloc(self.alloc, request, .{ .emit_null_optional_fields = false });
         defer self.alloc.free(body);
         const path = if (request.table_batch != null) routes.Routes.internal_transaction_admission else routes.Routes.internal_decision_admission;
         return self.fetchCatalogReadAt(metadata_api.DecisionAdmission, base_uri, .POST, path, body, budget) catch |err| switch (err) {
@@ -742,7 +744,7 @@ pub const MetadataHttpClient = struct {
     }
 
     pub fn fetchPrivacyPolicyBinding(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, budget: ?RequestBudget) !std.json.Parsed(metadata_api.PrivacyPolicyBinding) {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{ .table_name = table_name }, .{});
+        const body = try record_json.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{ .table_name = table_name }, .{});
         defer self.alloc.free(body);
         var parsed = try self.fetchCatalogReadAt(metadata_api.PrivacyPolicyBinding, base_uri, .POST, routes.Routes.internal_privacy_policy_binding, body, budget);
         errdefer parsed.deinit();
@@ -806,7 +808,7 @@ pub const MetadataHttpClient = struct {
 
         const now_ns = budget.nowNs();
         if (now_ns >= budget.deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogRoutingChangeRequest{
+        const body = try record_json.valueAlloc(self.alloc, metadata_api.CatalogRoutingChangeRequest{
             .observed_token = observed_token,
             .confirm_absence = confirm_absence,
         }, .{});
@@ -839,7 +841,7 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(uri);
         const now_ns = budget.nowNs();
         if (now_ns >= budget.deadline_ns) return error.CatalogRoutingSnapshotTimeout;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const body = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
         var resp = self.executeWithRetryPolicy(.routing, .{
             .method = .POST,
@@ -877,7 +879,7 @@ pub const MetadataHttpClient = struct {
         base_uri: []const u8,
         contract: metadata_api.CatalogPublicationContract,
     ) !bool {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, contract, .{});
+        const body = try record_json.valueAlloc(self.alloc, contract, .{});
         defer self.alloc.free(body);
         self.requestWithBody(
             base_uri,
@@ -899,7 +901,7 @@ pub const MetadataHttpClient = struct {
         base_uri: []const u8,
         contract: metadata_api.CatalogTablePublicationContract,
     ) !bool {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, contract, .{});
+        const body = try record_json.valueAlloc(self.alloc, contract, .{});
         defer self.alloc.free(body);
         self.requestWithBody(
             base_uri,
@@ -921,7 +923,7 @@ pub const MetadataHttpClient = struct {
         base_uri: []const u8,
         contract: metadata_api.CatalogGroupRetirementContract,
     ) !metadata_api.CatalogGroupRetirementValidation {
-        const body = try std.json.Stringify.valueAlloc(self.alloc, contract, .{});
+        const body = try record_json.valueAlloc(self.alloc, contract, .{});
         defer self.alloc.free(body);
         var parsed = try self.requestJsonWithBody(
             metadata_api.CatalogGroupRetirementValidation,
@@ -1171,7 +1173,7 @@ pub const MetadataHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (resp.status == 405) return error.UnsupportedOperation;
         try mapResponseStatus(resp, error.InvalidStoreStatusRequest, error.UnsupportedOperation, error.StoreReportBaseMismatch);
-        var parsed = try std.json.parseFromSlice(@import("store_report_baseline.zig").Progress, self.alloc, resp.body, .{});
+        var parsed = try record_json.parseFromSlice(@import("store_report_baseline.zig").Progress, self.alloc, resp.body, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1188,7 +1190,7 @@ pub const MetadataHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (resp.status == 405) return error.UnsupportedOperation;
         try mapResponseStatus(resp, error.InvalidStoreStatusRequest, error.UnsupportedOperation, error.StoreReportBaseMismatch);
-        var parsed = try std.json.parseFromSlice(store_report_update.Cursor, self.alloc, resp.body, .{});
+        var parsed = try record_json.parseFromSlice(store_report_update.Cursor, self.alloc, resp.body, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1432,7 +1434,7 @@ pub const MetadataHttpClient = struct {
     pub fn retirementAck(self: *MetadataHttpClient, base_uri: []const u8, request: @import("fk_initial_retirement_wire.zig").AckRequest, remaining_ms: u32) !@import("fk_initial_retirement_wire.zig").AckResponse {
         const bytes = try self.forwardSystemCatalog(base_uri, .{ .fk_initial_retirement_ack = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false);
         defer self.alloc.free(bytes);
-        var parsed = try std.json.parseFromSlice(@import("fk_initial_retirement_wire.zig").AckResponse, self.alloc, bytes, .{});
+        var parsed = try record_json.parseFromSlice(@import("fk_initial_retirement_wire.zig").AckResponse, self.alloc, bytes, .{});
         defer parsed.deinit();
         try parsed.value.validate(request);
         return parsed.value;
@@ -1445,7 +1447,7 @@ pub const MetadataHttpClient = struct {
         const bytes = try self.forwardSystemCatalog(base_uri, .{ .relational_index_owner_ack = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false);
         defer self.alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > publication.max_ack_status_bytes) return error.MetadataMutationOutcomeUnknown;
-        var parsed = std.json.parseFromSlice(publication.AckStatus, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        var parsed = record_json.parseFromSlice(publication.AckStatus, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         if (!(parsed.value.isAcknowledged(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
         return parsed.value;
@@ -1462,7 +1464,7 @@ pub const MetadataHttpClient = struct {
         const bytes = try self.forwardSystemCatalogControlled(base_uri, .{ .relational_index_source_accept = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false, cancellation);
         defer self.alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > 16 * 1024) return error.MetadataMutationOutcomeUnknown;
-        var parsed = std.json.parseFromSlice(journal.Status, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        var parsed = record_json.parseFromSlice(journal.Status, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         if (!(parsed.value.isAccepted(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
         return parsed.value;
@@ -1474,7 +1476,7 @@ pub const MetadataHttpClient = struct {
         const observed = try self.readSystemCatalog(base_uri, .{ .relational_index_source_accept_status = query }, remaining_ms, cancellation);
         defer observed.deinit(self.alloc);
         if (observed.body.len == 0 or observed.body.len > 16 * 1024) return error.MetadataMutationOutcomeUnknown;
-        var parsed = try std.json.parseFromSlice(journal.Status, self.alloc, observed.body, .{});
+        var parsed = try record_json.parseFromSlice(journal.Status, self.alloc, observed.body, .{});
         defer parsed.deinit();
         if (!std.meta.eql(parsed.value.query, query)) return error.InvalidGenerationPublication;
         if (parsed.value.head) |head| {
@@ -1491,7 +1493,7 @@ pub const MetadataHttpClient = struct {
         const bytes = try self.forwardSystemCatalogControlled(base_uri, .{ .relational_index_source_complete = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false, cancellation);
         defer self.alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > journal.max_completion_bytes) return error.MetadataMutationOutcomeUnknown;
-        var parsed = std.json.parseFromSlice(journal.Status, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        var parsed = record_json.parseFromSlice(journal.Status, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         if (!(parsed.value.isCompleted(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
         return parsed.value;
@@ -1504,7 +1506,7 @@ pub const MetadataHttpClient = struct {
         defer observed.deinit(self.alloc);
         if (!std.mem.eql(u8, &observed.metadata_incarnation, &request.admission.metadata_incarnation)) return error.MetadataIncarnationMismatch;
         if (observed.body.len == 0 or observed.body.len > publication.AdmissionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(publication.AdmissionStatus, self.alloc, observed.body, .{});
+        var parsed = try record_json.parseFromSlice(publication.AdmissionStatus, self.alloc, observed.body, .{});
         defer parsed.deinit();
         _ = try parsed.value.isAdmitted(request.admission);
         return parsed.value;
@@ -1517,7 +1519,7 @@ pub const MetadataHttpClient = struct {
         defer observed.deinit(self.alloc);
         if (!std.mem.eql(u8, &observed.metadata_incarnation, &request.metadata_incarnation)) return error.MetadataIncarnationMismatch;
         if (observed.body.len == 0 or observed.body.len > publication.AdmissionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(publication.AdmissionStatus, self.alloc, observed.body, .{});
+        var parsed = try record_json.parseFromSlice(publication.AdmissionStatus, self.alloc, observed.body, .{});
         defer parsed.deinit();
         _ = try parsed.value.isAdmitted(request);
         return parsed.value;
@@ -1530,7 +1532,7 @@ pub const MetadataHttpClient = struct {
         defer observed.deinit(self.alloc);
         if (!std.mem.eql(u8, &observed.metadata_incarnation, &request.signed.proof.identity.metadata_incarnation)) return error.MetadataIncarnationMismatch;
         if (observed.body.len == 0 or observed.body.len > publication.max_ack_status_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(publication.AckStatus, self.alloc, observed.body, .{});
+        var parsed = try record_json.parseFromSlice(publication.AckStatus, self.alloc, observed.body, .{});
         defer parsed.deinit();
         _ = try parsed.value.isAcknowledged(request);
         return parsed.value;
@@ -1568,7 +1570,7 @@ pub const MetadataHttpClient = struct {
         // request arena. Release each exchange independently, preserving
         // the caller's budget. Only the successful body escapes below.
         const scratch = @import("antfly_local_sources").sql_memory_budget.reclaimingAllocator(self.alloc);
-        const body = try std.json.Stringify.valueAlloc(scratch, input, .{
+        const body = try record_json.valueAlloc(scratch, input, .{
             .emit_null_optional_fields = input != .managed_checkpoint_authority,
         });
         defer scratch.free(body);
@@ -1727,7 +1729,7 @@ pub const MetadataHttpClient = struct {
         if (request.projection != .control) return error.InvalidGenerationPublication;
         const read = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = request }, remaining_ms, cancellation);
         defer read.deinit(self.alloc);
-        var parsed = std.json.parseFromSlice(@import("schema_validation/read.zig").OwnerControlRead, self.alloc, read.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        var parsed = record_json.parseFromSlice(@import("schema_validation/read.zig").OwnerControlRead, self.alloc, read.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidGenerationPublication,
         };
@@ -1749,7 +1751,7 @@ pub const MetadataHttpClient = struct {
     pub fn readSchemaValidationReceipt(self: *MetadataHttpClient, base_uri: []const u8, request: @import("schema_validation/receipt.zig").Request, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(@import("schema_validation/receipt.zig").Observation) {
         const read = try self.readSystemCatalog(base_uri, .{ .schema_validation_receipt_read = request }, remaining_ms, cancellation);
         defer read.deinit(self.alloc);
-        var parsed = std.json.parseFromSlice(@import("schema_validation/receipt.zig").Observation, self.alloc, read.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        var parsed = record_json.parseFromSlice(@import("schema_validation/receipt.zig").Observation, self.alloc, read.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidGenerationPublication,
         };
@@ -1761,7 +1763,7 @@ pub const MetadataHttpClient = struct {
     pub fn readSchemaValidationRestoration(self: *MetadataHttpClient, base_uri: []const u8, lookup: @import("schema_validation/read.zig").Lookup, image: @import("schema_validation/read.zig").ImageIdentity, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(?@import("schema_validation/read.zig").RestorationControl) {
         const response = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = 0, .projection = .parent, .source_image = image } }, remaining_ms, cancellation);
         defer response.deinit(self.alloc);
-        var parsed = std.json.parseFromSlice(?@import("schema_validation/read.zig").RestorationControl, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        var parsed = record_json.parseFromSlice(?@import("schema_validation/read.zig").RestorationControl, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
         errdefer parsed.deinit();
         if (parsed.value) |value| try value.requireFor(lookup, image);
         return parsed;
@@ -1780,7 +1782,7 @@ pub const MetadataHttpClient = struct {
     pub fn readSchemaValidationReplay(self: *MetadataHttpClient, base_uri: []const u8, lookup: @import("schema_validation/read.zig").Lookup, address: @import("schema_validation/read.zig").OwnerAddress, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(?@import("schema_validation/read.zig").ReplayControl) {
         const response = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = 0, .projection = .replay, .source_owner = address } }, remaining_ms, cancellation);
         defer response.deinit(self.alloc);
-        var parsed = std.json.parseFromSlice(?@import("schema_validation/read.zig").ReplayControl, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        var parsed = record_json.parseFromSlice(?@import("schema_validation/read.zig").ReplayControl, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
         errdefer parsed.deinit();
         if (parsed.value) |value| try value.requireFor(lookup, address);
         return parsed;
@@ -1853,7 +1855,7 @@ pub const MetadataHttpClient = struct {
         _ = try ledger.commandLookup(parsed.value);
         const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_schema_validation, command, grant, remaining_ms, cancellation, delivery, 16 * 1024, submitted);
         defer self.alloc.free(bytes);
-        var observed = std.json.parseFromSlice(receipts.Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        var observed = record_json.parseFromSlice(receipts.Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
         defer observed.deinit();
         const expected = ledger.commandReceipt(parsed.value, observed.value.head orelse return error.MetadataMutationOutcomeUnknown) catch return error.MetadataMutationOutcomeUnknown;
         if (!(observed.value.isAcknowledged(expected) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
@@ -1865,7 +1867,7 @@ pub const MetadataHttpClient = struct {
         if (!setting_admin) return error.Forbidden;
         if (remaining_ms == 0) return error.Timeout;
         try request.validate(self.alloc);
-        const command = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        const command = try record_json.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(command);
         if (command.len > wire.max_command_bytes) return error.CatalogCommandTooLarge;
         const authority = @import("../system_catalog/setting_authority.zig");
@@ -1975,7 +1977,7 @@ pub const MetadataHttpClient = struct {
         var delivery: http_common.RequestDeliveryTracker = .{};
         const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_scope_retirement, command, grant, remaining_ms, control.cancellation, &delivery, 16384, control.submitted);
         errdefer self.alloc.free(bytes);
-        var observed = std.json.parseFromSlice(wire.Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        var observed = record_json.parseFromSlice(wire.Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
         defer observed.deinit();
         observed.value.requireFor(input.query) catch return error.MetadataMutationOutcomeUnknown;
         if (observed.value.outcome == null) return error.MetadataMutationOutcomeUnknown;
@@ -1999,7 +2001,7 @@ pub const MetadataHttpClient = struct {
         var delivery: http_common.RequestDeliveryTracker = .{};
         const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_table_retirement, command, grant, remaining_ms, cancellation, &delivery, 32768, control.submitted);
         errdefer self.alloc.free(bytes);
-        var observed = std.json.parseFromSlice(@import("retirement/table/receipt.zig").Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        var observed = record_json.parseFromSlice(@import("retirement/table/receipt.zig").Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
         defer observed.deinit();
         observed.value.requireFor(expected) catch return error.MetadataMutationOutcomeUnknown;
         if (!observed.value.accepted) return error.MetadataMutationOutcomeUnknown;
@@ -2036,7 +2038,7 @@ pub const MetadataHttpClient = struct {
             observed.* = true;
         };
         if (input.requiresAdministrativeGrant() != setting_admin) return error.Forbidden;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try record_json.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
         if (body.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
         const uri = try join(self.alloc, base_uri, "/internal/v1/system-catalog");
@@ -2224,7 +2226,7 @@ pub const MetadataHttpClient = struct {
     ) !ForwardedMutationResult {
         const table_name = target.name;
         if (kind == .drop_table) try tables_api.validateInternalTableMutationName(table_name) else try tables_api.validateTableMutationName(table_name);
-        const body = try std.json.Stringify.valueAlloc(self.alloc, routes.ForwardedTableMutation{
+        const body = try record_json.valueAlloc(self.alloc, routes.ForwardedTableMutation{
             .protocol_version = if (target.expected_table_id != null) routes.Routes.bound_drop_protocol_version else routes.Routes.table_mutation_protocol_version,
             .expected_table_id = target.expected_table_id,
             .creation_fence = target.creation_fence,
@@ -2324,7 +2326,7 @@ pub const MetadataHttpClient = struct {
                 table_id: u64,
                 expected_transition_generation: u64,
             };
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_json.parseFromSlice(
                 WireResult,
                 self.alloc,
                 resp.body,
@@ -2878,7 +2880,7 @@ pub const MetadataHttpClient = struct {
         }, budget);
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        const parsed = try std.json.parseFromSlice(T, self.alloc, resp.body, .{ .ignore_unknown_fields = true });
+        const parsed = try record_json.parseFromSlice(T, self.alloc, resp.body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try ensureRequestBudget(budget);
         // Value-returning endpoints must not borrow response or parser memory.
@@ -3270,14 +3272,14 @@ fn join(alloc: std.mem.Allocator, base_uri: []const u8, path: []const u8) ![]u8 
 }
 
 fn parseJson(comptime T: type, alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(T) {
-    return try std.json.parseFromSlice(T, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    return try record_json.parseFromSlice(T, alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 fn nodeStatusRouteForBody(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
     const Parsed = struct {
         store_id: u64,
     };
-    const parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     defer parsed.deinit();
     return try std.fmt.allocPrint(alloc, "{s}{d}{s}", .{
         routes.Routes.internal_nodes_prefix,

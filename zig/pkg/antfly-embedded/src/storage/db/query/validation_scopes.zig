@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Selector = @import("json_projection_plan.zig").Selector;
 
 /// Owned, immutable descriptions of visited-key contracts. Never retain a
@@ -62,7 +63,7 @@ pub const Scopes = struct {
             if (std.mem.eql(u8, entry.key_ptr.*, "*")) return null;
             fields[i] = .{ .name = entry.key_ptr.*, .child = (try self.internValue(alloc, entry.value_ptr.*, work, depth + 1)) orelse return null };
         }
-        std.mem.sort(Pending, fields, {}, struct {
+        stable_sort.sort(Pending, fields, {}, struct {
             fn less(_: void, a: Pending, b: Pending) bool {
                 return std.mem.lessThan(u8, a.name, b.name);
             }

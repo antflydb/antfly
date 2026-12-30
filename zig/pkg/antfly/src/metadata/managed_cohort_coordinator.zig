@@ -15,6 +15,8 @@
 
 //! Assemble an initial managed range cohort from enrolled data-node attestations.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const auth = @import("../api/internal_service_auth.zig");
 const routes = @import("../internal/routes.zig");
 const http = @import("../raft/transport/http_common.zig");
@@ -61,7 +63,7 @@ pub const Coordinator = struct {
                     }
                     const batch = try a.dupe(cohort.Candidate, plan.stores);
                     defer a.free(batch);
-                    std.mem.sort(cohort.Candidate, batch, request.range_group, preferCandidate);
+                    stable_sort.sort(cohort.Candidate, batch, request.range_group, preferCandidate);
                     for (batch) |candidate| {
                         if (candidate.conflicts(selected.items)) continue;
                         const replica = self.transport.attestManagedCohort(a, context, plan.scope, candidate) catch |err| switch (err) {
@@ -85,11 +87,11 @@ pub const Coordinator = struct {
         const bytes = try self.catalog.read_page(self.catalog.ptr, a, context, query);
         defer a.free(bytes);
         if (bytes.len > cohort.AssemblyPage.max_encoded_bytes) return error.InvalidCatalogRecord;
-        return std.json.parseFromSlice(cohort.AssemblyPage, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(cohort.AssemblyPage, a, bytes, .{ .allocate = .alloc_always });
     }
 
     fn commit(self: Coordinator, a: A, context: Context, request: cohort.AssemblyRequest, scope: cohort.Scope, replicas: []cohort.Replica) ![]u8 {
-        std.mem.sort(cohort.Replica, replicas, {}, sortReplica);
+        stable_sort.sort(cohort.Replica, replicas, {}, sortReplica);
         const candidate: cohort.Cohort = .{ .scope = scope, .replicas = replicas };
         try candidate.validate(a);
         return self.catalog.admit(self.catalog.ptr, a, context, candidate) catch |err| switch (err) {
@@ -216,7 +218,7 @@ pub const ReplicaTransport = struct {
         };
         defer response.deinit(a);
         if (response.status != 200 or response.body.len > limit) return error.ReadUnavailable;
-        const parsed = std.json.parseFromSlice(Response, a, response.body, .{}) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(Response, a, response.body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.StoreRootEnrollmentChanged,
         };

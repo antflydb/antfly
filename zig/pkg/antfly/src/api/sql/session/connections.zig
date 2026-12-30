@@ -18,6 +18,7 @@
 //! retirement. Transaction IDs remain owned by SessionRegistry, not by this
 //! directory.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const transactions = @import("../../transactions.zig");
 const record = @import("connection_record.zig");
 const prepared = @import("prepared.zig");
@@ -324,7 +325,7 @@ fn copyDirectoryTxn(txn: anytype, alloc: std.mem.Allocator) ![]Entry {
         else => return err,
     };
     if (raw.len > 64 << 10) return error.InvalidSqlConnection;
-    var parsed = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.entries.len > max_connections) return error.InvalidSqlConnection;
     return alloc.dupe(Entry, parsed.value.entries);
@@ -491,7 +492,7 @@ fn confirmWireRecord(txn: anytype, a: std.mem.Allocator, expected: record.Record
     if (!std.mem.eql(u8, stored, canonical)) return false;
     const raw = try txn.get(directory_key);
     if (raw.len > 64 << 10) return false;
-    const directory = try std.json.parseFromSlice(Directory, a, raw, .{});
+    const directory = try record_reader.parseFromSlice(Directory, a, raw, .{});
     defer directory.deinit();
     if (directory.value.entries.len > max_connections) return false;
     var found = false;
@@ -610,7 +611,7 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
 
 fn removeDirectoryEntry(txn: anytype, alloc: std.mem.Allocator, id: [32]u8, cutoff: ?u64) !void {
     const raw = try txn.get(directory_key);
-    var directory = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
+    var directory = try record_reader.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
     defer directory.deinit();
     if (directory.value.entries.len > max_connections) return error.InvalidSqlConnection;
     var retained: [max_connections]Entry = undefined;
@@ -657,7 +658,7 @@ fn mutateTxn(store: *transactions.DurableSessionStore, txn: anytype, alloc: std.
             else => return err,
         };
         if (raw.len > 64 << 10) return error.SqlProgramLimitExceeded;
-        var directory = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
+        var directory = try record_reader.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
         defer directory.deinit();
         if (directory.value.entries.len > max_connections) return error.InvalidSqlConnection;
         const prior = directory.value.entries;
@@ -717,7 +718,7 @@ fn mutateTxn(store: *transactions.DurableSessionStore, txn: anytype, alloc: std.
         if (next.expires_at_ms -| now_ms > ttl_ms / 2) return 0;
         next.expires_at_ms = now_ms +| ttl_ms;
         const raw = try txn.get(directory_key);
-        var directory = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
+        var directory = try record_reader.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
         defer directory.deinit();
         if (directory.value.entries.len > max_connections) return error.InvalidSqlConnection;
         const entries = try alloc.dupe(Entry, directory.value.entries);

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Reply = @import("objectstore").wasm_host.Reply;
 extern "antfly_host" fn infer_call([*]const u8, usize, [*]const u8, usize, *Reply) u32;
 pub const Context = @import("hosted_embedding_checkpoint.zig").Context;
@@ -68,7 +69,7 @@ pub const Dense = struct {
         defer std.heap.wasm_allocator.free(header);
         if (reply.body_len != 0) std.heap.wasm_allocator.free(@as([*]u8, @ptrFromInt(reply.body_ptr))[0..reply.body_len]);
         if (status != 0) return error.HostedEmbeddingFailed;
-        const result = try std.json.parseFromSlice(struct { data: []const []const f32 }, a, header, .{ .ignore_unknown_fields = true });
+        const result = try record_reader.parseFromSlice(struct { data: []const []const f32 }, a, header, .{ .ignore_unknown_fields = true });
         defer result.deinit();
         if (result.value.data.len != texts.len) return error.HostedEmbeddingDimensionsMismatch;
         const vectors = try a.alloc([]const f32, texts.len);

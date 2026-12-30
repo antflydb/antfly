@@ -16,6 +16,7 @@
 //! Metadata-only attachment schema discovery. Persisted SQL types never follow
 //! data-file order or silently change with a newly published source snapshot.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const metadata = @import("lake_parquet_metadata.zig");
 const range = @import("lake_range_io.zig");
 const parquet = @import("lake_parquet_rowgroup.zig");
@@ -168,7 +169,7 @@ pub fn parquetSchemaWithContext(a: A, inventory: external.Inventory, reader: par
         offset += count;
     }
     if (columns.items.len == 0) return error.ExternalLakeSchemaUnavailable;
-    std.mem.sort(Column, columns.items, {}, struct {
+    stable_sort.sort(Column, columns.items, {}, struct {
         fn less(_: void, l: Column, r: Column) bool {
             return std.mem.order(u8, l.name, r.name) == .lt;
         }

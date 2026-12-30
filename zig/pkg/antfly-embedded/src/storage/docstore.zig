@@ -3563,7 +3563,7 @@ pub const DocStore = struct {
         defer inputs.keys.deinit(scratch);
         const image = try self.previewDagPublication(scratch, command, transaction, budget, &inputs);
         const digests = try scratch.dupe([32]u8, inputs.keys.keys());
-        std.mem.sort([32]u8, digests, {}, PublicationInputReads.lessThan);
+        @import("sort_strings.zig").sortDigests(digests);
         return .{ .image = image, .inputs = digests };
     }
 
@@ -3588,10 +3588,6 @@ pub const DocStore = struct {
             try self.budget.consume(.requests, 1);
             try self.budget.consume(.bytes, key.len + @sizeOf([32]u8));
             try self.keys.put(self.alloc, digest, {});
-        }
-
-        fn lessThan(_: void, a: [32]u8, b: [32]u8) bool {
-            return std.mem.order(u8, &a, &b) == .lt;
         }
     };
 
@@ -9540,11 +9536,7 @@ test "docstore scoped owned batches pin one generation and release external payl
     const before = backend.snapshotReadStats();
     for (0..128) |_| {
         var keys = [_][]const u8{ "a", "absent", key };
-        std.mem.sort([]const u8, &keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("sort_strings.zig").sort(&keys);
         var values: [3]?[]u8 = undefined;
         try txn.getManySortedOwnedScoped(alloc, &keys, &values);
         defer for (values) |value| if (value) |bytes| alloc.free(bytes);

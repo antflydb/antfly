@@ -32,6 +32,7 @@ const raw_mod = @import("raw.zig");
 pub const testing = @import("testing.zig");
 
 test {
+    _ = internal;
     _ = @import("lossless.zig");
     _ = testing;
     _ = raw_mod;
@@ -126,6 +127,12 @@ pub const Parsed = std.json.Parsed;
 pub const parseFromTokenSource = std.json.parseFromTokenSource;
 pub const parseFromTokenSourceLeaky = std.json.parseFromTokenSourceLeaky;
 pub const innerParse = std.json.innerParse;
+pub const internal = @import("internal_wire.zig");
+
+/// Record-heavy code shares a single object loop in Debug. Keep LLVM's
+/// specialized release readers where indirect field calls can cost throughput.
+pub const records = if (builtin.mode == .debug) internal else std.json;
+pub const recordWriter = if (builtin.mode == .debug) internal else std.json.Stringify;
 pub const parseValueLossless = @import("lossless.zig").parse;
 pub const parseValueLosslessLeaky = @import("lossless.zig").parseLeaky;
 pub const stringifyValueAlloc = @import("lossless.zig").stringify;
@@ -141,6 +148,33 @@ pub const fmt = std.json.fmt;
 pub const Formatter = std.json.Formatter;
 pub const value = Stringify.value;
 pub const valueAlloc = Stringify.valueAlloc;
+/// Opt-in response decoder for generated OpenAPI metadata. Unsupported
+/// schemas retain their generated std.json hooks and allocation behavior.
+pub const openApi = struct {
+    // Generated clients share response ownership and error handling across
+    // record types. Always pair the layout for T with storage for that T.
+    pub const RecordLayout = simd_typed.record.Layout;
+    pub const recordLayout = simd_typed.record.get;
+    pub const decodeOwnedRecord = simd_typed.decodeOwnedRecord;
+    pub const supportsRecord = @import("record_layout.zig").supports;
+
+    pub const parseFromSliceLeaky = simd_typed.parseRecordLeaky;
+
+    pub fn parseFromSlice(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!Parsed(T) {
+        if (comptime supportsRecord(T)) {
+            var result: Parsed(T) = undefined;
+            result.arena = try simd_typed.decodeOwnedRecord(simd_typed.record.get(T), @ptrCast(&result.value), allocator, input, options);
+            return result;
+        }
+        if (comptime !simd_typed.record.collection(T) and simd_typed.Parser.mapValue(T) == null) return std.json.parseFromSlice(T, allocator, input, options);
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        errdefer allocator.destroy(arena);
+        arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        return .{ .arena = arena, .value = try simd_typed.parseRecordLeaky(T, arena.allocator(), input, options) };
+    }
+};
+
 pub const SimdStructuralIndex = simd_stage1.StructuralIndex;
 pub const buildStructuralIndexAlloc = simd_stage1.buildStructuralIndexAlloc;
 pub const simdTypedSupportsType = simd_typed.supportsType;
@@ -169,7 +203,8 @@ pub const BackendSelectionReason = enum {
 
 pub const BackendConfig = struct {
     preferred_backend: PreferredBackend = .auto,
-    simd_min_input_len: usize = 256,
+    // The x86_64 structural pass costs more than scanning a small RPC.
+    simd_min_input_len: usize = if (builtin.target.cpu.arch == .x86_64) 512 else 256,
 };
 
 pub const BackendSelection = struct {
@@ -179,13 +214,25 @@ pub const BackendSelection = struct {
     simd_target_supported: bool,
 };
 
+/// Defaults for the unconfigured slice APIs. Compile only the scanner for
+/// Debug typed records and x86 Debug trees. Configured calls can still
+/// exercise either implementation, including in differential tests.
+pub fn defaultSliceConfig(comptime T: type) BackendConfig {
+    if (!simdTargetSupported() or (builtin.mode == .debug and
+        (T != Value or builtin.target.cpu.arch == .x86_64))) return .{ .preferred_backend = .stdlib };
+    if (T != Value and simd_typed.containsCustomJsonParseType(T)) return .{ .preferred_backend = .stdlib };
+    return .{};
+}
+
 pub fn parseFromSlice(
     comptime T: type,
     allocator: Allocator,
     s: []const u8,
     options: ParseOptions,
 ) ParseError(Scanner)!Parsed(T) {
-    return parseFromSliceWithConfig(T, allocator, s, options, .{});
+    const config = comptime defaultSliceConfig(T);
+    if (config.preferred_backend == .stdlib) return std.json.parseFromSlice(T, allocator, s, options);
+    return parseFromSliceWithConfig(T, allocator, s, options, config);
 }
 
 pub fn parseFromSliceWithConfig(
@@ -208,7 +255,9 @@ pub fn parseFromSliceLeaky(
     s: []const u8,
     options: ParseOptions,
 ) ParseError(Scanner)!T {
-    return parseFromSliceLeakyWithConfig(T, allocator, s, options, .{});
+    const config = comptime defaultSliceConfig(T);
+    if (config.preferred_backend == .stdlib) return std.json.parseFromSliceLeaky(T, allocator, s, options);
+    return parseFromSliceLeakyWithConfig(T, allocator, s, options, config);
 }
 
 pub fn parseFromSliceLeakyWithConfig(
@@ -291,9 +340,7 @@ pub fn backendSelectionForTypedSliceWithOptions(
     config: BackendConfig,
 ) BackendSelection {
     const selection = backendSelectionForSlice(input, config);
-    if (selection.selected == .simd and config.preferred_backend == .auto and options.ignore_unknown_fields and T != Value and
-        (options.max_value_len != null or std.mem.indexOfScalar(u8, input, '\\') != null))
-    {
+    if (selection.selected == .simd and config.preferred_backend == .auto and options.ignore_unknown_fields and T != Value and options.max_value_len != null) {
         return .{
             .requested = config.preferred_backend,
             .selected = .stdlib,
@@ -759,4 +806,548 @@ test "SIMD enum parsing follows slice semantics even with a value-only hook" {
         defer actual.deinit();
         try std.testing.expectEqual(expected.value, actual.value);
     }
+}
+
+test "ignore unknown fields validates escapes and preserves decoded keys" {
+    const T = struct { id: u32, label: []const u8 };
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    const cfg: BackendConfig = .{ .simd_min_input_len = 0 };
+    const input =
+        \\{"i\u0064":4,"extra":{"nested":["\uD83C\uDFB5","a\"b"]},"label":"one\ntwo"}
+    ;
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSliceWithOptions(T, input, opts, cfg).selected);
+    const expected = try std.json.parseFromSlice(T, std.testing.allocator, input, opts);
+    defer expected.deinit();
+    const actual = try parseFromSliceWithConfig(T, std.testing.allocator, input, opts, cfg);
+    defer actual.deinit();
+    try std.testing.expectEqualDeep(expected.value, actual.value);
+    for ([_][]const u8{
+        \\{"id":1,"extra":"\q","label":"ok"}
+        ,
+        \\{"id":1,"extra":"\uD800","label":"ok"}
+        ,
+        \\{"id":1,"extra":{"\uDC00":1},"label":"ok"}
+    }) |bad| {
+        try std.testing.expectError(error.SyntaxError, std.json.parseFromSlice(T, std.testing.allocator, bad, opts));
+        try std.testing.expectError(error.SyntaxError, parseFromSliceWithConfig(T, std.testing.allocator, bad, opts, cfg));
+    }
+}
+
+test "slice-aware custom fields consume one subtree between escaped strings" {
+    const Nested = struct {
+        x: u32,
+        pub fn jsonParseFromSliceLeaky(a: Allocator, raw: []const u8, opts: ParseOptions) !@This() {
+            return .{ .x = (try std.json.parseFromSliceLeaky(struct { x: u32 }, a, raw, opts)).x };
+        }
+        pub fn jsonParse(a: Allocator, scanner: anytype, opts: ParseOptions) !@This() {
+            return .{ .x = (try std.json.innerParse(struct { x: u32 }, a, scanner, opts)).x };
+        }
+    };
+    const T = struct { first: []const u8, nested: Nested, last: []const u8 };
+    const input =
+        \\{"first":"a\"b","nested":{"x":42,"ignored":["}","]"]},"last":"c\nd"}
+    ;
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const cfg: BackendConfig = .{ .simd_min_input_len = 0 };
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSliceWithOptions(T, input, opts, cfg).selected);
+    const expected = try std.json.parseFromSlice(T, std.testing.allocator, input, opts);
+    defer expected.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const actual = try parseFromSliceLeakyWithConfig(T, arena.allocator(), input, opts, cfg);
+    try std.testing.expectEqualDeep(expected.value, actual);
+}
+
+test "small RPC dispatch respects the architecture default and explicit minimum" {
+    const input = &@as([320]u8, @splat(' '));
+    if (!simdTargetSupported()) return;
+    const expected: Backend = if (builtin.target.cpu.arch == .x86_64) .stdlib else .simd;
+    try std.testing.expectEqual(expected, backendSelectionForSlice(input, .{}).selected);
+    try std.testing.expectEqual(.simd, backendSelectionForSlice(input, .{ .simd_min_input_len = 256 }).selected);
+    try std.testing.expectEqual(.simd, backendSelectionForSlice(&@as([512]u8, @splat(' ')), .{}).selected);
+}
+
+test "unconfigured Debug calls use the scanner for typed records and x86 trees" {
+    if (builtin.mode != .debug) return;
+    const T = struct { count: u32 };
+    try std.testing.expectEqual(.stdlib, defaultSliceConfig(T).preferred_backend);
+    if (builtin.target.cpu.arch == .x86_64) try std.testing.expectEqual(.stdlib, defaultSliceConfig(Value).preferred_backend);
+    const raw = &repeatBytesComptime(" ", 600) ++ "{\"count\":42}";
+    const decoded = try parseFromSlice(T, std.testing.allocator, raw, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(42, decoded.value.count);
+    try std.testing.expectEqual(42, (try parseFromSliceLeaky(T, std.testing.allocator, raw, .{})).count);
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSlice(T, raw, .{ .preferred_backend = .simd }).selected);
+}
+
+test "shared string decoding agrees across indexed trees, typed records and the scanner" {
+    const a = std.testing.allocator;
+    const T = struct { a: []const u8, b: []const u8 };
+    const config: BackendConfig = .{ .preferred_backend = .simd, .simd_min_input_len = 0 };
+    for ([_][]const u8{
+        \\{"b":"\\\n\t\u0000","a":"\uD83C\uDFB5"}
+        ,
+        \\{"\u0061":"a\"b","b":"unescaped"}
+        ,
+        \\{"a":"first","b":"b","a":"\u0061"}
+    }) |raw| {
+        for ([_]ParseOptions{ .{ .duplicate_field_behavior = .use_last }, .{ .duplicate_field_behavior = .use_first, .allocate = .alloc_always } }) |opts| {
+            const reference = try std.json.parseFromSlice(T, a, raw, opts);
+            defer reference.deinit();
+            const typed = try parseFromSliceWithConfig(T, a, raw, opts, config);
+            defer typed.deinit();
+            const tree = try parseFromSliceWithConfig(Value, a, raw, opts, config);
+            defer tree.deinit();
+            try std.testing.expectEqualDeep(reference.value, typed.value);
+            try std.testing.expectEqualStrings(reference.value.a, tree.value.object.get("a").?.string);
+            try std.testing.expectEqualStrings(reference.value.b, tree.value.object.get("b").?.string);
+        }
+    }
+}
+
+test "record descriptor reads strict and nullable fields" {
+    const T = struct {
+        first: []const u8,
+        count: ?u64 = null,
+        flag: ?bool,
+        pub const openApiFieldMetadata = .{ .{ "wire", "first", false }, .{ "count", "count", true }, .{ "flag", "flag", false } };
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try openApi.parseFromSliceLeaky(T, arena.allocator(),
+        \\{"wire":"a\"b","extra":[{},[],{"ok":42}],"flag":null}
+    , .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("a\"b", result.first);
+    try std.testing.expect(result.count == null and result.flag == null);
+}
+
+test "request arena borrows plain record strings and owns unescaped bytes" {
+    const T = struct {
+        plain: []const u8,
+        escaped: []const u8,
+        pub const openApiFieldMetadata = .{ .{ "plain", "plain", false }, .{ "escaped", "escaped", false } };
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var input = "{\"plain\":\"abc\",\"escaped\":\"a\\u0062c\"}".*;
+    const result = try openApi.parseFromSliceLeaky(T, arena.allocator(), &input, .{ .allocate = .alloc_if_needed });
+    try std.testing.expect(result.plain.ptr == input[10..].ptr);
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("abc", result.escaped);
+}
+
+test "OpenAPI record lookup handles collisions, ownership, duplicates and unknown values" {
+    const T = struct {
+        a: []const u8,
+        b: ?i32 = null,
+        c: ?[]const []const u8 = null,
+        pub const openApiFieldMetadata = .{ .{ "aaa", "a", false }, .{ "aba", "b", true }, .{ "aca", "c", false } };
+    };
+    const allocator = std.testing.allocator;
+    var input = "{\"aca\":[\"\\u2603\"],\"a\\u0061a\":\"hello\",\"aba\":2e1,\"aba\":\"13\"}".*;
+    const first = try openApi.parseFromSlice(T, allocator, &input, .{ .duplicate_field_behavior = .use_first, .allocate = .alloc_always });
+    defer first.deinit();
+    const last = try openApi.parseFromSlice(T, allocator, &input, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqual(@as(i32, 20), first.value.b.?);
+    try std.testing.expectEqual(@as(i32, 13), last.value.b.?);
+    try std.testing.expectError(error.DuplicateField, openApi.parseFromSlice(T, allocator, &input, .{}));
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("hello", first.value.a);
+    try std.testing.expectEqualStrings("☃", first.value.c.?[0]);
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(T, allocator, "{}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, allocator, "{\"aaa\":\"\",\"aba\":null}", .{}));
+    try std.testing.expectError(error.UnknownField, openApi.parseFromSlice(T, allocator, "{\"ada\":1}", .{}));
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, allocator, "{\"aaa\":\"abcd\"}", .{ .max_value_len = 3 }));
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const deep = "{\"aaa\":\"\",\"ada\":" ++ repeatBytesComptime("[", 512) ++ "false" ++ repeatBytesComptime("]", 512) ++ "}";
+    const skipped = try openApi.parseFromSlice(T, allocator, deep, opts);
+    defer skipped.deinit();
+    for ([_][]const u8{ "[1,]", "{\"x\":}", "01", "\"\\uDC00\"", "\"\xff\"", "[}", "true}{}", "[", "nullx" }) |bad| {
+        const raw = try std.mem.concat(allocator, u8, &.{ "{\"aaa\":\"\",\"ada\":", bad, "}" });
+        defer allocator.free(raw);
+        if (openApi.parseFromSlice(T, allocator, raw, opts)) |parsed| {
+            defer parsed.deinit();
+            return error.AcceptedInvalidRecord;
+        } else |err| if (err == error.OutOfMemory) return err;
+    }
+}
+
+test "OpenAPI response decoder preserves non-null generated defaults" {
+    const T = struct {
+        id: i64 = 42,
+        pub const openApiFieldMetadata = .{.{ "id", "id", false }};
+    };
+    try std.testing.expect(openApi.supportsRecord(T));
+    const result = try openApi.parseFromSlice(T, std.testing.allocator, "{}", .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(i64, 42), result.value.id);
+}
+
+test "record numeric coercion checks integer bounds before conversion" {
+    const T = struct {
+        i: i64,
+        u: u64,
+        pub const openApiFieldMetadata = .{ .{ "i", "i", false }, .{ "u", "u", false } };
+    };
+    const allocator = std.testing.allocator;
+    const ok = try openApi.parseFromSlice(T, allocator, "{\"i\":-9223372036854775808.0,\"u\":\"18446744073709551615.0\"}", .{});
+    defer ok.deinit();
+    try std.testing.expectEqual(std.math.minInt(i64), ok.value.i);
+    try std.testing.expectEqual(std.math.maxInt(u64), ok.value.u);
+    try std.testing.expectError(error.Overflow, openApi.parseFromSlice(T, allocator, "{\"u\":18446744073709551616.0}", .{}));
+    try std.testing.expectError(error.Overflow, openApi.parseFromSlice(T, allocator, "{\"i\":-9223372036854775809.0}", .{}));
+    try std.testing.expectError(error.InvalidNumber, openApi.parseFromSlice(T, allocator, "{\"u\":0.5}", .{}));
+}
+
+test "record collections preserve defaults, ownership, fixed lengths and nested strictness" {
+    const Row = struct {
+        id: i32,
+        label: ?[]const u8 = "unassigned",
+        pub const openApiFieldMetadata = .{ .{ "id", "id", false }, .{ "wire", "label", true } };
+    };
+    const T = struct { rows: []const Row, pair: [2]Row, next: ?Row = null };
+    const a = std.testing.allocator;
+    const input =
+        \\{"rows":[{"id":2,"wire":"\u2603"},{"id":3}],"pair":[{"id":4},{"id":5}],"next":{"id":6}}
+    ;
+    const decoded = try openApi.parseFromSlice(T, a, input, .{ .allocate = .alloc_always });
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("☃", decoded.value.rows[0].label.?);
+    try std.testing.expectEqualStrings("unassigned", decoded.value.rows[1].label.?);
+    try std.testing.expectEqual(@as(i32, 5), decoded.value.pair[1].id);
+    try std.testing.expectEqual(@as(i32, 6), decoded.value.next.?.id);
+    const root = try openApi.parseFromSlice([]const Row, a, "[{\"id\":8}]", .{});
+    defer root.deinit();
+    try std.testing.expectEqual(@as(i32, 8), root.value[0].id);
+    try std.testing.expectError(error.LengthMismatch, openApi.parseFromSlice([2]Row, a, "[{\"id\":2}]", .{}));
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, "{\"next\":{\"id\":2,\"wire\":null}}", .{}));
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(T, a, "{\"rows\":[{}]}", .{}));
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice([]const Row, a, "[] false", .{}));
+}
+
+test "record adapters preserve raw objects, discriminators and scanner position" {
+    const Choice = union(enum) {
+        text: []const u8,
+        count: i64,
+        pub fn jsonParse(a: Allocator, source: anytype, options: ParseOptions) !@This() {
+            const wire = try std.json.innerParse(struct { kind: []const u8, value: i64 }, a, source, options);
+            if (!std.mem.eql(u8, wire.kind, "count")) return error.UnexpectedToken;
+            return .{ .count = wire.value };
+        }
+    };
+    const T = struct { extra: RawObject, raw: RawValue, choice: Choice, enabled: bool };
+    const input =
+        \\{"extra":{ "items" : [1,2] },"raw":1.5,"choice":{"kind":"count","value":3},"enabled":true}
+    ;
+    const a = std.testing.allocator;
+    const expected = try std.json.parseFromSlice(T, a, input, .{});
+    defer expected.deinit();
+    const actual = try openApi.parseFromSlice(T, a, input, .{});
+    defer actual.deinit();
+    try std.testing.expectEqualDeep(expected.value, actual.value);
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, "{\"extra\":[]}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, "{\"choice\":{\"kind\":\"other\",\"value\":4}}", .{}));
+}
+
+test "deeply recursive generated records stop at the nesting limit" {
+    const Tree = struct { branches: []const @This() };
+    const input = repeatBytesComptime("{\"branches\":[", 129) ++ repeatBytesComptime("]}", 129);
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(Tree, std.testing.allocator, &input, .{}));
+}
+
+test "record slices and maps validate ignored duplicates and keep independent inputs" {
+    const Leaf = struct { n: i64, text: []const u8 };
+    const T = struct { rows: []const Leaf, by_key: std.json.ArrayHashMap(Leaf), next: ?Leaf = null };
+    const a = std.testing.allocator;
+    var input =
+        "{\"rows\":[{\"n\":1,\"text\":\"one\"}],\"by_key\":{\"k\":{\"n\":2,\"text\":\"two\"},\"\\u006b\":{\"n\":3,\"text\":\"three\"}},\"next\":{\"n\":4,\"text\":\"four\"},\"next\":null}".*;
+    try std.testing.expectError(error.DuplicateField, openApi.parseFromSlice(T, a, &input, .{}));
+    const first = try openApi.parseFromSlice(T, a, &input, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    const last = try openApi.parseFromSlice(T, a, &input, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("one", first.value.rows[0].text);
+    try std.testing.expectEqualStrings("two", first.value.by_key.map.get("k").?.text);
+    try std.testing.expectEqualStrings("three", last.value.by_key.map.get("k").?.text);
+    try std.testing.expectEqualStrings("four", first.value.next.?.text);
+    try std.testing.expect(last.value.next == null);
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(T, a, "{\"next\":{\"n\":4,\"text\":\"four\"},\"next\":{}}", .{ .duplicate_field_behavior = .use_first }));
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(std.json.ArrayHashMap(Leaf), a, "{\"a\":{\"n\":1,\"text\":\"ok\"},\"a\":{}}", .{ .duplicate_field_behavior = .use_first }));
+}
+
+test "map value limits, numeric lexemes and raw canonicalization agree with scanner" {
+    const T = struct { stats: std.json.ArrayHashMap(std.json.Value), obj: RawObject, text: RawValue, values: []const RawValue };
+    const input =
+        \\{"stats":{"a":-0.0,"b":1.50e2,"c":false,"d":null,"e":"a\nb","f":[true]},"obj":{"a":3},"text":"\u0041","values":[ 1 , {"a": [true]}, "a b",null ]}
+    ;
+    const a = std.testing.allocator;
+    for ([_]ParseOptions{ .{}, .{ .parse_numbers = false }, .{ .allocate = .alloc_always } }) |opts| {
+        const expected = try std.json.parseFromSlice(T, a, input, opts);
+        defer expected.deinit();
+        const actual = try openApi.parseFromSlice(T, a, input, opts);
+        defer actual.deinit();
+        try std.testing.expectEqualDeep(expected.value.obj, actual.value.obj);
+        try std.testing.expectEqualDeep(expected.value.text, actual.value.text);
+        try std.testing.expectEqualDeep(expected.value.values, actual.value.values);
+        const left = try std.json.Stringify.valueAlloc(a, expected.value, .{});
+        defer a.free(left);
+        const right = try std.json.Stringify.valueAlloc(a, actual.value, .{});
+        defer a.free(right);
+        try std.testing.expectEqualStrings(left, right);
+    }
+    const Map = std.json.ArrayHashMap([]const u8);
+    const short = try openApi.parseFromSlice(Map, a, "{\"longer\":\"ab\"}", .{ .max_value_len = 2 });
+    defer short.deinit();
+    try std.testing.expectEqualStrings("ab", short.value.map.get("longer").?);
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(Map, a, "{\"k\":\"abc\"}", .{ .max_value_len = 2 }));
+}
+
+test "record decoder frees partial collections and reused scanner stack on allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            const Item = struct { value: std.json.Value, raw: RawObject };
+            const parsed = try openApi.parseFromSlice([]const Item, a,
+                \\[{"value":[{"nested":1}],"raw":{"a":1}},{"value":{"ok":true},"raw":{"b":"\u0041"}}]
+            , .{});
+            defer parsed.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "vector decimals agree bit for bit with standard float parsing" {
+    const input =
+        \\{"values":[-0,0.0,-0.00000,1.000001,-12.31,0.1234567,9999999,1234567.8,10.00001,0.000001,16777217,1e-20,-0.00000000001,"0.25"],"fixed":[-0.0625,1.4e-10]}
+    ;
+    inline for (.{ f32, f64 }) |F| {
+        const T = struct { values: []const F, fixed: [2]F };
+        const a = std.testing.allocator;
+        const expected = try std.json.parseFromSlice(T, a, input, .{});
+        defer expected.deinit();
+        const actual = try openApi.parseFromSlice(T, a, input, .{});
+        defer actual.deinit();
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.value.values), std.mem.sliceAsBytes(actual.value.values));
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected.value.fixed), std.mem.asBytes(&actual.value.fixed));
+        try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"values\":[0.000001]}", .{ .max_value_len = 6 }));
+        for ([_][]const u8{ "01", "1.", "1e", "--1", ".1", "1.2.3" }) |number| {
+            const raw = try std.fmt.allocPrint(a, "{{\"values\":[{s}],\"fixed\":[1,2]}}", .{number});
+            defer a.free(raw);
+            if (openApi.parseFromSlice(T, a, raw, .{})) |parsed| {
+                parsed.deinit();
+                return error.ExpectedInvalidNumber;
+            } else |_| {}
+        }
+    }
+}
+
+test "unindexed ignored strings validate escapes and spill past the local stack" {
+    const T = struct { id: u32 = 3, name: ?[]const u8 = null };
+    const a = std.testing.allocator;
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const nested = "{\"ignore\":" ++ @as([140]u8, @splat('[')) ++ "\"\\uD83D\\uDE80\"" ++ @as([140]u8, @splat(']')) ++ ",\"\\u0069d\":7}";
+    const result = try openApi.parseFromSlice(T, a, nested, opts);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(u32, 7), result.value.id);
+    try std.testing.expectEqual(null, result.value.name);
+    for ([_][]const u8{
+        \\{"ignored":[{"\uD800":0}]}
+        ,
+        \\{"ignored":["\uDC00"]}
+        ,
+        \\{"ignored":"\x"}
+        ,
+        \\{"ignored":"\u000Z"}
+        ,
+        "{\"ignored\":\"\n\"}",
+    }) |raw| try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, raw, opts));
+}
+
+test "ignored literal tokens must match completely" {
+    const T = struct { id: u32 = 0 };
+    const a = std.testing.allocator;
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    for ([_][]const u8{ "tru", "trux", "fals", "falsE", "nulk", "n" }) |token| {
+        const input = try std.fmt.allocPrint(a, "{{\"extra\":{s}}}", .{token});
+        defer a.free(input);
+        try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, input, opts));
+    }
+}
+
+test "empty and unknown-only records restore nested typed defaults" {
+    const Nested = struct { count: i64 = -7 };
+    const T = struct {
+        name: ?[]const u8 = "seed",
+        child: ?Nested = .{},
+        values: []const u32 = &.{ 3, 5 },
+        empty: ?bool = null,
+    };
+    const result = try openApi.parseFromSlice([]const T, std.testing.allocator,
+        \\[{},{"ignored":[true,{"k":2}]},{"child":null,"name":null}]
+    , .{ .ignore_unknown_fields = true });
+    defer result.deinit();
+    try std.testing.expectEqualDeep(T{}, result.value[0]);
+    try std.testing.expectEqualDeep(T{}, result.value[1]);
+    try std.testing.expectEqualDeep(T{ .child = null, .name = null }, result.value[2]);
+}
+
+test "dynamic record fields own object keys, strings and exact number tokens" {
+    const T = struct { data: std.json.Value, done: bool };
+    const a = std.testing.allocator;
+    var input = "{\"data\":[{\"a\":\"x\",\"\\u0061\":\"y\",\"b\":[1.20e3,true,null]}],\"done\":true}".*;
+    try std.testing.expectError(error.DuplicateField, openApi.parseFromSlice(T, a, &input, .{}));
+    const first = try openApi.parseFromSlice(T, a, &input, .{ .duplicate_field_behavior = .use_first, .parse_numbers = false });
+    defer first.deinit();
+    const last = try openApi.parseFromSlice(T, a, &input, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    @memset(&input, 0);
+    const obj = first.value.data.array.items[0].object;
+    try std.testing.expect(first.value.done);
+    try std.testing.expectEqualStrings("x", obj.get("a").?.string);
+    try std.testing.expectEqualStrings("y", last.value.data.array.items[0].object.get("a").?.string);
+    try std.testing.expectEqualStrings("1.20e3", obj.get("b").?.array.items[0].number_string);
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a,
+        \\{"data":{"oversize":1},"done":true}
+    , .{ .max_value_len = 5 }));
+    const nested = "{\"data\":" ++ @as([64]u8, @splat('[')) ++ "1" ++ @as([64]u8, @splat(']')) ++ ",\"done\":true}";
+    const deep = try openApi.parseFromSlice(T, a, nested, .{});
+    defer deep.deinit();
+    try std.testing.expect(deep.value.done);
+}
+
+test "value-based OpenAPI unions consume exactly one subtree and preserve parse options" {
+    const Choice = union(enum) {
+        number: []const u8,
+        pub const openApiValueUnion = true;
+        pub fn jsonParseFromValue(_: Allocator, tree: Value, options: ParseOptions) std.json.ParseFromValueError!@This() {
+            if (tree != .object or options.parse_numbers) return error.UnexpectedToken;
+            const item = tree.object.get("number") orelse return error.MissingField;
+            if (item != .number_string) return error.UnexpectedToken;
+            return .{ .number = item.number_string };
+        }
+    };
+    const Row = struct { choice: Choice, after: bool };
+    const raw =
+        \\{"choice":{"number":1.25e+5},"after":true}
+    ;
+    const parsed = try openApi.parseFromSlice(Row, std.testing.allocator, raw, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("1.25e+5", parsed.value.choice.number);
+    try std.testing.expect(parsed.value.after);
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(Row, std.testing.allocator, raw, .{}));
+}
+
+test "record key scan handles vector boundaries, escapes, whitespace and malformed inputs" {
+    const T = struct { abcdefghijklmno: u32 = 7, abcdefghijklmnop: u32 = 9, end: bool = false };
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{}
+        ,
+        \\{"abcdefghijklmno":1,"abcdefghijklmnop":2,"end":true}
+        ,
+        \\{"\u0061bcdefghijklmno":3,"end" : true}
+        ,
+        \\{ "end" : false, "abcdefghijklmno" : 42 }
+        ,
+    }) |input| {
+        const expected = try std.json.parseFromSlice(T, a, input, .{});
+        defer expected.deinit();
+        const got = try openApi.parseFromSlice(T, a, input, .{});
+        defer got.deinit();
+        try std.testing.expectEqualDeep(expected.value, got.value);
+    }
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(struct { id: u64 }, a, "{}", .{}));
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, "{}x", .{}));
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, "{\"en\td\":true,\"end\":false}", .{}));
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"abcdefghijklmno\":1,\"end\":true}", .{ .max_value_len = 14 }));
+}
+
+test "dynamic numbers preserve integer, decimal and negative zero semantics" {
+    const T = struct { data: std.json.Value };
+    const a = std.testing.allocator;
+    const raw =
+        \\{"data":[0,-0,-0.0,0.0000001,1.25,-42,9999999,10000000,0.12345678,2.5e5,9223372036854775808,{"x":-1.25}]}
+    ;
+    for ([_]bool{ true, false }) |numbers| {
+        const expected = try std.json.parseFromSlice(T, a, raw, .{ .parse_numbers = numbers });
+        defer expected.deinit();
+        const got = try openApi.parseFromSlice(T, a, raw, .{ .parse_numbers = numbers });
+        defer got.deinit();
+        for (expected.value.data.array.items, got.value.data.array.items) |x, y| {
+            if (x == .object) {
+                try std.testing.expectEqualDeep(x.object.get("x"), y.object.get("x"));
+            } else try std.testing.expectEqualDeep(x, y);
+        }
+        if (numbers) try std.testing.expect(std.math.signbit(got.value.data.array.items[1].float));
+    }
+    try std.testing.expectError(error.InvalidNumber, openApi.parseFromSlice(T, a, "{\"data\":1.}", .{}));
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"data\":1234567}", .{ .max_value_len = 6 }));
+}
+
+test "number scan validates skipped fractions, exponents and delimiters" {
+    const Row = struct { id: u64 };
+    const a = std.testing.allocator;
+    const opts = ParseOptions{ .ignore_unknown_fields = true };
+    const decoded = try openApi.parseFromSlice(Row, a,
+        \\{"extra" : [-0,1.5e-12,{"n":1E+20},23 ],"id":42}
+    , opts);
+    defer decoded.deinit();
+    try std.testing.expectEqual(42, decoded.value.id);
+    for ([_][]const u8{ "1.", "1e", "01", "-01", "1e+", "1.1.1", "1x", "1:", "1[", "+2", "--2" }) |bad| {
+        const raw = try std.fmt.allocPrint(a, "{{\"id\":1,\"extra\":[{s}]}}", .{bad});
+        defer a.free(raw);
+        if (openApi.parseFromSlice(Row, a, raw, opts)) |unexpected| {
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.UnexpectedToken, error.InvalidNumber, error.SyntaxError => {},
+            else => return err,
+        }
+    }
+}
+
+test "unknown containers validate separators after whitespace and stack growth" {
+    const Row = struct { id: u64 };
+    const a = std.testing.allocator;
+    const opts = std.json.ParseOptions{ .ignore_unknown_fields = true };
+    var input: std.Io.Writer.Allocating = .init(a);
+    defer input.deinit();
+    try input.writer.writeAll("{\"extra\":");
+    for (0..70) |_| try input.writer.writeAll("[ \n");
+    try input.writer.writeAll("{ \"x\" : false ,\t\"y\": [true, null, -1e2, \"\\u0041\"] }");
+    for (0..70) |_| try input.writer.writeAll(" \r]");
+    try input.writer.writeAll(", \"id\":42}");
+    const got = try openApi.parseFromSlice(Row, a, input.written(), opts);
+    defer got.deinit();
+    try std.testing.expectEqual(42, got.value.id);
+    for ([_][]const u8{ "[true false]", "[null}", "[1 \t", "{\"x\":true,}", "[1,\n]", "[falseX]", "[null\x0b]" }) |bad| {
+        const raw = try std.fmt.allocPrint(a, "{{\"id\":1,\"extra\":{s}}}", .{bad});
+        defer a.free(raw);
+        if (openApi.parseFromSlice(Row, a, raw, opts)) |unexpected| {
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.UnexpectedToken, error.SyntaxError, error.UnexpectedEndOfInput => {},
+            else => return err,
+        }
+    }
+}
+
+test "OpenAPI nested collections preserve null rows and generated field requirements" {
+    const Row = struct {
+        value: []const u8,
+        pub const openApiFieldMetadata = .{.{ "wire", "value", false }};
+    };
+    const Rows = ?[]const [2]?Row;
+    const a = std.testing.allocator;
+    try std.testing.expect(simd_typed.record.collection(Rows));
+    var input = "[[null,{\"wire\":\"abc\"}]]".*;
+    const result = try openApi.parseFromSlice(Rows, a, &input, .{ .allocate = .alloc_always });
+    defer result.deinit();
+    @memset(&input, 0);
+    try std.testing.expect(result.value.?[0][0] == null);
+    try std.testing.expectEqualStrings("abc", result.value.?[0][1].?.value);
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(Rows, a, "[[null,{}]]", .{}));
+    try std.testing.expectError(error.LengthMismatch, openApi.parseFromSlice(Rows, a, "[[null]]", .{}));
 }

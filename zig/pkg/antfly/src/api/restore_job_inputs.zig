@@ -16,6 +16,7 @@
 //! Immutable restore inputs live beside the compact mutable job. Admission
 //! writes both in one transaction. Readers authenticate the inputs before use.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const version: u32 = 6;
 // The only native encrypted restore job binds the repository policy.
 pub const native_backup_job_version: u32 = 8;
@@ -60,7 +61,7 @@ pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8
         source_kind: std.json.Value = .null,
         native_backup: std.json.Value = .null,
     };
-    const parsed = std.json.parseFromSlice(Probe, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Probe, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Do not route ambiguous admission fields to opaque storage.
         error.DuplicateField => return true,
@@ -74,7 +75,7 @@ pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8
 }
 
 pub fn isCompletedNativeBackup(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
-    const parsed = std.json.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -210,7 +211,7 @@ pub fn split(alloc: std.mem.Allocator, encoded: []const u8) !Split {
 }
 
 pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?[]const u8) !void {
-    const existing = if (previous) |current| std.json.parseFromSlice(Header, alloc, current, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const existing = if (previous) |current| record_reader.parseFromSlice(Header, alloc, current, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     } else null;
@@ -218,7 +219,7 @@ pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?
     if (existing == null and previous != null and try requiresNativeBackupVersion(alloc, previous.?))
         return error.CorruptRestoreJobStore;
     const prior_pin = if (existing) |parsed| parsed.value.native_backup else null;
-    var wanted = std.json.parseFromSlice(Header, alloc, next, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var wanted = record_reader.parseFromSlice(Header, alloc, next, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             if (prior_pin != null or try requiresNativeBackupVersion(alloc, next)) return error.CorruptRestoreJobStore;
@@ -252,7 +253,7 @@ pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?
 }
 
 pub fn hydrate(alloc: std.mem.Allocator, encoded: []const u8, inputs: ?[]const u8) ![]u8 {
-    var header = std.json.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    var header = record_reader.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return alloc.dupe(u8, encoded),
     };

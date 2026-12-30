@@ -17,6 +17,7 @@
 //! vector/score fast path, batch location probes and fetch projected heap ranges
 //! in physical order without materializing complete row payloads.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const erased = @import("backend_erased.zig");
 const types = @import("backend_types.zig");
 const keys = @import("internal_keys.zig");
@@ -188,7 +189,7 @@ const Box = struct {
             physical_count += 1;
         };
         // Output slices still address each original caller slot after sorting.
-        std.mem.sort(Request, translated, {}, less);
+        stable_sort.sort(Request, translated, {}, less);
         self.backing.getRangesMany(translated) catch |err| switch (err) {
             error.NotFound => return error.DanglingRowHeapReference,
             else => return err,

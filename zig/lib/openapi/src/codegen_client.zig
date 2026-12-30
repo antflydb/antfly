@@ -29,6 +29,7 @@ pub const ClientGenerator = struct {
     w: *SourceWriter,
     resolver: *Resolver,
     type_gen: *TypeGenerator,
+    response_json: []const u8 = "std.json",
 
     pub fn init(arena: Allocator, w: *SourceWriter, resolver: *Resolver, type_gen: *TypeGenerator) ClientGenerator {
         return .{ .arena = arena, .w = w, .resolver = resolver, .type_gen = type_gen };
@@ -36,6 +37,12 @@ pub const ClientGenerator = struct {
 
     /// Generate the full client module.
     pub fn generate(self: *ClientGenerator, doc: *const types.OpenApiDoc) !void {
+        try self.w.raw(@embedFile("client_helpers.zig.txt"));
+        try self.w.blank();
+        if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.raw(@embedFile("client_record_response.zig.txt"));
+            try self.w.blank();
+        }
         // ApiResponse wrapper
         try self.generateApiResponse();
         try self.w.blank();
@@ -145,28 +152,39 @@ pub const ClientGenerator = struct {
 
         try self.w.line("pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {{", .{});
         self.w.indent();
+        if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.line("if (comptime @hasDecl(response_json, \"recordLayout\") and response_json.supportsRecord(T)) {{", .{});
+            self.w.indent();
+            try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) {{", .{});
+            self.w.indent();
+            try self.w.line("const code = resp.status.code;", .{});
+            try self.w.line("resp.deinit();", .{});
+            try self.w.line("return .{{ .status_code = code, .allocator = allocator }};", .{});
+            self.w.dedent();
+            try self.w.line("}}", .{});
+            try self.w.line("const code = resp.status.code;", .{});
+            try self.w.line("var parsed: std.json.Parsed(T) = undefined;", .{});
+            try self.w.line("const result = try openApiRecordResponse(response_json, allocator, resp, response_json.recordLayout(T), @ptrCast(&parsed.value));", .{});
+            try self.w.line("parsed.arena = result.arena orelse return .{{ .status_code = code, .allocator = allocator, .err_body = result.failure }};", .{});
+            try self.w.line("return .{{ .status_code = code, .allocator = allocator, .data = parsed }};", .{});
+            self.w.dedent();
+            try self.w.line("}}", .{});
+        }
         try self.w.line("defer resp.deinit();", .{});
-        try self.w.line("if (resp.ok()) {{", .{});
+        try self.w.line("const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {{", .{});
         self.w.indent();
-        try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) return .{{ .status_code = resp.status.code, .allocator = allocator }};", .{});
-        try self.w.line("if (resp.body) |body| {{", .{});
-        self.w.indent();
-        try self.w.line("const parse_result = if (comptime @typeInfo(T) == .@\"union\" and @hasDecl(T, \"parseResponse\")) T.parseResponse(allocator, resp.status.code, body) else std.json.parseFromSlice(T, allocator, body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }});", .{});
-        try self.w.line("const parsed = parse_result catch |err| {{", .{});
+        try self.w.line("const other = try openApiBody(allocator, resp);", .{});
+        try self.w.line("break :blk other.json orelse return .{{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator }};", .{});
+        self.w.dedent();
+        try self.w.line("}};", .{});
+        try self.w.line("const parse_result = if (comptime @typeInfo(T) == .@\"union\" and @hasDecl(T, \"parseResponse\")) T.parseResponse(allocator, resp.status.code, body) else {s}.parseFromSlice(T, allocator, body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }});", .{self.response_json});
+        try self.w.line("return .{{ .status_code = resp.status.code, .allocator = allocator, .data = parse_result catch |err| {{", .{});
         self.w.indent();
         try self.w.line("return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;", .{});
         self.w.dedent();
-        try self.w.line("}};", .{});
-        try self.w.line("return .{{ .status_code = resp.status.code, .data = parsed, .allocator = allocator }};", .{});
+        try self.w.line("}} }};", .{});
         self.w.dedent();
         try self.w.line("}}", .{});
-        try self.w.line("return error.InvalidApiResponse;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.line("return .{{ .status_code = resp.status.code, .err_body = if (resp.body) |b| try allocator.dupe(u8, b) else null, .allocator = allocator }};", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-
         try self.w.blank();
 
         try self.w.docComment("Same as `fromResponse`, for an operation whose success response the");
@@ -178,9 +196,7 @@ pub const ClientGenerator = struct {
         try self.w.line("// An empty or JSON body, and every failure, stay on the typed path.", .{});
         try self.w.line("if (!resp.ok() or resp.body == null or negotiated == null or isJsonContentType(negotiated.?)) return fromResponse(allocator, resp);", .{});
         try self.w.line("defer resp.deinit();", .{});
-        try self.w.line("const owned = try allocator.dupe(u8, resp.body.?);", .{});
-        try self.w.line("errdefer allocator.free(owned);", .{});
-        try self.w.line("const owned_type = try allocator.dupe(u8, negotiated.?);", .{});
+        try self.w.line("const owned, const owned_type = try openApiNegotiatedBytes(allocator, resp, negotiated.?);", .{});
         try self.w.line("return .{{ .status_code = resp.status.code, .bytes = owned, .content_type = owned_type, .allocator = allocator }};", .{});
         self.w.dedent();
         try self.w.line("}}", .{});
@@ -302,14 +318,7 @@ pub const ClientGenerator = struct {
 
         self.w.indent();
 
-        // Build URL with path parameter interpolation and query params
-        const has_query = params.query.len > 0;
-        try self.generateUrlConstruction(path, params.path, has_query);
-
-        // Append query parameters to URL
-        if (has_query) {
-            try self.generateQueryParamAppend(params.query);
-        }
+        try self.generateUrlConstruction(path, params.query);
 
         // Build request body
         if (!is_binary_request and body_type != null) {
@@ -420,10 +429,10 @@ pub const ClientGenerator = struct {
                 wildcard = response;
                 continue;
             }
-            try self.w.line("{s} => .{{ .status_{s} = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }},", .{ response.code, response.code, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
+            try self.w.line("{s} => .{{ .status_{s} = try {s}.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }},", .{ response.code, response.code, self.response_json, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
         }
         if (wildcard) |response| {
-            try self.w.line("else => if (status >= 200 and status < 300) .{{ .status_2XX = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }} else return error.InvalidApiResponse,", .{ try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
+            try self.w.line("else => if (status >= 200 and status < 300) .{{ .status_2XX = try {s}.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }} else return error.InvalidApiResponse,", .{ self.response_json, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
         } else try self.w.line("else => return error.InvalidApiResponse,", .{});
         self.w.dedent();
         try self.w.line("}};", .{});
@@ -435,83 +444,29 @@ pub const ClientGenerator = struct {
         try self.w.blank();
     }
 
-    fn generateQueryParamAppend(self: *ClientGenerator, query_params: []const types.Parameter) !void {
-        try self.w.line("var query_buf = std.ArrayListUnmanaged(u8).empty;", .{});
-        try self.w.line("defer query_buf.deinit(self.allocator);", .{});
-        try self.w.line("var sep: u8 = '?';", .{});
-
-        for (query_params) |p| {
-            const field_name = try naming.zigFieldName(self.arena, p.name);
-            if (p.required) {
-                const encoded_name = try encodedQueryParamValueName(self.arena, field_name);
-                try self.w.line("const {s} = try httpx.PercentEncoding.encode(self.allocator, params.{s});", .{ encoded_name, field_name });
-                try self.w.line("defer self.allocator.free({s});", .{encoded_name});
-                try self.w.line("try query_buf.appendSlice(self.allocator, &.{{sep}});", .{});
-                try self.w.line("try query_buf.appendSlice(self.allocator, \"{s}=\");", .{p.name});
-                try self.w.line("try query_buf.appendSlice(self.allocator, {s});", .{encoded_name});
-                try self.w.line("sep = '&';", .{});
-            } else {
-                try self.w.line("if (params.{s}) |v| {{", .{field_name});
-                self.w.indent();
-                try self.w.line("const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);", .{});
-                try self.w.line("defer self.allocator.free(encoded_query_value);", .{});
-                try self.w.line("try query_buf.appendSlice(self.allocator, &.{{sep}});", .{});
-                try self.w.line("try query_buf.appendSlice(self.allocator, \"{s}=\");", .{p.name});
-                try self.w.line("try query_buf.appendSlice(self.allocator, encoded_query_value);", .{});
-                try self.w.line("sep = '&';", .{});
-                self.w.dedent();
-                try self.w.line("}}", .{});
-            }
-        }
-
-        try self.w.line("if (query_buf.items.len > 0) {{", .{});
+    fn generateUrlConstruction(self: *ClientGenerator, path: []const u8, query: []const types.Parameter) !void {
+        try self.w.line("const url = try openApiUrl(self.allocator, self.base_url, &.{{", .{});
         self.w.indent();
-        try self.w.line("const new_url = try std.fmt.allocPrint(self.allocator, \"{{s}}{{s}}\", .{{ url, query_buf.items }});", .{});
-        try self.w.line("self.allocator.free(url);", .{});
-        try self.w.line("url = new_url;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-    }
-
-    fn generateUrlConstruction(self: *ClientGenerator, path: []const u8, path_params: []const types.Parameter, has_query: bool) !void {
-        const decl = if (has_query) "var" else "const";
-        if (path_params.len == 0) {
-            try self.w.line("{s} url = try std.fmt.allocPrint(self.allocator, \"{{s}}{s}\", .{{self.base_url}});", .{ decl, path });
-            try self.w.line("defer self.allocator.free(url);", .{});
-            return;
-        }
-
-        // Build format string: replace {param} with {s}
-        var fmt_str = std.ArrayListUnmanaged(u8).empty;
-        var param_args = std.ArrayListUnmanaged(u8).empty;
-
-        for (path_params) |p| {
-            const pname = try naming.zigFieldName(self.arena, p.name);
-            const encoded_name = try encodedPathParamName(self.arena, p.name);
-            try self.w.line("const {s} = try httpx.PercentEncoding.encode(self.allocator, {s});", .{ encoded_name, pname });
-            try self.w.line("defer self.allocator.free({s});", .{encoded_name});
-        }
-
-        try fmt_str.appendSlice(self.arena, "{s}");
-        try param_args.appendSlice(self.arena, "self.base_url");
-
+        var literal = std.ArrayListUnmanaged(u8).empty;
+        defer literal.deinit(self.arena);
         var it = shared.iterPathTemplate(path);
-        while (it.next()) |seg| {
-            switch (seg) {
-                .literal => |c| try fmt_str.append(self.arena, c),
-                .param => |name| {
-                    try fmt_str.appendSlice(self.arena, "{s}");
-                    const encoded_name = try encodedPathParamName(self.arena, name);
-                    try param_args.print(self.arena, ", {s}", .{encoded_name});
-                },
-            }
+        while (it.next()) |seg| switch (seg) {
+            .literal => |c| try literal.append(self.arena, c),
+            .param => |name| {
+                if (literal.items.len != 0) try self.w.line(".{{ .literal = \"{f}\" }},", .{std.zig.fmtString(literal.items)});
+                literal.clearRetainingCapacity();
+                try self.w.line(".{{ .parameter = {s} }},", .{try naming.zigFieldName(self.arena, name)});
+            },
+        };
+        if (literal.items.len != 0) try self.w.line(".{{ .literal = \"{f}\" }},", .{std.zig.fmtString(literal.items)});
+        self.w.dedent();
+        try self.w.line("}}, &.{{", .{});
+        self.w.indent();
+        for (query) |param| {
+            try self.w.line(".{{ .name = \"{f}\", .value = params.{s} }},", .{ std.zig.fmtString(param.name), try naming.zigFieldName(self.arena, param.name) });
         }
-
-        try self.w.line("{s} url = try std.fmt.allocPrint(self.allocator, \"{s}\", .{{{s}}});", .{
-            decl,
-            fmt_str.items,
-            param_args.items,
-        });
+        self.w.dedent();
+        try self.w.line("}});", .{});
         try self.w.line("defer self.allocator.free(url);", .{});
     }
 
@@ -544,11 +499,6 @@ fn methodBody(generated: []const u8, signature: []const u8) []const u8 {
     const start = std.mem.indexOf(u8, generated, signature) orelse return "";
     const next = std.mem.indexOfPos(u8, generated, start + signature.len, "pub fn ") orelse generated.len;
     return generated[start..next];
-}
-
-fn encodedPathParamName(allocator: Allocator, name: []const u8) ![]u8 {
-    const prefixed = try std.fmt.allocPrint(allocator, "encoded_{s}", .{name});
-    return naming.zigFieldName(allocator, prefixed);
 }
 
 fn requestPolicyOptions(arena: Allocator, policy: ?types.ClientRequestPolicy) ![]const u8 {
@@ -588,11 +538,6 @@ test "client operation policy disables replay independent of operation name and 
     const suffix = ".max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .max_response_size = 16777216";
     try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, writer.toSlice(), suffix));
     try std.testing.expect(std.mem.indexOf(u8, writer.toSlice(), "self.http.get(url, .{ .headers = self.authHeaders() });") != null);
-}
-
-fn encodedQueryParamValueName(allocator: Allocator, field_name: []const u8) ![]u8 {
-    const prefixed = try std.fmt.allocPrint(allocator, "encoded_query_value_{s}", .{field_name});
-    return naming.zigFieldName(allocator, prefixed);
 }
 
 test "client generator smoke" {
@@ -781,10 +726,10 @@ test "client generator percent-encodes path parameters" {
     try generator.generate(&doc);
 
     const generated = w.toSlice();
-    try std.testing.expect(std.mem.indexOf(u8, generated, "const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "self.base_url, encoded_table_name, encoded_key, encoded_artifact_name") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "httpx.PercentEncoding.encodeTo(writer, text)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, ".parameter = table_name") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, ".parameter = key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, ".parameter = artifact_name") != null);
 }
 
 test "client generator percent-encodes query parameters" {
@@ -817,13 +762,10 @@ test "client generator percent-encodes query parameters" {
     try generator.generate(&doc);
 
     const generated = w.toSlice();
-    try std.testing.expect(std.mem.indexOf(u8, generated, "const encoded_query_value_resource = try httpx.PercentEncoding.encode(self.allocator, params.resource);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "try query_buf.appendSlice(self.allocator, encoded_query_value_resource);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "try query_buf.appendSlice(self.allocator, encoded_query_value);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "resource=") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "index=") != null);
-    try std.testing.expect(std.mem.indexOf(u8, generated, "cursor=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "httpx.PercentEncoding.encodeTo(writer, value)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, ".value = params.resource") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, ".value = params.index") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, ".value = params.cursor") != null);
 }
 
 test "vendor binary client sends bytes with declared content type and preserves negotiation" {

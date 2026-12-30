@@ -18,6 +18,7 @@ const api = @import("db.zig");
 const sql = @import("sql.zig");
 const dependencies = h.antfly.capi_dependencies;
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const Request = struct { statement: []const u8, parameters: []const std.json.Value = &.{}, session_id: ?u64 = null };
 pub const Cursor = struct {
     error_context: dependencies.sql_errors.Context = .{},
@@ -118,7 +119,7 @@ fn openWithSession(handle: *h.Handle, table_name: []const u8, request_json: []co
 // quota rejection separate from backing-allocator failures in stream creation.
 fn prepare(cursor: *Cursor, handle: *h.Handle, table_name: []const u8, request_json: []const u8, session: ?*@import("sql_session.zig").Session) !Request {
     const a = cursor.arena.allocator();
-    const request = try std.json.parseFromSliceLeaky(Request, a, request_json, .{});
+    const request = try record_reader.parseFromSliceLeaky(Request, a, request_json, .{});
     cursor.session_id = request.session_id;
     cursor.compiled = try sql.compiler.compile(cursor.budget.allocator(), request.statement, .{});
     errdefer cursor.compiled.deinit();

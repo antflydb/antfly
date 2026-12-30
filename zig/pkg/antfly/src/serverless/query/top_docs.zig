@@ -16,6 +16,7 @@
 //! Bounded best-first selection. IDs remain borrowed until the caller clones
 //! its result; score accumulation is separate and retains its request budget.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Doc = @import("indexed_reader.zig").ScoredDoc;
 pub const TopDocs = struct {
     items: std.ArrayList(Doc) = .empty,
@@ -51,7 +52,7 @@ pub const TopDocs = struct {
         }
     }
     pub fn sorted(self: *TopDocs) []Doc {
-        std.mem.sort(Doc, self.items.items, {}, better);
+        stable_sort.sort(Doc, self.items.items, {}, better);
         return self.items.items;
     }
 };

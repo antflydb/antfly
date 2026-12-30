@@ -18,6 +18,7 @@
 //! successful load owns its copy: close/expiry prevents subsequent admission,
 //! but does not cancel an execution that already loaded the resource.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const transactions = @import("../../transactions.zig");
 const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const catalog = @import("antfly_local_sources").sql_catalog;
@@ -293,7 +294,7 @@ fn loadTxn(txn: anytype, alloc: std.mem.Allocator, id: []const u8, principal: []
     const budget = try alloc.create(Budget);
     errdefer alloc.destroy(budget);
     budget.* = .{ .backing = alloc, .limit = 8 << 20 };
-    var value = std.json.parseFromSlice(Resource, budget.allocator(), raw, .{ .allocate = .alloc_always }) catch |err| return if (budget.exhausted) error.SqlProgramLimitExceeded else err;
+    var value = record_reader.parseFromSlice(Resource, budget.allocator(), raw, .{ .allocate = .alloc_always }) catch |err| return if (budget.exhausted) error.SqlProgramLimitExceeded else err;
     errdefer value.deinit();
     if (value.value.statement.len > max_statement_bytes or value.value.bindings.len > 64 or value.value.parameter_types.len > 1024) return error.SqlProgramLimitExceeded;
     validateParameters(value.value) catch return error.SqlPreparedNotFound;
@@ -362,7 +363,7 @@ fn accessTxn(txn: anytype, alloc: std.mem.Allocator, action: Action, principal: 
     if (raw.len > 64 << 10) return error.SqlProgramLimitExceeded;
     var budget: Budget = .{ .backing = alloc, .limit = 32 << 20 };
     const scratch = budget.allocator();
-    var parsed = try std.json.parseFromSlice(Directory, scratch, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Directory, scratch, raw, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.resources.len > max_resources) return error.SqlProgramLimitExceeded;
     var retained: [max_resources]Entry = undefined;
@@ -445,7 +446,7 @@ pub fn discardConnectionTxn(txn: anytype, alloc: std.mem.Allocator, connection_i
         else => return err,
     };
     if (raw.len > 64 << 10) return error.SqlProgramLimitExceeded;
-    var parsed = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.resources.len > max_resources) return error.SqlProgramLimitExceeded;
     var retained: [max_resources]Entry = undefined;
@@ -458,7 +459,7 @@ pub fn discardConnectionTxn(txn: anytype, alloc: std.mem.Allocator, connection_i
             else => return err,
         };
         if (bytes.len > max_resource_bytes) return error.SqlProgramLimitExceeded;
-        var resource = try std.json.parseFromSlice(Resource, alloc, bytes, .{ .allocate = .alloc_always });
+        var resource = try record_reader.parseFromSlice(Resource, alloc, bytes, .{ .allocate = .alloc_always });
         defer resource.deinit();
         if (!std.mem.eql(u8, &resource.value.id, &entry.id)) return error.InvalidSqlPreparedDirectory;
         if (resource.value.connection_id) |owner| {

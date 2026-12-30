@@ -15,6 +15,8 @@
 
 //! Private metadata for a native encrypted table before serving admission.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const metadata = @import("api.zig");
 const records = @import("table_manager.zig");
@@ -240,7 +242,7 @@ pub const RestoreRangeCompletion = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(RestoreRangeCompletion) {
         if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidNativePrimaryReadiness;
-        const parsed = std.json.parseFromSlice(RestoreRangeCompletion, a, bytes, .{}) catch |err|
+        const parsed = record_reader.parseFromSlice(RestoreRangeCompletion, a, bytes, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
         errdefer parsed.deinit();
         try parsed.value.validate();
@@ -267,7 +269,7 @@ pub const VerifiedRestoreRange = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !VerifiedRestoreRange {
         if (bytes.len == 0 or bytes.len > 4096) return error.InvalidNativePrimaryReadiness;
-        const parsed = try std.json.parseFromSlice(VerifiedRestoreRange, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(VerifiedRestoreRange, a, bytes, .{});
         defer parsed.deinit();
         const value = parsed.value;
         try value.expected.request.validate();
@@ -316,7 +318,7 @@ pub const Reserve = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Reserve) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidNativePrimaryReadiness;
-        const parsed = std.json.parseFromSlice(Reserve, a, bytes, .{}) catch |err|
+        const parsed = record_reader.parseFromSlice(Reserve, a, bytes, .{}) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
         errdefer parsed.deinit();
         const value = parsed.value;
@@ -426,7 +428,7 @@ pub fn chooseVoters(a: std.mem.Allocator, table: records.TableRecord, generation
     errdefer for (voters[0..completed]) |roster| a.free(roster);
     for (slots, counts, voters) |roster, count, *target| {
         if (count != roster.len) return error.StorageOwnerAdmissionPending;
-        std.mem.sort(Target, roster, {}, struct {
+        stable_sort.sort(Target, roster, {}, struct {
             fn lessThan(_: void, lhs: Target, rhs: Target) bool {
                 return lhs.node_id < rhs.node_id;
             }
@@ -639,7 +641,7 @@ pub const CanceledRestoreRange = struct {
 
         pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(DrainProof) {
             if (bytes.len == 0 or bytes.len > @This().max_encoded_bytes) return error.CatalogCommandTooLarge;
-            const parsed = std.json.parseFromSlice(DrainProof, a, bytes, .{}) catch |err|
+            const parsed = record_reader.parseFromSlice(DrainProof, a, bytes, .{}) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
             errdefer parsed.deinit();
             try parsed.value.request.validate();
@@ -1080,7 +1082,7 @@ pub const Retirement = struct {
 
         pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(DrainProof) {
             if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.CatalogCommandTooLarge;
-            const parsed = std.json.parseFromSlice(DrainProof, a, bytes, .{}) catch |err|
+            const parsed = record_reader.parseFromSlice(DrainProof, a, bytes, .{}) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
             errdefer parsed.deinit();
             try parsed.value.request.validate();

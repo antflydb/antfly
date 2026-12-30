@@ -15,6 +15,7 @@
 
 //! Shared row-to-vector semantics for archive and recent native generations.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const managed = local.inference_managed_embedder;
 const A = std.mem.Allocator;
@@ -199,7 +200,7 @@ pub const Memo = struct {
             else => return err,
         };
         defer saved.deinit(client.allocator);
-        const record = try std.json.parseFromSliceLeaky(Record, a, saved.body, .{ .allocate = .alloc_always });
+        const record = try record_reader.parseFromSliceLeaky(Record, a, saved.body, .{ .allocate = .alloc_always });
         if (record.version != 1 or !std.mem.eql(u8, &record.recipe, &self.recipe)) return error.InvalidEnrichmentMemo;
         return .{ .vector = if (record.expires_ms > @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) record.vector else null, .revision = try (saved.metadata.writeRevision() orelse return error.MissingObjectRevision).clone(a) };
     }

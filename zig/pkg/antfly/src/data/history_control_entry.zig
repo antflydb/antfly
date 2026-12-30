@@ -17,6 +17,7 @@
 //! decoder/apply protocol across all applying members before proposal. Merely
 //! providing this codec does not advertise or activate that capability.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const control = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer;
 pub const required_protocol_version = @import("../common/data_raft_protocol.zig").batch_history_control_protocol_version;
@@ -106,7 +107,7 @@ pub fn decodeValue(a: std.mem.Allocator, value: std.json.Value) !Owned {
     const owner_value = value.object.get("storage_owner").?;
     if (owner_value != .object) return error.InvalidReplicatedBatch;
     for ([_][]const u8{ "lsm_root_generation", "identity", "schema_json", "indexes_json", "initial_range", "table_storage" }) |name| if (!owner_value.object.contains(name)) return error.InvalidReplicatedBatch;
-    var parsed = try std.json.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     try parsed.value.validateReplay(true);
     return .{ .parsed = parsed };

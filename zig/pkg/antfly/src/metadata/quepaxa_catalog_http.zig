@@ -15,6 +15,7 @@
 
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const proof_decoder = @import("catalog_proof_decoder.zig");
 const platform_time = @import("antfly_platform").time;
@@ -1595,7 +1596,7 @@ fn AdapterFor(comptime Group: type) type {
                     const publication = @import("fk_generation_publication.zig");
                     const state = try session.group.store.fkInitialCreateStatusJson(a, session.metadata_group_id, command.child_table_id);
                     defer a.free(state);
-                    const observed = try std.json.parseFromSlice(publication.InitialPublication, a, state, .{});
+                    const observed = try record_reader.parseFromSlice(publication.InitialPublication, a, state, .{});
                     defer observed.deinit();
                     if (observed.value.canCancelUnpublished()) effective.action = .cancel_unpublished;
                 }

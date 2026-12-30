@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const Cursor = struct {
     version: u8 = 1,
@@ -42,7 +43,7 @@ pub fn apply(alloc: std.mem.Allocator, request: *domain.TableList, encoded: []co
     const size = codec.calcSizeForSlice(encoded) catch return error.InvalidCatalogName;
     const bytes = try alloc.alloc(u8, size);
     codec.decode(bytes, encoded) catch return error.InvalidCatalogName;
-    const cursor = std.json.parseFromSliceLeaky(Cursor, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const cursor = record_reader.parseFromSliceLeaky(Cursor, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCatalogName,
     };
