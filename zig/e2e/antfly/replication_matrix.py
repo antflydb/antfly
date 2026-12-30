@@ -135,8 +135,15 @@ RECOVERY_ROLES = {
             "test_identified_increment_across_graph_admission[{engine}]",
         )
     },
-    _CONFORMANCE + "test_concurrent_statement_consistency[{engine}]": {
-        "data": (_BATCH, f"POST {_TABLE}/query"),
+    **{
+        case: {"data": (_BATCH, f"POST {_TABLE}/query")}
+        for case in (
+            _CONFORMANCE + "test_concurrent_statement_consistency[{engine}]",
+            "test_distributed_query_finalization.py::test_distributed_sorted_first_page_uses_typed_statement_window[{engine}]",
+            "test_distributed_query_finalization.py::test_distributed_sorted_snapshot_rechecks_reader_grant[{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[left-{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[right-lost-ack-{engine}]",
+        )
     },
     "test_graph.py::test_identified_dag_reservation_rejects_after_index_removal"
     "[identified_graph_admission-{engine}]": {
