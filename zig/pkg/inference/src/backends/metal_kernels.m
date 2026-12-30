@@ -2198,6 +2198,7 @@ typedef struct antfly_metal_decode_runtime {
     uint32_t q4_0_mmv_trace_workload_mask;
     BOOL q4_0_pair_activation_fusion_enabled;
     BOOL q4_0_pair_activation_mm_enabled;
+    BOOL q4_0_pair_activation_mm_e4b_enabled;
     BOOL concurrent_planned_dispatch_requested;
     BOOL concurrent_planned_dispatch_force_enabled;
     BOOL concurrent_planned_dispatch_enabled;
@@ -32768,7 +32769,7 @@ static BOOL antfly_metal_q4_0_pair_activation_mm_enabled_for_shape(
     const BOOL e2b_enabled =
         (antfly_metal_apple_simdgroup_device_default() != 0);
     return antfly_metal_q4_0_pair_activation_mm_shape_enabled(
-        in_dim, out_dim, false, e2b_enabled);
+        in_dim, out_dim, runtime->q4_0_pair_activation_mm_e4b_enabled, e2b_enabled);
 }
 
 int antfly_metal_q4_0_pair_activation_mm_shape_policy_probe(
@@ -43279,7 +43280,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         runtime->q4_0_pair_activation_mm_e4b_enabled =
             (antfly_metal_apple_simdgroup_device_default() != 0);
         runtime->q4_0_pair_activation_mm_enabled =
-            (e2b_pair_activation_mm_requested);
+            runtime->q4_0_pair_activation_mm_e4b_enabled || e2b_pair_activation_mm_requested;
         runtime->q4_0_pair_activation_mmv_variant_override = ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT_AUTO;
         runtime->q4_0_pair_activation_mm_variant_override = ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT_AUTO;
         // The DAG scheduler measured no gain on A4B (GPU-bound); it stays
