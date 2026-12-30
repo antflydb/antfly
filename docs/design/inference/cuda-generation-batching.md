@@ -82,8 +82,8 @@ while preserving each singleton's integer products, scaling and reduction
 order. Its standalone PTX targets CUDA 13.0 and compute capability 8.0 or later;
 unsupported layouts/drivers retain the per-row projection. The hardware test
 compares every logit bit for bit against independent singleton kernels.
-`ANTFLY_INFERENCE_CUDA_E4B_PAIRED_HEAD=0` restores those kernels for controlled
-comparisons. The backbone remains one batched forward. Other checkpoints do not acquire this
+The program is the `lib/tile` family `q6_k_q8_1_pair_head` (image
+`q6_k_q8_1_pair_head.ptx`); it has no runtime switch. The backbone remains one batched forward. Other checkpoints do not acquire this
 numerical qualification through matching architecture dimensions alone.
 
 These contracts extend the lane, admission and failed-free recovery invariants

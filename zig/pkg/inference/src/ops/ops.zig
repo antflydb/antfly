@@ -1367,7 +1367,7 @@ pub const GroupedAttentionRequest = struct {
     // `groupedAttentionKeysF16` rows.
 };
 
-pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
+pub const BlockScaledFormat = enum { nvfp4, mxfp8, q8_0 };
 
 /// Reorder a block-scaled expert bank (`values` and `scales` of `experts`
 /// experts, each `[out_width, in_width]`) in place into the tile layout the
@@ -1633,12 +1633,26 @@ pub const TransducerJointHeadRequest = struct { joint: CT, weight: CT, bias: CT,
 /// `[out_width]`) the bias joins the F32 accumulation before the BF16
 /// rounding; `activation` then applies to the BF16 output (BF16 outputs
 /// only). A backend may decline either.
+/// How a `Bf16LinearRequest` weight is stored.
+pub const DenseWeightFormat = enum {
+    /// BF16 `[out_width, in_width]`.
+    bf16,
+    /// Q8_0 rows: each of the `out_width` rows is its `in_width` INT8
+    /// codes, then its `in_width / 32` F16 block scales
+    /// (`antfly_tile.bf16_rows_projection.q8RowBytes`; `in_width` a
+    /// multiple of 128), as GGUF Q8_0 blocks with the scales moved behind
+    /// the codes. Outputs sum each block's products, then scale it.
+    q8_0,
+};
+
 pub const Bf16LinearRequest = struct {
     input: CT,
     weight: CT,
     rows: u32,
     in_width: u32,
     out_width: u32,
+    /// A backend without the format declines.
+    weight_format: DenseWeightFormat = .bf16,
     f32_output: bool = false,
     softcap: f32 = 0,
     /// Optional BF16 `[out_width]` bias added to each F32 dot before the

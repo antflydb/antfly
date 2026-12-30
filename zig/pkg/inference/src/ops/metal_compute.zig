@@ -8885,6 +8885,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .format = switch (format) {
                 .nvfp4 => .nvfp4,
                 .mxfp8 => .mxfp8,
+                .q8_0 => .q8_0,
             },
             .route_scale = 1,
             .gate_cap = request.gate_cap,
@@ -9069,6 +9070,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.weight_format != .bf16) return null;
         if (request.softcap > 0 and !request.f32_output) return null;
         if (request.f32_output and request.activation != .none) return null;
         const input = metalTensorOf(request.input) orelse return null;

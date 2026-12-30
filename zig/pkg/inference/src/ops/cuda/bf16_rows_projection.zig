@@ -71,6 +71,53 @@ pub const Module = struct {
         try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
     }
 
+    /// Whether a Q8_0 rows weight (`description.q8RowBytes(in_width)` bytes
+    /// a row) of this shape can run here.
+    pub fn admitsQ8(rows: usize, in_width: usize, input: DeviceBuffer, weight: DeviceBuffer) bool {
+        return rows >= 1 and rows <= description.max_rows and in_width % description.q8_width_multiple == 0 and in_width > 0 and
+            input.ptr % 16 == 0 and weight.ptr % 8 == 0;
+    }
+
+    /// `project` over a Q8_0 rows weight: the same schedule by
+    /// `schedule_width`, so a plane split keeps every output's bits.
+    pub fn projectQ8(self: *Module, ctx: *Context, out: DeviceBuffer, input: DeviceBuffer, weight: DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool, schedule_width: usize) !void {
+        if (!admitsQ8(rows, in_width, input, weight) or out_width == 0) return error.InvalidShape;
+        const out_size: usize = if (f32_output) 4 else 2;
+        if (out.len < rows * out_width * out_size or input.len < rows * in_width * 2 or weight.len < out_width * description.q8RowBytes(in_width) or out.ptr % out_size != 0) return error.InvalidShape;
+        try self.program.init(ctx);
+        var dst = out.ptr;
+        var x = input.ptr;
+        var w = weight.ptr;
+        var row_count: u32 = @intCast(rows);
+        var k: u32 = @intCast(in_width);
+        var n: u32 = @intCast(out_width);
+        var args = [_]?*anyopaque{ &dst, &x, &w, &row_count, &k, &n };
+        const schedule = description.Schedule.choose(schedule_width);
+        const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
+        const entries = [3][2]Program.Entry{
+            .{ .q8_f32_split32, .q8_bf16_split32 },
+            .{ .q8_f32_split32_rows16, .q8_bf16_split32_rows16 },
+            .{ .q8_f32_split32_rows24, .q8_bf16_split32_rows24 },
+        };
+        const entry = entries[description.groups(rows) - 1][@intFromBool(!f32_output)];
+        try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
+    }
+
+    /// `out_width` rows of a Q8_0 rows weight as row-major BF16 products of
+    /// code and scale (`[out_width, in_width]`), for a wide call's GEMM.
+    pub fn restoreQ8(self: *Module, ctx: *Context, out: DeviceBuffer, weight: DeviceBuffer, in_width: usize, out_width: usize) !void {
+        if (in_width % description.q8_width_multiple != 0 or out_width == 0 or weight.ptr % 8 != 0 or out.ptr % 16 != 0) return error.InvalidShape;
+        if (out.len < out_width * in_width * 2 or weight.len < out_width * description.q8RowBytes(in_width)) return error.InvalidShape;
+        try self.program.init(ctx);
+        var dst = out.ptr;
+        var w = weight.ptr;
+        var k: u32 = @intCast(in_width);
+        var n: u32 = @intCast(out_width);
+        var args = [_]?*anyopaque{ &dst, &w, &k, &n };
+        const items = in_width / 8 * out_width;
+        try self.program.launch(ctx, .q8_restore_bf16, @intCast((items + threads - 1) / threads), 1, threads, &args);
+    }
+
     pub fn deinit(self: *Module, ctx: *Context) void {
         self.program.deinit(ctx);
     }
@@ -138,6 +185,100 @@ fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: us
                 }
             }
         }
+    }
+}
+
+/// Row-major BF16 `[n, k]` as Q8_0 rows (`description.q8RowBytes(k)` a row):
+/// GGUF Q8_0 codes and scales (`quantizeQ8Blocks`'s arithmetic).
+fn testQ8Rows(allocator: std.mem.Allocator, w: []const u16, n: usize, k: usize) ![]u8 {
+    const out = try allocator.alloc(u8, n * description.q8RowBytes(k));
+    for (0..n) |row| {
+        const dst = out[row * description.q8RowBytes(k) ..][0..description.q8RowBytes(k)];
+        for (0..k / 32) |block| {
+            const values = w[row * k + block * 32 ..][0..32];
+            var max_value: f32 = 0;
+            for (values) |bits| max_value = @max(max_value, @abs(@as(f32, @bitCast(@as(u32, bits) << 16))));
+            const scale_half: f16 = @floatCast(max_value / 127.0);
+            const scale: f32 = scale_half;
+            std.mem.writeInt(u16, dst[k + 2 * block ..][0..2], @bitCast(scale_half), .little);
+            for (values, 0..) |bits, i| {
+                const ratio = if (scale == 0) 0 else @as(f32, @bitCast(@as(u32, bits) << 16)) / scale;
+                dst[block * 32 + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(ratio), -127, 127))));
+            }
+        }
+    }
+    return out;
+}
+
+test "Q8 rows projection gives every row the bits of its one-row projection and restores exact BF16 products" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    for ([_][2]usize{ .{ 2304, 1027 }, .{ 3072, 200 }, .{ 2304, 9000 } }) |shape| {
+        const k = shape[0];
+        const n = shape[1];
+        var prng = std.Random.DefaultPrng.init(11);
+        const x = try allocator.alloc(u16, description.max_rows * k);
+        defer allocator.free(x);
+        const w = try allocator.alloc(u16, n * k);
+        defer allocator.free(w);
+        testBits(&prng, x, 4);
+        testBits(&prng, w, 0.2);
+        const q8 = try testQ8Rows(allocator, w, n, k);
+        defer allocator.free(q8);
+        var dx = try DeviceBuffer.allocWithPurpose(&ctx, x.len * 2, .command_workspace);
+        defer dx.free(&ctx);
+        var dw = try DeviceBuffer.allocWithPurpose(&ctx, q8.len, .command_workspace);
+        defer dw.free(&ctx);
+        try dx.copyFromHost(&ctx, std.mem.sliceAsBytes(x));
+        try dw.copyFromHost(&ctx, q8);
+        var many = try DeviceBuffer.allocWithPurpose(&ctx, description.max_rows * n * 4, .command_workspace);
+        defer many.free(&ctx);
+        var one = try DeviceBuffer.allocWithPurpose(&ctx, n * 4, .command_workspace);
+        defer one.free(&ctx);
+        const got_many = try allocator.alloc(f32, description.max_rows * n);
+        defer allocator.free(got_many);
+        const got_one = try allocator.alloc(f32, n);
+        defer allocator.free(got_one);
+        for (1..description.max_rows + 1) |rows| {
+            try module.projectQ8(&ctx, many, dx, dw, rows, k, n, true, n);
+            try many.copyToHost(&ctx, std.mem.sliceAsBytes(got_many[0 .. rows * n]));
+            for (0..rows) |r| {
+                try module.projectQ8(&ctx, one, try dx.borrowRange(r * k * 2, k * 2), dw, 1, k, n, true, n);
+                try one.copyToHost(&ctx, std.mem.sliceAsBytes(got_one));
+                for (0..n) |c| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(got_one[c])), @as(u32, @bitCast(got_many[r * n + c])));
+                    if (rows != 1) continue;
+                    const row = q8[c * description.q8RowBytes(k) ..][0..description.q8RowBytes(k)];
+                    var exact: f64 = 0;
+                    for (0..k) |i| {
+                        const scale: f16 = @bitCast(std.mem.readInt(u16, row[k + 2 * (i / 32) ..][0..2], .little));
+                        const code: i8 = @bitCast(row[i]);
+                        exact += @as(f64, @as(f32, @bitCast(@as(u32, x[r * k + i]) << 16))) * @as(f64, @floatFromInt(code)) * @as(f64, scale);
+                    }
+                    try std.testing.expectApproxEqAbs(exact, got_one[c], 1e-3 * @max(1, @abs(exact)));
+                }
+            }
+        }
+        var restored = try DeviceBuffer.allocWithPurpose(&ctx, n * k * 2, .command_workspace);
+        defer restored.free(&ctx);
+        try module.restoreQ8(&ctx, restored, dw, k, n);
+        const got = try allocator.alloc(u16, n * k);
+        defer allocator.free(got);
+        try restored.copyToHost(&ctx, std.mem.sliceAsBytes(got));
+        for (0..n) |c| for (0..k) |i| {
+            const row = q8[c * description.q8RowBytes(k) ..][0..description.q8RowBytes(k)];
+            const scale: f16 = @bitCast(std.mem.readInt(u16, row[k + 2 * (i / 32) ..][0..2], .little));
+            const code: i8 = @bitCast(row[i]);
+            const product: f32 = @as(f32, @floatFromInt(code)) * @as(f32, scale);
+            const bits: u32 = @bitCast(product);
+            const rounded: u16 = @truncate((bits +% (0x7fff + ((bits >> 16) & 1))) >> 16);
+            try std.testing.expectEqual(rounded, got[c * k + i]);
+        };
     }
 }
 

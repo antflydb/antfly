@@ -63,7 +63,7 @@ pub const regions = r.regions(&.{
     r.nativeFamily("src/ops/cuda/compact_rows.cu", "", "rows.compact", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").compact_rows.cuda_source, .cuda);
     }),
-    r.nativeFamily("src/ops/cuda/unmasked_gqa_flash.cu", "", "attention.grouped_flash", struct {
+    r.nativeFamily("src/ops/cuda/prototypes/unmasked_gqa_flash.cu", "", "attention.grouped_flash", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").grouped_flash_attention.cuda_source, .cuda);
     }),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/vision_bf16_attention_m32n16.cuh", "", "attention.vision_online", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
@@ -86,6 +86,9 @@ pub const regions = r.regions(&.{
     r.shared(r.nativeFamily("src/ops/cuda/prototypes/bf16_activation_programs.cu", "", "projection.gated", @import("native/cuda_projection_epilogue.zig").gated), &.{.{ .operation = "projection.silu_product", .source = "../../lib/tile/src/fexpr.zig", .scope = .phase, .precision = "F32 SiLU and product, single F16 or BF16 rounding", .schedule = "contiguous input planes, dense or strided publication" }}),
     r.cudaFamily("projection.epilogue", @import("native/cuda_projection_epilogue.zig")),
     r.shared(r.nativeFamily("src/ops/cuda/prototypes/bf16_activation_programs.cu", "", "normalization.narrow", @import("native/cuda_normalization_epilogue.zig").narrow), &.{.{ .operation = "normalization.rms", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .precision = "F32 scale then weight, single F16 or BF16 rounding", .schedule = "256-thread shared tree, direct projection input" }}),
+    r.nativeFamily("src/ops/cuda/prototypes/bf16_activation_programs.cu", "", "activation.bf16_publication", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").bf16_activation.cuda_source, .cuda);
+    }),
     r.cudaFamily("normalization.epilogue", @import("native/cuda_normalization_epilogue.zig")),
     r.metalFamily("rms_norm", @import("native/metal_rms_norm.zig")),
     r.cudaFamily("rms_norm", @import("native/cuda_rms_norm.zig")),

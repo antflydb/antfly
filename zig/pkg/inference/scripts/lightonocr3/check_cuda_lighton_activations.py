@@ -189,7 +189,7 @@ def main():
                     n,
                 )
                 gpu.launch(
-                    "lighton_packed_silu_up_bf16",
+                    "antfly_packed_silu_product_f32_bf16",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(packed),
@@ -215,7 +215,7 @@ def main():
                     n,
                 )
                 gpu.launch(
-                    "lighton_silu_up_bf16",
+                    "antfly_silu_product_f32_bf16",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(separate),
@@ -275,7 +275,7 @@ def main():
                     n,
                 )
                 gpu.launch(
-                    "lighton_silu_up_bf16_inputs",
+                    "antfly_silu_product_bf16",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(compact),
@@ -284,7 +284,7 @@ def main():
                     n,
                 )
                 gpu.launch(
-                    "lighton_bf16_residual_f32",
+                    "antfly_bf16_residual_add_f32",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(residual),

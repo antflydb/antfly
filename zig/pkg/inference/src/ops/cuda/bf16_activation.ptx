@@ -4681,12 +4681,12 @@ $L__BB4_294:
 	ret;
 
 }
-	// .globl	lighton_silu_up_bf16
-.visible .entry lighton_silu_up_bf16(
-	.param .u64 lighton_silu_up_bf16_param_0,
-	.param .u64 lighton_silu_up_bf16_param_1,
-	.param .u64 lighton_silu_up_bf16_param_2,
-	.param .u32 lighton_silu_up_bf16_param_3
+	// .globl	antfly_silu_product_f32_bf16
+.visible .entry antfly_silu_product_f32_bf16(
+	.param .u64 antfly_silu_product_f32_bf16_param_0,
+	.param .u64 antfly_silu_product_f32_bf16_param_1,
+	.param .u64 antfly_silu_product_f32_bf16_param_2,
+	.param .u32 antfly_silu_product_f32_bf16_param_3
 )
 {
 	.reg .pred 	%p<2>;
@@ -4695,10 +4695,10 @@ $L__BB4_294:
 	.reg .b64 	%rd<12>;
 
 
-	ld.param.u64 	%rd1, [lighton_silu_up_bf16_param_0];
-	ld.param.u64 	%rd2, [lighton_silu_up_bf16_param_1];
-	ld.param.u64 	%rd3, [lighton_silu_up_bf16_param_2];
-	ld.param.u32 	%r2, [lighton_silu_up_bf16_param_3];
+	ld.param.u64 	%rd1, [antfly_silu_product_f32_bf16_param_0];
+	ld.param.u64 	%rd2, [antfly_silu_product_f32_bf16_param_1];
+	ld.param.u64 	%rd3, [antfly_silu_product_f32_bf16_param_2];
+	ld.param.u32 	%r2, [antfly_silu_product_f32_bf16_param_3];
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;
@@ -4821,12 +4821,12 @@ $L__BB6_2:
 	ret;
 
 }
-	// .globl	lighton_packed_silu_up_bf16
-.visible .entry lighton_packed_silu_up_bf16(
-	.param .u64 lighton_packed_silu_up_bf16_param_0,
-	.param .u64 lighton_packed_silu_up_bf16_param_1,
-	.param .u32 lighton_packed_silu_up_bf16_param_2,
-	.param .u32 lighton_packed_silu_up_bf16_param_3
+	// .globl	antfly_packed_silu_product_f32_bf16
+.visible .entry antfly_packed_silu_product_f32_bf16(
+	.param .u64 antfly_packed_silu_product_f32_bf16_param_0,
+	.param .u64 antfly_packed_silu_product_f32_bf16_param_1,
+	.param .u32 antfly_packed_silu_product_f32_bf16_param_2,
+	.param .u32 antfly_packed_silu_product_f32_bf16_param_3
 )
 {
 	.reg .pred 	%p<2>;
@@ -4835,10 +4835,10 @@ $L__BB6_2:
 	.reg .b64 	%rd<11>;
 
 
-	ld.param.u64 	%rd1, [lighton_packed_silu_up_bf16_param_0];
-	ld.param.u64 	%rd2, [lighton_packed_silu_up_bf16_param_1];
-	ld.param.u32 	%r3, [lighton_packed_silu_up_bf16_param_2];
-	ld.param.u32 	%r2, [lighton_packed_silu_up_bf16_param_3];
+	ld.param.u64 	%rd1, [antfly_packed_silu_product_f32_bf16_param_0];
+	ld.param.u64 	%rd2, [antfly_packed_silu_product_f32_bf16_param_1];
+	ld.param.u32 	%r3, [antfly_packed_silu_product_f32_bf16_param_2];
+	ld.param.u32 	%r2, [antfly_packed_silu_product_f32_bf16_param_3];
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %ctaid.x;
 	mov.u32 	%r6, %tid.x;
@@ -5185,12 +5185,12 @@ $L__BB9_12:
 	ret;
 
 }
-	// .globl	lighton_silu_up_bf16_inputs
-.visible .entry lighton_silu_up_bf16_inputs(
-	.param .u64 lighton_silu_up_bf16_inputs_param_0,
-	.param .u64 lighton_silu_up_bf16_inputs_param_1,
-	.param .u64 lighton_silu_up_bf16_inputs_param_2,
-	.param .u32 lighton_silu_up_bf16_inputs_param_3
+	// .globl	antfly_silu_product_bf16
+.visible .entry antfly_silu_product_bf16(
+	.param .u64 antfly_silu_product_bf16_param_0,
+	.param .u64 antfly_silu_product_bf16_param_1,
+	.param .u64 antfly_silu_product_bf16_param_2,
+	.param .u32 antfly_silu_product_bf16_param_3
 )
 {
 	.reg .pred 	%p<2>;
@@ -5199,10 +5199,10 @@ $L__BB9_12:
 	.reg .b64 	%rd<11>;
 
 
-	ld.param.u64 	%rd1, [lighton_silu_up_bf16_inputs_param_0];
-	ld.param.u64 	%rd2, [lighton_silu_up_bf16_inputs_param_1];
-	ld.param.u64 	%rd3, [lighton_silu_up_bf16_inputs_param_2];
-	ld.param.u32 	%r2, [lighton_silu_up_bf16_inputs_param_3];
+	ld.param.u64 	%rd1, [antfly_silu_product_bf16_param_0];
+	ld.param.u64 	%rd2, [antfly_silu_product_bf16_param_1];
+	ld.param.u64 	%rd3, [antfly_silu_product_bf16_param_2];
+	ld.param.u32 	%r2, [antfly_silu_product_bf16_param_3];
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;
@@ -5256,12 +5256,12 @@ $L__BB10_2:
 	ret;
 
 }
-	// .globl	lighton_bf16_residual_f32
-.visible .entry lighton_bf16_residual_f32(
-	.param .u64 lighton_bf16_residual_f32_param_0,
-	.param .u64 lighton_bf16_residual_f32_param_1,
-	.param .u64 lighton_bf16_residual_f32_param_2,
-	.param .u32 lighton_bf16_residual_f32_param_3
+	// .globl	antfly_bf16_residual_add_f32
+.visible .entry antfly_bf16_residual_add_f32(
+	.param .u64 antfly_bf16_residual_add_f32_param_0,
+	.param .u64 antfly_bf16_residual_add_f32_param_1,
+	.param .u64 antfly_bf16_residual_add_f32_param_2,
+	.param .u32 antfly_bf16_residual_add_f32_param_3
 )
 {
 	.reg .pred 	%p<2>;
@@ -5270,10 +5270,10 @@ $L__BB10_2:
 	.reg .b64 	%rd<12>;
 
 
-	ld.param.u64 	%rd1, [lighton_bf16_residual_f32_param_0];
-	ld.param.u64 	%rd2, [lighton_bf16_residual_f32_param_1];
-	ld.param.u64 	%rd3, [lighton_bf16_residual_f32_param_2];
-	ld.param.u32 	%r2, [lighton_bf16_residual_f32_param_3];
+	ld.param.u64 	%rd1, [antfly_bf16_residual_add_f32_param_0];
+	ld.param.u64 	%rd2, [antfly_bf16_residual_add_f32_param_1];
+	ld.param.u64 	%rd3, [antfly_bf16_residual_add_f32_param_2];
+	ld.param.u32 	%r2, [antfly_bf16_residual_add_f32_param_3];
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;

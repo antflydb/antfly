@@ -4760,7 +4760,7 @@ pub const CudaCompute = struct {
     ocr_temp_cache_budget_bytes: ?usize = null,
     ocr_deferred_free_budget_bytes: ?usize = null,
     lighton: lightonocr_family.State = .{},
-    gemma_decode_head: @import("gemma_decode_head.zig").Module = .{},
+    q6_k_pair_head: @import("q6_k_pair_head.zig").Module = .{},
     temp_scan_profile: OcrTempScanProfile = .{},
     dense_gate_schedules_observed: [2][2]u32 = @splat(@splat(0)),
     ocr_pinned_inputs_enabled: bool = false,
@@ -7311,7 +7311,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_attention_chunk128_calls={d}\n", .{self.lighton.attention.chunk128_calls});
         self.lighton.attention.deinit(&self.ctx);
-        self.gemma_decode_head.deinit(&self.ctx);
+        self.q6_k_pair_head.deinit(&self.ctx);
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
             std.debug.print("LIGHTONOCR3 cuda_bucketed_linear_calls={d}\n", .{self.stats.bf16_bucketed_linear_calls});
             if (self.cublaslt) |*blas| std.debug.print("LIGHTONOCR3 cuda_canonical_gdn_calls={d} plans={d}\n", .{ blas.canonical_gdn_calls, blas.canonical_gdn_plans });
@@ -27039,9 +27039,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         };
                         // A two-row head reuses each dequantized weight tile
                         // while preserving the singleton row's arithmetic.
-                        if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_PAIRED_HEAD", true) and
-                            try self.gemma_decode_head.run(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim))
-                        {
+                        if (try self.q6_k_pair_head.run(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim)) {
                             self.dispatch_stats.note(self.allocator, .linear_no_bias, .q6_k, .q6_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                             self.stats.launch_linear += 1;
                             return;
@@ -31279,6 +31277,7 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         .format = switch (format) {
             .nvfp4 => .nvfp4,
             .mxfp8 => .mxfp8,
+            .q8_0 => .q8_0,
         },
         .input = input.buffer,
         .logits = .{},
@@ -31339,7 +31338,14 @@ fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixReque
     const addend: buffer_mod.DeviceBuffer = if (request.addend) |t| tensorFromCt(t).buffer else .{};
     var output = try bf16Output(self, request.rows, request.width, request.gamma == null);
     defer output.deinit();
-    if (request.gamma) |gamma| {
+    // A decode step's or a verifier's rows mix in stages, the same bits as
+    // the fused kernels (`mixStaged`); a prompt's rows fill the device one
+    // block a row.
+    if (request.rows <= mix.Module.staged_rows and self.residual_mix.training_schedule == null) {
+        var lease = try takeOpScratch(self, .depth_mix, try mix.Module.stagedScratchBytes(shape, request.gamma != null), 0);
+        defer lease.release(self);
+        try self.residual_mix.mixStaged(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, if (request.gamma) |g| tensorFromCt(g).buffer else null, request.norm_epsilon, lease.buffer, output.buffer);
+    } else if (request.gamma) |gamma| {
         try self.residual_mix.mixAndNorm(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, tensorFromCt(gamma).buffer, request.norm_epsilon, output.buffer);
     } else {
         try self.residual_mix.mix(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, output.buffer);
@@ -31450,6 +31456,7 @@ fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anye
 
 fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.weight_format == .q8_0) return q8RowsLinear(self, request);
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
     if (request.f32_output and request.activation != .none) return null;
@@ -31498,6 +31505,56 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     return result;
 }
 
+/// `bf16Linear` over a Q8_0 rows weight (`Bf16LinearRequest.weight_format`).
+/// One to 24 rows take the rows projection's Q8 entries, each plane at the
+/// whole call's schedule; wider calls restore the BF16 products of code and
+/// scale into a temporary and project those.
+fn q8RowsLinear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !?CT {
+    const rows_projection = @import("bf16_rows_projection.zig");
+    const description = @import("antfly_tile").bf16_rows_projection;
+    if (request.bias != null or request.activation != .none or (request.softcap > 0 and !request.f32_output)) return null;
+    if (request.in_width % description.q8_width_multiple != 0) return null;
+    const input = tensorFromCt(request.input).buffer;
+    const weight = tensorFromCt(request.weight).buffer;
+    const row_bytes = description.q8RowBytes(request.in_width);
+    if (weight.len < @as(usize, request.out_width) * row_bytes) return error.InvalidShape;
+    if (!rows_projection.Module.admitsQ8(request.rows, request.in_width, input, weight)) {
+        // Wide planes decline as the BF16 call does; the caller projects
+        // each part's rows.
+        if (self.cublaslt == null or request.plane_ends.len != 0) return null;
+        var restored = try bf16Output(self, request.out_width, request.in_width, false);
+        defer restored.deinit();
+        try self.rows_projection.restoreQ8(&self.ctx, restored.buffer, weight, request.in_width, request.out_width);
+        const bf16_weight = restored.intoTensor();
+        defer freeTensor(self, bf16_weight);
+        tensorFromCt(bf16_weight).dtype = .bf16;
+        var plain = request.*;
+        plain.weight_format = .bf16;
+        plain.weight = bf16_weight;
+        return bf16LinearOp(self, &plain);
+    }
+    var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
+    defer output.deinit();
+    const out_size: usize = if (request.f32_output) 4 else 2;
+    const rows: usize = request.rows;
+    const ends: []const u32 = if (request.plane_ends.len != 0) request.plane_ends else &.{request.out_width};
+    var begin: usize = 0;
+    for (ends) |end_u32| {
+        const end: usize = end_u32;
+        if (end <= begin or end > request.out_width) return error.InvalidShape;
+        const cols = end - begin;
+        const plane_weight = try weight.borrowRange(begin * row_bytes, cols * row_bytes);
+        const plane_out = try output.buffer.borrowRange(begin * rows * out_size, cols * rows * out_size);
+        try self.rows_projection.projectQ8(&self.ctx, plane_out, input, plane_weight, rows, request.in_width, cols, request.f32_output, request.out_width);
+        begin = end;
+    }
+    if (begin != request.out_width) return error.InvalidShape;
+    if (request.f32_output and request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
+    const result = output.intoTensor();
+    if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
 /// `[rows, in] x [out, in]^T` on cuBLASLt with BF16 or F32 outputs. Under
 /// `ANTFLY_CUDA_BF16_LINEAR_ROW_INVARIANT=1` two to eight rows project one
 /// at a time: cuBLASLt picks other reductions for other row counts, so each
@@ -31535,7 +31592,8 @@ fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlock
     const values = tensorFromCt(request.values);
     const scales = tensorFromCt(request.scales);
     if (values.block_scaled_interleaved) return true;
-    if (self.ctx.info.compute_major != 12) return false;
+    // Q8_0 banks keep the checkpoint order (`runQ8Ffn`).
+    if (self.ctx.info.compute_major != 12 or request.format == .q8_0) return false;
     var copy: block.PackedWeights = .{
         .values = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, values.buffer.len, .model_cache),
         .scales = undefined,
@@ -31548,6 +31606,7 @@ fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlock
     try self.block_scaled_experts.interleaveWeights(&self.ctx, &copy, switch (request.format) {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
+        .q8_0 => unreachable,
     }, request.in_width, request.out_width, request.experts);
     defer {
         copy.values.free(&self.ctx);
@@ -31572,7 +31631,7 @@ pub fn fixedLayout(self: *const CudaCompute) bool {
     return plan_arena.active(self) or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
 }
 
-pub const OpScratch = enum { gated_residual, routed_experts, relative_attention };
+pub const OpScratch = enum { gated_residual, routed_experts, relative_attention, depth_mix };
 
 /// Scratch an op needs only during its own call (`takeOpScratch`).
 pub const OpScratchLease = struct {

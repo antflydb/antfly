@@ -96,7 +96,7 @@ pub const Module = struct {
     fn ensureModule(self: *Module, ctx: *context.CudaContext) !void {
         if (self.module != null) return;
         var loaded: driver.CUmodule = null;
-        const image = @embedFile("unmasked_gqa_flash.ptx") ++ "\x00";
+        const image = @import("embedded_module.zig").profile(@import("../../tile/cuda_standalone.zig").unmasked_gqa_flash).image;
         try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&loaded, image.ptr, 0, null, null));
         self.module = loaded;
     }
@@ -220,15 +220,4 @@ test "unmasked GQA flash attention takes widths 256 and 512 on compute 8.0 with 
     try std.testing.expect(!supported(12, 12900, 16, 4, 256));
     try std.testing.expect(!supported(12, 13020, 16, 4, 128));
     try std.testing.expect(!supported(12, 13020, 16, 3, 256));
-}
-
-test "unmasked GQA flash attention artifact matches its CUDA source" {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(@embedFile("unmasked_gqa_flash.cu"), &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    const artifact = @embedFile("unmasked_gqa_flash.ptx");
-    const marker = "// source-sha256: ";
-    const offset = std.mem.indexOf(u8, artifact, marker) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(&hex, artifact[offset + marker.len ..][0..64]);
-    try std.testing.expect(std.mem.indexOf(u8, artifact, ".version 9.0") != null);
 }

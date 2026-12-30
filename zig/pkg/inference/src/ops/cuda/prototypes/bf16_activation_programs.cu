@@ -15,10 +15,12 @@
 
 #include <math.h>
 #include "../kernels/row_program.cuh"
-__device__ __forceinline__ unsigned short lighton_activation_bf16(float x) {
+// tile-codegen:begin activation.bf16_publication.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+__device__ __forceinline__ unsigned short antfly_activation_round_bf16(float x) {
     unsigned bits=__float_as_uint(x);
     return (unsigned short)((bits+0x7fffu+((bits>>16)&1u))>>16);
 }
+// tile-codegen:end activation.bf16_publication.0 family
 // tile-codegen:begin normalization.heads family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_head_rms_silu_f16_d128(
     half* out,const float* input,const float* z,const float* weight,float eps) {
@@ -133,12 +135,12 @@ extern "C" __global__ void antfly_softmax_strided_f16_8192(
 }
 // tile-codegen:end statistics.register_softmax family
 // tile-codegen:begin projection.gated family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void lighton_silu_up_bf16(
+extern "C" __global__ void antfly_silu_product_f32_bf16(
     unsigned short* out,const float* gate,const float* up,unsigned count) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
     const float g=gate[i];
     const float value=g / (1.0f + expf(-g)) * up[i];
-    out[i]=lighton_activation_bf16(value);
+    out[i]=antfly_activation_round_bf16(value);
 }
 extern "C" __global__ void antfly_silu_product_strided_f16(
     half* out,const float* gate,const float* up,unsigned cols,unsigned stride) {
@@ -149,14 +151,16 @@ extern "C" __global__ void antfly_silu_product_strided_f16(
     out[blockIdx.y*stride+col]=__float2half_rn(g / (1.0f + expf(-g)) * up[i]);
 }
 // tile-codegen:end projection.gated family
-extern "C" __global__ void lighton_packed_silu_up_bf16(
+// tile-codegen:begin activation.bf16_publication.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_packed_silu_product_f32_bf16(
     unsigned short* out,const float* joined,unsigned rows,unsigned dim) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=rows*dim)return;
     const unsigned row=i/dim,col=i%dim;
     const float g=joined[row*(2*dim)+col];
     const float value=(g/(1.f+expf(-g)))*joined[row*(2*dim)+dim+col];
-    out[i]=lighton_activation_bf16(value);
+    out[i]=antfly_activation_round_bf16(value);
 }
+// tile-codegen:end activation.bf16_publication.1 family
 
 // tile-codegen:begin normalization.narrow family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_rms_tree_bf16(
@@ -168,7 +172,7 @@ extern "C" __global__ void antfly_rms_tree_bf16(
     const float scale=antfly_row_rms_tree_inverse(dim,eps,partial,[&](unsigned i){return input[base+i];});
     for(unsigned i=tid;i<dim;i+=blockDim.x){
         const float w=weight_offset==0.f?raw_weight[i]:__fadd_rn(raw_weight[i],weight_offset);
-        out[base+i]=lighton_activation_bf16(input[base+i] * scale * w);
+        out[base+i]=antfly_activation_round_bf16(input[base+i] * scale * w);
     }
 }
 extern "C" __global__ void antfly_rms_tree_f16(
@@ -185,17 +189,21 @@ extern "C" __global__ void antfly_rms_tree_f16(
 }
 // tile-codegen:end normalization.narrow family
 
+// tile-codegen:begin activation.bf16_publication.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Experimental BF16 projection policy: consume compact projection outputs
 // directly rather than widening gate/up only to narrow their product again.
-extern "C" __global__ void lighton_silu_up_bf16_inputs(
+extern "C" __global__ void antfly_silu_product_bf16(
     unsigned short* out,const unsigned short* gate,const unsigned short* up,unsigned count) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
     const float g=__uint_as_float((unsigned)gate[i]<<16);
     const float u=__uint_as_float((unsigned)up[i]<<16);
-    out[i]=lighton_activation_bf16((g/(1.f+expf(-g)))*u);
+    out[i]=antfly_activation_round_bf16((g/(1.f+expf(-g)))*u);
 }
-extern "C" __global__ void lighton_bf16_residual_f32(
+// tile-codegen:end activation.bf16_publication.2 family
+// tile-codegen:begin activation.bf16_publication.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_bf16_residual_add_f32(
     float* out,const unsigned short* projected,const float* residual,unsigned count) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
     out[i]=__uint_as_float((unsigned)projected[i]<<16)+residual[i];
 }
+// tile-codegen:end activation.bf16_publication.3 family

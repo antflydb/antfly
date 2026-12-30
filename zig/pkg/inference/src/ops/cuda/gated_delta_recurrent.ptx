@@ -11,18 +11,18 @@
 .address_size 64
 
 	// .globl	antfly_gdn_causal_conv
-// _ZZ17lighton_normalizeE7partial has been demoted
-// _ZZ18lighton_gated_normE7partial has been demoted
+// _ZZ20antfly_gdn_normalizeE7partial has been demoted
+// _ZZ21antfly_gdn_gated_normE7partial has been demoted
 .shared .align 4 .b8 _ZZ20batch_conv_normalizeRK11BatchParamsbE7partial[16];
 .shared .align 4 .b8 _ZZ20batch_recurrent_normRK11BatchParamsbE7partial[16];
 .shared .align 4 .b8 _ZZ34prefix_conv_normalize_cached_gatesPKfS0_S0_PfS1_iiiS0_S0_S0_S0_S1_iiiE7partial[16];
-// _ZZ40lighton_prefix_batch_recurrent_shared_qkE5qtile has been demoted
-// _ZZ40lighton_prefix_batch_recurrent_shared_qkE5ktile has been demoted
-// _ZZ34lighton_ragged_recurrent_shared_qkE5qtile has been demoted
-// _ZZ34lighton_ragged_recurrent_shared_qkE5ktile has been demoted
-// _ZZ36lighton_ragged_recurrent_prefix_onlyE5qtile has been demoted
-// _ZZ36lighton_ragged_recurrent_prefix_onlyE5ktile has been demoted
-// _ZZ32lighton_ragged_prefix_gated_normE7partial has been demoted
+// _ZZ43antfly_gdn_prefix_batch_recurrent_shared_qkE5qtile has been demoted
+// _ZZ43antfly_gdn_prefix_batch_recurrent_shared_qkE5ktile has been demoted
+// _ZZ37antfly_gdn_ragged_recurrent_shared_qkE5qtile has been demoted
+// _ZZ37antfly_gdn_ragged_recurrent_shared_qkE5ktile has been demoted
+// _ZZ39antfly_gdn_ragged_recurrent_prefix_onlyE5qtile has been demoted
+// _ZZ39antfly_gdn_ragged_recurrent_prefix_onlyE5ktile has been demoted
+// _ZZ35antfly_gdn_ragged_prefix_gated_normE7partial has been demoted
 // _ZZ17fused_decode_headILi2ELb0ELb0EEvRK12RaggedParamsPK9BatchPageiP17GdnDeferredUpdateE1q has been demoted
 // _ZZ17fused_decode_headILi2ELb0ELb0EEvRK12RaggedParamsPK9BatchPageiP17GdnDeferredUpdateE1k has been demoted
 // _ZZ17fused_decode_headILi2ELb0ELb0EEvRK12RaggedParamsPK9BatchPageiP17GdnDeferredUpdateE6values has been demoted
@@ -601,11 +601,11 @@ $L__BB0_38:
 	ret;
 
 }
-	// .globl	lighton_normalize
-.visible .entry lighton_normalize(
-	.param .u64 lighton_normalize_param_0,
-	.param .u32 lighton_normalize_param_1,
-	.param .u32 lighton_normalize_param_2
+	// .globl	antfly_gdn_normalize
+.visible .entry antfly_gdn_normalize(
+	.param .u64 antfly_gdn_normalize_param_0,
+	.param .u32 antfly_gdn_normalize_param_1,
+	.param .u32 antfly_gdn_normalize_param_2
 )
 {
 	.reg .pred 	%p<9>;
@@ -613,11 +613,11 @@ $L__BB0_38:
 	.reg .b32 	%r<35>;
 	.reg .b64 	%rd<10>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ17lighton_normalizeE7partial[16];
+	.shared .align 4 .b8 _ZZ20antfly_gdn_normalizeE7partial[16];
 
-	ld.param.u64 	%rd2, [lighton_normalize_param_0];
-	ld.param.u32 	%r3, [lighton_normalize_param_1];
-	ld.param.u32 	%r2, [lighton_normalize_param_2];
+	ld.param.u64 	%rd2, [antfly_gdn_normalize_param_0];
+	ld.param.u32 	%r3, [antfly_gdn_normalize_param_1];
+	ld.param.u32 	%r2, [antfly_gdn_normalize_param_2];
 	cvta.to.global.u64 	%rd3, %rd2;
 	shl.b32 	%r4, %r2, 1;
 	mov.u32 	%r5, 1;
@@ -669,7 +669,7 @@ $L__BB0_38:
 
 	shr.s32 	%r30, %r11, 5;
 	shl.b32 	%r31, %r30, 2;
-	mov.u32 	%r32, _ZZ17lighton_normalizeE7partial;
+	mov.u32 	%r32, _ZZ20antfly_gdn_normalizeE7partial;
 	add.s32 	%r33, %r32, %r31;
 	st.shared.f32 	[%r33], %f2;
 
@@ -678,21 +678,21 @@ $L__BB1_2:
 	setp.ne.s32 	%p7, %r11, 0;
 	@%p7 bra 	$L__BB1_4;
 
-	ld.shared.f32 	%f13, [_ZZ17lighton_normalizeE7partial];
-	ld.shared.f32 	%f14, [_ZZ17lighton_normalizeE7partial+4];
+	ld.shared.f32 	%f13, [_ZZ20antfly_gdn_normalizeE7partial];
+	ld.shared.f32 	%f14, [_ZZ20antfly_gdn_normalizeE7partial+4];
 	add.rn.f32 	%f15, %f13, %f14;
-	ld.shared.f32 	%f16, [_ZZ17lighton_normalizeE7partial+8];
+	ld.shared.f32 	%f16, [_ZZ20antfly_gdn_normalizeE7partial+8];
 	add.rn.f32 	%f17, %f15, %f16;
-	ld.shared.f32 	%f18, [_ZZ17lighton_normalizeE7partial+12];
+	ld.shared.f32 	%f18, [_ZZ20antfly_gdn_normalizeE7partial+12];
 	add.rn.f32 	%f19, %f17, %f18;
 	add.rn.f32 	%f20, %f19, 0f358637BD;
 	sqrt.rn.f32 	%f21, %f20;
 	rcp.rn.f32 	%f22, %f21;
-	st.shared.f32 	[_ZZ17lighton_normalizeE7partial], %f22;
+	st.shared.f32 	[_ZZ20antfly_gdn_normalizeE7partial], %f22;
 
 $L__BB1_4:
 	bar.sync 	0;
-	ld.shared.f32 	%f23, [_ZZ17lighton_normalizeE7partial];
+	ld.shared.f32 	%f23, [_ZZ20antfly_gdn_normalizeE7partial];
 	mul.rn.f32 	%f24, %f1, %f23;
 	setp.lt.s32 	%p8, %r1, %r2;
 	selp.f32 	%f25, 0f3DB504F3, 0f3F800000, %p8;
@@ -701,19 +701,19 @@ $L__BB1_4:
 	ret;
 
 }
-	// .globl	lighton_recurrent
-.visible .entry lighton_recurrent(
-	.param .u64 lighton_recurrent_param_0,
-	.param .u64 lighton_recurrent_param_1,
-	.param .u64 lighton_recurrent_param_2,
-	.param .u64 lighton_recurrent_param_3,
-	.param .u64 lighton_recurrent_param_4,
-	.param .u64 lighton_recurrent_param_5,
-	.param .u64 lighton_recurrent_param_6,
-	.param .u32 lighton_recurrent_param_7,
-	.param .u32 lighton_recurrent_param_8,
-	.param .u32 lighton_recurrent_param_9,
-	.param .u32 lighton_recurrent_param_10
+	// .globl	antfly_gdn_recurrent
+.visible .entry antfly_gdn_recurrent(
+	.param .u64 antfly_gdn_recurrent_param_0,
+	.param .u64 antfly_gdn_recurrent_param_1,
+	.param .u64 antfly_gdn_recurrent_param_2,
+	.param .u64 antfly_gdn_recurrent_param_3,
+	.param .u64 antfly_gdn_recurrent_param_4,
+	.param .u64 antfly_gdn_recurrent_param_5,
+	.param .u64 antfly_gdn_recurrent_param_6,
+	.param .u32 antfly_gdn_recurrent_param_7,
+	.param .u32 antfly_gdn_recurrent_param_8,
+	.param .u32 antfly_gdn_recurrent_param_9,
+	.param .u32 antfly_gdn_recurrent_param_10
 )
 {
 	.reg .pred 	%p<13>;
@@ -722,17 +722,17 @@ $L__BB1_4:
 	.reg .b64 	%rd<51>;
 
 
-	ld.param.u64 	%rd17, [lighton_recurrent_param_0];
-	ld.param.u64 	%rd18, [lighton_recurrent_param_1];
-	ld.param.u64 	%rd19, [lighton_recurrent_param_2];
-	ld.param.u64 	%rd20, [lighton_recurrent_param_3];
-	ld.param.u64 	%rd21, [lighton_recurrent_param_4];
-	ld.param.u64 	%rd23, [lighton_recurrent_param_5];
-	ld.param.u64 	%rd22, [lighton_recurrent_param_6];
-	ld.param.u32 	%r20, [lighton_recurrent_param_7];
-	ld.param.u32 	%r21, [lighton_recurrent_param_8];
-	ld.param.u32 	%r22, [lighton_recurrent_param_9];
-	ld.param.u32 	%r23, [lighton_recurrent_param_10];
+	ld.param.u64 	%rd17, [antfly_gdn_recurrent_param_0];
+	ld.param.u64 	%rd18, [antfly_gdn_recurrent_param_1];
+	ld.param.u64 	%rd19, [antfly_gdn_recurrent_param_2];
+	ld.param.u64 	%rd20, [antfly_gdn_recurrent_param_3];
+	ld.param.u64 	%rd21, [antfly_gdn_recurrent_param_4];
+	ld.param.u64 	%rd23, [antfly_gdn_recurrent_param_5];
+	ld.param.u64 	%rd22, [antfly_gdn_recurrent_param_6];
+	ld.param.u32 	%r20, [antfly_gdn_recurrent_param_7];
+	ld.param.u32 	%r21, [antfly_gdn_recurrent_param_8];
+	ld.param.u32 	%r22, [antfly_gdn_recurrent_param_9];
+	ld.param.u32 	%r23, [antfly_gdn_recurrent_param_10];
 	mov.u32 	%r24, %tid.x;
 	and.b32  	%r25, %r24, 31;
 	shr.u32 	%r1, %r25, 3;
@@ -1346,7 +1346,7 @@ $L__BB2_9:
 	st.global.f32 	[%rd42], %f136;
 
 $L__BB2_11:
-	ld.param.u32 	%r79, [lighton_recurrent_param_7];
+	ld.param.u32 	%r79, [antfly_gdn_recurrent_param_7];
 	add.s64 	%rd50, %rd50, %rd10;
 	add.s64 	%rd49, %rd49, %rd10;
 	add.s32 	%r97, %r97, %r9;
@@ -1358,7 +1358,7 @@ $L__BB2_11:
 
 $L__BB2_12:
 	mov.u32 	%r94, %tid.x;
-	ld.param.u64 	%rd48, [lighton_recurrent_param_5];
+	ld.param.u64 	%rd48, [antfly_gdn_recurrent_param_5];
 	and.b32  	%r93, %r94, 31;
 	shr.u32 	%r92, %r93, 3;
 	mov.u32 	%r91, %ctaid.y;
@@ -1411,22 +1411,22 @@ $L__BB2_12:
 	ret;
 
 }
-	// .globl	lighton_conv_cached_gates
-.visible .entry lighton_conv_cached_gates(
-	.param .u64 lighton_conv_cached_gates_param_0,
-	.param .u64 lighton_conv_cached_gates_param_1,
-	.param .u64 lighton_conv_cached_gates_param_2,
-	.param .u64 lighton_conv_cached_gates_param_3,
-	.param .u64 lighton_conv_cached_gates_param_4,
-	.param .u32 lighton_conv_cached_gates_param_5,
-	.param .u32 lighton_conv_cached_gates_param_6,
-	.param .u32 lighton_conv_cached_gates_param_7,
-	.param .u64 lighton_conv_cached_gates_param_8,
-	.param .u64 lighton_conv_cached_gates_param_9,
-	.param .u64 lighton_conv_cached_gates_param_10,
-	.param .u64 lighton_conv_cached_gates_param_11,
-	.param .u64 lighton_conv_cached_gates_param_12,
-	.param .u32 lighton_conv_cached_gates_param_13
+	// .globl	antfly_gdn_conv_cached_gates
+.visible .entry antfly_gdn_conv_cached_gates(
+	.param .u64 antfly_gdn_conv_cached_gates_param_0,
+	.param .u64 antfly_gdn_conv_cached_gates_param_1,
+	.param .u64 antfly_gdn_conv_cached_gates_param_2,
+	.param .u64 antfly_gdn_conv_cached_gates_param_3,
+	.param .u64 antfly_gdn_conv_cached_gates_param_4,
+	.param .u32 antfly_gdn_conv_cached_gates_param_5,
+	.param .u32 antfly_gdn_conv_cached_gates_param_6,
+	.param .u32 antfly_gdn_conv_cached_gates_param_7,
+	.param .u64 antfly_gdn_conv_cached_gates_param_8,
+	.param .u64 antfly_gdn_conv_cached_gates_param_9,
+	.param .u64 antfly_gdn_conv_cached_gates_param_10,
+	.param .u64 antfly_gdn_conv_cached_gates_param_11,
+	.param .u64 antfly_gdn_conv_cached_gates_param_12,
+	.param .u32 antfly_gdn_conv_cached_gates_param_13
 )
 {
 	.reg .pred 	%p<31>;
@@ -1435,20 +1435,20 @@ $L__BB2_12:
 	.reg .b64 	%rd<120>;
 
 
-	ld.param.u64 	%rd44, [lighton_conv_cached_gates_param_0];
-	ld.param.u64 	%rd45, [lighton_conv_cached_gates_param_1];
-	ld.param.u64 	%rd46, [lighton_conv_cached_gates_param_2];
-	ld.param.u64 	%rd38, [lighton_conv_cached_gates_param_3];
-	ld.param.u64 	%rd47, [lighton_conv_cached_gates_param_4];
-	ld.param.u32 	%r42, [lighton_conv_cached_gates_param_5];
-	ld.param.u32 	%r43, [lighton_conv_cached_gates_param_6];
-	ld.param.u32 	%r44, [lighton_conv_cached_gates_param_7];
-	ld.param.u64 	%rd39, [lighton_conv_cached_gates_param_8];
-	ld.param.u64 	%rd40, [lighton_conv_cached_gates_param_9];
-	ld.param.u64 	%rd41, [lighton_conv_cached_gates_param_10];
-	ld.param.u64 	%rd42, [lighton_conv_cached_gates_param_11];
-	ld.param.u64 	%rd43, [lighton_conv_cached_gates_param_12];
-	ld.param.u32 	%r45, [lighton_conv_cached_gates_param_13];
+	ld.param.u64 	%rd44, [antfly_gdn_conv_cached_gates_param_0];
+	ld.param.u64 	%rd45, [antfly_gdn_conv_cached_gates_param_1];
+	ld.param.u64 	%rd46, [antfly_gdn_conv_cached_gates_param_2];
+	ld.param.u64 	%rd38, [antfly_gdn_conv_cached_gates_param_3];
+	ld.param.u64 	%rd47, [antfly_gdn_conv_cached_gates_param_4];
+	ld.param.u32 	%r42, [antfly_gdn_conv_cached_gates_param_5];
+	ld.param.u32 	%r43, [antfly_gdn_conv_cached_gates_param_6];
+	ld.param.u32 	%r44, [antfly_gdn_conv_cached_gates_param_7];
+	ld.param.u64 	%rd39, [antfly_gdn_conv_cached_gates_param_8];
+	ld.param.u64 	%rd40, [antfly_gdn_conv_cached_gates_param_9];
+	ld.param.u64 	%rd41, [antfly_gdn_conv_cached_gates_param_10];
+	ld.param.u64 	%rd42, [antfly_gdn_conv_cached_gates_param_11];
+	ld.param.u64 	%rd43, [antfly_gdn_conv_cached_gates_param_12];
+	ld.param.u32 	%r45, [antfly_gdn_conv_cached_gates_param_13];
 	cvta.to.global.u64 	%rd1, %rd45;
 	cvta.to.global.u64 	%rd2, %rd47;
 	cvta.to.global.u64 	%rd3, %rd44;
@@ -2137,20 +2137,20 @@ $L__BB3_46:
 	ret;
 
 }
-	// .globl	lighton_recurrent_cached_gates
-.visible .entry lighton_recurrent_cached_gates(
-	.param .u64 lighton_recurrent_cached_gates_param_0,
-	.param .u64 lighton_recurrent_cached_gates_param_1,
-	.param .u64 lighton_recurrent_cached_gates_param_2,
-	.param .u64 lighton_recurrent_cached_gates_param_3,
-	.param .u64 lighton_recurrent_cached_gates_param_4,
-	.param .u64 lighton_recurrent_cached_gates_param_5,
-	.param .u64 lighton_recurrent_cached_gates_param_6,
-	.param .u32 lighton_recurrent_cached_gates_param_7,
-	.param .u32 lighton_recurrent_cached_gates_param_8,
-	.param .u32 lighton_recurrent_cached_gates_param_9,
-	.param .u32 lighton_recurrent_cached_gates_param_10,
-	.param .u64 lighton_recurrent_cached_gates_param_11
+	// .globl	antfly_gdn_recurrent_cached_gates
+.visible .entry antfly_gdn_recurrent_cached_gates(
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_0,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_1,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_2,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_3,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_4,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_5,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_6,
+	.param .u32 antfly_gdn_recurrent_cached_gates_param_7,
+	.param .u32 antfly_gdn_recurrent_cached_gates_param_8,
+	.param .u32 antfly_gdn_recurrent_cached_gates_param_9,
+	.param .u32 antfly_gdn_recurrent_cached_gates_param_10,
+	.param .u64 antfly_gdn_recurrent_cached_gates_param_11
 )
 {
 	.reg .pred 	%p<14>;
@@ -2159,18 +2159,18 @@ $L__BB3_46:
 	.reg .b64 	%rd<58>;
 
 
-	ld.param.u64 	%rd16, [lighton_recurrent_cached_gates_param_0];
-	ld.param.u64 	%rd17, [lighton_recurrent_cached_gates_param_1];
-	ld.param.u64 	%rd18, [lighton_recurrent_cached_gates_param_2];
-	ld.param.u64 	%rd19, [lighton_recurrent_cached_gates_param_3];
-	ld.param.u64 	%rd20, [lighton_recurrent_cached_gates_param_4];
-	ld.param.u64 	%rd23, [lighton_recurrent_cached_gates_param_5];
-	ld.param.u64 	%rd21, [lighton_recurrent_cached_gates_param_6];
-	ld.param.u32 	%r24, [lighton_recurrent_cached_gates_param_7];
-	ld.param.u32 	%r25, [lighton_recurrent_cached_gates_param_8];
-	ld.param.u32 	%r26, [lighton_recurrent_cached_gates_param_9];
-	ld.param.u32 	%r27, [lighton_recurrent_cached_gates_param_10];
-	ld.param.u64 	%rd22, [lighton_recurrent_cached_gates_param_11];
+	ld.param.u64 	%rd16, [antfly_gdn_recurrent_cached_gates_param_0];
+	ld.param.u64 	%rd17, [antfly_gdn_recurrent_cached_gates_param_1];
+	ld.param.u64 	%rd18, [antfly_gdn_recurrent_cached_gates_param_2];
+	ld.param.u64 	%rd19, [antfly_gdn_recurrent_cached_gates_param_3];
+	ld.param.u64 	%rd20, [antfly_gdn_recurrent_cached_gates_param_4];
+	ld.param.u64 	%rd23, [antfly_gdn_recurrent_cached_gates_param_5];
+	ld.param.u64 	%rd21, [antfly_gdn_recurrent_cached_gates_param_6];
+	ld.param.u32 	%r24, [antfly_gdn_recurrent_cached_gates_param_7];
+	ld.param.u32 	%r25, [antfly_gdn_recurrent_cached_gates_param_8];
+	ld.param.u32 	%r26, [antfly_gdn_recurrent_cached_gates_param_9];
+	ld.param.u32 	%r27, [antfly_gdn_recurrent_cached_gates_param_10];
+	ld.param.u64 	%rd22, [antfly_gdn_recurrent_cached_gates_param_11];
 	mov.u32 	%r108, %ctaid.y;
 	shl.b32 	%r28, %r108, 7;
 	cvt.u64.u32 	%rd1, %r28;
@@ -2807,9 +2807,9 @@ $L__BB4_12:
 	st.global.f32 	[%rd49], %f142;
 
 $L__BB4_14:
-	ld.param.u32 	%r87, [lighton_recurrent_cached_gates_param_9];
+	ld.param.u32 	%r87, [antfly_gdn_recurrent_cached_gates_param_9];
 	shl.b32 	%r86, %r87, 7;
-	ld.param.u32 	%r85, [lighton_recurrent_cached_gates_param_7];
+	ld.param.u32 	%r85, [antfly_gdn_recurrent_cached_gates_param_7];
 	add.s32 	%r110, %r110, 1;
 	add.s32 	%r109, %r109, %r86;
 	add.s32 	%r108, %r108, %r87;
@@ -2824,7 +2824,7 @@ $L__BB4_15:
 	cvta.to.global.u64 	%rd56, %rd23;
 	add.s32 	%r103, %r33, %r4;
 	shl.b32 	%r102, %r2, 5;
-	ld.param.u64 	%rd55, [lighton_recurrent_cached_gates_param_5];
+	ld.param.u64 	%rd55, [antfly_gdn_recurrent_cached_gates_param_5];
 	and.b32  	%r101, %r104, 31;
 	shr.u32 	%r100, %r101, 3;
 	mov.u32 	%r99, %ctaid.y;
@@ -2883,14 +2883,14 @@ $L__BB4_15:
 	ret;
 
 }
-	// .globl	lighton_gated_norm
-.visible .entry lighton_gated_norm(
-	.param .u64 lighton_gated_norm_param_0,
-	.param .u64 lighton_gated_norm_param_1,
-	.param .u64 lighton_gated_norm_param_2,
-	.param .u64 lighton_gated_norm_param_3,
-	.param .u32 lighton_gated_norm_param_4,
-	.param .f32 lighton_gated_norm_param_5
+	// .globl	antfly_gdn_gated_norm
+.visible .entry antfly_gdn_gated_norm(
+	.param .u64 antfly_gdn_gated_norm_param_0,
+	.param .u64 antfly_gdn_gated_norm_param_1,
+	.param .u64 antfly_gdn_gated_norm_param_2,
+	.param .u64 antfly_gdn_gated_norm_param_3,
+	.param .u32 antfly_gdn_gated_norm_param_4,
+	.param .f32 antfly_gdn_gated_norm_param_5
 )
 {
 	.reg .pred 	%p<8>;
@@ -2898,13 +2898,13 @@ $L__BB4_15:
 	.reg .b32 	%r<32>;
 	.reg .b64 	%rd<17>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ18lighton_gated_normE7partial[16];
+	.shared .align 4 .b8 _ZZ21antfly_gdn_gated_normE7partial[16];
 
-	ld.param.u64 	%rd5, [lighton_gated_norm_param_0];
-	ld.param.u64 	%rd2, [lighton_gated_norm_param_1];
-	ld.param.u64 	%rd3, [lighton_gated_norm_param_2];
-	ld.param.u64 	%rd4, [lighton_gated_norm_param_3];
-	ld.param.f32 	%f3, [lighton_gated_norm_param_5];
+	ld.param.u64 	%rd5, [antfly_gdn_gated_norm_param_0];
+	ld.param.u64 	%rd2, [antfly_gdn_gated_norm_param_1];
+	ld.param.u64 	%rd3, [antfly_gdn_gated_norm_param_2];
+	ld.param.u64 	%rd4, [antfly_gdn_gated_norm_param_3];
+	ld.param.f32 	%f3, [antfly_gdn_gated_norm_param_5];
 	cvta.to.global.u64 	%rd6, %rd5;
 	mov.u32 	%r1, %ctaid.x;
 	shl.b32 	%r2, %r1, 7;
@@ -2948,7 +2948,7 @@ $L__BB4_15:
 
 	shr.s32 	%r24, %r3, 5;
 	shl.b32 	%r25, %r24, 2;
-	mov.u32 	%r26, _ZZ18lighton_gated_normE7partial;
+	mov.u32 	%r26, _ZZ21antfly_gdn_gated_normE7partial;
 	add.s32 	%r27, %r26, %r25;
 	st.shared.f32 	[%r27], %f2;
 
@@ -2957,24 +2957,24 @@ $L__BB5_2:
 	setp.ne.s32 	%p7, %r3, 0;
 	@%p7 bra 	$L__BB5_4;
 
-	ld.shared.f32 	%f14, [_ZZ18lighton_gated_normE7partial];
-	ld.shared.f32 	%f15, [_ZZ18lighton_gated_normE7partial+4];
+	ld.shared.f32 	%f14, [_ZZ21antfly_gdn_gated_normE7partial];
+	ld.shared.f32 	%f15, [_ZZ21antfly_gdn_gated_normE7partial+4];
 	add.rn.f32 	%f16, %f14, %f15;
-	ld.shared.f32 	%f17, [_ZZ18lighton_gated_normE7partial+8];
+	ld.shared.f32 	%f17, [_ZZ21antfly_gdn_gated_normE7partial+8];
 	add.rn.f32 	%f18, %f16, %f17;
-	ld.shared.f32 	%f19, [_ZZ18lighton_gated_normE7partial+12];
+	ld.shared.f32 	%f19, [_ZZ21antfly_gdn_gated_normE7partial+12];
 	add.rn.f32 	%f20, %f18, %f19;
 	mul.rn.f32 	%f21, %f20, 0f3C000000;
 	add.rn.f32 	%f22, %f21, %f3;
 	rsqrt.approx.f32 	%f23, %f22;
-	st.shared.f32 	[_ZZ18lighton_gated_normE7partial], %f23;
+	st.shared.f32 	[_ZZ21antfly_gdn_gated_normE7partial], %f23;
 
 $L__BB5_4:
 	bar.sync 	0;
 	cvta.to.global.u64 	%rd9, %rd2;
 	shl.b64 	%rd10, %rd1, 2;
 	add.s64 	%rd11, %rd9, %rd10;
-	ld.shared.f32 	%f24, [_ZZ18lighton_gated_normE7partial];
+	ld.shared.f32 	%f24, [_ZZ21antfly_gdn_gated_normE7partial];
 	mul.rn.f32 	%f25, %f1, %f24;
 	cvta.to.global.u64 	%rd12, %rd3;
 	mul.wide.s32 	%rd13, %r3, 4;
@@ -3010,9 +3010,9 @@ $L__BB5_4:
 	ret;
 
 }
-	// .globl	lighton_batch_conv
-.visible .entry lighton_batch_conv(
-	.param .align 8 .b8 lighton_batch_conv_param_0[1640]
+	// .globl	antfly_gdn_batch_conv
+.visible .entry antfly_gdn_batch_conv(
+	.param .align 8 .b8 antfly_gdn_batch_conv_param_0[1640]
 )
 {
 	.reg .pred 	%p<2>;
@@ -3021,9 +3021,9 @@ $L__BB5_4:
 	.reg .b64 	%rd<34>;
 
 
-	mov.b64 	%rd3, lighton_batch_conv_param_0;
+	mov.b64 	%rd3, antfly_gdn_batch_conv_param_0;
 	add.s64 	%rd2, %rd3, 88;
-	ld.param.v2.u32 	{%r3, %r4}, [lighton_batch_conv_param_0+88];
+	ld.param.v2.u32 	{%r3, %r4}, [antfly_gdn_batch_conv_param_0+88];
 	shl.b32 	%r7, %r3, 1;
 	add.s32 	%r8, %r7, %r4;
 	shl.b32 	%r1, %r8, 7;
@@ -3119,9 +3119,9 @@ $L__BB6_2:
 	ret;
 
 }
-	// .globl	lighton_batch_recurrent
-.visible .entry lighton_batch_recurrent(
-	.param .align 8 .b8 lighton_batch_recurrent_param_0[1640]
+	// .globl	antfly_gdn_batch_recurrent
+.visible .entry antfly_gdn_batch_recurrent(
+	.param .align 8 .b8 antfly_gdn_batch_recurrent_param_0[1640]
 )
 {
 	.reg .pred 	%p<10>;
@@ -3130,8 +3130,8 @@ $L__BB6_2:
 	.reg .b64 	%rd<60>;
 
 
-	mov.b64 	%rd9, lighton_batch_recurrent_param_0;
-	ld.param.v2.u32 	{%r11, %r12}, [lighton_batch_recurrent_param_0+88];
+	mov.b64 	%rd9, antfly_gdn_batch_recurrent_param_0;
+	ld.param.v2.u32 	{%r11, %r12}, [antfly_gdn_batch_recurrent_param_0+88];
 	mov.u32 	%r15, %ctaid.y;
 	div.u32 	%r16, %r15, %r12;
 	mul.lo.s32 	%r17, %r12, %r16;
@@ -3140,7 +3140,7 @@ $L__BB6_2:
 	add.s32 	%r20, %r19, %r12;
 	mul.lo.s32 	%r21, %r16, %r20;
 	shl.b32 	%r1, %r21, 7;
-	ld.param.u32 	%r22, [lighton_batch_recurrent_param_0+92];
+	ld.param.u32 	%r22, [antfly_gdn_batch_recurrent_param_0+92];
 	mul.lo.s32 	%r23, %r22, %r16;
 	mul.wide.s32 	%rd11, %r16, 24;
 	add.s64 	%rd12, %rd9, %rd11;
@@ -3156,7 +3156,7 @@ $L__BB6_2:
 	and.b32  	%r29, %r24, 7;
 	bfi.b32 	%r30, %r26, %r29, 5, 27;
 	add.s32 	%r4, %r30, %r28;
-	ld.param.u32 	%r5, [lighton_batch_recurrent_param_0+88];
+	ld.param.u32 	%r5, [antfly_gdn_batch_recurrent_param_0+88];
 	div.s32 	%r31, %r22, %r5;
 	shl.b32 	%r6, %r3, 5;
 	shl.b32 	%r7, %r18, 7;
@@ -3202,9 +3202,9 @@ $L__BB6_2:
 	ld.global.f32 	%f32, [%rd2+15360];
 	div.s32 	%r8, %r18, %r31;
 	cvt.s64.s32 	%rd17, %r23;
-	ld.param.u64 	%rd18, [lighton_batch_recurrent_param_0+40];
+	ld.param.u64 	%rd18, [antfly_gdn_batch_recurrent_param_0+40];
 	cvta.to.global.u64 	%rd19, %rd18;
-	ld.param.u64 	%rd20, [lighton_batch_recurrent_param_0+56];
+	ld.param.u64 	%rd20, [antfly_gdn_batch_recurrent_param_0+56];
 	cvta.to.global.u64 	%rd21, %rd20;
 	cvt.s64.s32 	%rd7, %r18;
 	add.s64 	%rd8, %rd17, %rd7;
@@ -3288,10 +3288,10 @@ $L__BB7_4:
 	selp.f32 	%f463, 0f80000000, %f463, %p4;
 
 $L__BB7_5:
-	ld.param.u32 	%r66, [lighton_batch_recurrent_param_0+88];
-	ld.param.u64 	%rd59, [lighton_batch_recurrent_param_0+32];
-	ld.param.u64 	%rd58, [lighton_batch_recurrent_param_0+48];
-	ld.param.u64 	%rd57, [lighton_batch_recurrent_param_0+16];
+	ld.param.u32 	%r66, [antfly_gdn_batch_recurrent_param_0+88];
+	ld.param.u64 	%rd59, [antfly_gdn_batch_recurrent_param_0+32];
+	ld.param.u64 	%rd58, [antfly_gdn_batch_recurrent_param_0+48];
+	ld.param.u64 	%rd57, [antfly_gdn_batch_recurrent_param_0+16];
 	cvta.to.global.u64 	%rd26, %rd57;
 	cvt.s64.s32 	%rd27, %r1;
 	cvta.to.global.u64 	%rd28, %rd58;
@@ -3715,7 +3715,7 @@ $L__BB7_5:
 	setp.ne.s32 	%p9, %r3, 0;
 	@%p9 bra 	$L__BB7_7;
 
-	ld.param.u64 	%rd56, [lighton_batch_recurrent_param_0+64];
+	ld.param.u64 	%rd56, [antfly_gdn_batch_recurrent_param_0+64];
 	cvt.s64.s32 	%rd50, %r10;
 	cvt.s64.s32 	%rd51, %r2;
 	add.s64 	%rd52, %rd50, %rd51;
@@ -3760,9 +3760,9 @@ $L__BB7_7:
 	ret;
 
 }
-	// .globl	lighton_batch_conv_normalize
-.visible .entry lighton_batch_conv_normalize(
-	.param .align 8 .b8 lighton_batch_conv_normalize_param_0[1640]
+	// .globl	antfly_gdn_batch_conv_normalize
+.visible .entry antfly_gdn_batch_conv_normalize(
+	.param .align 8 .b8 antfly_gdn_batch_conv_normalize_param_0[1640]
 )
 {
 	.reg .pred 	%p<11>;
@@ -3771,9 +3771,9 @@ $L__BB7_7:
 	.reg .b64 	%rd<42>;
 
 
-	mov.b64 	%rd5, lighton_batch_conv_normalize_param_0;
+	mov.b64 	%rd5, antfly_gdn_batch_conv_normalize_param_0;
 	add.s64 	%rd2, %rd5, 88;
-	ld.param.v2.u32 	{%r6, %r7}, [lighton_batch_conv_normalize_param_0+88];
+	ld.param.v2.u32 	{%r6, %r7}, [antfly_gdn_batch_conv_normalize_param_0+88];
 	shl.b32 	%r10, %r6, 1;
 	add.s32 	%r11, %r10, %r7;
 	shl.b32 	%r12, %r11, 7;
@@ -3950,9 +3950,9 @@ $L__BB8_8:
 	ret;
 
 }
-	// .globl	lighton_batch_recurrent_norm
-.visible .entry lighton_batch_recurrent_norm(
-	.param .align 8 .b8 lighton_batch_recurrent_norm_param_0[1640]
+	// .globl	antfly_gdn_batch_recurrent_norm
+.visible .entry antfly_gdn_batch_recurrent_norm(
+	.param .align 8 .b8 antfly_gdn_batch_recurrent_norm_param_0[1640]
 )
 {
 	.reg .pred 	%p<19>;
@@ -3961,8 +3961,8 @@ $L__BB8_8:
 	.reg .b64 	%rd<83>;
 
 
-	mov.b64 	%rd11, lighton_batch_recurrent_norm_param_0;
-	ld.param.v2.u32 	{%r12, %r13}, [lighton_batch_recurrent_norm_param_0+88];
+	mov.b64 	%rd11, antfly_gdn_batch_recurrent_norm_param_0;
+	ld.param.v2.u32 	{%r12, %r13}, [antfly_gdn_batch_recurrent_norm_param_0+88];
 	mov.u32 	%r16, %ctaid.y;
 	div.u32 	%r17, %r16, %r13;
 	mul.lo.s32 	%r18, %r13, %r17;
@@ -3971,7 +3971,7 @@ $L__BB8_8:
 	add.s32 	%r21, %r20, %r13;
 	mul.lo.s32 	%r22, %r17, %r21;
 	shl.b32 	%r1, %r22, 7;
-	ld.param.u32 	%r23, [lighton_batch_recurrent_norm_param_0+92];
+	ld.param.u32 	%r23, [antfly_gdn_batch_recurrent_norm_param_0+92];
 	mul.lo.s32 	%r24, %r23, %r17;
 	mul.wide.s32 	%rd13, %r17, 24;
 	add.s64 	%rd14, %rd11, %rd13;
@@ -3987,7 +3987,7 @@ $L__BB8_8:
 	and.b32  	%r29, %r2, 7;
 	bfi.b32 	%r30, %r26, %r29, 5, 27;
 	add.s32 	%r5, %r30, %r28;
-	ld.param.u32 	%r6, [lighton_batch_recurrent_norm_param_0+88];
+	ld.param.u32 	%r6, [antfly_gdn_batch_recurrent_norm_param_0+88];
 	div.s32 	%r31, %r23, %r6;
 	shl.b32 	%r7, %r4, 5;
 	shl.b32 	%r8, %r19, 7;
@@ -4033,9 +4033,9 @@ $L__BB8_8:
 	ld.global.f32 	%f32, [%rd3+15360];
 	div.s32 	%r9, %r19, %r31;
 	cvt.s64.s32 	%rd19, %r24;
-	ld.param.u64 	%rd20, [lighton_batch_recurrent_norm_param_0+40];
+	ld.param.u64 	%rd20, [antfly_gdn_batch_recurrent_norm_param_0+40];
 	cvta.to.global.u64 	%rd21, %rd20;
-	ld.param.u64 	%rd22, [lighton_batch_recurrent_norm_param_0+56];
+	ld.param.u64 	%rd22, [antfly_gdn_batch_recurrent_norm_param_0+56];
 	cvta.to.global.u64 	%rd23, %rd22;
 	cvt.s64.s32 	%rd8, %r25;
 	cvt.s64.s32 	%rd9, %r19;
@@ -4122,10 +4122,10 @@ $L__BB9_4:
 $L__BB9_5:
 	shl.b32 	%r104, %r19, 7;
 	cvt.s64.s32 	%rd76, %r19;
-	ld.param.u32 	%r103, [lighton_batch_recurrent_norm_param_0+88];
-	ld.param.u64 	%rd75, [lighton_batch_recurrent_norm_param_0+32];
-	ld.param.u64 	%rd74, [lighton_batch_recurrent_norm_param_0+48];
-	ld.param.u64 	%rd73, [lighton_batch_recurrent_norm_param_0+16];
+	ld.param.u32 	%r103, [antfly_gdn_batch_recurrent_norm_param_0+88];
+	ld.param.u64 	%rd75, [antfly_gdn_batch_recurrent_norm_param_0+32];
+	ld.param.u64 	%rd74, [antfly_gdn_batch_recurrent_norm_param_0+48];
+	ld.param.u64 	%rd73, [antfly_gdn_batch_recurrent_norm_param_0+16];
 	cvta.to.global.u64 	%rd28, %rd73;
 	cvt.s64.s32 	%rd29, %r1;
 	cvta.to.global.u64 	%rd30, %rd74;
@@ -4549,7 +4549,7 @@ $L__BB9_5:
 	setp.ne.s32 	%p9, %r4, 0;
 	@%p9 bra 	$L__BB9_7;
 
-	ld.param.u64 	%rd72, [lighton_batch_recurrent_norm_param_0+64];
+	ld.param.u64 	%rd72, [antfly_gdn_batch_recurrent_norm_param_0+64];
 	cvt.s64.s32 	%rd52, %r11;
 	add.s64 	%rd53, %rd52, %rd8;
 	cvta.to.global.u64 	%rd54, %rd72;
@@ -4596,7 +4596,7 @@ $L__BB9_7:
 	mov.f32 	%f514, 0f00000000;
 	@%p10 bra 	$L__BB9_10;
 
-	mov.b64 	%rd82, lighton_batch_recurrent_norm_param_0;
+	mov.b64 	%rd82, antfly_gdn_batch_recurrent_norm_param_0;
 	add.s64 	%rd81, %rd82, 88;
 	mov.u32 	%r101, %tid.x;
 	shl.b32 	%r100, %r19, 7;
@@ -4653,7 +4653,7 @@ $L__BB9_10:
 	setp.ne.s32 	%p17, %r96, 0;
 	@%p17 bra 	$L__BB9_12;
 
-	mov.b64 	%rd80, lighton_batch_recurrent_norm_param_0;
+	mov.b64 	%rd80, antfly_gdn_batch_recurrent_norm_param_0;
 	add.s64 	%rd79, %rd80, 88;
 	ld.shared.f32 	%f476, [_ZZ20batch_recurrent_normRK11BatchParamsbE7partial];
 	ld.shared.f32 	%f477, [_ZZ20batch_recurrent_normRK11BatchParamsbE7partial+4];
@@ -4672,7 +4672,7 @@ $L__BB9_12:
 	bar.sync 	0;
 	@%p10 bra 	$L__BB9_14;
 
-	mov.b64 	%rd78, lighton_batch_recurrent_norm_param_0;
+	mov.b64 	%rd78, antfly_gdn_batch_recurrent_norm_param_0;
 	add.s64 	%rd77, %rd78, 88;
 	shl.b32 	%r98, %r19, 7;
 	mov.u32 	%r97, %tid.x;
@@ -4723,9 +4723,9 @@ $L__BB9_14:
 	ret;
 
 }
-	// .globl	lighton_batch_conv_normalize_cached_gates
-.visible .entry lighton_batch_conv_normalize_cached_gates(
-	.param .align 8 .b8 lighton_batch_conv_normalize_cached_gates_param_0[1640]
+	// .globl	antfly_gdn_batch_conv_normalize_cached_gates
+.visible .entry antfly_gdn_batch_conv_normalize_cached_gates(
+	.param .align 8 .b8 antfly_gdn_batch_conv_normalize_cached_gates_param_0[1640]
 )
 {
 	.reg .pred 	%p<18>;
@@ -4734,9 +4734,9 @@ $L__BB9_14:
 	.reg .b64 	%rd<66>;
 
 
-	mov.b64 	%rd7, lighton_batch_conv_normalize_cached_gates_param_0;
+	mov.b64 	%rd7, antfly_gdn_batch_conv_normalize_cached_gates_param_0;
 	add.s64 	%rd3, %rd7, 88;
-	ld.param.v2.u32 	{%r8, %r9}, [lighton_batch_conv_normalize_cached_gates_param_0+88];
+	ld.param.v2.u32 	{%r8, %r9}, [antfly_gdn_batch_conv_normalize_cached_gates_param_0+88];
 	shl.b32 	%r12, %r8, 1;
 	add.s32 	%r13, %r12, %r9;
 	shl.b32 	%r14, %r13, 7;
@@ -5075,9 +5075,9 @@ $L__BB10_15:
 	ret;
 
 }
-	// .globl	lighton_batch_recurrent_norm_cached_gates
-.visible .entry lighton_batch_recurrent_norm_cached_gates(
-	.param .align 8 .b8 lighton_batch_recurrent_norm_cached_gates_param_0[1640]
+	// .globl	antfly_gdn_batch_recurrent_norm_cached_gates
+.visible .entry antfly_gdn_batch_recurrent_norm_cached_gates(
+	.param .align 8 .b8 antfly_gdn_batch_recurrent_norm_cached_gates_param_0[1640]
 )
 {
 	.reg .pred 	%p<20>;
@@ -5086,9 +5086,9 @@ $L__BB10_15:
 	.reg .b64 	%rd<92>;
 
 
-	mov.b64 	%rd13, lighton_batch_recurrent_norm_cached_gates_param_0;
+	mov.b64 	%rd13, antfly_gdn_batch_recurrent_norm_cached_gates_param_0;
 	add.s64 	%rd1, %rd13, 88;
-	ld.param.v2.u32 	{%r14, %r15}, [lighton_batch_recurrent_norm_cached_gates_param_0+88];
+	ld.param.v2.u32 	{%r14, %r15}, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+88];
 	mov.u32 	%r18, %ctaid.y;
 	div.u32 	%r19, %r18, %r15;
 	mul.lo.s32 	%r20, %r15, %r19;
@@ -5097,14 +5097,14 @@ $L__BB10_15:
 	add.s32 	%r22, %r21, %r15;
 	mul.lo.s32 	%r23, %r19, %r22;
 	shl.b32 	%r2, %r23, 7;
-	ld.param.u32 	%r3, [lighton_batch_recurrent_norm_cached_gates_param_0+92];
+	ld.param.u32 	%r3, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+92];
 	mul.lo.s32 	%r4, %r3, %r19;
 	mul.wide.s32 	%rd15, %r19, 24;
 	add.s64 	%rd16, %rd13, %rd15;
 	ld.param.u64 	%rd17, [%rd16+120];
 	cvta.to.global.u64 	%rd18, %rd17;
 	shl.b32 	%r24, %r20, 7;
-	ld.param.u64 	%rd2, [lighton_batch_recurrent_norm_cached_gates_param_0+80];
+	ld.param.u64 	%rd2, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+80];
 	add.s32 	%r25, %r4, %r1;
 	shl.b32 	%r26, %r25, 7;
 	cvt.s64.s32 	%rd3, %r26;
@@ -5260,7 +5260,7 @@ $L__BB11_6:
 	selp.f32 	%f517, 0f80000000, %f517, %p5;
 
 $L__BB11_7:
-	mov.b64 	%rd84, lighton_batch_recurrent_norm_cached_gates_param_0;
+	mov.b64 	%rd84, antfly_gdn_batch_recurrent_norm_cached_gates_param_0;
 	add.s64 	%rd83, %rd84, 88;
 	cvt.s64.s32 	%rd82, %r1;
 	ld.param.u64 	%rd81, [%rd83+-56];
@@ -5325,9 +5325,9 @@ $L__BB11_8:
 	mov.u32 	%r109, %tid.x;
 	and.b32  	%r108, %r109, 31;
 	shr.u32 	%r107, %r108, 3;
-	ld.param.u64 	%rd85, [lighton_batch_recurrent_norm_cached_gates_param_0+16];
-	ld.param.u32 	%r106, [lighton_batch_recurrent_norm_cached_gates_param_0+88];
-	ld.param.u32 	%r105, [lighton_batch_recurrent_norm_cached_gates_param_0+92];
+	ld.param.u64 	%rd85, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+16];
+	ld.param.u32 	%r106, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+88];
+	ld.param.u32 	%r105, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+92];
 	cvta.to.global.u64 	%rd41, %rd85;
 	cvt.s64.s32 	%rd42, %r2;
 	div.s32 	%r50, %r105, %r106;
@@ -5699,7 +5699,7 @@ $L__BB11_8:
 	setp.ne.s32 	%p10, %r107, 0;
 	@%p10 bra 	$L__BB11_10;
 
-	ld.param.u64 	%rd79, [lighton_batch_recurrent_norm_cached_gates_param_0+64];
+	ld.param.u64 	%rd79, [antfly_gdn_batch_recurrent_norm_cached_gates_param_0+64];
 	cvt.s64.s32 	%rd59, %r13;
 	add.s64 	%rd60, %rd59, %rd8;
 	cvta.to.global.u64 	%rd61, %rd79;
@@ -5746,7 +5746,7 @@ $L__BB11_10:
 	mov.f32 	%f520, 0f00000000;
 	@%p11 bra 	$L__BB11_13;
 
-	mov.b64 	%rd91, lighton_batch_recurrent_norm_cached_gates_param_0;
+	mov.b64 	%rd91, antfly_gdn_batch_recurrent_norm_cached_gates_param_0;
 	add.s64 	%rd90, %rd91, 88;
 	mov.u32 	%r103, %tid.x;
 	shl.b32 	%r102, %r1, 7;
@@ -5803,7 +5803,7 @@ $L__BB11_13:
 	setp.ne.s32 	%p18, %r98, 0;
 	@%p18 bra 	$L__BB11_15;
 
-	mov.b64 	%rd89, lighton_batch_recurrent_norm_cached_gates_param_0;
+	mov.b64 	%rd89, antfly_gdn_batch_recurrent_norm_cached_gates_param_0;
 	add.s64 	%rd88, %rd89, 88;
 	ld.shared.f32 	%f480, [_ZZ20batch_recurrent_normRK11BatchParamsbE7partial];
 	ld.shared.f32 	%f481, [_ZZ20batch_recurrent_normRK11BatchParamsbE7partial+4];
@@ -5822,7 +5822,7 @@ $L__BB11_15:
 	bar.sync 	0;
 	@%p11 bra 	$L__BB11_17;
 
-	mov.b64 	%rd87, lighton_batch_recurrent_norm_cached_gates_param_0;
+	mov.b64 	%rd87, antfly_gdn_batch_recurrent_norm_cached_gates_param_0;
 	add.s64 	%rd86, %rd87, 88;
 	shl.b32 	%r100, %r1, 7;
 	mov.u32 	%r99, %tid.x;
@@ -5873,17 +5873,17 @@ $L__BB11_17:
 	ret;
 
 }
-	// .globl	lighton_split_projections
-.visible .entry lighton_split_projections(
-	.param .u64 lighton_split_projections_param_0,
-	.param .u64 lighton_split_projections_param_1,
-	.param .u64 lighton_split_projections_param_2,
-	.param .u64 lighton_split_projections_param_3,
-	.param .u64 lighton_split_projections_param_4,
-	.param .u32 lighton_split_projections_param_5,
-	.param .u32 lighton_split_projections_param_6,
-	.param .u32 lighton_split_projections_param_7,
-	.param .u32 lighton_split_projections_param_8
+	// .globl	antfly_gdn_split_projections
+.visible .entry antfly_gdn_split_projections(
+	.param .u64 antfly_gdn_split_projections_param_0,
+	.param .u64 antfly_gdn_split_projections_param_1,
+	.param .u64 antfly_gdn_split_projections_param_2,
+	.param .u64 antfly_gdn_split_projections_param_3,
+	.param .u64 antfly_gdn_split_projections_param_4,
+	.param .u32 antfly_gdn_split_projections_param_5,
+	.param .u32 antfly_gdn_split_projections_param_6,
+	.param .u32 antfly_gdn_split_projections_param_7,
+	.param .u32 antfly_gdn_split_projections_param_8
 )
 {
 	.reg .pred 	%p<5>;
@@ -5892,15 +5892,15 @@ $L__BB11_17:
 	.reg .b64 	%rd<21>;
 
 
-	ld.param.u64 	%rd1, [lighton_split_projections_param_0];
-	ld.param.u64 	%rd2, [lighton_split_projections_param_1];
-	ld.param.u64 	%rd3, [lighton_split_projections_param_2];
-	ld.param.u64 	%rd4, [lighton_split_projections_param_3];
-	ld.param.u64 	%rd5, [lighton_split_projections_param_4];
-	ld.param.u32 	%r9, [lighton_split_projections_param_5];
-	ld.param.u32 	%r6, [lighton_split_projections_param_6];
-	ld.param.u32 	%r7, [lighton_split_projections_param_7];
-	ld.param.u32 	%r8, [lighton_split_projections_param_8];
+	ld.param.u64 	%rd1, [antfly_gdn_split_projections_param_0];
+	ld.param.u64 	%rd2, [antfly_gdn_split_projections_param_1];
+	ld.param.u64 	%rd3, [antfly_gdn_split_projections_param_2];
+	ld.param.u64 	%rd4, [antfly_gdn_split_projections_param_3];
+	ld.param.u64 	%rd5, [antfly_gdn_split_projections_param_4];
+	ld.param.u32 	%r9, [antfly_gdn_split_projections_param_5];
+	ld.param.u32 	%r6, [antfly_gdn_split_projections_param_6];
+	ld.param.u32 	%r7, [antfly_gdn_split_projections_param_7];
+	ld.param.u32 	%r8, [antfly_gdn_split_projections_param_8];
 	mov.u32 	%r10, %ntid.x;
 	mov.u32 	%r11, %ctaid.x;
 	mov.u32 	%r12, %tid.x;
@@ -5970,22 +5970,22 @@ $L__BB12_8:
 	ret;
 
 }
-	// .globl	lighton_prefix_conv_normalize_cached_gates
-.visible .entry lighton_prefix_conv_normalize_cached_gates(
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_0,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_1,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_2,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_3,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_4,
-	.param .u32 lighton_prefix_conv_normalize_cached_gates_param_5,
-	.param .u32 lighton_prefix_conv_normalize_cached_gates_param_6,
-	.param .u32 lighton_prefix_conv_normalize_cached_gates_param_7,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_8,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_9,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_10,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_11,
-	.param .u64 lighton_prefix_conv_normalize_cached_gates_param_12,
-	.param .u32 lighton_prefix_conv_normalize_cached_gates_param_13
+	// .globl	antfly_gdn_prefix_conv_normalize_cached_gates
+.visible .entry antfly_gdn_prefix_conv_normalize_cached_gates(
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_0,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_1,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_2,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_3,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_4,
+	.param .u32 antfly_gdn_prefix_conv_normalize_cached_gates_param_5,
+	.param .u32 antfly_gdn_prefix_conv_normalize_cached_gates_param_6,
+	.param .u32 antfly_gdn_prefix_conv_normalize_cached_gates_param_7,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_8,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_9,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_10,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_11,
+	.param .u64 antfly_gdn_prefix_conv_normalize_cached_gates_param_12,
+	.param .u32 antfly_gdn_prefix_conv_normalize_cached_gates_param_13
 )
 {
 	.reg .pred 	%p<37>;
@@ -5994,20 +5994,20 @@ $L__BB12_8:
 	.reg .b64 	%rd<105>;
 
 
-	ld.param.u64 	%rd41, [lighton_prefix_conv_normalize_cached_gates_param_0];
-	ld.param.u64 	%rd33, [lighton_prefix_conv_normalize_cached_gates_param_1];
-	ld.param.u64 	%rd42, [lighton_prefix_conv_normalize_cached_gates_param_2];
-	ld.param.u64 	%rd34, [lighton_prefix_conv_normalize_cached_gates_param_3];
-	ld.param.u64 	%rd35, [lighton_prefix_conv_normalize_cached_gates_param_4];
-	ld.param.u32 	%r9, [lighton_prefix_conv_normalize_cached_gates_param_5];
-	ld.param.u32 	%r10, [lighton_prefix_conv_normalize_cached_gates_param_6];
-	ld.param.u32 	%r11, [lighton_prefix_conv_normalize_cached_gates_param_7];
-	ld.param.u64 	%rd36, [lighton_prefix_conv_normalize_cached_gates_param_8];
-	ld.param.u64 	%rd37, [lighton_prefix_conv_normalize_cached_gates_param_9];
-	ld.param.u64 	%rd38, [lighton_prefix_conv_normalize_cached_gates_param_10];
-	ld.param.u64 	%rd39, [lighton_prefix_conv_normalize_cached_gates_param_11];
-	ld.param.u64 	%rd40, [lighton_prefix_conv_normalize_cached_gates_param_12];
-	ld.param.u32 	%r12, [lighton_prefix_conv_normalize_cached_gates_param_13];
+	ld.param.u64 	%rd41, [antfly_gdn_prefix_conv_normalize_cached_gates_param_0];
+	ld.param.u64 	%rd33, [antfly_gdn_prefix_conv_normalize_cached_gates_param_1];
+	ld.param.u64 	%rd42, [antfly_gdn_prefix_conv_normalize_cached_gates_param_2];
+	ld.param.u64 	%rd34, [antfly_gdn_prefix_conv_normalize_cached_gates_param_3];
+	ld.param.u64 	%rd35, [antfly_gdn_prefix_conv_normalize_cached_gates_param_4];
+	ld.param.u32 	%r9, [antfly_gdn_prefix_conv_normalize_cached_gates_param_5];
+	ld.param.u32 	%r10, [antfly_gdn_prefix_conv_normalize_cached_gates_param_6];
+	ld.param.u32 	%r11, [antfly_gdn_prefix_conv_normalize_cached_gates_param_7];
+	ld.param.u64 	%rd36, [antfly_gdn_prefix_conv_normalize_cached_gates_param_8];
+	ld.param.u64 	%rd37, [antfly_gdn_prefix_conv_normalize_cached_gates_param_9];
+	ld.param.u64 	%rd38, [antfly_gdn_prefix_conv_normalize_cached_gates_param_10];
+	ld.param.u64 	%rd39, [antfly_gdn_prefix_conv_normalize_cached_gates_param_11];
+	ld.param.u64 	%rd40, [antfly_gdn_prefix_conv_normalize_cached_gates_param_12];
+	ld.param.u32 	%r12, [antfly_gdn_prefix_conv_normalize_cached_gates_param_13];
 	cvta.to.global.u64 	%rd1, %rd41;
 	cvta.to.global.u64 	%rd2, %rd42;
 	mov.u32 	%r13, %nctaid.y;
@@ -6573,9 +6573,9 @@ $L__BB13_61:
 	ret;
 
 }
-	// .globl	lighton_prefix_batch_conv_normalize
-.visible .entry lighton_prefix_batch_conv_normalize(
-	.param .align 8 .b8 lighton_prefix_batch_conv_normalize_param_0[1648]
+	// .globl	antfly_gdn_prefix_batch_conv_normalize
+.visible .entry antfly_gdn_prefix_batch_conv_normalize(
+	.param .align 8 .b8 antfly_gdn_prefix_batch_conv_normalize_param_0[1648]
 )
 {
 	.reg .pred 	%p<26>;
@@ -6584,35 +6584,35 @@ $L__BB13_61:
 	.reg .b64 	%rd<82>;
 
 
-	mov.b64 	%rd15, lighton_prefix_batch_conv_normalize_param_0;
-	ld.param.u32 	%r1, [lighton_prefix_batch_conv_normalize_param_0+1640];
+	mov.b64 	%rd15, antfly_gdn_prefix_batch_conv_normalize_param_0;
+	ld.param.u32 	%r1, [antfly_gdn_prefix_batch_conv_normalize_param_0+1640];
 	mov.u32 	%r16, %ctaid.y;
 	div.u32 	%r17, %r16, %r1;
 	mul.lo.s32 	%r18, %r1, %r17;
 	sub.s32 	%r2, %r16, %r18;
-	ld.param.v2.u32 	{%r19, %r20}, [lighton_prefix_batch_conv_normalize_param_0+88];
+	ld.param.v2.u32 	{%r19, %r20}, [antfly_gdn_prefix_batch_conv_normalize_param_0+88];
 	shl.b32 	%r3, %r19, 1;
-	ld.param.u32 	%r4, [lighton_prefix_batch_conv_normalize_param_0+92];
+	ld.param.u32 	%r4, [antfly_gdn_prefix_batch_conv_normalize_param_0+92];
 	add.s32 	%r23, %r3, %r4;
 	shl.b32 	%r5, %r23, 7;
-	ld.param.u64 	%rd17, [lighton_prefix_batch_conv_normalize_param_0];
+	ld.param.u64 	%rd17, [antfly_gdn_prefix_batch_conv_normalize_param_0];
 	cvta.to.global.u64 	%rd1, %rd17;
 	mul.lo.s32 	%r24, %r18, %r5;
 	cvt.s64.s32 	%rd2, %r24;
-	ld.param.u64 	%rd18, [lighton_prefix_batch_conv_normalize_param_0+8];
+	ld.param.u64 	%rd18, [antfly_gdn_prefix_batch_conv_normalize_param_0+8];
 	cvta.to.global.u64 	%rd3, %rd18;
 	mul.wide.s32 	%rd19, %r17, 24;
 	add.s64 	%rd20, %rd15, %rd19;
 	ld.param.u64 	%rd4, [%rd20+112];
-	ld.param.u64 	%rd5, [lighton_prefix_batch_conv_normalize_param_0+16];
+	ld.param.u64 	%rd5, [antfly_gdn_prefix_batch_conv_normalize_param_0+16];
 	mul.lo.s32 	%r25, %r5, %r17;
 	mul.lo.s32 	%r6, %r25, %r1;
-	ld.param.u64 	%rd6, [lighton_prefix_batch_conv_normalize_param_0+32];
+	ld.param.u64 	%rd6, [antfly_gdn_prefix_batch_conv_normalize_param_0+32];
 	mul.lo.s32 	%r7, %r18, %r20;
-	ld.param.u64 	%rd7, [lighton_prefix_batch_conv_normalize_param_0+40];
-	ld.param.u64 	%rd8, [lighton_prefix_batch_conv_normalize_param_0+48];
-	ld.param.u64 	%rd9, [lighton_prefix_batch_conv_normalize_param_0+56];
-	ld.param.u64 	%rd10, [lighton_prefix_batch_conv_normalize_param_0+80];
+	ld.param.u64 	%rd7, [antfly_gdn_prefix_batch_conv_normalize_param_0+40];
+	ld.param.u64 	%rd8, [antfly_gdn_prefix_batch_conv_normalize_param_0+48];
+	ld.param.u64 	%rd9, [antfly_gdn_prefix_batch_conv_normalize_param_0+56];
+	ld.param.u64 	%rd10, [antfly_gdn_prefix_batch_conv_normalize_param_0+80];
 	mul.lo.s32 	%r26, %r17, %r4;
 	mul.lo.s32 	%r27, %r26, %r1;
 	shl.b32 	%r8, %r27, 7;
@@ -7010,9 +7010,9 @@ $L__BB14_31:
 	ret;
 
 }
-	// .globl	lighton_prefix_batch_recurrent
-.visible .entry lighton_prefix_batch_recurrent(
-	.param .align 8 .b8 lighton_prefix_batch_recurrent_param_0[1648]
+	// .globl	antfly_gdn_prefix_batch_recurrent
+.visible .entry antfly_gdn_prefix_batch_recurrent(
+	.param .align 8 .b8 antfly_gdn_prefix_batch_recurrent_param_0[1648]
 )
 {
 	.reg .pred 	%p<13>;
@@ -7021,17 +7021,17 @@ $L__BB14_31:
 	.reg .b64 	%rd<72>;
 
 
-	mov.b64 	%rd19, lighton_prefix_batch_recurrent_param_0;
+	mov.b64 	%rd19, antfly_gdn_prefix_batch_recurrent_param_0;
 	add.s64 	%rd1, %rd19, 88;
-	ld.param.v2.u32 	{%r21, %r22}, [lighton_prefix_batch_recurrent_param_0+88];
+	ld.param.v2.u32 	{%r21, %r22}, [antfly_gdn_prefix_batch_recurrent_param_0+88];
 	mov.u32 	%r25, %ctaid.y;
 	div.u32 	%r1, %r25, %r22;
 	mul.lo.s32 	%r26, %r22, %r1;
 	sub.s32 	%r2, %r25, %r26;
 	shl.b32 	%r27, %r21, 1;
 	add.s32 	%r3, %r27, %r22;
-	ld.param.u32 	%r4, [lighton_prefix_batch_recurrent_param_0+1640];
-	ld.param.u32 	%r5, [lighton_prefix_batch_recurrent_param_0+92];
+	ld.param.u32 	%r4, [antfly_gdn_prefix_batch_recurrent_param_0+1640];
+	ld.param.u32 	%r5, [antfly_gdn_prefix_batch_recurrent_param_0+92];
 	mul.lo.s32 	%r28, %r26, %r4;
 	shl.b32 	%r29, %r28, 7;
 	cvt.s64.s32 	%rd2, %r29;
@@ -7144,7 +7144,7 @@ $L__BB15_3:
 	bra.uni 	$L__BB15_11;
 
 $L__BB15_5:
-	ld.param.u32 	%r97, [lighton_prefix_batch_recurrent_param_0+92];
+	ld.param.u32 	%r97, [antfly_gdn_prefix_batch_recurrent_param_0+92];
 	mad.lo.s32 	%r54, %r100, %r97, %r2;
 	cvt.s64.s32 	%rd39, %r54;
 	add.s64 	%rd18, %rd39, %rd15;
@@ -7648,7 +7648,7 @@ $L__BB15_11:
 	st.global.f32 	[%rd62], %f78;
 
 $L__BB15_13:
-	ld.param.u32 	%r88, [lighton_prefix_batch_recurrent_param_0+1640];
+	ld.param.u32 	%r88, [antfly_gdn_prefix_batch_recurrent_param_0+1640];
 	add.s32 	%r100, %r100, 1;
 	add.s32 	%r99, %r99, %r9;
 	add.s32 	%r98, %r98, %r12;
@@ -7693,7 +7693,7 @@ $L__BB15_1:
 $L__BB15_14:
 	mov.u32 	%r96, %tid.x;
 	mul.wide.s32 	%rd71, %r1, 24;
-	mov.b64 	%rd70, lighton_prefix_batch_recurrent_param_0;
+	mov.b64 	%rd70, antfly_gdn_prefix_batch_recurrent_param_0;
 	add.s64 	%rd69, %rd70, %rd71;
 	ld.param.u64 	%rd68, [%rd69+120];
 	shl.b32 	%r95, %r2, 7;
@@ -7748,9 +7748,9 @@ $L__BB15_14:
 	ret;
 
 }
-	// .globl	lighton_prefix_batch_recurrent_shared_qk
-.visible .entry lighton_prefix_batch_recurrent_shared_qk(
-	.param .align 8 .b8 lighton_prefix_batch_recurrent_shared_qk_param_0[1648]
+	// .globl	antfly_gdn_prefix_batch_recurrent_shared_qk
+.visible .entry antfly_gdn_prefix_batch_recurrent_shared_qk(
+	.param .align 8 .b8 antfly_gdn_prefix_batch_recurrent_shared_qk_param_0[1648]
 )
 {
 	.reg .pred 	%p<20>;
@@ -7758,13 +7758,13 @@ $L__BB15_14:
 	.reg .b32 	%r<190>;
 	.reg .b64 	%rd<159>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ40lighton_prefix_batch_recurrent_shared_qkE5qtile[4224];
+	.shared .align 4 .b8 _ZZ43antfly_gdn_prefix_batch_recurrent_shared_qkE5qtile[4224];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ40lighton_prefix_batch_recurrent_shared_qkE5ktile[4224];
+	.shared .align 4 .b8 _ZZ43antfly_gdn_prefix_batch_recurrent_shared_qkE5ktile[4224];
 
-	mov.b64 	%rd8, lighton_prefix_batch_recurrent_shared_qk_param_0;
+	mov.b64 	%rd8, antfly_gdn_prefix_batch_recurrent_shared_qk_param_0;
 	add.s64 	%rd2, %rd8, 88;
-	ld.param.v2.u32 	{%r47, %r48}, [lighton_prefix_batch_recurrent_shared_qk_param_0+88];
+	ld.param.v2.u32 	{%r47, %r48}, [antfly_gdn_prefix_batch_recurrent_shared_qk_param_0+88];
 	mov.u32 	%r51, %ctaid.y;
 	div.u32 	%r6, %r51, %r48;
 	mul.lo.s32 	%r52, %r6, %r48;
@@ -7785,10 +7785,10 @@ $L__BB15_14:
 	add.s32 	%r8, %r58, %r5;
 	shl.b32 	%r9, %r48, 7;
 	shr.u32 	%r10, %r60, 3;
-	ld.param.u64 	%rd9, [lighton_prefix_batch_recurrent_shared_qk_param_0+16];
+	ld.param.u64 	%rd9, [antfly_gdn_prefix_batch_recurrent_shared_qk_param_0+16];
 	cvta.to.global.u64 	%rd3, %rd9;
 	mul.lo.s32 	%r61, %r1, %r6;
-	ld.param.u32 	%r11, [lighton_prefix_batch_recurrent_shared_qk_param_0+1640];
+	ld.param.u32 	%r11, [antfly_gdn_prefix_batch_recurrent_shared_qk_param_0+1640];
 	mul.lo.s32 	%r62, %r61, %r11;
 	cvt.s64.s32 	%rd4, %r62;
 	mul.lo.s32 	%r63, %r9, %r6;
@@ -7849,9 +7849,9 @@ $L__BB15_14:
 	shl.b32 	%r15, %r74, 8;
 	add.s32 	%r16, %r12, %r8;
 	shl.b32 	%r76, %r72, 2;
-	mov.u32 	%r77, _ZZ40lighton_prefix_batch_recurrent_shared_qkE5qtile;
+	mov.u32 	%r77, _ZZ43antfly_gdn_prefix_batch_recurrent_shared_qkE5qtile;
 	add.s32 	%r17, %r77, %r76;
-	mov.u32 	%r78, _ZZ40lighton_prefix_batch_recurrent_shared_qkE5ktile;
+	mov.u32 	%r78, _ZZ43antfly_gdn_prefix_batch_recurrent_shared_qkE5ktile;
 	add.s32 	%r18, %r78, %r76;
 	add.s32 	%r79, %r5, %r2;
 	add.s32 	%r19, %r79, %r4;
@@ -8511,7 +8511,7 @@ $L__BB16_32:
 	and.b32  	%r175, %r176, 1073741816;
 	bfi.b32 	%r174, %r177, %r178, 5, 27;
 	add.s32 	%r173, %r174, %r175;
-	mov.b64 	%rd158, lighton_prefix_batch_recurrent_shared_qk_param_0;
+	mov.b64 	%rd158, antfly_gdn_prefix_batch_recurrent_shared_qk_param_0;
 	mul.wide.s32 	%rd90, %r6, 24;
 	add.s64 	%rd91, %rd158, %rd90;
 	ld.param.u64 	%rd92, [%rd91+120];
@@ -8650,9 +8650,9 @@ $L__BB16_32:
 	ret;
 
 }
-	// .globl	lighton_ragged_conv_normalize_cached_gates
-.visible .entry lighton_ragged_conv_normalize_cached_gates(
-	.param .align 8 .b8 lighton_ragged_conv_normalize_cached_gates_param_0[2408]
+	// .globl	antfly_gdn_ragged_conv_normalize_cached_gates
+.visible .entry antfly_gdn_ragged_conv_normalize_cached_gates(
+	.param .align 8 .b8 antfly_gdn_ragged_conv_normalize_cached_gates_param_0[2408]
 )
 {
 	.reg .pred 	%p<39>;
@@ -8661,10 +8661,10 @@ $L__BB16_32:
 	.reg .b64 	%rd<156>;
 
 
-	mov.b64 	%rd45, lighton_ragged_conv_normalize_cached_gates_param_0;
+	mov.b64 	%rd45, antfly_gdn_ragged_conv_normalize_cached_gates_param_0;
 	mov.u32 	%r1, %ctaid.y;
 	add.s64 	%rd2, %rd45, 96;
-	ld.param.u32 	%r128, [lighton_ragged_conv_normalize_cached_gates_param_0+96];
+	ld.param.u32 	%r128, [antfly_gdn_ragged_conv_normalize_cached_gates_param_0+96];
 	mov.u64 	%rd147, 0;
 	setp.lt.s32 	%p1, %r128, 2;
 	@%p1 bra 	$L__BB17_4;
@@ -9310,9 +9310,9 @@ $L__BB17_64:
 	ret;
 
 }
-	// .globl	lighton_ragged_recurrent_shared_qk
-.visible .entry lighton_ragged_recurrent_shared_qk(
-	.param .align 8 .b8 lighton_ragged_recurrent_shared_qk_param_0[2408]
+	// .globl	antfly_gdn_ragged_recurrent_shared_qk
+.visible .entry antfly_gdn_ragged_recurrent_shared_qk(
+	.param .align 8 .b8 antfly_gdn_ragged_recurrent_shared_qk_param_0[2408]
 )
 {
 	.reg .pred 	%p<52>;
@@ -9320,13 +9320,13 @@ $L__BB17_64:
 	.reg .b32 	%r<415>;
 	.reg .b64 	%rd<295>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ34lighton_ragged_recurrent_shared_qkE5qtile[4224];
+	.shared .align 4 .b8 _ZZ37antfly_gdn_ragged_recurrent_shared_qkE5qtile[4224];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ34lighton_ragged_recurrent_shared_qkE5ktile[4224];
+	.shared .align 4 .b8 _ZZ37antfly_gdn_ragged_recurrent_shared_qkE5ktile[4224];
 
-	mov.b64 	%rd10, lighton_ragged_recurrent_shared_qk_param_0;
+	mov.b64 	%rd10, antfly_gdn_ragged_recurrent_shared_qk_param_0;
 	add.s64 	%rd1, %rd10, 92;
-	ld.param.u32 	%r50, [lighton_ragged_recurrent_shared_qk_param_0+92];
+	ld.param.u32 	%r50, [antfly_gdn_ragged_recurrent_shared_qk_param_0+92];
 	mov.u32 	%r51, %ctaid.y;
 	div.u32 	%r52, %r51, %r50;
 	mul.lo.s32 	%r53, %r52, %r50;
@@ -9336,7 +9336,7 @@ $L__BB17_64:
 	add.s64 	%rd2, %rd13, 1896;
 	ld.param.u32 	%r2, [%rd13+1896];
 	ld.param.u32 	%r3, [%rd13+1640];
-	ld.param.v2.u32 	{%r54, %r55}, [lighton_ragged_recurrent_shared_qk_param_0+88];
+	ld.param.v2.u32 	{%r54, %r55}, [antfly_gdn_ragged_recurrent_shared_qk_param_0+88];
 	shl.b32 	%r56, %r54, 1;
 	add.s32 	%r57, %r56, %r55;
 	shl.b32 	%r6, %r57, 7;
@@ -9963,9 +9963,9 @@ $L__BB18_65:
 	shl.b32 	%r18, %r297, 8;
 	add.s32 	%r19, %r15, %r12;
 	shl.b32 	%r299, %r295, 2;
-	mov.u32 	%r300, _ZZ34lighton_ragged_recurrent_shared_qkE5qtile;
+	mov.u32 	%r300, _ZZ37antfly_gdn_ragged_recurrent_shared_qkE5qtile;
 	add.s32 	%r20, %r300, %r299;
-	mov.u32 	%r301, _ZZ34lighton_ragged_recurrent_shared_qkE5ktile;
+	mov.u32 	%r301, _ZZ37antfly_gdn_ragged_recurrent_shared_qkE5ktile;
 	add.s32 	%r21, %r301, %r299;
 	add.s32 	%r302, %r10, %r9;
 	add.s32 	%r22, %r302, %r11;
@@ -10614,14 +10614,14 @@ $L__BB18_96:
 	@%p51 bra 	$L__BB18_67;
 
 $L__BB18_97:
-	ld.param.u32 	%r407, [lighton_ragged_recurrent_shared_qk_param_0+92];
+	ld.param.u32 	%r407, [antfly_gdn_ragged_recurrent_shared_qk_param_0+92];
 	mul.lo.s32 	%r406, %r52, %r407;
 	mov.u32 	%r405, %ctaid.y;
 	sub.s32 	%r404, %r405, %r406;
 	shl.b32 	%r403, %r404, 7;
 	mov.u32 	%r402, %tid.x;
 	mul.wide.s32 	%rd294, %r52, 24;
-	mov.b64 	%rd293, lighton_ragged_recurrent_shared_qk_param_0;
+	mov.b64 	%rd293, antfly_gdn_ragged_recurrent_shared_qk_param_0;
 	add.s64 	%rd292, %rd293, %rd294;
 	add.s64 	%rd291, %rd292, 120;
 	and.b32  	%r401, %r402, 7;
@@ -10766,9 +10766,9 @@ $L__BB18_97:
 	ret;
 
 }
-	// .globl	lighton_ragged_prefix_conv
-.visible .entry lighton_ragged_prefix_conv(
-	.param .align 8 .b8 lighton_ragged_prefix_conv_param_0[2408]
+	// .globl	antfly_gdn_ragged_prefix_conv
+.visible .entry antfly_gdn_ragged_prefix_conv(
+	.param .align 8 .b8 antfly_gdn_ragged_prefix_conv_param_0[2408]
 )
 {
 	.reg .pred 	%p<40>;
@@ -10777,10 +10777,10 @@ $L__BB18_97:
 	.reg .b64 	%rd<157>;
 
 
-	mov.b64 	%rd46, lighton_ragged_prefix_conv_param_0;
+	mov.b64 	%rd46, antfly_gdn_ragged_prefix_conv_param_0;
 	mov.u32 	%r1, %ctaid.y;
 	add.s64 	%rd2, %rd46, 96;
-	ld.param.u32 	%r128, [lighton_ragged_prefix_conv_param_0+96];
+	ld.param.u32 	%r128, [antfly_gdn_ragged_prefix_conv_param_0+96];
 	mov.u64 	%rd148, 0;
 	setp.lt.s32 	%p1, %r128, 2;
 	@%p1 bra 	$L__BB19_4;
@@ -11430,9 +11430,9 @@ $L__BB19_65:
 	ret;
 
 }
-	// .globl	lighton_ragged_recurrent_prefix_only
-.visible .entry lighton_ragged_recurrent_prefix_only(
-	.param .align 8 .b8 lighton_ragged_recurrent_prefix_only_param_0[2408]
+	// .globl	antfly_gdn_ragged_recurrent_prefix_only
+.visible .entry antfly_gdn_ragged_recurrent_prefix_only(
+	.param .align 8 .b8 antfly_gdn_ragged_recurrent_prefix_only_param_0[2408]
 )
 {
 	.reg .pred 	%p<53>;
@@ -11440,12 +11440,12 @@ $L__BB19_65:
 	.reg .b32 	%r<415>;
 	.reg .b64 	%rd<296>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ36lighton_ragged_recurrent_prefix_onlyE5qtile[4224];
+	.shared .align 4 .b8 _ZZ39antfly_gdn_ragged_recurrent_prefix_onlyE5qtile[4224];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ36lighton_ragged_recurrent_prefix_onlyE5ktile[4224];
+	.shared .align 4 .b8 _ZZ39antfly_gdn_ragged_recurrent_prefix_onlyE5ktile[4224];
 
-	mov.b64 	%rd11, lighton_ragged_recurrent_prefix_only_param_0;
-	ld.param.u32 	%r50, [lighton_ragged_recurrent_prefix_only_param_0+92];
+	mov.b64 	%rd11, antfly_gdn_ragged_recurrent_prefix_only_param_0;
+	ld.param.u32 	%r50, [antfly_gdn_ragged_recurrent_prefix_only_param_0+92];
 	mov.u32 	%r51, %ctaid.y;
 	div.u32 	%r52, %r51, %r50;
 	mul.lo.s32 	%r53, %r52, %r50;
@@ -12087,9 +12087,9 @@ $L__BB20_66:
 	shl.b32 	%r18, %r297, 8;
 	add.s32 	%r19, %r15, %r12;
 	shl.b32 	%r299, %r295, 2;
-	mov.u32 	%r300, _ZZ36lighton_ragged_recurrent_prefix_onlyE5qtile;
+	mov.u32 	%r300, _ZZ39antfly_gdn_ragged_recurrent_prefix_onlyE5qtile;
 	add.s32 	%r20, %r300, %r299;
-	mov.u32 	%r301, _ZZ36lighton_ragged_recurrent_prefix_onlyE5ktile;
+	mov.u32 	%r301, _ZZ39antfly_gdn_ragged_recurrent_prefix_onlyE5ktile;
 	add.s32 	%r21, %r301, %r299;
 	add.s32 	%r302, %r10, %r9;
 	add.s32 	%r22, %r302, %r11;
@@ -12738,7 +12738,7 @@ $L__BB20_97:
 	@%p52 bra 	$L__BB20_68;
 
 $L__BB20_98:
-	ld.param.u32 	%r407, [lighton_ragged_recurrent_prefix_only_param_0+92];
+	ld.param.u32 	%r407, [antfly_gdn_ragged_recurrent_prefix_only_param_0+92];
 	mul.lo.s32 	%r406, %r52, %r407;
 	mov.u32 	%r405, %ctaid.y;
 	sub.s32 	%r404, %r405, %r406;
@@ -12746,7 +12746,7 @@ $L__BB20_98:
 	mov.u32 	%r402, %tid.x;
 	cvt.s64.s32 	%rd295, %r52;
 	mul.lo.s64 	%rd294, %rd295, 24;
-	mov.b64 	%rd293, lighton_ragged_recurrent_prefix_only_param_0;
+	mov.b64 	%rd293, antfly_gdn_ragged_recurrent_prefix_only_param_0;
 	add.s64 	%rd292, %rd293, %rd294;
 	add.s64 	%rd291, %rd292, 120;
 	and.b32  	%r401, %r402, 7;
@@ -12893,9 +12893,9 @@ $L__BB20_99:
 	ret;
 
 }
-	// .globl	lighton_decode_fused_p2
-.visible .entry lighton_decode_fused_p2(
-	.param .align 8 .b8 lighton_decode_fused_p2_param_0[2408]
+	// .globl	antfly_gdn_decode_fused_p2
+.visible .entry antfly_gdn_decode_fused_p2(
+	.param .align 8 .b8 antfly_gdn_decode_fused_p2_param_0[2408]
 )
 {
 	.reg .pred 	%p<113>;
@@ -12919,9 +12919,9 @@ $L__BB20_99:
 	// demoted variable
 	.shared .align 4 .f32 _ZZ17fused_decode_headILi2ELb0ELb0EEvRK12RaggedParamsPK9BatchPageiP17GdnDeferredUpdateE5gates_$_1;
 
-	mov.b64 	%rd25, lighton_decode_fused_p2_param_0;
+	mov.b64 	%rd25, antfly_gdn_decode_fused_p2_param_0;
 	add.s64 	%rd2, %rd25, 92;
-	ld.param.u32 	%r1, [lighton_decode_fused_p2_param_0+92];
+	ld.param.u32 	%r1, [antfly_gdn_decode_fused_p2_param_0+92];
 	mov.u32 	%r17, %ctaid.y;
 	div.u32 	%r18, %r17, %r1;
 	mul.lo.s32 	%r19, %r18, %r1;
@@ -14067,7 +14067,7 @@ $L__BB21_168:
 
 $L__BB21_170:
 	mul.wide.s32 	%rd105, %r18, 4;
-	mov.b64 	%rd104, lighton_decode_fused_p2_param_0;
+	mov.b64 	%rd104, antfly_gdn_decode_fused_p2_param_0;
 	add.s64 	%rd103, %rd104, %rd105;
 	add.s64 	%rd102, %rd103, 1896;
 	ld.param.u32 	%r224, [%rd102+256];
@@ -14079,7 +14079,7 @@ $L__BB21_170:
 
 $L__BB21_172:
 	mul.wide.s32 	%rd101, %r18, 4;
-	mov.b64 	%rd100, lighton_decode_fused_p2_param_0;
+	mov.b64 	%rd100, antfly_gdn_decode_fused_p2_param_0;
 	add.s64 	%rd99, %rd100, %rd101;
 	add.s64 	%rd98, %rd99, 1896;
 	ld.param.u32 	%r225, [%rd98+256];
@@ -14907,7 +14907,7 @@ $L__BB21_180:
 	bar.sync 	0;
 	@%p111 bra 	$L__BB21_182;
 
-	mov.b64 	%rd97, lighton_decode_fused_p2_param_0;
+	mov.b64 	%rd97, antfly_gdn_decode_fused_p2_param_0;
 	add.s64 	%rd96, %rd97, 92;
 	ld.shared.f32 	%f1135, [_ZZ17fused_decode_headILi2ELb0ELb0EEvRK12RaggedParamsPK9BatchPageiP17GdnDeferredUpdateE2sq];
 	ld.shared.f32 	%f1136, [_ZZ17fused_decode_headILi2ELb0ELb0EEvRK12RaggedParamsPK9BatchPageiP17GdnDeferredUpdateE2sq+4];
@@ -14928,12 +14928,12 @@ $L__BB21_182:
 	bar.sync 	0;
 	@%p112 bra 	$L__BB21_184;
 
-	mov.b64 	%rd95, lighton_decode_fused_p2_param_0;
+	mov.b64 	%rd95, antfly_gdn_decode_fused_p2_param_0;
 	mul.wide.s32 	%rd94, %r18, 4;
 	add.s64 	%rd93, %rd95, %rd94;
 	add.s64 	%rd92, %rd93, 1896;
 	ld.param.u32 	%r297, [%rd92+-256];
-	ld.param.u32 	%r296, [lighton_decode_fused_p2_param_0+92];
+	ld.param.u32 	%r296, [antfly_gdn_decode_fused_p2_param_0+92];
 	mul.lo.s32 	%r295, %r18, %r296;
 	mov.u32 	%r294, %ctaid.y;
 	sub.s32 	%r293, %r294, %r295;
@@ -19229,9 +19229,9 @@ $L__BB24_3:
 	ret;
 
 }
-	// .globl	lighton_ragged_prefix_gated_norm
-.visible .entry lighton_ragged_prefix_gated_norm(
-	.param .align 8 .b8 lighton_ragged_prefix_gated_norm_param_0[2408]
+	// .globl	antfly_gdn_ragged_prefix_gated_norm
+.visible .entry antfly_gdn_ragged_prefix_gated_norm(
+	.param .align 8 .b8 antfly_gdn_ragged_prefix_gated_norm_param_0[2408]
 )
 {
 	.reg .pred 	%p<12>;
@@ -19239,17 +19239,17 @@ $L__BB24_3:
 	.reg .b32 	%r<51>;
 	.reg .b64 	%rd<28>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ32lighton_ragged_prefix_gated_normE7partial[16];
+	.shared .align 4 .b8 _ZZ35antfly_gdn_ragged_prefix_gated_normE7partial[16];
 
-	mov.b64 	%rd7, lighton_ragged_prefix_gated_norm_param_0;
+	mov.b64 	%rd7, antfly_gdn_ragged_prefix_gated_norm_param_0;
 	add.s64 	%rd2, %rd7, 92;
 	mov.u64 	%rd27, 0;
-	ld.param.u32 	%r9, [lighton_ragged_prefix_gated_norm_param_0+92];
+	ld.param.u32 	%r9, [antfly_gdn_ragged_prefix_gated_norm_param_0+92];
 	mov.u32 	%r10, %ctaid.x;
 	div.u32 	%r1, %r10, %r9;
 	mul.lo.s32 	%r11, %r1, %r9;
 	sub.s32 	%r2, %r10, %r11;
-	ld.param.u32 	%r49, [lighton_ragged_prefix_gated_norm_param_0+96];
+	ld.param.u32 	%r49, [antfly_gdn_ragged_prefix_gated_norm_param_0+96];
 	setp.lt.s32 	%p1, %r49, 2;
 	@%p1 bra 	$L__BB25_4;
 
@@ -19325,7 +19325,7 @@ $L__BB25_4:
 
 	shr.s32 	%r43, %r8, 5;
 	shl.b32 	%r44, %r43, 2;
-	mov.u32 	%r45, _ZZ32lighton_ragged_prefix_gated_normE7partial;
+	mov.u32 	%r45, _ZZ35antfly_gdn_ragged_prefix_gated_normE7partial;
 	add.s32 	%r46, %r45, %r44;
 	st.shared.f32 	[%r46], %f2;
 
@@ -19334,18 +19334,18 @@ $L__BB25_7:
 	setp.ne.s32 	%p11, %r8, 0;
 	@%p11 bra 	$L__BB25_9;
 
-	ld.shared.f32 	%f13, [_ZZ32lighton_ragged_prefix_gated_normE7partial];
-	ld.shared.f32 	%f14, [_ZZ32lighton_ragged_prefix_gated_normE7partial+4];
+	ld.shared.f32 	%f13, [_ZZ35antfly_gdn_ragged_prefix_gated_normE7partial];
+	ld.shared.f32 	%f14, [_ZZ35antfly_gdn_ragged_prefix_gated_normE7partial+4];
 	add.rn.f32 	%f15, %f13, %f14;
-	ld.shared.f32 	%f16, [_ZZ32lighton_ragged_prefix_gated_normE7partial+8];
+	ld.shared.f32 	%f16, [_ZZ35antfly_gdn_ragged_prefix_gated_normE7partial+8];
 	add.rn.f32 	%f17, %f15, %f16;
-	ld.shared.f32 	%f18, [_ZZ32lighton_ragged_prefix_gated_normE7partial+12];
+	ld.shared.f32 	%f18, [_ZZ35antfly_gdn_ragged_prefix_gated_normE7partial+12];
 	add.rn.f32 	%f19, %f17, %f18;
 	mul.rn.f32 	%f20, %f19, 0f3C000000;
 	ld.param.f32 	%f21, [%rd2+8];
 	add.rn.f32 	%f22, %f21, %f20;
 	rsqrt.approx.f32 	%f23, %f22;
-	st.shared.f32 	[_ZZ32lighton_ragged_prefix_gated_normE7partial], %f23;
+	st.shared.f32 	[_ZZ35antfly_gdn_ragged_prefix_gated_normE7partial], %f23;
 
 $L__BB25_9:
 	bar.sync 	0;
@@ -19353,7 +19353,7 @@ $L__BB25_9:
 	cvta.to.global.u64 	%rd17, %rd16;
 	shl.b64 	%rd18, %rd5, 2;
 	add.s64 	%rd19, %rd17, %rd18;
-	ld.shared.f32 	%f24, [_ZZ32lighton_ragged_prefix_gated_normE7partial];
+	ld.shared.f32 	%f24, [_ZZ35antfly_gdn_ragged_prefix_gated_normE7partial];
 	mul.rn.f32 	%f25, %f1, %f24;
 	ld.param.u64 	%rd20, [%rd2+-20];
 	cvta.to.global.u64 	%rd21, %rd20;

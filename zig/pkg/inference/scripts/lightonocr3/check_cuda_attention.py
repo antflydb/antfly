@@ -133,15 +133,15 @@ def main():
     args = parser.parse_args()
     chunk_name = (
         (
-            "lighton_attention_grouped_chunks128"
+            "antfly_paged_gqa4_chunks128_d256"
             if args.chunk128
-            else "lighton_attention_grouped_chunks32"
+            else "antfly_paged_gqa4_chunks32_d256"
         )
         if args.grouped
         else (
-            "lighton_attention_chunks128"
+            "antfly_paged_attention_chunks128_d256"
             if args.chunk128
-            else "lighton_attention_chunks"
+            else "antfly_paged_attention_chunks32_d256"
         )
     )
     torch.manual_seed(371)
@@ -299,7 +299,7 @@ def main():
                     v[physical] = new_v[i].half()
                 launch(
                     d,
-                    "lighton_attention_write_suffix",
+                    "antfly_paged_kv_write_f32_f16",
                     (math.ceil(kh * 256 / 128), b),
                     p,
                 )

@@ -165,9 +165,9 @@ def main():
                         if cached:
                             argv += [db, da, alog, dt, out, vh]
                         gpu.launch(
-                            "lighton_prefix_conv_normalize_cached_gates"
+                            "antfly_gdn_prefix_conv_normalize_cached_gates"
                             if parallel
-                            else "lighton_conv_cached_gates"
+                            else "antfly_gdn_conv_cached_gates"
                             if cached
                             else "antfly_gdn_causal_conv",
                             (channels // 128, n if parallel else 1),
@@ -176,7 +176,7 @@ def main():
                         )
                         if not parallel:
                             gpu.launch(
-                                "lighton_normalize",
+                                "antfly_gdn_normalize",
                                 (n * 2 * kh, 1),
                                 128,
                                 conv,
@@ -199,15 +199,15 @@ def main():
                         if cached:
                             argv += [out]
                         gpu.launch(
-                            "lighton_recurrent_cached_gates"
+                            "antfly_gdn_recurrent_cached_gates"
                             if cached
-                            else "lighton_recurrent",
+                            else "antfly_gdn_recurrent",
                             (4, vh),
                             128,
                             *argv,
                         )
                         gpu.launch(
-                            "lighton_gated_norm",
+                            "antfly_gdn_gated_norm",
                             (n * vh, 1),
                             128,
                             core,
