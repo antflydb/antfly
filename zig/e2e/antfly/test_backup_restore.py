@@ -3502,8 +3502,14 @@ class ThreeByThreeBackupCluster:
         shard_count: int = 3,
         replica_count: int | None = None,
         node_ids: Iterable[int] | None = None,
+        offline_data: tuple[int, ...] = (),
     ) -> tuple[int, set[int]] | None:
-        self.assert_processes_alive()
+        # Cold-quorum recovery intentionally leaves a minority down.
+        # Still require the complete voter roster on every metadata replica.
+        if offline_data:
+            self.assert_processes_alive(offline_data=offline_data)
+        else:
+            self.assert_processes_alive()
         if node_ids is None:
             node_ids = getattr(self, "data_node_ids", range(4, 7))
         expected_node_ids = set(node_ids)
@@ -6425,7 +6431,9 @@ def _exercise_online_document_merge(
     if expect_statement:
         # Every catalog voter must publish exactly the same successor.
         merged = wait_until(
-            lambda: cluster.fully_replicated_topology(table_name, shard_count=2),
+            lambda: cluster.fully_replicated_topology(
+                table_name, shard_count=2, offline_data=offline_data
+            ),
             timeout_s=90,
         )
         assert merged == (table_id, remaining), cluster.debug_logs()
