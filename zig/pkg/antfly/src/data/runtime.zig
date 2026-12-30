@@ -33853,60 +33853,79 @@ pub const DataServer = struct {
         defer allocator.free(json);
         var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
         budget.cancellation = cancellation;
-        if (self.read_source.distributed_router) |router| {
-            const group_id = route.fence.route.group_id;
-            const max_attempts = 3;
-            for (0..max_attempts) |attempt| {
-                var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
-                defer target.deinit(allocator);
-                if (target == .local) break;
-                var lane = try self.acquireDataRaftForwardLane();
-                defer lane.release();
-                var executor = try self.initForwardingExecutor(allocator, lane.io(), .{});
-                defer executor.deinit();
-                var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
-                _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
-                var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
-                var response = client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
-                    .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
-                    .catalog_route_fence = route.fence,
-                    .relational_topology_json = json,
-                }) catch |err| {
-                    if (comptime @TypeOf(control) == UploadJournalReadiness) switch (err) {
-                        // Servers that predate this control reject its mode.
-                        // An unconfirmed peer cannot admit the journal.
-                        error.UnexpectedHttpStatus, error.CatalogRouteFenceUnsupported => return false,
-                        else => {},
-                    };
-                    std.log.debug("DAG evidence read deferred group={d} node={d} err={s}", .{ group_id, target.remote.node_id, @errorName(err) });
-                    const transport = @import("../api/read_operational_errors.zig");
-                    if (transport.isReadEndpointFailure(err)) {
-                        if (router.vtable.observe_read_endpoint_failure) |observe| {
-                            // Evidence reads are side effect free. Resolve another
-                            // replica under the same budget and catalog fence.
-                            observe(router.ptr, target.remote.base_uri);
-                            if (attempt + 1 < max_attempts) continue;
+        const group_id = route.fence.route.group_id;
+        var observation = ObservationBudget{ .deadline = budget.clock.deadline_ns.? };
+        var disconnects: u8 = 0;
+        while (true) {
+            try budget.check();
+            // Only an explicit, transient refusal of the read can leave this
+            // block for owner admission. Keep the original fence and deadline.
+            const pressure = busy: {
+                if (self.read_source.distributed_router) |router| remote: {
+                    var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
+                    defer target.deinit(allocator);
+                    if (target == .local) break :remote;
+                    var lane = try self.acquireDataRaftForwardLane();
+                    defer lane.release();
+                    var executor = try self.initForwardingExecutor(allocator, lane.io(), .{});
+                    defer executor.deinit();
+                    var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
+                    _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+                    var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
+                    var response = client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
+                        .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
+                        .catalog_route_fence = route.fence,
+                        .relational_topology_json = json,
+                    }) catch |err| {
+                        if (comptime @TypeOf(control) == UploadJournalReadiness) switch (err) {
+                            // Servers that predate this control reject its mode.
+                            // An unconfirmed peer cannot admit the journal.
+                            error.UnexpectedHttpStatus, error.CatalogRouteFenceUnsupported => return false,
+                            else => {},
+                        };
+                        if (err == error.StorageReadTemporarilyUnavailable) break :busy err;
+                        std.log.debug("DAG evidence read deferred group={d} node={d} err={s}", .{ group_id, target.remote.node_id, @errorName(err) });
+                        const transport = @import("../api/read_operational_errors.zig");
+                        if (transport.isReadEndpointFailure(err)) {
+                            if (router.vtable.observe_read_endpoint_failure) |observe| {
+                                // Evidence reads are side effect free. Resolve another
+                                // replica under the same budget and catalog fence.
+                                observe(router.ptr, target.remote.base_uri);
+                                disconnects += 1;
+                                if (disconnects < 3) continue;
+                            }
                         }
-                    }
+                        return dagLookupError(err);
+                    };
+                    defer response.deinit(allocator);
+                    try budget.check();
+                    try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
+                    return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
+                }
+                if (comptime @TypeOf(control) == UploadJournalReadiness) {
+                    return checkGraphUploadJournalReadiness(self, allocator, .{ .deadline_ns = budget.clock.deadline_ns, .cancellation = cancellation }, table, route.fence, control.role);
+                }
+                var reads = self.read_source.source();
+                reads.route_fence = route.fence;
+                var response = (reads.lookupGroupLocal(allocator, group_id, table, "", .{
+                    .relational_topology_json = json,
+                    .execution_deadline_ns = budget.clock.deadline_ns,
+                    .cancellation = cancellation,
+                }, .read_index) catch |err| {
+                    if (err == error.StorageReadTemporarilyUnavailable) break :busy err;
                     return dagLookupError(err);
-                };
+                }) orelse return error.GraphConstraintNotReady;
                 defer response.deinit(allocator);
-                try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
-                return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
-            }
+                try budget.check();
+                try chargeDagEvidenceBytes(remaining_bytes, response.json.len);
+                return std.json.parseFromSliceLeaky(T, allocator, response.json, .{ .allocate = .alloc_always });
+            };
+            // Release the route, forwarding lane and executor before yielding.
+            // Owner pressure spends the read budget without penalizing a peer.
+            try cancellation.check();
+            const pending = @import("statement_recovery.zig").beforeMountedProposal(pressure);
+            self.waitForStatementObservation(&observation, pending) catch |err| return dagLookupError(err);
         }
-        if (comptime @TypeOf(control) == UploadJournalReadiness) {
-            return checkGraphUploadJournalReadiness(self, allocator, .{ .deadline_ns = budget.clock.deadline_ns, .cancellation = cancellation }, table, route.fence, control.role);
-        }
-        var reads = self.read_source.source();
-        reads.route_fence = route.fence;
-        var response = (reads.lookupGroupLocal(allocator, route.fence.route.group_id, table, "", .{
-            .relational_topology_json = json,
-            .cancellation = cancellation,
-        }, .read_index) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
-        defer response.deinit(allocator);
-        try chargeDagEvidenceBytes(remaining_bytes, response.json.len);
-        return std.json.parseFromSliceLeaky(T, allocator, response.json, .{ .allocate = .alloc_always });
     }
 
     fn chargeDagEvidenceBytes(remaining_bytes: ?*usize, bytes: usize) !void {

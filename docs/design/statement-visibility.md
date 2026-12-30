@@ -144,6 +144,13 @@ the voters leaves the vote unknown. For a mutation, the same disconnect
 can follow a successful write. Only proof of non-delivery or a confirmed
 abort permits a new attempt.
 
+A busy graph binding read can reacquire its owner and issue another
+ReadIndex against the same catalog fence. Release the route and forwarding
+lane before waiting. All attempts share the original deadline, cancellation
+and evidence byte limit. Only transport failures count against an endpoint.
+An absent binding, stale fence or rejected constraint still stops admission.
+The read loop cannot repeat PREPARE, submit a mutation or deliver a decision.
+
 A lost handoff requires proof of retirement. For a SQL session, observe
 the receipt again under the original seal and deadline. Use the outcome
 and the acknowledgement from that same observation. A competing
