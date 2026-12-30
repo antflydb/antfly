@@ -7,6 +7,65 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Post-merge checks for 2316
+
+The [follow-up](https://github.com/antflydb/antfly/pull/2316) compares
+against 977aae4178, the merge of #2312. The initial checkpoint and
+ff726aef65 have the same tree. Test counts below are per step.
+They can overlap.
+
+### Recovery and graph integrity
+
+With local inference disabled on 711cd51df3, tests passed for ranked
+cohorts (169), transaction participants (236), SQL lifecycle (30),
+availability (21), split lineage (7), graph owners (12) and build
+memory accounting (42). The public suite completed 80 of 81 cases.
+Both quorum protocols recovered the forced binding refusal. Raft
+drained the held follower live and after restart. All 16 shared
+conformance cases passed, four each for standalone, hot standby,
+Raft and QuePaxa.
+
+In `test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting`
+the server rejected six cycles. The next valid edge-only write took
+345 ms and returned `committed_pending` after `CatalogGenerationChanged`
+during delivery. The log does not establish which worker advanced the
+operation. On a5939a073c the deterministic control in `antfly-api-transactions-test`
+lost a resolution race to a worker with the same sealed owner. It
+returned `CommitPropagationIncomplete` despite a resolved record.
+Require matching ownership, a committed decision and all requested
+barriers. Only a confirmed, anonymous write-level PREPARE can use
+later operation absence in the same registry as proof of handoff.
+A missing PREPARE reply cannot establish that proof.
+
+The separate DAG reopen group passed 9 of 10 on 711cd51df3. Reopening a
+promoted graph failed with `ArtifactRepairRequired` on afc7a2406a as
+well. On 859ce23631 the checkpoint still named the prior definition.
+A policy-only change must preserve the physical replay prefix while
+rebinding the configuration in the catalog transaction. On 580ff9f6b9
+all ten checks passed, including rollback with an unrelated checkpoint,
+replay of outstanding work on reopen and an identity-preserving restore.
+
+### Inference-free clients
+
+On 711cd51df3 the native Sources checks passed all 12 tests. The runner
+also counted six stream and transcript subtests separately.
+The matching grepaf run passed 51 Zig tests, 13 Python tests and
+34 top-level Go tests with no skips. These are synthetic provider and
+authorization checks. Live consent, search and revocation still require
+the managed environment.
+
+### Timer control
+
+Run 2127m130timer reused the exact c05aa09e80 optimized server and
+the ff726aef65 client timer on the skewed fixture. All 1,200 indexed
+replacements and 7,619 reads passed. Of 5,715 materialized reads,
+446 included pending corrections. The other 1,904 reads forced scans.
+The client missed 17 of 7,636 offered slots. The host monitor detected
+an unrelated Zig process starting at batch 1,171. Exclude the entire
+trial from latency comparisons. Of 565 admissions at or above 20 ms,
+533 needed to pin readers again. Analyze alignment and initial catalog
+binding separately before assigning a cause.
+
 ## Follow-up recovery on main
 
 The control for [#2312](https://github.com/antflydb/antfly/pull/2312)
