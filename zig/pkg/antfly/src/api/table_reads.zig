@@ -24917,6 +24917,13 @@ fn consumerTests() type {
             const Fixture = struct {
                 calls: usize = 0,
                 unsent: bool = false,
+                refusals: usize = 0,
+                skipped: usize = 0,
+
+                fn observeFailure(raw: *anyopaque, uri: []const u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (std.mem.startsWith(u8, uri, "http://offline/")) self.refusals += 1;
+                }
 
                 fn local(_: *anyopaque) u64 {
                     return 1;
@@ -24930,7 +24937,12 @@ fn consumerTests() type {
                     return a.dupe(u64, &.{ 3, 1, 2 });
                 }
 
-                fn endpoint(_: *anyopaque, a: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
+                fn endpoint(raw: *anyopaque, a: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (node == 3 and self.refusals != 0) {
+                        self.skipped += 1;
+                        return null;
+                    }
                     try std.testing.expectEqual(@as(u64, 2), node);
                     return try a.dupe(u8, "http://survivor");
                 }
@@ -24950,6 +24962,7 @@ fn consumerTests() type {
                 .local_node_id = Fixture.local,
                 .local_status = Fixture.status,
                 .node_base_uri = Fixture.endpoint,
+                .observe_read_endpoint_failure = Fixture.observeFailure,
                 .group_node_ids = Fixture.members,
             } };
             var source = ProvisionedTableReadSource.init("must-not-open", catalog, raft_mod.read_gate.alreadyReadSafeBarrier());
@@ -25008,6 +25021,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.ConnectionRefused, Group.acquire(&owners, a, &span, &.{part}, options));
             try std.testing.expect(span.redirects.get(7001).? == .projection);
             try std.testing.expect(group.retry_route == null);
+            try std.testing.expectEqual(@as(usize, 1), fixture.refusals);
             fixture.unsent = true;
             try std.testing.expectError(error.GroupLeaderUnavailable, Group.acquire(&owners, a, &span, &.{part}, options));
             try std.testing.expect(turn.canRediscoverOwner(error.GroupLeaderUnavailable));
@@ -25022,9 +25036,19 @@ fn consumerTests() type {
             try span.noteRedirect(a, router, group);
             const after = span.redirects.get(7001).?.displaced;
             try std.testing.expectEqual(@as(u64, 1), after);
-            var survivor = (try table_router.placementRoute(a, catalog, router, 7001, after)).?;
-            defer survivor.deinit(a);
-            try std.testing.expectEqual(@as(u64, 2), survivor.remote.node_id);
+            group.route = (try table_router.placementRoute(a, catalog, router, 7001, after)).?;
+            try std.testing.expectEqual(@as(u64, 2), group.route.remote.node_id);
+            // If the next projection is lagging too, honor the endpoint
+            // cooldown on wraparound, without notifying the router twice.
+            try std.testing.expectEqual(error.IndexRebuilding, group.remoteAdmissionFailure(error.IndexRebuilding));
+            try span.noteRedirect(a, router, group);
+            const last = span.redirects.get(7001).?.displaced;
+            try std.testing.expectEqual(@as(u64, 2), last);
+            var wrapped = (try table_router.placementRoute(a, catalog, router, 7001, last)).?;
+            defer wrapped.deinit(a);
+            try std.testing.expect(wrapped == .local);
+            try std.testing.expectEqual(@as(usize, 1), fixture.skipped);
+            try std.testing.expectEqual(fixture.calls, fixture.refusals);
             try std.testing.expectEqual(@as(?u128, 108), span.statement_floor_time);
             try std.testing.expectEqual(@as(?u64, deadline), group.admission_deadline_ns);
         }
