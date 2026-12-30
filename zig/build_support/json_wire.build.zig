@@ -30,6 +30,14 @@ pub fn build(b: *std.Build) void {
     // committed sources and the reference files staged by measure_json_wire.
     const workspace = b.path("..");
     const optimize = b.standardOptimizeOption(.{});
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = workspace.path(b, "lib/json/src/mod.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    b.step("test", "Check the native JSON paths on the benchmark host").dependOn(&b.addRunArtifact(tests).step);
     const baseline = b.option(bool, "baseline", "Use reference types and std.json parsing") orelse false;
     const existing = b.option(bool, "existing", "Use reference antfly-json instead of std.json") orelse false;
     const components = b.option(bool, "components", "Isolate SIMD indexing and typed decoding") orelse false;

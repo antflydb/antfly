@@ -26,6 +26,9 @@ const json = std.json;
 // slice equality. On arm64 the optimizer does better with the direct call.
 const x86_fast = builtin.target.cpu.arch == .x86_64 and builtin.mode == .fast;
 
+// In Debug the vector mask conversion is expensive on x86-64.
+const debug_vector_keys = builtin.mode == .debug and builtin.target.cpu.arch == .aarch64;
+
 /// Generated OpenAPI objects retain std.json-compatible `jsonParse` methods
 /// for fallback targets while publishing field metadata that this parser can
 /// enforce directly. Treat those methods as adapters, not opaque custom
@@ -247,7 +250,7 @@ pub const Parser = struct {
         if (self.input[self.pos] != '"') return error.UnexpectedToken;
         // Short unescaped keys, including dynamic map keys, can consume the
         // colon in the same pass. Indexed readers must advance quote_cursor.
-        if ((builtin.mode == .fast or builtin.mode == .debug) and builtin.target.cpu.arch.endian() == .little and
+        if ((builtin.mode == .fast or debug_vector_keys) and builtin.target.cpu.arch.endian() == .little and
             self.quote_offsets.len == 0 and self.input.len - self.pos >= 18)
         {
             const start = self.pos + 1;
@@ -265,6 +268,7 @@ pub const Parser = struct {
                 return .{ .direct = self.input[start..end] };
             }
         }
+        if (builtin.mode == .debug and !debug_vector_keys) return @call(.always_inline, slowKey, .{ self, limit });
         return self.slowKey(limit);
     }
 
@@ -275,6 +279,12 @@ pub const Parser = struct {
             self.pos = end + 1;
             if (self.has_escapes) break :blk ParsedString{ .allocated = try strings.decodeAlloc(self.allocator, content, limit) };
             if (content.len > limit) return error.ValueTooLong;
+            // Consume an adjacent colon without scanning for whitespace twice.
+            if (builtin.mode == .debug and !debug_vector_keys and self.pos < self.input.len and self.input[self.pos] == ':') {
+                self.pos += 1;
+                self.skipWhitespace();
+                return .{ .direct = content };
+            }
             break :blk ParsedString{ .direct = content };
         } else blk: {
             const saved = self.max_value_len;
