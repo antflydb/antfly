@@ -24,16 +24,25 @@
 //! the same pairs can be compared by order and difference. `--vary` gives
 //! every pass new padded widths, as a stream of distinct requests has.
 //! The forward runs through the model's plans, or eagerly with `--eager`.
+//! `"image_documents": [{"text": "...", "images": ["a.png"]}]` in the input
+//! scores image documents through the Qwen3-VL multimodal pipeline instead.
 
 const std = @import("std");
 const direct = @import("direct.zig");
 const session_factory = @import("../architectures/session_factory.zig");
 const reranking = @import("../pipelines/reranking.zig");
 const qwen3vl_reranker = @import("../architectures/qwen3vl_reranker.zig");
+const multimodal = @import("../pipelines/qwen3vl_multimodal_reranker.zig");
+
+const ImageDocument = struct {
+    text: []const u8 = "",
+    images: []const []const u8,
+};
 
 const Input = struct {
     query: []const u8,
-    documents: []const []const u8,
+    documents: []const []const u8 = &.{},
+    image_documents: []const ImageDocument = &.{},
 };
 
 pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
@@ -70,7 +79,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     const parsed = try std.json.parseFromSlice(Input, allocator, bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const input = parsed.value;
-    if (input.documents.len == 0) return error.InvalidArguments;
+    if (input.documents.len == 0 and input.image_documents.len == 0) return error.InvalidArguments;
 
     const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
@@ -81,6 +90,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     }
     if (eager) session_factory.disableSessionPlans(model.session);
     std.debug.print("load_ms={d:.1}\n", .{@as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms});
+    if (input.image_documents.len != 0) return rerankImages(allocator, io, model, input, common.repeat);
 
     var pipeline = reranking.RerankingPipeline.init(allocator, model.session, model.tokenizer(), .{
         .max_length = @min(man.maxTextSequenceLength(), qwen3vl_reranker.default_max_length),
@@ -139,5 +149,66 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     hasher.update(std.mem.sliceAsBytes(first.?));
     std.debug.print("scores_hash={x}\nscores:", .{hasher.final()});
     for (first.?) |score| std.debug.print(" {d:.6}", .{score});
+    std.debug.print("\n", .{});
+}
+
+/// Image documents, scored one at a time through the Qwen3-VL multimodal
+/// reranking pipeline, as the server scores a request's image documents.
+fn rerankImages(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, repeat: usize) !void {
+    const man = &model.manifest;
+    const projector_path = man.gguf_projector_path orelse return error.MissingQwen3VlProjector;
+    const gpt_config = session_factory.getGptConfig(model.session) orelse return error.MissingDecoderConfig;
+    var image_bytes: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (image_bytes.items) |item| allocator.free(item);
+        image_bytes.deinit(allocator);
+    }
+    var contents: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (contents.items) |item| allocator.free(item);
+        contents.deinit(allocator);
+    }
+    const spans = try allocator.alloc([2]usize, input.image_documents.len);
+    defer allocator.free(spans);
+    for (input.image_documents, spans) |document, *span| {
+        span.* = .{ image_bytes.items.len, document.images.len };
+        var content: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer content.deinit(allocator);
+        for (document.images) |image_path| {
+            try image_bytes.append(allocator, try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 * 1024 * 1024)));
+            try content.appendSlice(allocator, qwen3vl_reranker.image_marker);
+        }
+        try content.appendSlice(allocator, document.text);
+        try contents.append(allocator, try content.toOwnedSlice(allocator));
+    }
+    const images: []const []const u8 = @ptrCast(image_bytes.items);
+    var cb = try session_factory.getComputeBackend(model.session, allocator);
+    defer cb.deinit();
+    cb.execution_control = .{ .native_call_policy = .in_process, .io = io };
+    var pipeline = try multimodal.Pipeline.init(allocator, &cb, model.tokenizer(), gpt_config, projector_path, .{
+        .max_length = @min(man.maxTextSequenceLength(), qwen3vl_reranker.default_max_length),
+    });
+    const scores = try allocator.alloc(f32, input.image_documents.len);
+    defer allocator.free(scores);
+    var times: std.ArrayListUnmanaged(f64) = .empty;
+    defer times.deinit(allocator);
+    var tokens: usize = 0;
+    for (0..repeat) |pass| {
+        const started = std.Io.Clock.awake.now(io);
+        tokens = 0;
+        for (contents.items, spans, scores) |content, span, *score| {
+            const result = try pipeline.scoreDocument(input.query, content, images[span[0]..][0..span[1]]);
+            score.* = result.score;
+            tokens += result.prompt_tokens;
+        }
+        const ms = direct.elapsedMs(io, started);
+        try times.append(allocator, ms);
+        std.debug.print("pass {d}: {d:.2} ms\n", .{ pass, ms });
+    }
+    const warm = try allocator.dupe(f64, if (times.items.len > 1) times.items[1..] else times.items);
+    defer allocator.free(warm);
+    std.mem.sort(f64, warm, {}, std.sort.asc(f64));
+    std.debug.print("image_docs={d} prompt_tokens={d} first_ms={d:.2} warm_median_ms={d:.2} warm_min_ms={d:.2}\nscores:", .{ input.image_documents.len, tokens, times.items[0], warm[warm.len / 2], warm[0] });
+    for (scores) |score| std.debug.print(" {d:.6}", .{score});
     std.debug.print("\n", .{});
 }
