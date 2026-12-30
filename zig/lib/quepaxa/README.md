@@ -3070,17 +3070,20 @@ and pass authentication before the voter can use it.
 The test verifies strong reads and new writes through the live voter,
 then checks exact receipt and catalog recovery after a cold restart.
 
-An exhausted quota can leave the filesystem's reported free space
-unchanged. After `DiskQuota`, data and metadata voters check for room
-for the failed frames, then write and sync a temporary file in the selected
-WAL directory. The [probe](../../pkg/antfly/src/quepaxa/voter_wal.zig)
-is limited to 64 KiB and is discarded without publication. A failed probe
-keeps the voter fenced without draining its routes or replaying the WAL.
-Passing this check cannot guarantee room for a larger append.
-After `NoSpaceLeft`, a
-voter with a free-space observation waits for that much **additional**
-space. Neither check authorizes a vote. Recovery still has to verify
-the durable history, and an append that fails again fences the voter.
+After `NoSpaceLeft`, a data or metadata voter that recorded the free space
+at failure waits for at least the size of the failed frames in additional
+space. With no observation, or after `DiskQuota`, it checks the current
+available space against that size. A quota can recover without any change
+in reported free blocks.
+
+In both cases, the voter writes and syncs a temporary file in the selected
+WAL directory before draining the old owner. The
+[probe](../../pkg/antfly/src/quepaxa/voter_wal.zig) uses at most 64 KiB and
+discards the file without publication. A failed probe keeps the voter
+fenced. A successful probe permits a replay attempt. Recovery still has
+to verify the durable history before serving requests, and a larger
+append can exhaust capacity again.
+
 For a completed application awaiting receipt or checkpoint persistence,
 both errors keep reads fenced while the voter retries only the unfinished
 publication. The [HTTP regression](../../bench/consensus/http_replication_test.zig)

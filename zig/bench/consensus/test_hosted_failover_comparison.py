@@ -20,6 +20,7 @@ from hosted_catalog_recovery import (
     CrashRead,
     PlacedTableReadiness,
     UnconfirmedIncrement,
+    assert_data_capacity_failure,
     assert_mixed_document,
     assert_storage_error_transport,
     catalog_sequence_identities,
@@ -199,6 +200,32 @@ class RelocationOutcomeTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_capacity_fault_must_match_the_group_and_storage_layer(self):
+        wal = b"warning: QuePaxa WAL full group_id=12 voter=100 available_bytes=1000\n"
+        table = (
+            b"error: lsm appendFileAbsolute finish failed "
+            b"path=/db/table-db/wal/1 bytes=1024 err=NoSpaceLeft\n"
+        )
+        assert_data_capacity_failure(wal, 12, 100, projection_only=False)
+        assert_data_capacity_failure(table, 12, 100, projection_only=True)
+        for log, group, voter, projection in (
+            (wal, 13, 100, False),
+            (wal, 12, 10, False),
+            (wal, 12, 100, True),
+            (table, 12, 100, False),
+            (table + wal, 12, 100, True),
+            (
+                b"lsm maintenance background round failed: error.NoSpaceLeft",
+                12,
+                100,
+                False,
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                assert_data_capacity_failure(
+                    log, group, voter, projection_only=projection
+                )
+
     def test_pressure_recovery_rejects_lost_callback_errors_after_fault(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / "voter.log"

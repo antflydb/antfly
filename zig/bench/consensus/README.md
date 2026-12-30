@@ -2739,18 +2739,28 @@ update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
 
+The fixture identifies a failed consensus append from the affected
+voter's WAL capacity observer. This includes failures before the file
+writer runs. It checks that recovery starts only after space returns.
+The voter must also sync a temporary file in the WAL directory before
+giving up its current owner. An increase in reported free blocks alone
+can occur while sync still fails.
+
 In the table-store case, the healthy writer acknowledges the increment
 while the other voter's table WAL fails to append it. The affected voter
-must refuse a direct strong read. Its public gateway must return the new
+must refuse a direct strong read. QuePaxa shares a 250 ms delay between
+attempts to replay a full projection, so a large blocked entry leaves
+time for quorum probes. Raft keeps heartbeat responses for the persisted
+term flowing while its apply queue is full. The public gateway must return the new
 count and the exact payload through a healthy replica. After the writer
 stops and space returns, the original process must apply the committed
 entry and accept a new increment. The surviving pair must recover the
 count after a cold restart and serve the next increment through point
 reads, scans and queries.
 
-Ordinary Raft tables in this fixture reject `Idempotency-Key`. The driver
-sends each Raft increment once. QuePaxa also replays identified writes
-before and after restart and checks that the count stays unchanged.
+Both engines replay the original increment using its `Idempotency-Key`
+through a healthy pair, through the repaired voter and through both voters
+after a cold restart. Each replay must leave the document count unchanged.
 Both data and catalog scenarios inspect the affected voter's log for
 errors that background workers could not carry across the runtime boundary.
 

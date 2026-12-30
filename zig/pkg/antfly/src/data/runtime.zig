@@ -49514,6 +49514,7 @@ pub const DataServer = struct {
             try placement_authority.requireLocalRoot(registration.node_id);
             const recovering_wal = needs_wal_recovery or (retry != null and retry.?.wal_recovery);
             if (needs_wal_recovery) {
+                std.log.info("QuePaxa disk-full WAL recovery starting group_id={d}", .{id.*});
                 // Drain the poisoned owner before any new handle can replay
                 // its WAL. Keep the existing route identity reserved.
                 host.retire(id.*);

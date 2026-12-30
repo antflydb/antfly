@@ -5632,6 +5632,22 @@ SNAPSHOT_VOLUME_BYTES = 2 * 1024**3
 LINUX_SCRATCH_RESERVE_BYTES = 512 * 1024
 
 
+def assert_data_capacity_failure(log, group, voter, *, projection_only):
+    # A WAL can fail before issuing a file append. Its capacity observer
+    # records the failing group and voter at the point of poisoning.
+    wal = f"QuePaxa WAL full group_id={group} voter={voter} ".encode()
+    if not projection_only:
+        assert wal in log, (wal, log[-2048:])
+        return
+    assert wal not in log, "Projection pressure also poisoned the consensus WAL"
+    assert any(
+        b"lsm appendFileAbsolute" in line
+        and b"/table-db/wal/" in line
+        and b"err=NoSpaceLeft" in line
+        for line in log.splitlines()
+    ), log[-2048:]
+
+
 def assert_storage_error_transport(path, offset):
     # Healthy peers can finish a write even when the blocked voter's
     # background worker loses its typed error at the runtime boundary.
@@ -6994,10 +7010,9 @@ def assert_initial_placement(
             ],
             "sync_level": "write",
         }
-        # Ordinary Raft tables do not accept identified writes. Both
-        # engines must recover the acknowledged increment. Only replay
-        # non-idempotent mutations when the fixture has a durable key.
-        headers = {"Idempotency-Key": f"{group}:full-disk"} if quepaxa_data else None
+        # Keep one durable identity across the failed append, live repair
+        # and cold reopen. Retrying an anonymous increment could double it.
+        headers = {"Idempotency-Key": f"{group}:full-disk"}
 
         def expect_unavailable_write(status, body):
             assert status in (409, 503, 504), (status, body)
@@ -7047,35 +7062,30 @@ def assert_initial_placement(
         with logs[full].open("rb") as log:
             log.seek(full_log_offset)
             fault_log = log.read()
-        expected_path = b"/table-db/wal/" if projection_only else b"/wal/wal/"
-        assert any(
-            b"lsm appendFileAbsolute" in line
-            and expected_path in line
-            and b"err=NoSpaceLeft" in line
-            for line in fault_log.splitlines()
-        ), (status, body[:500], fault_log)
+        assert_data_capacity_failure(
+            fault_log, group, full, projection_only=projection_only
+        )
         # The full voter must stay online throughout the fault. Recover a
         # writable quorum by restarting the other healthy voter first.
         assert processes[full].poll() is None
         start_data(stopped)
         healthy = await_data_restarts(stores, (stopped,))
-        if headers is not None:
-            deadline = time.monotonic() + 60
-            while True:
-                remaining = deadline - time.monotonic()
-                assert remaining > 0, (status, body)
-                status, body = json_request(
-                    endpoint + batch_path,
-                    "POST",
-                    increment,
-                    headers=headers,
-                    timeout=remaining,
-                )
-                if status == 201:
-                    assert json.loads(body)["status"] == "committed", body
-                    break
-                expect_unavailable_write(status, body)
-                time.sleep(0.1)
+        deadline = time.monotonic() + 60
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (status, body)
+            status, body = json_request(
+                endpoint + batch_path,
+                "POST",
+                increment,
+                headers=headers,
+                timeout=remaining,
+            )
+            if status == 201:
+                assert json.loads(body)["status"] == "committed", body
+                break
+            expect_unavailable_write(status, body)
+            time.sleep(0.1)
 
         def expect_recovered_row(gateway, count=2):
             assert_mixed_document(gateway, "first", count, False, cold=True)
@@ -7086,6 +7096,7 @@ def assert_initial_placement(
         for voter in (writer, stopped):
             expect_recovered_row(healthy[voter]["api_url"])
 
+        starting = f"QuePaxa disk-full WAL recovery starting group_id={group}"
         reopened = f"QuePaxa disk-full WAL reopened group_id={group}"
         reopening_failed = f"QuePaxa disk-full WAL reopen deferred group_id={group}"
         # Let the healthy pair drive ordinary reconciliation while the
@@ -7097,6 +7108,9 @@ def assert_initial_placement(
                 with logs[full].open("rb") as log:
                     log.seek(full_log_offset)
                     recovery_log = log.read()
+                    assert starting.encode() not in recovery_log, (
+                        "WAL owner retired under pressure"
+                    )
                     assert reopened.encode() not in recovery_log, (
                         "WAL reopened under pressure"
                     )
@@ -7120,19 +7134,23 @@ def assert_initial_placement(
         ):
             document = await_document(gateway, lookup_path, deadline)
             assert document["count"] == 2 and document["payload"] == payload
-        if headers is not None:
-            assert (reopened in logs[full].read_text()) == (not projection_only)
-            status, body = json_request(
-                full_endpoint + batch_path,
-                "POST",
-                increment,
-                headers=headers,
-                timeout=35,
-            )
-            assert status == 201 and json.loads(body)["status"] == "committed", (
-                status,
-                body,
-            )
+        if quepaxa_data:
+            with logs[full].open("rb") as log:
+                log.seek(full_log_offset)
+                history = log.read()
+            for marker in (starting, reopened):
+                assert (marker.encode() in history) == (not projection_only), marker
+        status, body = json_request(
+            full_endpoint + batch_path,
+            "POST",
+            increment,
+            headers=headers,
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
         expect_recovered_row(full_endpoint)
 
         fresh_increment = {
@@ -7144,11 +7162,7 @@ def assert_initial_placement(
             ],
             "sync_level": "write",
         }
-        live_headers = (
-            {"Idempotency-Key": f"{group}:after-live-wal-reopen"}
-            if quepaxa_data
-            else None
-        )
+        live_headers = {"Idempotency-Key": f"{group}:after-live-wal-reopen"}
         status, body = json_request(
             full_endpoint + batch_path,
             "POST",
@@ -7173,8 +7187,6 @@ def assert_initial_placement(
                 (increment, headers),
                 (fresh_increment, live_headers),
             ):
-                if batch_headers is None:
-                    continue
                 status, body = json_request(
                     gateway + batch_path,
                     "POST",
@@ -7208,7 +7220,7 @@ def assert_initial_placement(
                 {
                     "phase": "data_disk_full_recovery",
                     "engine": metadata_backend,
-                    "replayed_identified_writes": headers is not None,
+                    "replayed_identified_writes": True,
                     "pressure_scope": disk_full_scope,
                     "isolated_volume_bytes_written": reserved_bytes,
                     "available_bytes_under_pressure": available_bytes_under_pressure,

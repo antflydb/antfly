@@ -2033,12 +2033,19 @@ pub fn Replica(comptime voters: usize) type {
 
         fn observeWalFreeBytes(ptr: *anyopaque) ?u64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            // Called only by WalStore.noteDiskFull on ENOSPC. An append
+            // can fail before reaching the LSM file writer.
+            var available: ?u64 = null;
+            defer std.log.warn("QuePaxa WAL full group_id={d} voter={d} available_bytes={?d}", .{
+                self.log.config.group, self.log.config.node, available,
+            });
             const fs = @import("antfly_platform").filesystem;
             if (!fs.capacity_supported) return null;
             const path = self.activeWalPath() orelse return null;
             defer self.alloc.free(path);
             const capacity = fs.capacity(path) catch return null;
-            return capacity.available_bytes;
+            available = capacity.available_bytes;
+            return available;
         }
 
         fn activeWalPath(self: *Self) ?[:0]u8 {
