@@ -630,6 +630,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 prepared_row_allocator.captureIoDomain();
                 return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
             }
+            const timeline_activation = opts.timeline_clock != null and incoming_req.activate_range_tracking;
+            if (timeline_activation) {
+                // Carry the marker and ordered receipt in one primary commit.
+                // An activation cannot advance the logical row frontier.
+                if (opts.source_producer != .unlabelled or opts.group_source_command != null or
+                    opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or
+                    opts.outcome_marker_writes.len != 0 or opts.client_receipt != null)
+                    return error.InvalidBatchRequest;
+                try @import("../range_protection.zig").requireStatementActivation(incoming_req);
+            }
             const timeline_group = opts.timeline_clock != null and opts.group_source_command != null;
             if (timeline_group) {
                 // DB extracts the isolated command into the execution options.
@@ -1554,7 +1564,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
-                else if (timeline_merge or timeline_group)
+                else if (timeline_merge or timeline_group or timeline_activation)
                     .{ .control = opts.timeline_clock.?.lineage }
                 else
                     .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };

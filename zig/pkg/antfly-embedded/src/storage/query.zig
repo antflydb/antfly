@@ -249,8 +249,6 @@ pub fn executeStorageKernelGraphEdges(
     // The physical edge read owns the policy lease through final delivery.
     var controlled = req;
     controlled.execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms);
-    try checkQueryDeadline(.{ .execution_deadline_ns = controlled.execution_deadline_ns, .cancellation = req.cancellation });
-    try local_graph.validateGraphEdgesTensorAccessPath(alloc, controlled);
     return db.graphEdgesForInternalRead(alloc, controlled);
 }
 

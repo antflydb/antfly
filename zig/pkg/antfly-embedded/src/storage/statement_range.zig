@@ -431,10 +431,11 @@ pub const PreparedVoteV1 = struct {
 pub const ArtifactEffect = struct {
     const Request = @import("db/types.zig").BatchRequest;
 
-    /// Dependencies, policy installs and LEANN records belong to the stamped
-    /// range even without an artifact namespace. None can carry a document.
+    /// Range activation, dependencies, policy installs and LEANN records
+    /// belong to the stamped range even without an artifact namespace.
+    /// None can carry a document.
     pub fn isControl(req: Request) bool {
-        return req.context_dependency != null or req.leann_record != null or namespace(req) != null or
+        return req.activate_range_tracking or req.context_dependency != null or req.leann_record != null or namespace(req) != null or
             req.row_policy_publication != null or req.row_policy_install_bundle.len != 0;
     }
 
@@ -475,6 +476,10 @@ pub const ArtifactEffect = struct {
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null)
             return error.UnsupportedTimelineEffect;
+        if (req.activate_range_tracking) {
+            if (clock.physical == 0) return error.MissingTimelineClock;
+            return @import("range_protection.zig").requireStatementActivation(req);
+        }
         if (req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) {
             if (clock.physical == 0) return error.MissingTimelineClock;
             return @import("db/types.zig").validateRowPolicyPublicationRequest(req);

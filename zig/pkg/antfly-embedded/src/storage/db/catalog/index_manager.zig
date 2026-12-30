@@ -14026,8 +14026,9 @@ pub const IndexManager = struct {
         const index = entry.index;
         // A portable import can rebuild a managed posting sidecar while its
         // LSM retains mutation authority. The installed sidecar writer still
-        // owns its encrypted WAL extent. Closing it must never mint AUTHORITY.
-        if (!denseIndexUsesVectorBlocks(entry) or (boundary == .idle and !index.experimentalPostingWalAuthoritative())) return null;
+        // owns its encrypted WAL extent, including during idle publication.
+        // Store.captureWalBoundary excludes serving and backup handles.
+        if (!denseIndexUsesVectorBlocks(entry)) return null;
         if (!index.experimental_posting_checkpoint_build_mu.tryLock()) return busy;
         defer if (!claimed) index.experimental_posting_checkpoint_build_mu.unlock();
         if (!index.experimental_posting_sidecar_managed) return null;
@@ -27893,6 +27894,9 @@ pub const IndexManager = struct {
 
     fn repairCleanupState(self: *IndexManager) !?index_repair_state.State {
         const location = self.repair_cleanup_checkpoint orelse return null;
+        // An absent or foreign binding cannot certify that an old generation
+        // is reclaimable, even if no checkpoint exists at that location.
+        if (location.parent != self.protection.directoryParent()) return error.LsmDirectoryIndexProtectionRequired;
         return index_repair_state.loadAt(self.alloc, location) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
@@ -28800,7 +28804,7 @@ pub const IndexManager = struct {
                             cfg.name,
                         );
                         posting_sequence = applied_sequence;
-                        index.activateExperimentalPostingReads(applied_sequence) catch |err| switch (err) {
+                        index.activateMountedPostingSidecar(applied_sequence, read_only) catch |err| switch (err) {
                             error.MissingPostingCheckpoint, error.PostingCheckpointSequenceMismatch => {
                                 if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
                                     std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
@@ -45880,7 +45884,7 @@ test "repair shadow cleanup rechecks the rollback inventory before collecting an
     try fs_paths.createDirPathPortable(std.testing.io, orphan);
     var manager = try IndexManager.init(alloc, base);
     defer manager.deinit();
-    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io);
+    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io, manager.protection.directoryParent());
     const Restart = struct {
         location: index_repair_state.Location,
 

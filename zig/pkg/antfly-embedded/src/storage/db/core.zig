@@ -452,6 +452,14 @@ pub const IndexRepairCheckpoint = struct {
     }
 };
 
+fn drainPrimaryReadersForClose(store: *docstore_mod.DocStore, manager: *index_manager_mod.IndexManager) void {
+    // Cached text and hybrid cuts own admitted primary reads. Drop our
+    // references before draining statement forks, while their index and
+    // payload owners and the scheduler needed by their finalizers live.
+    manager.releaseTextCuts();
+    store.drainReadersForClose(manager.checkpointIo());
+}
+
 pub const OpenedCoreResources = struct {
     path: []u8,
     root_generation: u64,
@@ -472,6 +480,7 @@ pub const OpenedCoreResources = struct {
     artifact_cleanup_maybe: bool,
 
     pub fn deinit(self: *OpenedCoreResources, alloc: Allocator) void {
+        drainPrimaryReadersForClose(self.store, self.index_manager);
         if (self.schema) |schema| schema_mod.freeSchema(alloc, schema);
         self.log_mutex.* = undefined;
         alloc.destroy(self.log_mutex);
@@ -704,6 +713,7 @@ pub const DBCore = struct {
     }
 
     pub fn deinitWithProgress(self: *DBCore, close_id: u64) void {
+        drainPrimaryReadersForClose(self.store, self.index_manager);
         self.index_manager.deinitWithProgress(self.discard_storage_writes, close_id);
         types.write_stall_trace.closePhase(close_id, "relational_close");
         self.relational_indexes.deinit();
@@ -3886,10 +3896,7 @@ pub fn openCoreResourcesFromPrimaryStore(
     // Progress v2 lives entirely in the primary KV store, for every backend
     // kind; there is no longer an external checkpoint-sidecar file to
     // locate.
-    const repair_parent = switch (owned_primary_store_owner.storageMount().indexes()) {
-        .directory => |parent| parent,
-        .plaintext, .scratch_only => null,
-    };
+    const repair_parent = owned_primary_store_owner.storageMount().indexes().directoryParent();
     const index_repair_checkpoint = if (index_repair_checkpoint_storage) |storage| checkpoint_blk: {
         const checkpoint_path = try index_repair_state.checkpointPathAlloc(alloc, index_base_path);
         errdefer alloc.free(checkpoint_path);
@@ -4451,6 +4458,44 @@ fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
     var writer = file.writer(io, &writer_buf);
     try writer.interface.writeAll(data);
     try writer.flush();
+}
+
+test "core close retires cached text readers before draining a recovery-fenced store" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var backend = mem_backend_mod.Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var manager = try index_manager_mod.IndexManager.init(a, path);
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const entry = manager.textIndexEntry("text").?;
+    const revision = store.lastReplaySequence(0);
+    entry.requestCut(a, &store, .{
+        .root = 1,
+        .schema = 1,
+        .version = null,
+        .projection = 1,
+        .instance = entry.instance_id,
+    }, revision, 0, 0);
+    try std.testing.expectEqual(@as(?u64, revision), entry.pendingRevision());
+    store.requirePortableImportRecovery();
+    const thread = try std.Thread.spawn(.{}, drainPrimaryReadersForClose, .{ &store, &manager });
+    defer thread.join();
+    // Unblock the worker even if a regression leaves the cache pin in place.
+    defer manager.releaseTextCuts();
+    const clock = @import("antfly_platform").time;
+    const deadline = clock.monotonicNs() + std.time.ns_per_s;
+    while (!store.portableImportPublicationInProgress() and clock.monotonicNs() < deadline) clock.yieldNow();
+    try std.testing.expect(store.portableImportPublicationInProgress());
+    try std.testing.expect(entry.pendingRevision() == null);
 }
 
 test "store snapshot import restores legacy and streaming v2 records" {

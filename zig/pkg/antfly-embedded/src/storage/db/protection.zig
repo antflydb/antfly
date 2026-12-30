@@ -102,9 +102,9 @@ pub const IndexProtection = union(enum) {
         return .{ .directory = self.directoryParent(), .protected_scratch = self.protectScratch() };
     }
 
-    // Preserve the primary-only role through physical admission. Null
-    // means unscoped storage and must never represent a denied owner.
-    fn directoryParent(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
+    /// Checkpoint and generation metadata retain the primary-only role.
+    /// Index payloads must go through openIndex to enforce admission.
+    pub fn directoryParent(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
         return switch (self) {
             .directory => |parent| parent,
             .plaintext, .scratch_only => null,

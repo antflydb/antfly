@@ -14591,11 +14591,22 @@ pub const HBCIndex = struct {
         return posting_segment_store_mod.Store.openScoped(self.alloc, location.storage, posting_root, location.read_only, self.posting_scope);
     }
 
-    fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
+    const PostingReadOpen = enum { serving, observer, fence_recovery };
+
+    fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, mode: PostingReadOpen) !posting_segment_store_mod.OpenedWithSegment {
         const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        return posting_segment_store_mod.Store.openScopedWithSegments(self.alloc, location.storage, posting_root, location.read_only, authoritative, self.posting_scope);
+        // A catalog observer may borrow a writable adapter. It cannot repair
+        // a torn suffix or create a directory on the owner's behalf.
+        return posting_segment_store_mod.Store.openScopedWithSegments(
+            self.alloc,
+            location.storage,
+            posting_root,
+            location.read_only or mode == .observer,
+            mode == .fence_recovery,
+            self.posting_scope,
+        );
     }
 
     fn discardExperimentalPostingCheckpointBuild(self: *HBCIndex) void {
@@ -18972,7 +18983,7 @@ pub const HBCIndex = struct {
     }
 
     fn loadExperimentalPostingState(self: *HBCIndex, expected_source_sequence: ?u64) !*ExperimentalPostingReadState {
-        return self.loadExperimentalPostingStateFromOpened(try self.openExperimentalPostingStoreWithSegment(false), expected_source_sequence);
+        return self.loadExperimentalPostingStateFromOpened(try self.openExperimentalPostingStoreWithSegment(.serving), expected_source_sequence);
     }
 
     /// Consumes the owned store and mappings, including on failure. Prepared
@@ -19199,12 +19210,12 @@ pub const HBCIndex = struct {
         return state;
     }
 
-    fn takePostingActivationSnapshot(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
+    fn takePostingActivationSnapshot(self: *HBCIndex, mode: PostingReadOpen) !posting_segment_store_mod.OpenedWithSegment {
         if (self.native_posting_startup_snapshot) |snapshot| {
             self.native_posting_startup_snapshot = null;
             return snapshot;
         }
-        return self.openExperimentalPostingStoreWithSegment(authoritative);
+        return self.openExperimentalPostingStoreWithSegment(mode);
     }
 
     /// The scratch owner has no DB resource manager. Only enable the
@@ -19259,8 +19270,23 @@ pub const HBCIndex = struct {
     /// readable, then atomically publish a delta overlay after commit. Leased
     /// old generations remain valid for transactions already in flight.
     pub fn activateExperimentalPostingReads(self: *HBCIndex, expected_source_sequence: u64) !void {
+        return self.activatePostingReads(expected_source_sequence, if (self.experimentalPostingWalAuthoritative()) .fence_recovery else .serving);
+    }
+
+    /// A privately opening writer owns its encrypted WAL even when the LSM
+    /// still owns mutations. Recover the authenticated floor in the existing
+    /// startup scan. A quiescent replica may never open an append handle.
+    /// This neither promotes the sidecar nor changes its required sequence.
+    pub fn activateMountedPostingSidecar(self: *HBCIndex, expected_source_sequence: u64, read_only: bool) !void {
+        if (read_only or (try self.experimentalPostingStoreLocation()).read_only)
+            return self.activatePostingReads(expected_source_sequence, .observer);
+        const recover = self.posting_scope != null and self.experimental_posting_write_store == null;
+        return self.activatePostingReads(expected_source_sequence, if (recover) .fence_recovery else .serving);
+    }
+
+    fn activatePostingReads(self: *HBCIndex, expected_source_sequence: u64, mode: PostingReadOpen) !void {
         if (self.experimentalPostingReadGenerationLoaded()) return error.ExperimentalPostingReadsAlreadyLoaded;
-        const opened = try self.takePostingActivationSnapshot(self.experimentalPostingWalAuthoritative());
+        const opened = try self.takePostingActivationSnapshot(mode);
         const state = try self.loadExperimentalPostingStateFromOpened(opened, expected_source_sequence);
         try self.activateExperimentalPostingReadState(state);
     }
@@ -19271,7 +19297,7 @@ pub const HBCIndex = struct {
     /// is valid prepared state. Falling behind the catalog is never valid.
     pub fn activateExperimentalPostingReadsAtOrAfter(self: *HBCIndex, minimum_source_sequence: u64) !u64 {
         if (self.experimentalPostingReadGenerationLoaded()) return error.ExperimentalPostingReadsAlreadyLoaded;
-        var opened = try self.takePostingActivationSnapshot(true);
+        var opened = try self.takePostingActivationSnapshot(.fence_recovery);
         var store_owned = true;
         defer if (store_owned) opened.store.deinit();
         const state = try loadExperimentalPostingStateFromOpenedOptions(self.alloc, self.metadata, self.resource_manager, &opened, null, true, null);

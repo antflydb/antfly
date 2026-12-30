@@ -7964,9 +7964,10 @@ pub const DB = struct {
         }
         // Projection checkpoint metadata can append at the same source
         // sequence during the final drain. Publish its exact authenticated
-        // extent once, before relinquishing the mounted writer. Open failure,
+        // extent once, before relinquishing the mounted writer. Replicas
+        // that drive replay externally still own these WALs. Open failure,
         // retained readers and simulated rollback must never do this.
-        if (self.closed and self.open_mode == .writer and !self.core.discard_storage_writes) {
+        if (self.closed and self.open_mode.allowsIndexWorkers() and !self.core.discard_storage_writes) {
             self.core.index_manager.publishDrainedWalBoundaries(self.core.apply_mutex) catch |err| {
                 if (close_failure) |failure| {
                     failure.* = err;
@@ -45807,14 +45808,14 @@ pub const DB = struct {
         alloc: Allocator,
         request: @import("../../api/graph.zig").GraphEdgesRequest,
     ) !@import("../../api/graph.zig").GraphEdgesResponse {
-        const check = @import("../../api/query_execution_contract.zig").checkQueryDeadline;
-        const control = types.SearchRequest{ .cancellation = request.cancellation, .execution_deadline_ns = request.execution_deadline_ns };
-        try check(control);
+        if (request.physical_scan_observation) |observed| observed.* = 0;
+        try request.checkActive();
         var row_policy_lease = try self.beginRawGraphReadLease();
         defer row_policy_lease.release();
-        // Only hold apply until the native readers own their definition and
-        // stores. The policy lease stays live until delivery.
-        if (request.physical_scan_observation) |observed| observed.* = 0;
+        // Secure raw admission before examining caller-supplied proof details.
+        // Keep the lease through delivery, but release apply after capture.
+        try @import("../../api/graph.zig").validateGraphEdgesTensorAccessPath(alloc, request);
+        try request.checkActive();
         var now_ns = request.ttl_now_ns;
         var cut: ?GraphReadCut = null;
         defer if (cut) |*held| held.deinit();
@@ -45837,7 +45838,7 @@ pub const DB = struct {
             if (hierarchy_graph.isIndex(request.index_name)) {
                 var result = try self.hierarchyEdgesForInternalRead(alloc, request);
                 errdefer result.deinit(alloc);
-                try check(control);
+                try request.checkActive();
                 try row_policy_lease.check();
                 return result;
             }
@@ -45850,7 +45851,7 @@ pub const DB = struct {
         defer pinned.deinit();
         var result = try @import("../../api/graph.zig").readGraphEdgesInContext(alloc, &pinned, request, now_ns);
         errdefer result.deinit(alloc);
-        try check(control);
+        try request.checkActive();
         try row_policy_lease.check();
         return result;
     }
@@ -45984,6 +45985,7 @@ pub const DB = struct {
     /// the apply-shared lock. The edges come from the published hierarchy, so
     /// a statement that sees a newer publication sees its new children.
     pub fn hierarchyCypherEdgePageLocked(self: *DB, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits, cut: ?*CypherPinnedSnapshot) !graph_mod.CypherEdgePage {
+        if (cut) |pinned| try pinned.requireCurrent(self);
         var source = HierarchyGraphSource.init(self, alloc, .{});
         source.pinned = cut;
         defer source.deinit();
@@ -46008,6 +46010,7 @@ pub const DB = struct {
     /// The node body of an artifact the caller has already authorized.
     pub fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8, cut: ?*CypherPinnedSnapshot) !?types.LookupResult {
         if (comptime storage_engine.enabled) return storage_engine.call("cypherArtifactPayload", .{ self, alloc, key, cut });
+        if (cut) |pinned| try pinned.requireCurrent(self);
         var artifact = (try self.getPublicArtifactAt(alloc, key, cut)) orelse return null;
         defer artifact.deinit(alloc);
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -46025,6 +46028,12 @@ pub const DB = struct {
     pub const CypherPinnedSnapshot = @import("cypher_pinned_read.zig").Snapshot;
     pub const CypherEdgeScanCursor = graph_mod.CypherEdgeScanCursor;
     pub const CypherEdgePage = graph_mod.CypherEdgePage;
+    pub fn requireCypherPrimaryAdmission(self: *DB, primary: *docstore_mod.DocStore.Txn) !void {
+        if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
+        try self.requireNativeRestoreServing(primary);
+        try transactions_mod.checkExternalReadAdmission(primary);
+    }
+
     pub fn captureCypherPinnedSnapshot(self: *DB, alloc: Allocator, fence: *const StatementReadFence, graph: @import("cypher").catalog.Graph, table: []const u8) !CypherPinnedSnapshot {
         if (comptime storage_engine.enabled) return storage_engine.call("captureCypherPinnedSnapshot", .{ self, alloc, (fence.handle orelse return error.InvalidArgument), graph, table });
         return @import("cypher_pinned_read.zig").capture(self, alloc, fence, graph, table);
@@ -46058,15 +46067,23 @@ pub const DB = struct {
     }
     pub fn openCypherPinnedDocumentSession(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, from: []const u8, to: []const u8, opts: types.ScanOptions) !*DocumentReadSession {
         if (comptime storage_engine.enabled) return DocumentReadSession.fromHandle(alloc, try storage_engine.call("openCypherPinnedDocumentSession", .{ self, alloc, cut, from, to, opts }));
+        try cut.requireCurrent(self);
+        var lease = try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database);
+        errdefer lease.release();
         var schema = self.core.acquireSchemaView();
         defer if (schema) |*view| view.release();
         if ((if (schema) |view| view.version() else 0) != cut.schema_version) return error.SchemaVersionChanged;
-        return DocumentReadSession.openSnapshot(alloc, self.core.store, try cut.primary.forkRead(), schema, cut.byte_range, from, to, opts, cut.now);
+        const session = try DocumentReadSession.openSnapshot(alloc, self.core.store, try cut.forkPrimary(self), schema, cut.byte_range, from, to, opts, cut.now);
+        errdefer session.deinit();
+        session.policy = try self.captureDocumentPolicy(alloc, schema, opts, cut);
+        try self.initializeDocumentReadSessionPrivacy(session, opts);
+        session.row_policy_lease = lease;
+        return session;
     }
     pub fn openCypherPinnedRelationalSession(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, from: []const u8, to: []const u8, opts: types.ScanOptions) !*RelationalReadSession {
         if (comptime storage_engine.enabled) return RelationalReadSession.fromHandle(alloc, try storage_engine.call("openCypherPinnedRelationalSession", .{ self, alloc, cut, from, to, opts }));
         var statement: RelationalStatementSnapshot = snapshot: {
-            var read = try cut.primary.forkRead();
+            var read = try cut.forkPrimary(self);
             errdefer read.abort();
             const lease = try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database);
             break :snapshot .{ .index_catalog_captured = true, .indexes = if (cut.indexes) |indexes| .{ .head = indexes.head, .plan = indexes.plan.clone() } else null, .read = read, .schema_version = cut.schema_version, .row_policy_lease = lease, .row_policy_phase = cut.row_policy_phase, .row_policy_generation = cut.row_policy_generation, .row_policy_catalog_epoch = cut.row_policy_catalog_epoch };
@@ -46146,6 +46163,7 @@ pub const DB = struct {
     }
     pub fn cypherPinnedAdjacencyRoutes(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot) ![]const @import("cypher").backend.AdjacencyRoute {
         if (comptime storage_engine.enabled) return storage_engine.call("cypherPinnedAdjacencyRoutes", .{ self, alloc, cut });
+        try cut.requireCurrent(self);
         return @import("cypher_pinned_read.zig").adjacencyRoutes(alloc, cut);
     }
     pub fn graphEdgesForCypherPinnedSnapshot(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, index: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits) !graph_mod.CypherEdgePage {
@@ -46190,12 +46208,7 @@ pub const DB = struct {
     /// Called with the admission lease held. A pinned graph snapshot cannot
     /// confer its old authority to a new reader, even at the same schema.
     pub fn captureDocumentPolicy(self: *DB, a: Allocator, schema: ?schema_registry_mod.SchemaView, opts: types.ScanOptions, cut: ?*CypherPinnedSnapshot) !?*row_policy_bundle_mod.ReadEvaluation {
-        if (cut) |pinned| {
-            const gate = &self.local_execution.row_policy_gate;
-            if (gate.currentPhase() != pinned.row_policy_phase or
-                gate.generation.load(.acquire) != pinned.row_policy_generation or
-                gate.catalog_epoch.load(.acquire) != pinned.row_policy_catalog_epoch) return error.RowPolicyCatalogChanged;
-        }
+        if (cut) |pinned| try pinned.requireCurrent(self);
         if (opts.row_policy_principal_proof.len == 0) return null;
         const view = schema orelse return error.RowPolicyCatalogChanged;
         if (view.storageMode() != .document or opts.privacy_status or opts.privacy_original) return error.RowPolicyUnsupported;
@@ -46270,6 +46283,12 @@ pub const DB = struct {
         if (hierarchy_graph.isIndex(index_name)) return .{ .incarnation = 1, .config_hash = 1 };
         self.core.lockApplyShared();
         defer self.core.unlockApplyShared();
+        return self.cypherGraphIndexIdentityLocked(alloc, index_name);
+    }
+
+    /// Caller holds apply across identification and the corresponding graph
+    /// reader capture. A replacement cannot pair a new root with an old name.
+    pub fn cypherGraphIndexIdentityLocked(self: *const DB, alloc: Allocator, index_name: []const u8) !?@import("cypher").catalog.IndexIdentity {
         self.core.index_manager.catalog_mutex.lockShared();
         defer self.core.index_manager.catalog_mutex.unlockShared();
         const cfg = self.core.index_manager.get(index_name) orelse return null;
@@ -53710,8 +53729,9 @@ pub const DB = struct {
 
     pub fn runVectorBlockMaintenanceForIdle(self: *DB) !usize {
         if (comptime storage_engine.enabled) return storage_engine.call("runVectorBlockMaintenanceForIdle", .{self});
+        if (!self.open_mode.allowsIndexWorkers() or self.core.discard_storage_writes) return 0;
         const result = try self.publishVectorBlockBasesOnlineReported(.{});
-        if (self.open_mode == .writer and !result.busy and self.core.index_manager.protection.protectsIndexWals()) {
+        if (!result.busy and self.core.index_manager.protection.protectsIndexWals()) {
             var lease = self.tryAcquireIndexCatalogReadLease() orelse return result.published;
             defer lease.release();
             try self.core.index_manager.publishIdleWalBoundaries(self.core.apply_mutex);
@@ -122507,20 +122527,35 @@ test "db encrypted posting vector WAL close seals both native and imported sidec
     const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
     defer a.free(path);
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
-    try checkEncryptedPostingWalClose(&ring, true);
-    try checkEncryptedPostingWalClose(&ring, false);
+    try checkEncryptedPostingWalClose(&ring, .native);
+    try checkEncryptedPostingWalClose(&ring, .imported);
+    try checkEncryptedPostingWalClose(&ring, .external_replay);
+    try checkEncryptedPostingWalClose(&ring, .interrupted);
 }
 
-fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig").Keyring, authoritative: bool) !void {
+fn checkEncryptedPostingWalClose(
+    ring: *@import("../../common/secret_keyring.zig").Keyring,
+    scenario: enum { native, imported, external_replay, interrupted },
+) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const frames = @import("../protected_vector_wal.zig");
     const posting = @import("../posting_segment_store.zig");
+    const authoritative = scenario == .native;
     var dir = try TestDirectory.init("posting-close");
     defer dir.cleanup();
     var primary = db_config.primary_lsm_options_default;
     primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "posting-close", .index_format = .graph };
-    var db = try DB.open(a, dir.path(), .{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false });
+    const options: OpenOptions = .{
+        .primary_backend = .{ .lsm = primary },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .open_mode = switch (scenario) {
+            .native, .imported => .writer,
+            .external_replay, .interrupted => .writer_no_replay,
+        },
+    };
+    var db = try DB.open(a, dir.path(), options);
     defer db.close();
     try db.core.index_manager.addAllNoBackfill(db.core.store, &.{.{
         .name = "profiles",
@@ -122537,6 +122572,19 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
     projection.generation += 1;
     try index.saveProjectionCheckpointMetadata(projection);
     const store = &index.experimental_posting_write_store.?;
+    if (scenario == .external_replay) {
+        const before = store.checkpoint.?.wal_committed_bytes;
+        const tip = store.wal_committed_bytes;
+        try std.testing.expect(tip > before);
+        _ = try db.runVectorBlockMaintenanceForIdle();
+        try std.testing.expectEqual(before, store.checkpoint.?.wal_committed_bytes);
+        _ = try db.runVectorBlockMaintenanceForIdle();
+        try std.testing.expectEqual(tip, store.checkpoint.?.wal_committed_bytes);
+        // Even after an idle publication, another same-sequence projection
+        // frame must be covered by the final drain.
+        projection.generation += 1;
+        try index.saveProjectionCheckpointMetadata(projection);
+    }
     var expected = store.checkpoint.?;
     try std.testing.expectEqual(@as(u64, 0), store.covered_source_sequence);
     try std.testing.expect(store.wal_committed_bytes > expected.wal_committed_bytes);
@@ -122548,6 +122596,15 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
     const marker = try std.fs.path.join(a, &.{ store.root_dir, posting.authority_name });
     defer a.free(marker);
 
+    const Inspect = struct {
+        fn expectCurrent(path: []const u8, key: anytype, checkpoint: anytype) !void {
+            const wire = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(checkpoint.encode().len + frames.manifest_overhead + 1));
+            defer std.testing.allocator.free(wire);
+            defer std.crypto.secureZero(u8, wire);
+            const plain = try frames.openControl(key, wire, frames.posting_manifest_magic);
+            try std.testing.expectEqualSlices(u8, &checkpoint.encode(), plain);
+        }
+    };
     if (authoritative) {
         // The backup pins the complete extent without advancing the live
         // writer's CURRENT. A second writer here would stale its close fence.
@@ -122556,36 +122613,55 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
         defer std.crypto.secureZero(u8, captured.current_bytes);
         const manifest = try frames.openControl(&scope, captured.current_bytes, frames.posting_manifest_magic);
         try std.testing.expectEqualSlices(u8, &expected.encode(), manifest);
-        const live = try std.Io.Dir.cwd().readFileAlloc(io, current, a, .limited(expected.encode().len + frames.manifest_overhead + 1));
-        defer a.free(live);
-        defer std.crypto.secureZero(u8, live);
-        try std.testing.expectEqualSlices(u8, &store.checkpoint.?.encode(), try frames.openControl(&scope, live, frames.posting_manifest_magic));
+        try Inspect.expectCurrent(current, &scope, store.checkpoint.?);
     }
 
-    // A busy publication is a failed close, not permission to release the
-    // writer. Retry on the same drained handle without another source write.
-    {
-        const manager = db.core.index_manager;
-        try std.testing.expect(manager.idle_wal_mu.tryLock());
-        defer if (db.close_workers_drained) manager.idle_wal_mu.unlock();
-        try std.testing.expectError(error.IndexApplyBusy, db.closeFallible());
-        try std.testing.expect(db.closed and db.close_workers_drained);
-        try std.testing.expect(store.checkpoint.?.wal_committed_bytes < expected.wal_committed_bytes);
+    if (scenario == .interrupted) {
+        const before = store.checkpoint.?;
+        // Preserve the durable frames but discard close-time publication.
+        try db.core.index_manager.syncAll(true);
+        try db.core.syncStore(true);
+        db.closeImmutableSnapshot();
+        try Inspect.expectCurrent(current, &scope, before);
+        {
+            var reader_options = options;
+            reader_options.open_mode = .query_readonly;
+            var observer = try DB.open(a, dir.path(), reader_options);
+            defer observer.close();
+            const sidecar = observer.core.index_manager.denseIndex("profiles").?.index;
+            try std.testing.expect(sidecar.experimentalPostingReadsEnabled());
+            try std.testing.expect(!sidecar.experimentalPostingWalAuthoritative());
+            try std.testing.expectEqual(0, try observer.runVectorBlockMaintenanceForIdle());
+        }
+        try Inspect.expectCurrent(current, &scope, before);
+        // No new mutation, replay, worker or idle tick on this voter.
+        var recovered = try DB.open(a, dir.path(), options);
+        defer recovered.close();
+        const sidecar = recovered.core.index_manager.denseIndex("profiles").?.index;
+        try std.testing.expect(sidecar.experimentalPostingReadsEnabled());
+        try std.testing.expect(!sidecar.experimentalPostingWalAuthoritative());
+        try Inspect.expectCurrent(current, &scope, expected);
+    } else {
+        // A busy publication is a failed close. Retry on the same drained
+        // handle without another source write.
+        {
+            const manager = db.core.index_manager;
+            try std.testing.expect(manager.idle_wal_mu.tryLock());
+            defer if (db.close_workers_drained) manager.idle_wal_mu.unlock();
+            try std.testing.expectError(error.IndexApplyBusy, db.closeFallible());
+            try std.testing.expect(db.closed and db.close_workers_drained);
+            try std.testing.expect(store.checkpoint.?.wal_committed_bytes < expected.wal_committed_bytes);
+        }
+        try db.closeFallible();
     }
 
-    // Inspect the closed generation directly. Reopening a writer here would
-    // recover and publish the old tail, hiding the missing close-time fence.
-    try db.closeFallible();
+    // Inspect the closed generation directly, without another writer open.
     if (authoritative) {
         try std.Io.Dir.cwd().access(io, marker, .{});
     } else {
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
     }
-    const wire = try std.Io.Dir.cwd().readFileAlloc(io, current, a, .limited(expected.encode().len + frames.manifest_overhead + 1));
-    defer a.free(wire);
-    defer std.crypto.secureZero(u8, wire);
-    const plain = try frames.openControl(&scope, wire, frames.posting_manifest_magic);
-    try std.testing.expectEqualSlices(u8, &expected.encode(), plain);
+    try Inspect.expectCurrent(current, &scope, expected);
 }
 
 test "db directory encryption splits primary data under an independent child key" {
@@ -172959,11 +173035,9 @@ test "db reverse graph probe rejects a deleted or replaced index incarnation" {
     try std.testing.expectError(error.IndexGenerationMismatch, db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, previous, null));
     try db.core.index_manager.markUnscopedRepairUnavailable("graph_idx");
     try std.testing.expectError(error.IndexRebuilding, db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, current, null));
-    try std.testing.expectError(error.IndexRebuilding, db.graphEdgesForInternalRead(alloc, .{
-        .index_name = @constCast("graph_idx"),
-        .key = @constCast("absent"),
-        .direction = .in,
-    }));
+    var probe = try @import("../../api/graph.zig").GraphEdgesRequest.init(alloc, "graph_idx", "absent", .in);
+    defer probe.deinit(alloc);
+    try std.testing.expectError(error.IndexRebuilding, db.graphEdgesForInternalRead(alloc, probe));
     db.core.index_manager.clearUnscopedRepairUnavailable("graph_idx");
     const incoming = try db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, current, null);
     defer alloc.free(incoming);
@@ -175131,23 +175205,10 @@ fn checkGraphEdgeOwner(comptime graph: type, comptime lite: bool) !void {
         \\{"relations":[{"type":"links","target":{"document_id":"doc:b"},"weight":2},{"type":"mentions","target":{"document_id":"doc:c"},"weight":3}]}
     }}, .sync_level = .enrichments });
     try db.runUntilIdle();
-    const access = algebraic_mod.ir.graphEdgeAccessPath("relations_graph");
-    var request = graph.GraphEdgesRequest{
-        .index_name = try alloc.dupe(u8, "relations_graph"),
-        .key = try alloc.dupe(u8, "doc:a"),
-        .direction = .out,
-        .tensor_access_path = .{
-            .owner = try alloc.dupe(u8, access.owner),
-            .layout = access.layout,
-            .fragments = try alloc.dupe(algebraic_mod.ir.TensorFragment, access.fragments),
-            .output_dims = try alloc.dupe(algebraic_mod.ir.Dimension, access.output_dims),
-            .law_ids = try alloc.dupe(@typeInfo(@TypeOf(access.law_ids)).pointer.child, access.law_ids),
-        },
-        .tensor_program = try graph.graphEdgesTensorProgramEnvelopeAlloc(alloc, "relations_graph"),
-        .max_edges = 2,
-        .max_owned_bytes = 4096,
-        .max_scanned_rows = 4,
-    };
+    var request = try graph.GraphEdgesRequest.init(alloc, "relations_graph", "doc:a", .out);
+    request.max_edges = 2;
+    request.max_owned_bytes = 4096;
+    request.max_scanned_rows = 4;
     defer request.deinit(alloc);
     const local = @import("../query.zig");
     const current = (try db.cypherGraphIndexIdentity(alloc, request.index_name)).?;
@@ -209624,6 +209685,65 @@ test "grouped sources production visibility retains its publication cut across l
     try std.testing.expect(runtime.stats().retrying);
 }
 
+test "db ordered timeline SQL range activation is a durable control without row time" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const vis = apply_receipts.visibility;
+    const tracking = @import("../range_protection.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    var directory = try TestDirectory.init("statement-range-activation");
+    defer directory.cleanup();
+    var primary = db_config.primary_lsm_options_default;
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "statement-range-activation", .index_format = .graph };
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = primary },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    };
+    const marker: types.BatchRequest = .{ .activate_range_tracking = true };
+    const position: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const initial = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        const base = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+        const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 42 };
+        var held = try db.core.store.beginStatementRead(&db, .retain);
+        defer held.abort();
+        try std.testing.expect(!try tracking.isActive(&held));
+        var mixed = marker;
+        mixed.deletes = &.{"x"};
+        try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineMutation(mixed, position, clock, true));
+        try db.applyOrderedTimelineMutation(marker, position, clock, true);
+        try db.applyOrderedTimelineMutation(marker, position, clock, true);
+        try std.testing.expect(!try tracking.isActive(&held));
+        break :blk base;
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try tracking.isActive(&read));
+    const current = try vis.Progress.load(&read, initial.owner);
+    try std.testing.expectEqual(position, current.position);
+    try std.testing.expectEqual(initial.last, current.last);
+    try std.testing.expectEqual(initial.closed, current.closed);
+}
+
 test "db ordered timeline grouped controls publish once inside the ordered prefix without assigning row time" {
     const a = std.testing.allocator;
     const vis = apply_receipts.visibility;
@@ -219740,12 +219860,9 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     // the active generation and the latest durable source membership.
     try db.addIndex(.{ .name = "derived_edges", .kind = .graph, .config_json = "{}" });
     const edge_generation = db.core.index_manager.coverageGenerationForIndex("derived_edges").?;
-    var edge_request: @import("../../api/graph.zig").GraphEdgesRequest = .{
-        .index_name = @constCast("derived_edges"),
-        .key = @constCast("doc:a"),
-        .direction = .out,
-        .artifact_scope = .{ .incarnation = edge_generation, .audience = scoped.recorded_context_audience.? },
-    };
+    var edge_request = try @import("../../api/graph.zig").GraphEdgesRequest.init(alloc, "derived_edges", "doc:a", .out);
+    defer edge_request.deinit(alloc);
+    edge_request.artifact_scope = .{ .incarnation = edge_generation, .audience = scoped.recorded_context_audience.? };
     try std.testing.expectError(error.Forbidden, db.graphEdgesForInternalRead(alloc, edge_request));
     const reverse_identity = db.core.index_manager.coverageIdentityForIndex("derived_edges").?;
     try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));

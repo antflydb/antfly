@@ -228,6 +228,42 @@ test "retained graph statement cut owns its physical root until the last fork an
         }
         try t.expectEqual(0, source.readers.load(.acquire));
         try t.expectEqual(0, copy.readers.load(.acquire));
+        // A graph statement may also hand the same primary to a typed row
+        // session, batch lookup or hierarchy reader. None can borrow the
+        // replacement copy's grants or substitute its physical files.
+        {
+            var fence = (try db.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+            defer fence.release();
+            var cut = try db.captureCypherSelectedSnapshot(a, &fence, &.{}, 1, .{});
+            var active = true;
+            defer if (active) cut.deinit();
+            fence.release();
+            const open_cypher = if (comptime std.mem.eql(u8, mode, "relational")) db_mod.DB.openCypherPinnedRelationalSession else db_mod.DB.openCypherPinnedDocumentSession;
+            try t.expectError(error.PreparedGenerationChanged, open_cypher(&alias, a, &cut, "", "", options));
+            try t.expectError(error.PreparedGenerationChanged, alias.getCypherPinnedDocuments(a, &cut, &.{"a"}, options));
+            try t.expectError(error.PreparedGenerationChanged, alias.cypherPinnedAdjacencyRoutes(a, &cut));
+            try t.expectError(error.PreparedGenerationChanged, alias.graphEdgesForCypherPinnedSnapshot(a, &cut, "_hierarchy", "a", &.{}, .out, null, .{ .max_edges = 8, .max_owned_bytes = 4096 }));
+            try t.expectEqual(0, copy.readers.load(.acquire));
+            const reader = try open_cypher(&db, a, &cut, "", "", options);
+            defer reader.deinit();
+            try t.expectEqual(1, source.readers.load(.acquire));
+            const gate = &db.local_execution.row_policy_gate;
+            try gate.beginPreparing(.disabled);
+            try t.expect(!gate.quiesced());
+            try t.expectError(error.RowPolicyCatalogChanged, db.getCypherPinnedDocuments(a, &cut, &.{"a"}, options));
+            try t.expectError(error.RowPolicyCatalogChanged, db.cypherPinnedAdjacencyRoutes(a, &cut));
+            cut.deinit();
+            active = false;
+            try t.expectEqual(1, source.readers.load(.acquire));
+            if (comptime std.mem.eql(u8, mode, "relational")) {
+                try t.expectError(error.RowPolicyCatalogChanged, reader.nextTypedPage(a, null, .{ .rows = 8 }));
+            } else {
+                try t.expectError(error.RowPolicyCatalogChanged, reader.next(a, 8));
+            }
+        }
+        try t.expect(db.local_execution.row_policy_gate.quiesced());
+        try t.expectEqual(0, source.readers.load(.acquire));
+        try t.expectEqual(0, copy.readers.load(.acquire));
     }
 }
 
@@ -298,11 +334,11 @@ test "retained graph statement cut gates encrypted owner probes on visibility, g
     const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
     _ = try database.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, T.tick(1), bounds);
     const identity = database.core.index_manager.coverageIdentityForIndex("g").?;
-    const request = @import("../../api/graph.zig").GraphEdgesRequest{
-        .index_name = @constCast("g"),
-        .key = @constCast("root"),
-        .direction = .out,
-    };
+    var request = try @import("../../api/graph.zig").GraphEdgesRequest.init(a, "g", "root", .out);
+    defer request.deinit(a);
+    var incomplete = request;
+    incomplete.tensor_program = null;
+    try std.testing.expectError(error.InvalidQueryRequest, database.graphEdgesForInternalRead(a, incomplete));
     {
         var result = try database.graphEdgesForInternalRead(a, request);
         defer result.deinit(a);
