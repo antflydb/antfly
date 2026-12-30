@@ -361,7 +361,10 @@ test "system catalog relation namespace transaction occupancy follows native wri
         var store = try ApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
         try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = "01010101010101010101010101010101".* });
-        const schema = "{\"version\":1,\"checks\":[{\"name\":\"shared\"}]}";
+        const schema =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
+            \\"checks":[{"name":"shared","column":"id","op":"gte","value":0}]}
+        ;
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = schema } });
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "other", .schema_json = schema } });
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "shared", .schema_json = "{\"version\":1}" } });
@@ -370,7 +373,11 @@ test "system catalog relation namespace transaction occupancy follows native wri
         try adoptRelationWriterForTest(&store, a, group);
         _ = try publishLiveRelationRootWithCoverageForTest(&store, a, group, .constraint_names);
         try verifyRelationRecoveryForTest(&store, a, group);
-        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = "{\"version\":2,\"checks\":[{\"name\":\"new_check\"}]}" } });
+        const updated =
+            \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
+            \\"checks":[{"name":"new_check","column":"id","op":"gte","value":0}]}
+        ;
+        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = updated } });
         try T.verify(&store);
     }
     {
@@ -699,10 +706,16 @@ test "system catalog relation namespace transaction bulk resolution requires a l
     defer store.deinit();
 
     const description: [256 * 1024]u8 = @splat('x');
-    var table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .requires_statement_timeline = true, .description = &description, .schema_json = "{\"version\":1,\"relational_indexes\":[{\"name\":\"old_idx\"}],\"checks\":[{\"name\":\"new_idx\"}]}" };
+    const schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
+        \\"checks":[{"name":"new_idx","column":"id","op":"gte","value":0}],"relational_indexes":[{"name":"old_idx","keys":[{"column":"id"}]}]}
+    ;
+    var table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .description = &description, .schema_json = schema };
+    try std.testing.expectEqual(table.requires_statement_timeline, try metadata_table_manager.freshDocumentTimeline(a, table));
     // Hosted name allocation requires a durable Raft cursor for its source
     // cut. Exercise production apply rather than a standalone-only fixture.
-    const initialize = try encodeTransitionCommand(a, .{ .initialize_metadata_incarnation = "01010101010101010101010101010101".* });
+    const incarnation = "01010101010101010101010101010101".*;
+    const initialize = try encodeTransitionCommand(a, .{ .initialize_metadata_incarnation = incarnation });
     defer a.free(initialize);
     const upsert = try encodeTransitionCommand(a, .{ .upsert_table = table });
     defer a.free(upsert);
@@ -723,6 +736,7 @@ test "system catalog relation namespace transaction bulk resolution requires a l
         allocation_epoch = names.relation_epoch.?;
         try std.testing.expectError(error.DeadlineExceeded, store.resolveSystemCatalogIdentitiesWithContext(a, group, allocation, .{ .deadline_ns = platform_time.monotonicNs() -| 1 }));
         try std.testing.expect(names.relation_names_only);
+        try std.testing.expect(names.relations[0] != null and names.relations[1] != null);
         try std.testing.expectEqual(relation_names.Kind.table, names.relations[0].?.owner.kind);
         try std.testing.expectEqual(relation_names.Kind.index, names.relations[1].?.owner.kind);
         // CHECK names are table-qualified memberships, not occupants of the
@@ -749,13 +763,15 @@ test "system catalog relation namespace transaction bulk resolution requires a l
         const plan: restore_staging.Plan = .{
             .id = @splat(8),
             .cohort_digest = @splat(9),
+            .expected_incarnation = incarnation,
             .targets = &.{.{
                 .source_table_id = 1,
-                .table = .{ .table_id = 11, .name = "hidden_restore", .schema_json = "{}" },
+                .table = .{ .table_id = 11, .name = "hidden_restore", .requires_statement_timeline = true, .schema_json = "{}" },
                 .ranges = &.{.{ .table_id = 11, .group_id = 701, .range_id = 701, .doc_identity_shard_id = 701, .doc_identity_range_id = 701, .start_key = "" }},
             }},
         };
         try plan.validate(a);
+        try plan.requireDistributedTimelines(a);
         const catalog_before = (try store.captureCatalogCursor(group)).revision;
         try Apply.command(&store, a, group, 3, .{ .id = plan.id, .action = .reserve, .plan = plan });
         var staged = (try store.loadRestoreStaging(a, group, plan.id)) orelse return error.MissingRestoreReservation;
@@ -816,7 +832,10 @@ test "system catalog relation namespace transaction bulk resolution requires a l
     var foreign_epoch = epoch;
     foreign_epoch.incarnation[0] ^= 1;
     try std.testing.expectError(error.CatalogGenerationChanged, store.resolveSystemCatalogIdentities(a, group, .{ .relations = &targets, .expected_relation_epoch = foreign_epoch }));
-    table.schema_json = "{\"version\":2,\"relational_indexes\":[{\"name\":\"new_idx\"}]}";
+    table.schema_json =
+        \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
+        \\"relational_indexes":[{"name":"new_idx","keys":[{"column":"id"}]}]}
+    ;
     try store.applyStandaloneCommand(group, .{ .upsert_table = table });
     {
         const resolved = try store.resolveSystemCatalogIdentities(a, group, .{ .relations = &targets });
