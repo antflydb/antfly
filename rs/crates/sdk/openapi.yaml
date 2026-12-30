@@ -30208,14 +30208,14 @@ components:
             generation remains available for inspection or guarded repair. Superseded means the configured
             producer changed or a newer source revision replaced a pending model input. Unverified means
             a legacy target was reached without a matching receipt.
-        error_code:
-          type: string
-          description: Terminal error for this accepted sequence when status is failed. Worker diagnostics
-            can refer to other requests.
         worker:
           $ref: '#/components/schemas/DocumentArtifactReprocessWorker'
         last_retry:
           $ref: '#/components/schemas/DocumentArtifactReprocessRetry'
+        error_code:
+          type: string
+          description: Terminal error for this accepted sequence when status is failed. Worker diagnostics
+            can refer to other requests.
     DocumentArtifactReprocessRetry:
       type: object
       description: Most recent durable deferral for this accepted extraction attempt, retained independently

@@ -10013,10 +10013,10 @@ export interface components {
              * @enum {string}
              */
             status: "pending" | "published" | "superseded" | "unverified" | "failed";
-            /** @description Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests. */
-            error_code?: string;
             worker?: components["schemas"]["DocumentArtifactReprocessWorker"];
             last_retry?: components["schemas"]["DocumentArtifactReprocessRetry"];
+            /** @description Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests. */
+            error_code?: string;
         };
         /** @description Most recent durable deferral for this accepted extraction attempt, retained independently of publication status. This is a historical observation and does not imply the attempt is still waiting. */
         DocumentArtifactReprocessRetry: {

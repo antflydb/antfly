@@ -31,22 +31,22 @@ class DocumentArtifactReprocessStatus:
                 a matching receipt.
             accepted_sequence (int | Unset): Replay sequence committed with the request in the accepting shard, when
                 available.
-            error_code (str | Unset): Terminal error for this accepted sequence when status is failed. Worker diagnostics
-                can refer to other requests.
             worker (DocumentArtifactReprocessWorker | Unset): Sample of the owning shard's enrichment worker, when present.
                 The worker services multiple documents and producers. Sequence values use the shard's enrichment replay sequence
                 space.
             last_retry (DocumentArtifactReprocessRetry | Unset): Most recent durable deferral for this accepted extraction
                 attempt, retained independently of publication status. This is a historical observation and does not imply the
                 attempt is still waiting.
+            error_code (str | Unset): Terminal error for this accepted sequence when status is failed. Worker diagnostics
+                can refer to other requests.
     """
 
     requested_generation: int
     status: DocumentArtifactReprocessStatusStatus
     accepted_sequence: int | Unset = UNSET
-    error_code: str | Unset = UNSET
     worker: DocumentArtifactReprocessWorker | Unset = UNSET
     last_retry: DocumentArtifactReprocessRetry | Unset = UNSET
+    error_code: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -56,8 +56,6 @@ class DocumentArtifactReprocessStatus:
 
         accepted_sequence = self.accepted_sequence
 
-        error_code = self.error_code
-
         worker: dict[str, Any] | Unset = UNSET
         if not isinstance(self.worker, Unset):
             worker = self.worker.to_dict()
@@ -65,6 +63,8 @@ class DocumentArtifactReprocessStatus:
         last_retry: dict[str, Any] | Unset = UNSET
         if not isinstance(self.last_retry, Unset):
             last_retry = self.last_retry.to_dict()
+
+        error_code = self.error_code
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -76,12 +76,12 @@ class DocumentArtifactReprocessStatus:
         )
         if accepted_sequence is not UNSET:
             field_dict["accepted_sequence"] = accepted_sequence
-        if error_code is not UNSET:
-            field_dict["error_code"] = error_code
         if worker is not UNSET:
             field_dict["worker"] = worker
         if last_retry is not UNSET:
             field_dict["last_retry"] = last_retry
+        if error_code is not UNSET:
+            field_dict["error_code"] = error_code
 
         return field_dict
 
@@ -97,8 +97,6 @@ class DocumentArtifactReprocessStatus:
 
         accepted_sequence = d.pop("accepted_sequence", UNSET)
 
-        error_code = d.pop("error_code", UNSET)
-
         _worker = d.pop("worker", UNSET)
         worker: DocumentArtifactReprocessWorker | Unset
         if isinstance(_worker, Unset):
@@ -113,13 +111,15 @@ class DocumentArtifactReprocessStatus:
         else:
             last_retry = DocumentArtifactReprocessRetry.from_dict(_last_retry)
 
+        error_code = d.pop("error_code", UNSET)
+
         document_artifact_reprocess_status = cls(
             requested_generation=requested_generation,
             status=status,
             accepted_sequence=accepted_sequence,
-            error_code=error_code,
             worker=worker,
             last_retry=last_retry,
+            error_code=error_code,
         )
 
         document_artifact_reprocess_status.additional_properties = d
