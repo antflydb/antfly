@@ -334,7 +334,7 @@ pub const Parser = struct {
         }
     }
 
-    fn consumeNull(self: *Parser) bool {
+    pub fn consumeNull(self: *Parser) bool {
         if (!self.startsWith("null")) return false;
         self.pos += 4;
         return true;

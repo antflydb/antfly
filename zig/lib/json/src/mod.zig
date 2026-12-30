@@ -144,6 +144,11 @@ pub const valueAlloc = Stringify.valueAlloc;
 /// Opt-in response decoder for generated OpenAPI metadata. Unsupported
 /// schemas retain their generated std.json hooks and allocation behavior.
 pub const openApi = struct {
+    // Generated clients share response ownership and error handling across
+    // record types. Always pair the layout for T with storage for that T.
+    pub const RecordLayout = simd_typed.record.Layout;
+    pub const recordLayout = simd_typed.record.get;
+    pub const decodeOwnedRecord = simd_typed.decodeOwnedRecord;
     pub const supportsRecord = @import("record_layout.zig").supports;
 
     pub const parseFromSliceLeaky = simd_typed.parseRecordLeaky;

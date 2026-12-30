@@ -302,11 +302,48 @@ fn arenaPhases() !void {
     }
 }
 
+fn checkRecordResponse() !void {
+    const Row = struct { name: []const u8 };
+    const Response = @import("client").ApiResponse(Row);
+    const a = std.heap.page_allocator;
+    var input = "{\"name\":\"abc\"}".*;
+    var http = @import("httpx").Response.init(a, 201);
+    http.body = &input;
+    var created = try Response.fromResponse(a, &http);
+    defer created.deinit();
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("abc", created.data.?.value.name);
+    try std.testing.expectEqual(201, created.status_code);
+
+    http = .init(a, 205);
+    var empty = try Response.fromResponse(a, &http);
+    defer empty.deinit();
+    try std.testing.expect(empty.data == null and empty.err_body == null);
+
+    http = .init(a, 409);
+    http.body = try a.dupe(u8, "conflict");
+    http.body_owned = true;
+    var failed = try Response.fromResponse(a, &http);
+    defer failed.deinit();
+    try std.testing.expectEqualStrings("conflict", failed.err_body.?);
+    try std.testing.expect(failed.data == null and http.body == null);
+
+    http = .init(a, 200);
+    try std.testing.expectError(error.InvalidApiResponse, Response.fromResponse(a, &http));
+    http = .init(a, 200);
+    http.body = "{";
+    try std.testing.expectError(error.InvalidApiResponse, Response.fromResponse(a, &http));
+    http = .init(a, 200);
+    http.body = "{}";
+    try std.testing.expectError(error.OutOfMemory, Response.fromResponse(std.testing.failing_allocator, &http));
+}
+
 pub fn main() !void {
     @setEvalBranchQuota(12_000_000);
     if (sample == .populated) {
         const data = @import("populated.zig");
         if (reader == .handler or reader == .check) {
+            if (reader == .check) try checkRecordResponse();
             const server = @import("server").server;
             const transport = comptime [_]Case{
                 requestCase(server.parseQueryTableBody, data.query, true),

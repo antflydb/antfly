@@ -118,6 +118,18 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("allocations", failures[0])
         self.assertEqual("", output.getvalue())
 
+    def test_largest_generic_families(self):
+        labels = [
+            "0100 t _sort.block.block__anon_1",
+            "0110 t sort.block.block__anon_2",
+            "0130 t module.Generic(u32).foo",
+            "0140 t end",
+        ]
+        self.assertEqual(
+            {"sort.block.block": {"count": 2, "estimated_bytes": 48}},
+            attribute(labels, top=1),
+        )
+
     def test_text_ranges_exclude_data_and_final_symbol(self):
         labels = [
             "0100 t _types.openApiParseObjectFromValue__func_2",

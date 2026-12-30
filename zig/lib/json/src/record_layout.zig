@@ -143,7 +143,11 @@ fn eligible(comptime T: type, comptime primitive_only: bool) bool {
 fn adapter(comptime F: type) Reader {
     return struct {
         fn read(parser: *Parser, address: ?[*]u8) std.json.ParseError(std.json.Scanner)!void {
-            const value = try parser.readNested(F);
+            // Share the child decoder between nullable and required fields.
+            const value: F = if (@typeInfo(F) == .optional)
+                (if (parser.consumeNull()) null else try parser.readNested(@typeInfo(F).optional.child))
+            else
+                try parser.readNested(F);
             if (@sizeOf(F) == 0) return;
             if (address) |ptr| {
                 const field: *F = @ptrCast(@alignCast(ptr));

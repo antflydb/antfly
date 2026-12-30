@@ -17,6 +17,7 @@ on:
       - 'zig/lib/openapi/src/codegen_client.zig'
       - 'zig/lib/openapi/src/codegen_server.zig'
       - 'zig/lib/openapi/src/client_helpers.zig.txt'
+      - 'zig/lib/openapi/src/client_record_response.zig.txt'
       - 'zig/lib/openapi/src/object_reader.zig.txt'
       - 'zig/lib/openapi/src/object_writer.zig.txt'
       - 'zig/lib/openapi/src/object_value_reader.zig.txt'

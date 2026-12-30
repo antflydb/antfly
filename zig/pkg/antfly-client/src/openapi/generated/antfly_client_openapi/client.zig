@@ -47,6 +47,17 @@ noinline fn openApiNegotiatedBytes(allocator: std.mem.Allocator, resp: *httpx.Re
     return .{ try resp.takeBodyAlloc(allocator), owned_type };
 }
 
+// Record fields borrow nothing from the HTTP response after decoding.
+noinline fn openApiRecordResponse(comptime api: type, allocator: std.mem.Allocator, resp: *httpx.Response, layout: *const api.RecordLayout, dest: [*]u8) !struct { arena: ?*std.heap.ArenaAllocator = null, failure: ?[]const u8 = null } {
+    defer resp.deinit();
+    const body = try openApiBody(allocator, resp);
+    const input = body.json orelse return .{ .failure = body.failure };
+    const arena = api.decodeOwnedRecord(layout, dest, allocator, input, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
+    };
+    return .{ .arena = arena };
+}
+
 pub fn ApiResponse(comptime T: type) type {
     return struct {
         status_code: u16,
@@ -66,6 +77,13 @@ pub fn ApiResponse(comptime T: type) type {
         }
 
         pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {
+            if (comptime @hasDecl(response_json, "recordLayout") and response_json.supportsRecord(T)) {
+                const code = resp.status.code;
+                var parsed: std.json.Parsed(T) = undefined;
+                const result = try openApiRecordResponse(response_json, allocator, resp, response_json.recordLayout(T), @ptrCast(&parsed.value));
+                parsed.arena = result.arena orelse return .{ .status_code = code, .allocator = allocator, .err_body = result.failure };
+                return .{ .status_code = code, .allocator = allocator, .data = parsed };
+            }
             defer resp.deinit();
             const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {
                 const other = try openApiBody(allocator, resp);

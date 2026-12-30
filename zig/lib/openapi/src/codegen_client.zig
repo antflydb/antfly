@@ -39,6 +39,10 @@ pub const ClientGenerator = struct {
     pub fn generate(self: *ClientGenerator, doc: *const types.OpenApiDoc) !void {
         try self.w.raw(@embedFile("client_helpers.zig.txt"));
         try self.w.blank();
+        if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.raw(@embedFile("client_record_response.zig.txt"));
+            try self.w.blank();
+        }
         // ApiResponse wrapper
         try self.generateApiResponse();
         try self.w.blank();
@@ -148,6 +152,17 @@ pub const ClientGenerator = struct {
 
         try self.w.line("pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {{", .{});
         self.w.indent();
+        if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.line("if (comptime @hasDecl(response_json, \"recordLayout\") and response_json.supportsRecord(T)) {{", .{});
+            self.w.indent();
+            try self.w.line("const code = resp.status.code;", .{});
+            try self.w.line("var parsed: std.json.Parsed(T) = undefined;", .{});
+            try self.w.line("const result = try openApiRecordResponse(response_json, allocator, resp, response_json.recordLayout(T), @ptrCast(&parsed.value));", .{});
+            try self.w.line("parsed.arena = result.arena orelse return .{{ .status_code = code, .allocator = allocator, .err_body = result.failure }};", .{});
+            try self.w.line("return .{{ .status_code = code, .allocator = allocator, .data = parsed }};", .{});
+            self.w.dedent();
+            try self.w.line("}}", .{});
+        }
         try self.w.line("defer resp.deinit();", .{});
         try self.w.line("const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {{", .{});
         self.w.indent();
