@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise encrypted backup and signed restore using local distribution artifacts."""
+"""Exercise encrypted backup and signed restore with local packages and optional released readers."""
 
 import argparse
 import json
@@ -36,6 +36,11 @@ MATRIX = {
     }
 }
 CLIENTS = {"zig-cli", "go-module", "python-wheel", "npm-esm", "npm-cjs", "rust-crate"}
+
+RELEASE_READS = {
+    "jobs-and-documents": ["read-completed-restore-job", "read-cold-document-version"],
+    "documents": ["read-cold-document-version"],
+}
 
 
 def run(command, cwd, **options):
@@ -151,7 +156,7 @@ def build_rust(root: Path, output: Path):
     return archive, binary
 
 
-def verify_replays(report):
+def verify_replays(report, *, released_reads=None):
     cases, timings = local.verify_results(report, MATRIX)
     (case,) = ET.parse(report).iter("testcase")
     for action in ("restore", "backup", "admission"):
@@ -164,10 +169,30 @@ def verify_replays(report):
             raise ValueError(
                 f"incomplete or repeated packaged {action} clients: {observed}"
             )
+    observers = [
+        p.get("value")
+        for p in case.findall("./properties/property")
+        if p.get("name") == "released_python_cold_read"
+    ]
+    expected = (
+        {f"{released_reads}/{client}" for client in CLIENTS}
+        if released_reads
+        else set()
+    )
+    if set(observers) != expected or len(observers) != len(expected):
+        raise ValueError(
+            "unexpected, missing or repeated released Python SDK cold reads"
+        )
     return cases, timings
 
 
-def qualify(binary, library):
+def qualify(binary, library, *, released_python=None, released_reads=None):
+    if released_python:
+        released_reads = released_reads or "jobs-and-documents"
+        if released_reads not in RELEASE_READS:
+            raise ValueError("invalid released Python read selection")
+    elif released_reads is not None:
+        raise ValueError("a released reader requires a pinned wheel")
     tools = {
         "antfly": binary.resolve(strict=True),
         "libcrypto": local.manifest_library(library),
@@ -181,6 +206,16 @@ def qualify(binary, library):
     started = datetime.now(UTC)
     with tempfile.TemporaryDirectory(prefix="sdk-replay-", dir=local.OUT) as directory:
         stage = Path(directory)
+        if released_python:
+            dest = stage / "released-python"
+            dest.mkdir()
+            wheel, consumer = python_restore_package.build(
+                local.ROOT, dest, release=released_python
+            )
+            tools["released_python_wheel"] = wheel
+            tools["released_python_consumer"] = consumer
+            env["ANTFLY_RESTORE_RELEASED_PYTHON"] = released_python.version
+            env["ANTFLY_RESTORE_RELEASED_READS"] = released_reads
         for name, build in (
             ("go", go_restore_package.build),
             ("python", python_restore_package.build),
@@ -193,6 +228,11 @@ def qualify(binary, library):
             tools[archive.name] = archive
             tools[name + ("_lock" if name == "node" else "_consumer")] = consumer
         builds = {name: local.fingerprint(path) for name, path in tools.items()}
+        if (
+            released_python
+            and builds["released_python_wheel"][1] != released_python.sha256
+        ):
+            raise ValueError("released SDK wheel changed before qualification")
         env["ANTFLY_RESTORE_SDK_PACKAGES"] = str(stage)
         report = stage / "results.xml"
         (selector,) = local.expected_cases(MATRIX)
@@ -213,8 +253,8 @@ def qualify(binary, library):
             local.E2E,
             env=env,
         )
-        cases, timings = verify_replays(report)
-        return {
+        cases, timings = verify_replays(report, released_reads=released_reads)
+        result = {
             **local.report_run(
                 "local-loopback/packaged-signed-restore",
                 tools,
@@ -230,16 +270,51 @@ def qualify(binary, library):
                 "signed-restore-admission",
             ],
         }
+        if released_python:
+            result["released_python"] = {
+                "source": "caller-pinned-wheel",
+                "version": released_python.version,
+                "sha256": released_python.sha256,
+                "operations": RELEASE_READS[released_reads],
+                "writers": sorted(CLIENTS),
+            }
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=local.OUT / "bin/antfly")
     parser.add_argument("--openssl-library", type=Path, required=True)
-    args = parser.parse_args()
-    print(
-        json.dumps(qualify(args.binary, args.openssl_library), sort_keys=True, indent=2)
+    parser.add_argument(
+        "--released-python-wheel",
+        type=Path,
+        help="Also read the completed jobs and restored rows with this previously released SDK wheel",
     )
+    parser.add_argument(
+        "--released-python-sha256", help="Trusted release digest of the supplied wheel"
+    )
+    parser.add_argument(
+        "--released-python-reads",
+        choices=RELEASE_READS,
+        help="Default to jobs-and-documents. Use documents for a reader predating the durable result enum.",
+    )
+    args = parser.parse_args()
+    if args.released_python_reads and not args.released_python_wheel:
+        parser.error("--released-python-reads requires --released-python-wheel")
+    if (args.released_python_wheel is None) != (args.released_python_sha256 is None):
+        parser.error("supply both --released-python-wheel and --released-python-sha256")
+    release = None
+    if args.released_python_wheel is not None:
+        release = python_restore_package.ReleasedWheel.pinned(
+            args.released_python_wheel, args.released_python_sha256
+        )
+    result = qualify(
+        args.binary,
+        args.openssl_library,
+        released_python=release,
+        released_reads=args.released_python_reads,
+    )
+    print(json.dumps(result, sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":

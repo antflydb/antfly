@@ -3602,6 +3602,85 @@ def _cli_restore(cluster, env, name, request, key):
     return result.stdout
 
 
+def _check_sdk_restore_identity(client, observation, completed):
+    for field in (
+        "job_id",
+        "phase",
+        "backup_id",
+        "idempotency_key",
+        "destination_primary_key_policy_id",
+        "native_manifest_sha256",
+        "manifest_policy_generation",
+        "manifest_repository_id",
+        "manifest_mldsa_key_sha256",
+        "manifest_slhdsa_key_sha256",
+    ):
+        assert observation[field] == completed[field], (client, field)
+
+
+def _check_released_python_reader(
+    cluster, packages, release, reads, client, destination, finished, value, version
+):
+    # 0.3.1 can read cold rows but rejects the durable result enum.
+    # Never retry a failed job decode as a documents-only qualification.
+    assert reads in ("jobs-and-documents", "documents")
+    reader = """
+import json, sys
+from importlib.metadata import version
+import httpx
+from antfly.client_generated.client import AuthenticatedClient
+from antfly.client_generated.api.data_operations import lookup_key
+p = json.load(sys.stdin)
+if version("antfly-sdk") != p["release"]:
+    raise RuntimeError("unexpected released reader version")
+try:
+    with AuthenticatedClient(base_url=p["url"].removesuffix("/db/v1"),
+                             token=p["authorization"], prefix="",
+                             timeout=httpx.Timeout(8), httpx_args={"trust_env": False}) as sdk:
+        job = None
+        if p["jobs"]:
+            from antfly.client_generated.api.cluster_management import get_restore_job
+            job = get_restore_job.sync_detailed(p["job_id"], client=sdk)
+        row = lookup_key.sync_detailed(p["table"], "account", client=sdk)
+except httpx.TransportError:
+    print("null")
+else:
+    codes = [row.status_code] + ([job.status_code] if job is not None else [])
+    if 503 in codes:
+        print("null")
+    elif any(code != 200 for code in codes):
+        raise RuntimeError(f"unexpected restore status codes {codes}")
+    else:
+        print(json.dumps({"job": job.parsed.to_dict() if job is not None else None, "row": row.parsed.to_dict(),
+                          "version": int(row.headers["X-Antfly-Version"])}))
+"""
+    probe = (
+        "released-python",
+        Path(packages) / "released-python",
+        ["venv/bin/python", "-I", "-c", reader],
+    )
+
+    def read():
+        base_url, _ = _sdk_endpoint(cluster)
+        return json.loads(
+            _run_sdk_probe(
+                probe,
+                base_url,
+                destination,
+                release=release,
+                jobs=reads == "jobs-and-documents",
+                job_id=finished["job_id"],
+            )
+        )
+
+    observed = wait_until(read, timeout_s=60)
+    assert observed is not None, client
+    if reads == "jobs-and-documents":
+        _check_sdk_restore_identity(client, observed["job"], finished)
+    assert observed["row"] == {"secret": value}, client
+    assert observed["version"] == version, client
+
+
 def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
     """The source ref is gone. Only replay of the same durable admission can succeed."""
     base_url, env = _sdk_endpoint(cluster)
@@ -3609,23 +3688,7 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
     packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
 
     def check_job(client, output):
-        replay = json.loads(output)
-        for field in (
-            "job_id",
-            "phase",
-            "backup_id",
-            "idempotency_key",
-            "destination_primary_key_policy_id",
-            "native_manifest_sha256",
-        ):
-            assert replay[field] == completed[field], (client, field, replay[field])
-        for field in (
-            "manifest_policy_generation",
-            "manifest_repository_id",
-            "manifest_mldsa_key_sha256",
-            "manifest_slhdsa_key_sha256",
-        ):
-            assert replay[field] == completed[field], (client, field)
+        _check_sdk_restore_identity(client, json.loads(output), completed)
         if packages:
             record_property("packaged_restore_client", client)
 
@@ -4994,6 +5057,7 @@ def test_native_encrypted_document_lifecycle(
             # the source name has been reused for a different table and row.
             jobs = {completed_job["job_id"]}
             destinations = {}
+            completed_by_writer = {}
             for backup_id, writer in writers.items():
                 client = writer if writer == "zig-cli" else writer[0]
                 destination = "recovered_" + client.replace("-", "_")
@@ -5053,6 +5117,7 @@ def test_native_encrypted_document_lifecycle(
                     timeout_s=15,
                 )
                 destinations[client] = destination
+                completed_by_writer[client] = finished
 
             def scan_stopped_replicas():
                 for group in groups:
@@ -5101,6 +5166,20 @@ def test_native_encrypted_document_lifecycle(
                     cluster.debug_logs()
                 )
                 record_property("packaged_admission_client", client)
+                if release := os.environ.get("ANTFLY_RESTORE_RELEASED_PYTHON"):
+                    reads = os.environ["ANTFLY_RESTORE_RELEASED_READS"]
+                    _check_released_python_reader(
+                        cluster,
+                        packages,
+                        release,
+                        reads,
+                        client,
+                        destination,
+                        completed_by_writer[client],
+                        private_value,
+                        source_version,
+                    )
+                    record_property("released_python_cold_read", f"{reads}/{client}")
 
 
 def _cohort_batch_connection_reused(lines):

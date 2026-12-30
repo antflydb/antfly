@@ -3595,6 +3595,38 @@ timeouts during recovery. The scenario took 214.54 seconds including
 cluster setup and teardown, excluding packaging. This drill does not
 publish packages or verify registry downloads.
 
+#### Read cold restores with a released Python SDK
+
+Use a trusted, previously downloaded Python SDK wheel and its independently
+recorded release digest. The runner checks the package name, stable version,
+digest and installed modules. Its separate reader environment requires an
+installed Python interpreter and cached wheels for the hash-locked SDK
+dependencies. It runs offline. Keep the same CLI, OpenSSL and local package
+prerequisites as above.
+
+```sh
+PYTHONPATH=scripts uv run --project zig/e2e/antfly --extra lake \
+  python -m recovery.sdk_packages \
+  --binary zig/zig-out/bin/antfly \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
+  --released-python-wheel "$ANTFLY_RELEASED_WHEEL" \
+  --released-python-sha256 "$ANTFLY_RELEASED_WHEEL_SHA256" \
+  > zig/zig-out/sdk-released-reader.json
+```
+
+The six local clients still own backup, replay and admission. After a cold
+restart the additional reader checks every restored document and its exact
+version, plus each completed job's identity, destination policy and manifest
+evidence. The report lists the supplied reader, its digest, verified
+operations and observed writers separately under `released_python`.
+
+For `antfly-sdk` 0.3.1 explicitly add `--released-python-reads documents`.
+Its [generated response enum](https://github.com/antflydb/antfly/blob/e53ea53ed8ff32742db4887eea5ebb4d6c9c1d9e/py/packages/sdk/src/antfly/client_generated/models/restore_job_result_durability.py)
+accepts only `pending` and rejects `durable` on completed jobs. This selection
+qualifies document reads and versions only. The default run fails if a
+reader cannot decode a completed job. Neither mode qualifies backup or
+restore submissions from the supplied wheel.
+
 The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator
 cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)
 and fresh clusters of three metadata and three data voters. In the data
