@@ -989,7 +989,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate truncate-rejoined test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_cross_shard_dag_survives_authority_loss graph-reparent test_graph 2
-        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_source_rejects_stale_activation_fences graph-fences test_graph 2
         ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1 ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_generated_dag_publication graph-publish test_graph 4
         # One public contract. Do not allow backend selection or a skip to
