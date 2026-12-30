@@ -43657,11 +43657,7 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
     }
     const planned_snapshot = runtimeMemorySnapshot(runtime);
     try std.testing.expect(planned_snapshot.last_frame_planned_compute_scope_count >= 1);
-    if (getenvBool("ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS")) {
-        try std.testing.expectEqual(@as(u64, 0), planned_snapshot.last_frame_planned_barrier_count);
-    } else {
-        try std.testing.expect(planned_snapshot.last_frame_planned_barrier_count >= 1);
-    }
+    try std.testing.expect(planned_snapshot.last_frame_planned_barrier_count >= 1);
 }
 
 test "metal native q4_0 paged gated block last row matches single row" {

@@ -2037,7 +2037,6 @@ typedef struct antfly_metal_decode_runtime {
     // subsequent frame controls never inherit a process-global cached flag.
     bool lighton_frame_policy_valid;
     bool lighton_frame_access_profile;
-    bool lighton_frame_barriers_disabled;
     uint64_t lighton_frame_policy_snapshots;
     BOOL lightonocr3_mpp_initialization_attempted;
     ANTFLY_METAL_PIPELINE_GROUP_11(ANTFLY_METAL_DECLARE_PIPELINE)
@@ -2536,7 +2535,6 @@ typedef struct antfly_metal_decode_runtime {
     // row-one operation family, so a speculative verify's rows equal the
     // one-row steps' (set by `set_row_invariant_kernels`).
     bool row_invariant_kernels;
-    bool parallel_row_kernels_forced;
     // Small uploads outside a frame are committed without a wait
     // (`antfly_metal_decode_runtime_set_unwaited_uploads`). Their command
     // buffers stay here until a later wait on this runtime has seen their
@@ -3292,11 +3290,8 @@ static int antfly_metal_prepared_uses_inherit_scopes(antfly_metal_decode_runtime
 // getenv calls cost the planned decode step about 0.3 ms of host time.
 static void antfly_metal_snapshot_lighton_frame_policy(antfly_metal_decode_runtime *runtime) {
     runtime->lighton_frame_policy_valid = true;
-    // Preserve these legacy switches' exact nonempty/nonzero semantics.
     const char *profile = getenv("ANTFLY_METAL_PLANNED_ACCESS_PROFILE");
     runtime->lighton_frame_access_profile = profile != NULL && profile[0] != '\0' && strcmp(profile, "0") != 0;
-    const char *disabled = getenv("ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS");
-    runtime->lighton_frame_barriers_disabled = disabled != NULL && disabled[0] != '\0' && strcmp(disabled, "0") != 0;
     runtime->lighton_frame_policy_snapshots += 1;
 }
 
@@ -28358,10 +28353,6 @@ static bool antfly_metal_planned_compute_barriers_enabled(antfly_metal_decode_ru
     // Concurrent dispatch relies on range-tracked barriers for correctness, so
     // they cannot be disabled or suppressed in that mode.
     if (antfly_metal_concurrent_planned_dispatch_enabled(runtime)) return true;
-    const char *disabled = runtime != NULL && runtime->active_frame_cb != nil && runtime->lighton_frame_policy_valid
-        ? (runtime->lighton_frame_barriers_disabled ? "1" : "0")
-        : getenv("ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS");
-    if (disabled != NULL && disabled[0] != '\0' && strcmp(disabled, "0") != 0) return false;
     if (runtime != NULL && runtime->planned_compute_barrier_suppression_depth != 0) return false;
     return true;
 }
@@ -32417,7 +32408,7 @@ _Static_assert(ANTFLY_METAL_QUANT_ROW_GEMV_COUNT == sizeof(((antfly_metal_decode
 // (`antfly_metal_decode_runtime_set_parallel_row_kernels`), or the
 // measurement switch read at frame begin is on.
 static inline bool antfly_metal_parallel_row_kernels(const antfly_metal_decode_runtime *runtime) {
-    return runtime->parallel_row_kernels || runtime->parallel_row_kernels_forced;
+    return runtime->parallel_row_kernels;
 }
 
 // One row of F32 activations through a quantized matrix, one SIMD group per
@@ -84215,9 +84206,6 @@ static int antfly_metal_decode_runtime_begin_frame_internal(
     if (runtime == NULL) return -1;
     if (runtime->queue == nil) return -2;
     if (runtime->active_frame_cb != nil) return -3;
-    // ANTFLY_METAL_PARALLEL_ROW_KERNELS=1 gives every frame the parallel row
-    // kernels, to measure a decoder that has not moved onto plan frames.
-    runtime->parallel_row_kernels_forced = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_PARALLEL_ROW_KERNELS"));
     antfly_metal_decode_runtime_reset_a4b_concurrent_ffn_scope(runtime);
     if (runtime->submitted_frame_cb != nil && !runtime->submitted_frame_wait_deferred && !runtime->whisper_pipelined_frames && !antfly_metal_pipelined_decode_frame_enabled(runtime)) return -4;
     if (runtime->submitted_frame_cb != nil && !runtime->submitted_frame_wait_deferred && !runtime->whisper_pipelined_frames && runtime->pipelined_decode_frame_reported == 0) {
