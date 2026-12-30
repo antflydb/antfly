@@ -39244,7 +39244,9 @@ fn implementationTests() type {
                 .query = .{ .match = .{ .field = "body", .text = "hello" } },
                 .limit = 5,
             };
-            try std.testing.expectError(error.NotLeader, source.source().query(alloc, "docs", query, .read_index));
+            // Distributed queries normalize a rejected read barrier at the source
+            // boundary. The point lookup and local helpers retain NotLeader.
+            try std.testing.expectError(error.DistributedQueryUnavailable, source.source().query(alloc, "docs", query, .read_index));
             try std.testing.expectEqual(@as(usize, 1), reads.begins);
             var response = (try source.source().query(alloc, "docs", query, .stale)).?;
             defer response.deinit(alloc);
