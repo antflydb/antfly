@@ -44583,6 +44583,31 @@ pub const ApplyStore = struct {
     }
 
     pub fn resolveSystemCatalogIdentitiesWithContext(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !system_catalog.ResolvedMany {
+        var read = try self.captureCatalogIdentities(group_id, request, context);
+        defer read.deinit();
+        return read.resolve(alloc);
+    }
+
+    /// Borrow the request until resolution finishes. Capture under the
+    /// caller's durability barrier, then expand against only this native cut.
+    pub const CatalogIdentities = struct {
+        store: *ApplyStore,
+        group_id: u64,
+        txn: docstore.DocStore.Txn,
+        request: system_catalog.ResolveMany,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+
+        pub fn deinit(read: *@This()) void {
+            read.txn.abort();
+        }
+
+        pub fn resolve(read: *@This(), alloc: std.mem.Allocator) !system_catalog.ResolvedMany {
+            try read.context.ensureActive();
+            return read.store.resolveCatalogIdentitiesTxn(alloc, read.group_id, read.request, read.context, &read.txn);
+        }
+    };
+
+    pub fn captureCatalogIdentities(self: *ApplyStore, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !CatalogIdentities {
         try context.ensureActive();
         try request.validateStoragePolicyRequest();
         if (request.include_storage_policy_status and !context.row_policy_install_authority) return error.Forbidden;
@@ -44601,9 +44626,17 @@ pub const ApplyStore = struct {
             for (request.targets) |target| if (!std.mem.eql(u8, target.database, database)) return error.InvalidCatalogMutation;
         }
         for (request.relations) |target| try target.validate();
-        var txn = try self.beginObservedCatalogReadTxn(group_id, context.catalog_timing);
-        defer txn.abort();
-        const meta = try system_catalog_storage.readMeta(alloc, &txn, group_id);
+        return .{
+            .store = self,
+            .group_id = group_id,
+            .request = request,
+            .context = context,
+            .txn = try self.beginObservedCatalogReadTxn(group_id, context.catalog_timing),
+        };
+    }
+
+    fn resolveCatalogIdentitiesTxn(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext, txn: *docstore.DocStore.Txn) !system_catalog.ResolvedMany {
+        const meta = try system_catalog_storage.readMeta(alloc, txn, group_id);
         if (request.expected_revision) |expected| if (expected != meta.revision) {
             if (comptime @import("builtin").mode == .debug) {
                 const Once = struct {
@@ -44623,30 +44656,30 @@ pub const ApplyStore = struct {
             }
             for (request.sql_sources, resolved) |lookup, *entry| {
                 try context.ensureActive();
-                entry.* = try self.resolveSqlSourceTxn(alloc, &txn, group_id, meta, lookup, request.include_query_definitions);
+                entry.* = try self.resolveSqlSourceTxn(alloc, txn, group_id, meta, lookup, request.include_query_definitions);
                 initialized_sources += 1;
             }
-            const epoch: ?relation_reconciliation.Epoch = relationSourceEpochTxn(&txn, group_id) catch |err| switch (err) {
+            const epoch: ?relation_reconciliation.Epoch = relationSourceEpochTxn(txn, group_id) catch |err| switch (err) {
                 error.CatalogSourceUntracked => null,
                 else => return err,
             };
             var result: system_catalog.ResolvedMany = .{ .revision = meta.revision, .tables = &.{}, .relation_epoch = epoch, .sql_sources = resolved, .sql_sources_resolved = true };
-            try self.captureResolvedSqlAuthority(alloc, &txn, group_id, &result, request, context);
+            try self.captureResolvedSqlAuthority(alloc, txn, group_id, &result, request, context);
             return result;
         }
         if (request.name_allocation and request.relations.len != 0 and
-            (try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(&txn, group_id)) == null)
-            return self.resolveAllocationNamesTxn(alloc, &txn, group_id, meta.revision, request, context);
+            (try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(txn, group_id)) == null)
+            return self.resolveAllocationNamesTxn(alloc, txn, group_id, meta.revision, request, context);
         // One root and one source cut for the whole batch. An unpublished or
         // stale registry cannot attest absence, even for a missing namespace.
         var live = if (request.relations.len != 0)
-            (try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(&txn, group_id)) orelse return error.CatalogPublicationProofPending
+            (try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(txn, group_id)) orelse return error.CatalogPublicationProofPending
         else
             null;
-        if (live) |value| if (!value.root.epoch.eql(try relationSourceEpochTxn(&txn, group_id))) return error.CatalogGenerationChanged;
+        if (live) |value| if (!value.root.epoch.eql(try relationSourceEpochTxn(txn, group_id))) return error.CatalogGenerationChanged;
         if (request.expected_relation_epoch) |expected| if (!live.?.root.epoch.eql(expected)) return error.CatalogGenerationChanged;
         const source_epoch = if (request.include_source_epoch)
-            relationSourceEpochTxn(&txn, group_id) catch |err| switch (err) {
+            relationSourceEpochTxn(txn, group_id) catch |err| switch (err) {
                 error.CatalogSourceUntracked, error.InvalidMetadataIncarnation => null,
                 else => return err,
             }
@@ -44662,17 +44695,17 @@ pub const ApplyStore = struct {
                 try context.ensureActive();
                 if (!same_catalog) {
                     if (binding.target) |target| {
-                        const row = (try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, alloc, &txn, group_id, target)) orelse return error.CatalogGenerationChanged;
+                        const row = (try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, target)) orelse return error.CatalogGenerationChanged;
                         defer row.deinit(alloc);
                         if (row.table_id != binding.id or !std.mem.eql(u8, row.name, binding.physical)) return error.CatalogGenerationChanged;
                         var buf: [160]u8 = undefined;
                         const projection = try borrowTableProjection(try txn.get(try tableKeyForGroup(&buf, group_id, row.table_id)), .schema);
                         if (try @import("../../api/tables.zig").schemaVersionAlloc(alloc, projection.query_definition.?.schema_json) != binding.version) return error.CatalogGenerationChanged;
                     } else {
-                        if (!try system_catalog_storage.graphRevisionMatches(alloc, &txn, group_id, binding)) return error.CatalogGenerationChanged;
+                        if (!try system_catalog_storage.graphRevisionMatches(alloc, txn, group_id, binding)) return error.CatalogGenerationChanged;
                     }
                 }
-                try system_catalog.CursorPolicies.observe(&hash, &protected, binding, if (binding.target != null) try self.policyStampTxn(alloc, &txn, group_id, binding.id) else null);
+                try system_catalog.CursorPolicies.observe(&hash, &protected, binding, if (binding.target != null) try self.policyStampTxn(alloc, txn, group_id, binding.id) else null);
             }
             return .{ .tables = &.{}, .revision = meta.revision, .source_epoch = source_epoch, .cursor_policies = .{ .protected = protected, .digest = digest: {
                 var digest: [32]u8 = undefined;
@@ -44687,26 +44720,26 @@ pub const ApplyStore = struct {
             alloc.free(tables);
         }
         for (request.targets, tables) |target, *table| {
-            table.* = try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, alloc, &txn, group_id, target);
+            table.* = try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, target);
             initialized += 1;
             if (std.mem.eql(u8, target.table, "tenant_grants") and std.mem.eql(u8, target.database, "default") and
                 std.mem.eql(u8, target.namespace, "public")) if (table.*) |*identity|
             {
                 var buf: [160]u8 = undefined;
-                if (try stagingGet(&txn, try restoredVersionKey(&buf, group_id, identity.table_id))) |bytes| {
+                if (try stagingGet(txn, try restoredVersionKey(&buf, group_id, identity.table_id))) |bytes| {
                     if (bytes.len != 8) return error.InvalidRestoreStaging;
                     identity.restored_document_version = std.mem.readInt(u64, bytes[0..8], .little);
                 }
             };
             if (request.include_query_definitions) if (table.*) |*identity| {
-                try self.enrichResolvedSqlQueryTxn(alloc, &txn, group_id, identity);
+                try self.enrichResolvedSqlQueryTxn(alloc, txn, group_id, identity);
             } else if (request.sql_principal != null and request.publication_database == null) {
-                table.* = try resolveManagedSqlTableTxn(alloc, &txn, group_id, target);
+                table.* = try resolveManagedSqlTableTxn(alloc, txn, group_id, target);
             };
         }
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const view: system_catalog_storage.View = .{ .alloc = arena.allocator(), .txn = &txn, .group_id = group_id, .meta = meta };
+        const view: system_catalog_storage.View = .{ .alloc = arena.allocator(), .txn = txn, .group_id = group_id, .meta = meta };
         const publication_cut: ?system_catalog.PublicationCatalogCut = if (request.publication_database) |database| blk: {
             const resource = (try view.lookup(.database, 0, database)) orelse return error.DatabaseNotFound;
             var buffer: [160]u8 = undefined;
@@ -44736,7 +44769,7 @@ pub const ApplyStore = struct {
             alloc.free(relations);
         }
         for (request.relations, relations) |target, *slot| {
-            const namespace_id = (try resolveSystemCatalogNamespaceTxn(alloc, &txn, group_id, target.database, target.namespace)) orelse continue;
+            const namespace_id = (try resolveSystemCatalogNamespaceTxn(alloc, txn, group_id, target.database, target.namespace)) orelse continue;
             const owner = (try live.?.getClaim(.{ .namespace_id = namespace_id, .name = target.name })) orelse continue;
             var key_buf: [160]u8 = undefined;
             const bytes = txn.get(try tableKeyForGroup(&key_buf, group_id, owner.table_id)) catch |err| switch (err) {
@@ -44746,12 +44779,12 @@ pub const ApplyStore = struct {
             var table = try decodeTableIdentity(alloc, bytes);
             errdefer table.deinit(alloc);
             if (table.table_id != owner.table_id) return error.InvalidCatalogRecord;
-            var binding = try system_catalog_storage.getById(alloc, &txn, group_id, .table, owner.table_id);
+            var binding = try system_catalog_storage.getById(alloc, txn, group_id, .table, owner.table_id);
             defer if (binding) |*value| value.deinit();
             if (binding) |value| {
                 table.native_service = value.value.native_service;
                 table.logical_relation_id = value.value.sql_relation_id;
-                if (value.value.sql_relation_id != null) _ = try self.standbyRelationActivationTxn(&txn, group_id, topology_protocol.sql_table_triggers_version);
+                if (value.value.sql_relation_id != null) _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.sql_table_triggers_version);
             }
             const logical_name = if (binding) |value| blk: {
                 if (value.value.parent_id != namespace_id or !std.mem.eql(u8, value.value.storage_name, table.name)) return error.InvalidCatalogRecord;
@@ -44761,7 +44794,7 @@ pub const ApplyStore = struct {
                 break :blk table.name;
             };
             if (request.include_query_definitions) {
-                try self.enrichResolvedSqlQueryTxn(alloc, &txn, group_id, &table);
+                try self.enrichResolvedSqlQueryTxn(alloc, txn, group_id, &table);
                 const definition = table.query_definition orelse return error.InvalidCatalogRecord;
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.Blake3.hash(definition.schema_json, &digest, .{});
@@ -44793,28 +44826,28 @@ pub const ApplyStore = struct {
         @memset(statuses, null);
         if (request.include_storage_bindings) for (request.storage_names, storage_tables, 0..) |name, *slot, index| {
             try context.ensureActive();
-            slot.* = try self.getTableByNameResultTxn(system_catalog.ResolvedTable, alloc, &txn, group_id, name);
+            slot.* = try self.getTableByNameResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, name);
             if (slot.*) |*table| {
-                if (table.sql_persistence) |descriptor| _ = try self.requireReadySqlRelationTxn(&txn, group_id, descriptor);
-                var binding = try system_catalog_storage.getById(alloc, &txn, group_id, .table, table.table_id);
+                if (table.sql_persistence) |descriptor| _ = try self.requireReadySqlRelationTxn(txn, group_id, descriptor);
+                var binding = try system_catalog_storage.getById(alloc, txn, group_id, .table, table.table_id);
                 defer if (binding) |*value| value.deinit();
                 if (binding) |value| {
                     if (!std.mem.eql(u8, value.value.storage_name, table.name)) return error.InvalidCatalogRecord;
                     table.native_service = value.value.native_service;
                     table.logical_relation_id = value.value.sql_relation_id;
-                    if (value.value.sql_relation_id != null) _ = try self.standbyRelationActivationTxn(&txn, group_id, topology_protocol.sql_table_triggers_version);
+                    if (value.value.sql_relation_id != null) _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.sql_table_triggers_version);
                 }
                 // A reverse physical binding follows the same explicit query
                 // projection contract as target/name bindings. Identity-only
                 // callers retain the small original projection.
                 if (request.include_storage_policy_status) {
-                    statuses[index] = switch (try self.policyStampStateTxn(alloc, &txn, group_id, table.table_id)) {
+                    statuses[index] = switch (try self.policyStampStateTxn(alloc, txn, group_id, table.table_id)) {
                         .stamp => |stamp| try system_catalog.StoragePolicyStatus.observe(table.table_id, stamp),
                         .disable_pending => |stamp| pending: {
                             // Only an incomplete final owner ACK set is an
                             // ordinary denial. A stale work marker or a torn
                             // publication remains an error for the whole cut.
-                            var publication = (try system_catalog_storage.loadPolicyPublication(alloc, &txn, group_id, table.table_id)) orelse return error.RowPolicyCatalogChanged;
+                            var publication = (try system_catalog_storage.loadPolicyPublication(alloc, txn, group_id, table.table_id)) orelse return error.RowPolicyCatalogChanged;
                             defer publication.deinit();
                             if (!std.meta.eql(stamp, sql_policies.PublicationStamp.fromPublication(publication.value)) or
                                 !system_catalog_storage.policyPublicationNeedsWork(publication.value)) return error.RowPolicyCatalogChanged;
@@ -44823,17 +44856,17 @@ pub const ApplyStore = struct {
                     };
                 }
                 if (request.include_query_definitions or std.mem.indexOfScalar(u64, request.storage_definition_ids, table.table_id) != null) {
-                    try self.enrichResolvedSqlQueryTxn(alloc, &txn, group_id, table);
+                    try self.enrichResolvedSqlQueryTxn(alloc, txn, group_id, table);
                 }
             }
         };
         var result: system_catalog.ResolvedMany = .{ .revision = meta.revision, .tables = tables, .logical_names = names, .publication_cut = publication_cut, .source_epoch = source_epoch, .storage_tables = storage_tables, .storage_policy_status = statuses, .relation_epoch = if (live) |value| value.root.epoch else null, .relations = relations };
-        try self.captureResolvedSqlAuthority(alloc, &txn, group_id, &result, request, context);
+        try self.captureResolvedSqlAuthority(alloc, txn, group_id, &result, request, context);
         if (request.include_partition_families) {
             if (request.relations.len == 0 or !request.include_query_definitions or request.name_allocation) return error.InvalidCatalogMutation;
             var budget: PartitionReadBudget = .{};
             for (@constCast(result.relations)) |*entry| if (entry.*) |*relation|
-                try self.attachResolvedPartitionFamilyTxn(alloc, &txn, group_id, &relation.table, &budget, context);
+                try self.attachResolvedPartitionFamilyTxn(alloc, txn, group_id, &relation.table, &budget, context);
         }
         return result;
     }
@@ -63381,30 +63414,59 @@ pub const ApplyStore = struct {
     }
 
     pub fn resolverCatalogRead(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../resolver_catalog_read.zig").Request) ![]u8 {
-        const wire = @import("../resolver_catalog_read.zig");
+        var read = try self.captureResolverCatalog(group_id, input);
+        defer read.deinit();
+        return read.encode(alloc);
+    }
+
+    /// The request borrows its names and options for the lifetime of the read.
+    pub const ResolverCatalog = struct {
+        store: *ApplyStore,
+        group_id: u64,
+        txn: docstore.DocStore.Txn,
+        request: @import("../resolver_catalog_read.zig").Request,
+
+        pub fn deinit(read: *@This()) void {
+            read.txn.abort();
+        }
+
+        pub fn encode(read: *@This(), alloc: std.mem.Allocator) ![]u8 {
+            return read.store.resolverCatalogReadTxn(alloc, read.group_id, read.request, &read.txn);
+        }
+    };
+
+    pub fn captureResolverCatalog(self: *ApplyStore, group_id: u64, input: @import("../resolver_catalog_read.zig").Request) !ResolverCatalog {
         if (input.cold_only and (!input.compact_consumers or input.mode != .consumers)) return error.InvalidResolverCurationRequest;
         if (input.consumer_limit > 256 or (input.consumer_limit != 0 and (!input.compact_consumers or input.mode != .consumers))) return error.InvalidResolverCurationRequest;
         if ((input.expected_query_fingerprint != null or input.compact_query) and !input.policy_descriptors) return error.InvalidResolverCurationRequest;
         if (input.table_name.len == 0 or input.table_name.len > 4096 or input.key.len > 16384) return error.InvalidResolverCurationRequest;
+        return .{
+            .store = self,
+            .group_id = group_id,
+            .request = input,
+            .txn = try self.beginQueryCatalogReadTxn(group_id),
+        };
+    }
+
+    fn resolverCatalogReadTxn(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../resolver_catalog_read.zig").Request, txn: *docstore.DocStore.Txn) ![]u8 {
+        const wire = @import("../resolver_catalog_read.zig");
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var txn = try self.beginQueryCatalogReadTxn(group_id);
-        defer txn.abort();
         var revision_buf: [160]u8 = undefined;
-        const raw_revision = (if (input.standalone) try standaloneProjectionRevisionBytesTxn(&txn) else try stagingGet(&txn, try catalogRevisionKeyForGroup(&revision_buf, group_id))) orelse &@as([8]u8, @splat(0));
+        const raw_revision = (if (input.standalone) try standaloneProjectionRevisionBytesTxn(txn) else try stagingGet(txn, try catalogRevisionKeyForGroup(&revision_buf, group_id))) orelse &@as([8]u8, @splat(0));
         if (raw_revision.len != 8) return error.InvalidCatalogRecord;
         const revision = std.mem.readInt(u64, raw_revision[0..8], .little);
         if (input.expected_revision) |expected| if (expected != revision) return error.CatalogGenerationChanged;
         if (input.identity_only) {
             if (input.mode != .table or input.cursor != null or input.routing_siblings) return error.InvalidResolverCurationRequest;
-            try requireDerivedCatalogIndexesTxn(&txn, group_id);
+            try requireDerivedCatalogIndexesTxn(txn, group_id);
             var name_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
             const id_raw = txn.get(try tableNameIndexKey(&name_buf, group_id, input.table_name)) catch |err| return if (err == error.NotFound) error.TableNotFound else err;
             if (id_raw.len != 8) return error.InvalidDerivedCatalogIndex;
             const identity: system_catalog.ResolvedTable = .{ .table_id = std.mem.readInt(u64, id_raw[0..8], .little), .name = input.table_name };
             if (input.table_id != 0 and input.table_id != identity.table_id) return error.CatalogGenerationChanged;
-            const ids = try self.indexedTableRangeIdsTxn(a, &txn, group_id, identity.table_id);
+            const ids = try self.indexedTableRangeIdsTxn(a, txn, group_id, identity.table_id);
             const ranges = try a.alloc(metadata.RangeRecord, ids.len);
             for (ids, ranges) |id, *range| {
                 var buf: [160]u8 = undefined;
@@ -63416,38 +63478,38 @@ pub const ApplyStore = struct {
         const admission = if (compact) blk: {
             const id = if (input.table_id != 0) input.table_id else id: {
                 var name_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
-                const raw = (try stagingGet(&txn, try tableNameIndexKey(&name_buf, group_id, input.table_name))) orelse break :blk null;
+                const raw = (try stagingGet(txn, try tableNameIndexKey(&name_buf, group_id, input.table_name))) orelse break :blk null;
                 if (raw.len != 8) return error.InvalidDerivedCatalogIndex;
                 break :id std.mem.readInt(u64, raw[0..8], .little);
             };
-            const proof = (try readResolverAdmissionTxn(a, &txn, group_id, id)) orelse break :blk null;
+            const proof = (try readResolverAdmissionTxn(a, txn, group_id, id)) orelse break :blk null;
             break :blk if (proof.native) proof else null;
         } else null;
         const query_source: ?ResolverQuerySource = if (input.policy_descriptors) blk: {
             const id = if (input.table_id != 0) input.table_id else id: {
                 var name_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
-                const raw = (try stagingGet(&txn, try tableNameIndexKey(&name_buf, group_id, input.table_name))) orelse return error.TableNotFound;
+                const raw = (try stagingGet(txn, try tableNameIndexKey(&name_buf, group_id, input.table_name))) orelse return error.TableNotFound;
                 if (raw.len != 8) return error.InvalidDerivedCatalogIndex;
                 break :id std.mem.readInt(u64, raw[0..8], .little);
             };
-            const raw = (try stagingGet(&txn, try resolverQueryKey(a, group_id, id, "head"))) orelse break :blk null;
+            const raw = (try stagingGet(txn, try resolverQueryKey(a, group_id, id, "head"))) orelse break :blk null;
             const value = try std.json.parseFromSliceLeaky(ResolverQuerySource, a, raw, .{});
             if ((value.version != 1 and value.version != 2 and value.version != 3) or value.table_id != id) return error.InvalidCatalogRecord;
-            const stamp = (try stagingGet(&txn, try resolverSourceStampKey(a, group_id, id))) orelse break :blk null;
+            const stamp = (try stagingGet(txn, try resolverSourceStampKey(a, group_id, id))) orelse break :blk null;
             if (!std.mem.eql(u8, stamp, &value.stamp)) break :blk null;
             break :blk value;
         } else null;
         const table = if (query_source) |source| metadata.TableRecord{ .table_id = source.table_id, .name = source.name, .indexes_json = "{}" } else if (admission) |proof| resolverAdmissionTable(proof) else if (input.table_id != 0) blk: {
             var key_buf: [160]u8 = undefined;
-            break :blk try decodeTableRecord(a, (try stagingGet(&txn, try tableKeyForGroup(&key_buf, group_id, input.table_id))) orelse return error.TableNotFound);
-        } else (try self.getTableByNameTxn(a, &txn, group_id, input.table_name)) orelse return error.TableNotFound;
-        if (input.mode == .authority) return std.json.Stringify.valueAlloc(alloc, try self.resolverAuthorityViewTxn(a, &txn, group_id, table, input.authority orelse return error.InvalidResolverCurationRequest), .{});
+            break :blk try decodeTableRecord(a, (try stagingGet(txn, try tableKeyForGroup(&key_buf, group_id, input.table_id))) orelse return error.TableNotFound);
+        } else (try self.getTableByNameTxn(a, txn, group_id, input.table_name)) orelse return error.TableNotFound;
+        if (input.mode == .authority) return std.json.Stringify.valueAlloc(alloc, try self.resolverAuthorityViewTxn(a, txn, group_id, table, input.authority orelse return error.InvalidResolverCurationRequest), .{});
         var result: wire.Page = .{ .version = 1, .revision = revision, .table = table, .admission = if (input.authority_admission) admission else null };
         if (input.mode == .table) {
             if (input.cursor != null) return error.InvalidResolverCurationRequest;
             // Native authority is metadata-owned. Destination shard routing is
             // irrelevant; source progress obtains its own identity/range cut.
-            const ids: []const u64 = if (input.authority_admission and admission != null) &.{} else try self.indexedTableRangeIdsTxn(a, &txn, group_id, table.table_id);
+            const ids: []const u64 = if (input.authority_admission and admission != null) &.{} else try self.indexedTableRangeIdsTxn(a, txn, group_id, table.table_id);
             const ranges = try a.alloc(metadata.RangeRecord, ids.len);
             for (ids, ranges) |id, *range| {
                 var buf: [160]u8 = undefined;
@@ -63457,13 +63519,13 @@ pub const ApplyStore = struct {
             if (input.policy_descriptors) {
                 // The enrolled immutable profile directory can replace raw
                 // alias arrays on subsequent query-policy pages.
-                result.indexed = try resolverNamespaceReadReady(a, &txn, group_id);
+                result.indexed = try resolverNamespaceReadReady(a, txn, group_id);
                 const Descriptor = @import("antfly_local_sources").storage_db_catalog_resolver_catalog.ResolverConfig;
                 const compact_query = input.compact_query and result.indexed and if (query_source) |source| source.version == 3 else false;
                 const selected = if (query_source != null)
-                    try resolverQueryDescriptorsTxn(a, &txn, group_id, table.table_id, input, compact_query)
+                    try resolverQueryDescriptorsTxn(a, txn, group_id, table.table_id, input, compact_query)
                 else legacy: {
-                    const bindings = try resolverBindingIndexesTxn(a, &txn, group_id, table.table_id, table.indexes_json);
+                    const bindings = try resolverBindingIndexesTxn(a, txn, group_id, table.table_id, table.indexes_json);
                     break :legacy QueryDescriptors{ .configs = try a.dupe(Descriptor, try resolverConfigs(a, try std.json.parseFromSliceLeaky(std.json.Value, a, bindings, .{}))) };
                 };
                 const descriptors = selected.configs;
@@ -63483,11 +63545,11 @@ pub const ApplyStore = struct {
                 definition.indexes_json = "{}";
                 query_hash.update(&if (query_source) |source| source.schema else try @import("../resolver_authority.zig").schemaFingerprint(a, definition));
                 query_hash.update(&if (query_source) |source| source.stamp else try @import("../resolver_authority.zig").sourceDefinitionFingerprint(a, table.indexes_json));
-                if (try system_catalog_storage.getById(a, &txn, group_id, .table, table.table_id)) |binding| {
+                if (try system_catalog_storage.getById(a, txn, group_id, .table, table.table_id)) |binding| {
                     query_hash.update(&try @import("antfly_resolver").fingerprint(a, binding.value));
                 } else query_hash.update("legacy-source-binding");
                 var incarnation_buf: [160]u8 = undefined;
-                if (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&incarnation_buf, group_id))) |incarnation| query_hash.update(incarnation);
+                if (try stagingGet(txn, try metadataIncarnationKeyForGroup(&incarnation_buf, group_id))) |incarnation| query_hash.update(incarnation);
                 var query_heads: std.ArrayList(wire.QueryHead) = .empty;
                 var destinations: std.StringHashMapUnmanaged(?u64) = .empty;
                 var heads: std.StringHashMapUnmanaged(?@import("../resolver_authority.zig").records.Head) = .empty;
@@ -63500,11 +63562,11 @@ pub const ApplyStore = struct {
                         if (builtin.is_test) _ = test_query_destination_reads.fetchAdd(1, .monotonic);
                         // Resolve names at this same cut, even before background
                         // adoption has reached the source's compact binding.
-                        const target = try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, a, &txn, group_id, try system_catalog.Target.parse(cfg.table));
+                        const target = try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, a, txn, group_id, try system_catalog.Target.parse(cfg.table));
                         destination.value_ptr.* = if (target) |value| value.table_id else null;
                         if (target) |value| {
                             var target_schema: ?[32]u8 = null;
-                            if (try readResolverAdmissionTxn(a, &txn, group_id, value.table_id)) |proof| target_schema = proof.query_schema;
+                            if (try readResolverAdmissionTxn(a, txn, group_id, value.table_id)) |proof| target_schema = proof.query_schema;
                             if (target_schema == null) {
                                 if (builtin.is_test) _ = test_query_destination_fallbacks.fetchAdd(1, .monotonic);
                                 var target_buf: [160]u8 = undefined;
@@ -63517,7 +63579,7 @@ pub const ApplyStore = struct {
                     query_hash.update(&try @import("antfly_resolver").fingerprint(a, destination.value_ptr.*));
                     const id = destination.value_ptr.* orelse {
                         if (selected.compacted.contains(cfg.name)) {
-                            const raw = (try stagingGet(&txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "descriptor/{s}", .{try NamespaceRoutes.digest(a, cfg.name)})))) orelse return error.InvalidCatalogRecord;
+                            const raw = (try stagingGet(txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "descriptor/{s}", .{try NamespaceRoutes.digest(a, cfg.name)})))) orelse return error.InvalidCatalogRecord;
                             cfg.* = try std.json.parseFromSliceLeaky(QueryConfig, a, raw, .{});
                         }
                         query_hash.update(&try @import("antfly_resolver").fingerprint(a, cfg.curation_revision));
@@ -63526,7 +63588,7 @@ pub const ApplyStore = struct {
                     const cache_key = try std.json.Stringify.valueAlloc(a, .{ id, cfg.key_template }, .{});
                     const cached = try heads.getOrPut(a, cache_key);
                     if (!cached.found_existing) {
-                        var bridge: NativeResolverTxn = .{ .txn = &txn };
+                        var bridge: NativeResolverTxn = .{ .txn = txn };
                         cached.value_ptr.* = try (try nativeResolverStore(a, &bridge, group_id, id)).head(cfg.key_template);
                         if (cached.value_ptr.*) |head| try query_heads.append(a, .{ .table_id = id, .key_template = cfg.key_template, .stamp = .{ .revision = head.revision, .fingerprint = head.fingerprint } });
                     }
@@ -63535,11 +63597,11 @@ pub const ApplyStore = struct {
                         if (qualified) if (projection.value_ptr.*) |profile_id| {
                             const target = try resolverTargetPrefix(a, group_id, try system_catalog.Target.parse(cfg.table));
                             const profile_root = try staticProfileRoot(a, target, cfg.key_template);
-                            qualified = try StaticProfiles.queryReferenceActive(a, &txn, profile_root, profile_id, cfg.key_template) and try StaticProfiles.queryNodesReady(a, &txn, profile_root, profile_id) and try StaticProfiles.querySuppressionReady(a, &txn, profile_root, profile_id);
+                            qualified = try StaticProfiles.queryReferenceActive(a, txn, profile_root, profile_id, cfg.key_template) and try StaticProfiles.queryNodesReady(a, txn, profile_root, profile_id) and try StaticProfiles.querySuppressionReady(a, txn, profile_root, profile_id);
                             if (qualified) try profiles.append(a, .{ .name = cfg.name, .target = cfg.table, .id = profile_id });
                         };
                         if (!qualified) {
-                            const raw = (try stagingGet(&txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "descriptor/{s}", .{try NamespaceRoutes.digest(a, cfg.name)})))) orelse return error.InvalidCatalogRecord;
+                            const raw = (try stagingGet(txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "descriptor/{s}", .{try NamespaceRoutes.digest(a, cfg.name)})))) orelse return error.InvalidCatalogRecord;
                             cfg.* = try std.json.parseFromSliceLeaky(QueryConfig, a, raw, .{});
                         }
                     }
@@ -63569,7 +63631,7 @@ pub const ApplyStore = struct {
                     var seen_artifacts: std.StringHashMapUnmanaged(void) = .empty;
                     for (descriptors) |cfg| if (input.projection_names == null or selected_names.contains(cfg.name)) {
                         if ((try seen_artifacts.getOrPut(a, cfg.source_artifact)).found_existing) continue;
-                        if (try stagingGet(&txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "producer/{s}", .{try NamespaceRoutes.digest(a, cfg.source_artifact)})))) |raw| {
+                        if (try stagingGet(txn, try resolverQueryKey(a, group_id, table.table_id, try std.fmt.allocPrint(a, "producer/{s}", .{try NamespaceRoutes.digest(a, cfg.source_artifact)})))) |raw| {
                             const values = try std.json.parseFromSliceLeaky([]const std.json.Value, a, raw, .{});
                             try enrichments.appendSlice(values);
                         }
@@ -63595,15 +63657,15 @@ pub const ApplyStore = struct {
                 for (values) |*name| name.* = it.next().?.*;
                 selected_names = values;
             }
-            if (selected_names == null or selected_names.?.len > 0) result.execution_indexes = try self.resolverSelectedExecutionIndexesTxn(a, &txn, group_id, table.table_id, table.indexes_json, &projections, selected_names);
+            if (selected_names == null or selected_names.?.len > 0) result.execution_indexes = try self.resolverSelectedExecutionIndexesTxn(a, txn, group_id, table.table_id, table.indexes_json, &projections, selected_names);
             return std.json.Stringify.valueAlloc(alloc, result, .{});
         }
-        const indexed = try resolverNamespaceReadReady(a, &txn, group_id);
+        const indexed = try resolverNamespaceReadReady(a, txn, group_id);
         const continuation: ?wire.Cursor = if (input.cursor) |value| try resolver_curation.decodeToken(wire.Cursor, a, value) else null;
         if (continuation) |value| if (value.revision != revision or value.table_id != table.table_id or !std.mem.eql(u8, &value.key_digest, &wire.keyDigest(input.key))) return error.InvalidResolverCurationRequest;
         result.indexed = if (continuation) |value| value.indexed else indexed;
         if (indexed and input.key.len > 0 and (continuation == null or continuation.?.scoped)) {
-            try self.scopedResolverConsumersTxn(a, &txn, group_id, input, &result, continuation);
+            try self.scopedResolverConsumersTxn(a, txn, group_id, input, &result, continuation);
             result.indexed = true;
             return std.json.Stringify.valueAlloc(alloc, result, .{});
         }
@@ -63612,7 +63674,7 @@ pub const ApplyStore = struct {
         // bootstrapping. A bounded read cannot fall back to a table scan.
         if (input.consumer_limit != 0 or input.cold_only) return error.ResourceTemporarilyUnavailable;
         var prefix_buf: [160]u8 = undefined;
-        const prefix = if (result.indexed) try self.resolverConsumerPrefixTxn(a, &txn, group_id, table.table_id) else try a.dupe(u8, try tablePrefixForGroup(&prefix_buf, group_id));
+        const prefix = if (result.indexed) try self.resolverConsumerPrefixTxn(a, txn, group_id, table.table_id) else try a.dupe(u8, try tablePrefixForGroup(&prefix_buf, group_id));
         const after = if (continuation) |value| value.after else prefix;
         if (!std.mem.startsWith(u8, after, prefix)) return error.InvalidResolverCurationRequest;
         var cursor = try txn.openCursor();
@@ -63650,7 +63712,7 @@ pub const ApplyStore = struct {
                     continue;
                 }
                 var key_buf: [160]u8 = undefined;
-                break :block (try stagingGet(&txn, try tableKeyForGroup(&key_buf, group_id, id))) orelse {
+                break :block (try stagingGet(txn, try tableKeyForGroup(&key_buf, group_id, id))) orelse {
                     row = try cursor.next();
                     continue;
                 };
@@ -63663,7 +63725,7 @@ pub const ApplyStore = struct {
                 var names: std.ArrayListUnmanaged([]const u8) = .empty;
                 for (try resolverConfigs(a, root)) |cfg| {
                     if (input.key.len > 0 and !resolver_curation.keyInNamespace(cfg.key_template, input.key)) continue;
-                    const destination = (try self.resolverDestinationForRecordTxn(a, &txn, group_id, cfg.table, source)) orelse continue;
+                    const destination = (try self.resolverDestinationForRecordTxn(a, txn, group_id, cfg.table, source)) orelse continue;
                     if (destination.table_id == table.table_id) try names.append(a, cfg.name);
                 }
                 if (names.items.len > 0) try consumers.append(a, .{ .table = source, .names = names.items });
@@ -102352,6 +102414,7 @@ test "resolver curation namespace propagation owns Lite query descriptors across
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 1, .name = "entities" } });
     try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 2, .name = "source", .indexes_json = try std.json.Stringify.valueAlloc(a, .{ .resolvers = configs }, .{}) } });
 
+    var expected_revision: u64 = 0;
     // Rendering retains the sibling header. Execution uses its name to
     // load a descriptor. Listing walks the entire descriptor prefix.
     for ([_]wire.Request{
@@ -102373,9 +102436,21 @@ test "resolver curation namespace propagation owns Lite query descriptors across
         }
         try t.expectEqual(@as(usize, 1), selected[1].labels.len);
         try t.expectEqualStrings("person", selected[1].labels[0]);
+        expected_revision = page.revision;
         input.expected_query_fingerprint = page.query_fingerprint;
         _ = try store.resolverCatalogRead(a, group, input);
     }
+
+    // Pause between the routing barrier and descriptor expansion. A newer
+    // publish must neither block nor change the previously admitted read.
+    const request = wire.Request{ .table_name = "source", .standalone = true, .policy_descriptors = true, .expected_revision = expected_revision };
+    var read = try store.captureResolverCatalog(group, request);
+    defer read.deinit();
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 3, .name = "changed" } });
+    try t.expectError(error.CatalogGenerationChanged, store.resolverCatalogRead(a, group, request));
+    const pinned = try std.json.parseFromSliceLeaky(wire.Page, a, try read.encode(a), .{});
+    try t.expectEqual(expected_revision, pinned.revision);
+    try t.expectEqualStrings("people-out", pinned.configs.?[1].resolution_artifact);
 }
 
 test "resolver curation namespace propagation query descriptors and policy reads avoid namespace exports" {
