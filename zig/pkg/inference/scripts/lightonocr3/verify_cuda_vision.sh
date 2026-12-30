@@ -31,7 +31,7 @@ mkdir -p "$output_dir"
 "${PYTHON:-python3}" "$pkg_root/scripts/regen_cuda_standalone.py" \
   --root "$repo_root" --nvcc "$nvcc" --family vision_projection_bf16 \
   --report "$output_dir/native-image-identity.json"
-cp "$pkg_root/src/ops/cuda/lighton_vision.ptx" "$output_dir/lighton_vision.ptx"
+cp "$pkg_root/src/ops/cuda/vision_projection_bf16.ptx" "$output_dir/vision_projection_bf16.ptx"
 "${PYTHON:-python3}" "$pkg_root/scripts/lightonocr3/make_cuda_vision_oracle.py" \
   --prototype "$pkg_root/src/ops/cuda/prototypes/vision_projection_programs.cu" \
   --reference "$pkg_root/src/ops/cuda/artifacts/inference_cuda_kernels.cu" \

@@ -36,7 +36,7 @@ fn receiver(backend: *const ops.ComputeBackend) !*MetalCompute {
 }
 
 pub fn enabled() bool {
-    return platform.env.getenvBool("ANTFLY_LAYA_METAL_RESIDENT") and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_LAYA_RESIDENT");
+    return platform.env.getenvBool("ANTFLY_LAYA_METAL_RESIDENT");
 }
 
 /// The fused path reads dense weights and scores with the upstream scorer. A
@@ -469,7 +469,7 @@ pub fn run(backend: *const ops.ComputeBackend, a: std.mem.Allocator, cfg: Config
         owner.stats.physical_download_calls += audit.download_calls;
     }
     if (runtime.hasActiveFrame(rt) or runtime.hasSubmittedFrame(rt)) return error.LayaResidentFrameAlreadyActive;
-    var exec = Execution{ .a = a, .owner = owner, .control = control, .reuse_buffers = !platform.env.getenvBool("ANTFLY_METAL_DISABLE_LAYA_WORKSPACE_REUSE"), .pool_limit = workspace / 2 };
+    var exec = Execution{ .a = a, .owner = owner, .control = control, .reuse_buffers = true, .pool_limit = workspace / 2 };
     defer exec.tensors.deinit(a);
     defer exec.deinitPool();
     defer exec.retire();

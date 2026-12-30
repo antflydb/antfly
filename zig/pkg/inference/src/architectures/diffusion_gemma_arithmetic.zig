@@ -43,7 +43,7 @@ pub fn residentOption(comptime name: [:0]const u8) bool {
 
 pub fn canSelectResidentText(store: @import("../models/tensor_store.zig").TensorStore) bool {
     const env = @import("antfly_platform").env;
-    inline for (.{ "REFERENCE", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS", "DEVICE_SAMPLING" }) |setting| {
+    inline for (.{ "REFERENCE", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS" }) |setting| {
         if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_" ++ setting) != null) return false;
     }
     return hasCanonicalBf16Weights(store);

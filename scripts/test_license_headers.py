@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
-import hashlib
 import io
 import tempfile
 import unittest
@@ -152,37 +151,6 @@ class LicenseHeaderTests(unittest.TestCase):
         tail = "// Source documentation.\nstruct Example {};\n"
         compact = rendered.replace("// ", "//") + tail
         self.assertEqual(policy.apply_header(compact, path, header), rendered + tail)
-
-    def test_decider_cuda_ptx_source_hashes_match_checked_in_sources(self):
-        root = policy.ROOT / "zig/pkg/inference/src/ops/cuda"
-        for name in ("decider_activation", "decider_attention", "decider_delta"):
-            with self.subTest(kernel=name):
-                source = (root / f"prototypes/{name}.cu").read_bytes()
-                if name == "decider_delta":
-                    # generate_decider_ptx.py appends the grouped entry points.
-                    for ratio in (3, 2):
-                        for phase, body in (
-                            ("prepare", "prepare_delta_chunk"),
-                            ("scan", "scan_delta_chunks"),
-                        ):
-                            source += (
-                                f'extern "C" __global__ void grouped_delta_{phase}_f16_k128_chunk32_g{ratio}(ChunkDeltaParams p) {{\n'
-                                f"    {body}<{ratio}>(p);\n}}\n"
-                            ).encode()
-                        source += (
-                            f'extern "C" __global__ void grouped_delta_fused_f16_k128_chunk16_g{ratio}(ChunkDeltaParams p) {{\n'
-                            f"    grouped_delta::grouped_delta_chunk16<{ratio}>(p);\n}}\n"
-                        ).encode()
-                image = (
-                    root
-                    / "families/qwen35/decider"
-                    / f"{name.removeprefix('decider_')}.ptx"
-                )
-                pin = image.read_bytes().split(b"\n", 1)[0]
-                self.assertEqual(
-                    pin,
-                    b"// source-sha256: " + hashlib.sha256(source).hexdigest().encode(),
-                )
 
     def test_preserves_shader_comment_after_single_line_spdx_notice(self):
         path = Path("example.wgsl")

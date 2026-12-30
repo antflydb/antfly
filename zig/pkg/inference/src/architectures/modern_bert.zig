@@ -38,8 +38,7 @@ const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 
 fn metalEncoderFrameEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_MODERNBERT_ENCODER_FRAME");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 const MetalTrace = struct {
@@ -214,11 +213,9 @@ fn preplanMetalModernBertEncoder(
     // The measured 1B encoder path keeps packed checkpoint weights,
     // but prepare reusable F16 MPS matrices for encoder-shaped GEMMs. Bound
     // the shape and per-matrix staging (largest matrix is 52.5 MiB in F32;
-    // all 112 resident F16 matrices total 1,875,378,176 bytes). The override
-    // retains the direct-quant path for controlled comparisons.
+    // all 112 resident F16 matrices total 1,875,378,176 bytes).
     const prefer_f16_mps = config.metal_f16_weight_mirrors and hidden == 1792 and intermediate == 3840 and
-        layer_count == 28 and heads == 28 and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_MODERNBERT_1B_F16_MIRRORS", true);
+        layer_count == 28 and heads == 28;
 
     const qkv_zero_bias = try makeZeroBias(cb, allocator, hidden * 3);
     defer cb.free(qkv_zero_bias);
@@ -255,7 +252,7 @@ fn preplanMetalModernBertEncoder(
                 // MPS GEMM outruns the hand-written dense kernels here
                 // (Laya-large 3.1x, OpenDecider-nano 1.4x on M4 Max); BF16
                 // weights are expanded to F32 for it.
-                .prefer_f32_mps_fallback = !prefer_f16_mps and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_MODERNBERT_F32_MPS"),
+                .prefer_f32_mps_fallback = !prefer_f16_mps,
             }))) return false;
         }
     }
@@ -521,8 +518,7 @@ fn forwardImpl(
     // One request-owned position upload, retained across all encoder layers.
     // No cross-request cache or new synchronization boundary is introduced.
     const fusion_positions: ?CT = if (cb.kind() == .metal and !config.rope_interleaved and
-        config.checkpoint_layout == .huggingface_fused_qkv_no_bias and
-        !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_QKV_ROPE"))
+        config.checkpoint_layout == .huggingface_fused_qkv_no_bias)
     blk: {
         const rows = row_segments orelse break :blk null;
         break :blk try cb.fromInt32Shape(rows.positions, &.{@intCast(rows.tokens)});

@@ -167,13 +167,8 @@ must use actual checkpoint/dispatch evidence.
 
 The separate matrix opt-in batches QKV/FFN/PLE/head projections while retaining
 per-page attention, RoPE and frame-local F32/F16 KV suffix publication.
-`ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN=1` exposes the FFN route independently;
-`ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN=1` overrides either enable.
-`ANTFLY_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED=1` selects exact-column
-two-/three-row F32 kernels; existing small-batch/wide disables override it,
-and other row counts/formats retain fallback. Short matrix RMS uses parallel
-reduction at eligible widths; `ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE=1`
-restores prior selection. An isolated kernel gain does not qualify OCR output.
+`ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN=1` exposes the FFN route independently.
+Short matrix RMS uses parallel reduction at eligible widths. An isolated kernel gain does not qualify OCR output.
 
 `ANTFLY_GEMMA4_METAL_OCR_EAGER=1` selects the compatibility path for diagnosis.
 `ANTFLY_GEMMA4_MTP_ACCEPT_BONUS=1` and the paired
@@ -195,9 +190,7 @@ canonical KV prefixes; `ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL=1` compares and
 restores each layer. These are mutually exclusive, add readbacks/work and cannot
 qualify throughput. Scoped `ANTFLY_GEMMA4_METAL_OCR_CANONICAL_{QKV,PLE,TAIL}`
 rollbacks are diagnostic alternatives, not a parity guarantee. Canonical tail
-rollback is incompatible with differential modes. Use
-`ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN=1` to override matrix FFN enables;
-setting an enable to zero alone does not isolate that work.
+rollback is incompatible with differential modes.
 `ANTFLY_GEMMA4_METAL_OCR_CONFIRM_EOS=1` checks the same reserved KV position;
 it does not validate earlier history. `ANTFLY_METAL_TRACE_GEMMA4_OCR_STOP=1`
 traces its choices. All diagnostics/rollbacks default off.

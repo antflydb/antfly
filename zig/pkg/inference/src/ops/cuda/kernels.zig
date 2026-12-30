@@ -2480,6 +2480,9 @@ pub const KernelModule = struct {
     /// (`unmasked_gqa_flash.zig`): causal prefill chunks of 512 rows and up
     /// on F16 pages (`groupedFlashPrefillEligible`), and unmasked callers.
     grouped_flash: @import("unmasked_gqa_flash.zig").Module = .{},
+    /// Compact token rows (`compact_rows.zig`): head preparation at
+    /// explicit positions, segment and masked means, prefix L2.
+    compact_rows: @import("compact_rows.zig").Module = .{},
     grouped_flash_prefill_enabled: bool = false,
     /// Visible spans (`setPrefillVisibleSpans`): a count, then disjoint
     /// (first, end) prompt positions whose rows see each other on
@@ -2552,9 +2555,6 @@ pub const KernelModule = struct {
     masked_bce_backward_f32: driver_mod.CUfunction = null,
     primitive_reduce_f32: driver_mod.CUfunction = null,
     primitive_broadcast_f32: driver_mod.CUfunction = null,
-    rotary_table_products_bf16_f32: driver_mod.CUfunction = null,
-    gather_weighted_pairs8_bf16_f32: driver_mod.CUfunction = null,
-    probability_top8_f32_128: driver_mod.CUfunction = null,
     layer_norm_backward_f32: driver_mod.CUfunction = null,
     primitive_softmax_f32: driver_mod.CUfunction = null,
     prefix_softmax_bf16_warp32: driver_mod.CUfunction = null,
@@ -3710,6 +3710,7 @@ pub const KernelModule = struct {
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
         self.memorilla_program.deinit(ctx);
         self.grouped_flash.deinit(ctx);
+        self.compact_rows.deinit(ctx);
         if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans.free(ctx);
         self.prefill_visible_spans = .{};
         self.memorilla_tiled_prefill_unavailable = false;

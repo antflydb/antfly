@@ -562,6 +562,93 @@ pub const cuda_source =
     \\        out[(size_t)row * width + i] = __float2bfloat16_rn((mixed[i] * norm) * __bfloat162float(gamma[i]));
     \\}
     \\
+    \\// The depth mix of a few rows in stages, each source's statistics in a
+    \\// block of its own, so a one-row decode step is not one block's serial
+    \\// walk over every source. Every value keeps the fused kernels'
+    \\// arithmetic: a source's dot and square are summed by the same 128
+    \\// threads in the same order and reduced by the same warp tree, the
+    \\// softmax is the same thread-0 loop, each column's weighted sum is
+    \\// `residual_value`, and the norm is the same 128-thread square sum.
+    \\// Stats: per (row, source) the logit `dot * inverse` and `inverse`.
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_mix_residual_source_stats_bf16(
+    \\    float* stats, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
+    \\    const float* query, uint32_t rows, uint32_t width, uint32_t sources, float eps
+    \\) {
+    \\    const unsigned source = blockIdx.x, row = blockIdx.y, tid = threadIdx.x, lane = tid % 32u;
+    \\    const float query_scale = rsqrtf((float)width);
+    \\    const bool is_last = source + 1 == sources;
+    \\    const __nv_bfloat16* base = is_last ? last + (size_t)row * width : blocks + ((size_t)source * rows + row) * width;
+    \\    const bool has_add = add_last && is_last;
+    \\    float dot = 0.0f, square = 0.0f;
+    \\    for (unsigned i = tid; i < width; i += 128u) {
+    \\        const float term = __bfloat162float(base[i]) + (has_add ? __bfloat162float(add_last[(size_t)row * width + i]) : 0.0f);
+    \\        dot = __fmaf_rn(term, query[i] * query_scale, dot);
+    \\        square = __fmaf_rn(term, term, square);
+    \\    }
+    \\    __shared__ float partials[8];
+    \\    dot = antfly_row_warp_sum(dot);
+    \\    square = antfly_row_warp_sum(square);
+    \\    if (lane == 0u) {
+    \\        partials[tid / 32u] = dot;
+    \\        partials[4u + tid / 32u] = square;
+    \\    }
+    \\    __syncthreads();
+    \\    if (tid < 32u) {
+    \\        const float total = __shfl_sync(0xffffffffu, antfly_row_warp_sum(lane < 4u ? partials[lane] : 0.0f), 0);
+    \\        const float squares = __shfl_sync(0xffffffffu, antfly_row_warp_sum(lane < 4u ? partials[4u + lane] : 0.0f), 0);
+    \\        const float inverse = rsqrtf(squares / width + eps);
+    \\        if (tid == 0u) {
+    \\            stats[((size_t)row * 8u + source) * 2u] = total * inverse;
+    \\            stats[((size_t)row * 8u + source) * 2u + 1u] = inverse;
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\// The softmax of a row's logits and its weighted columns: grid
+    \\// (ceil(width / 128), rows), F32 out.
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_mix_residual_weighted_bf16_f32(
+    \\    float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
+    \\    const float* stats, uint32_t rows, uint32_t width, uint32_t sources
+    \\) {
+    \\    const unsigned row = blockIdx.y;
+    \\    __shared__ float logits[8], weights[8];
+    \\    if (threadIdx.x == 0u) {
+    \\        float max_logit = -INFINITY;
+    \\        for (unsigned source = 0; source < sources; ++source) {
+    \\            logits[source] = stats[((size_t)row * 8u + source) * 2u];
+    \\            weights[source] = stats[((size_t)row * 8u + source) * 2u + 1u];
+    \\            max_logit = fmaxf(max_logit, logits[source]);
+    \\        }
+    \\        float denominator = 0.0f;
+    \\        for (unsigned source = 0; source < sources; ++source) {
+    \\            logits[source] = expf(logits[source] - max_logit);
+    \\            denominator += logits[source];
+    \\        }
+    \\        for (unsigned source = 0; source < sources; ++source)
+    \\            weights[source] *= logits[source] / denominator;
+    \\    }
+    \\    __syncthreads();
+    \\    const unsigned column = blockIdx.x * 128u + threadIdx.x;
+    \\    if (column < width)
+    \\        output[(size_t)row * width + column] = residual_value(blocks, last, add_last, rows, row, width, sources, column, weights);
+    \\}
+    \\
+    \\// `rms(mixed) * gamma` of each F32 row, the fused mix's norm: grid rows.
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_mixed_rows_rms_f32_bf16(
+    \\    __nv_bfloat16* out, const float* mixed, const __nv_bfloat16* gamma, uint32_t width, float norm_epsilon
+    \\) {
+    \\    const size_t base = (size_t)blockIdx.x * width;
+    \\    __shared__ float reduce[4];
+    \\    float square = 0;
+    \\    for (unsigned i = threadIdx.x; i < width; i += 128u) {
+    \\        const float value = mixed[base + i];
+    \\        square = __fmaf_rn(value, value, square);
+    \\    }
+    \\    const float norm = rsqrtf(block_sum(square, reduce) / width + norm_epsilon);
+    \\    for (unsigned i = threadIdx.x; i < width; i += 128u)
+    \\        out[base + i] = __float2bfloat16_rn((mixed[base + i] * norm) * __bfloat162float(gamma[i]));
+    \\}
+    \\
     \\namespace antfly_residual_block_mix_bf16 {
     \\template<class T> struct SharedRows { const T* values[3]; };
     \\static_assert(sizeof(SharedRows<float>) == 24, "row pointer group ABI");

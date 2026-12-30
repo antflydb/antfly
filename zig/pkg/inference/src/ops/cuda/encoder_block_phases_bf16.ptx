@@ -10,18 +10,18 @@
 .target sm_80
 .address_size 64
 
-	// .globl	lighton_bf16_vision_norm
-// _ZZ24lighton_bf16_vision_normE8exchange has been demoted
+	// .globl	antfly_layer_norm_welford_vec4_bf16
+// _ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange has been demoted
 .global .align 4 .b8 __cudart_i2opi_f[24] = {65, 144, 67, 60, 153, 149, 98, 219, 192, 221, 52, 245, 209, 87, 39, 252, 41, 21, 68, 78, 110, 131, 249, 162};
 
-.visible .entry lighton_bf16_vision_norm(
-	.param .u64 lighton_bf16_vision_norm_param_0,
-	.param .u64 lighton_bf16_vision_norm_param_1,
-	.param .u64 lighton_bf16_vision_norm_param_2,
-	.param .u64 lighton_bf16_vision_norm_param_3,
-	.param .u32 lighton_bf16_vision_norm_param_4,
-	.param .u32 lighton_bf16_vision_norm_param_5,
-	.param .f32 lighton_bf16_vision_norm_param_6
+.visible .entry antfly_layer_norm_welford_vec4_bf16(
+	.param .u64 antfly_layer_norm_welford_vec4_bf16_param_0,
+	.param .u64 antfly_layer_norm_welford_vec4_bf16_param_1,
+	.param .u64 antfly_layer_norm_welford_vec4_bf16_param_2,
+	.param .u64 antfly_layer_norm_welford_vec4_bf16_param_3,
+	.param .u32 antfly_layer_norm_welford_vec4_bf16_param_4,
+	.param .u32 antfly_layer_norm_welford_vec4_bf16_param_5,
+	.param .f32 antfly_layer_norm_welford_vec4_bf16_param_6
 )
 .maxntid 128, 1, 1
 {
@@ -31,15 +31,15 @@
 	.reg .b32 	%r<209>;
 	.reg .b64 	%rd<53>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24lighton_bf16_vision_normE8exchange[48];
+	.shared .align 4 .b8 _ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange[48];
 
-	ld.param.u64 	%rd6, [lighton_bf16_vision_norm_param_0];
-	ld.param.u64 	%rd7, [lighton_bf16_vision_norm_param_1];
-	ld.param.u64 	%rd8, [lighton_bf16_vision_norm_param_2];
-	ld.param.u64 	%rd9, [lighton_bf16_vision_norm_param_3];
-	ld.param.u32 	%r36, [lighton_bf16_vision_norm_param_4];
-	ld.param.u32 	%r35, [lighton_bf16_vision_norm_param_5];
-	ld.param.f32 	%f95, [lighton_bf16_vision_norm_param_6];
+	ld.param.u64 	%rd6, [antfly_layer_norm_welford_vec4_bf16_param_0];
+	ld.param.u64 	%rd7, [antfly_layer_norm_welford_vec4_bf16_param_1];
+	ld.param.u64 	%rd8, [antfly_layer_norm_welford_vec4_bf16_param_2];
+	ld.param.u64 	%rd9, [antfly_layer_norm_welford_vec4_bf16_param_3];
+	ld.param.u32 	%r36, [antfly_layer_norm_welford_vec4_bf16_param_4];
+	ld.param.u32 	%r35, [antfly_layer_norm_welford_vec4_bf16_param_5];
+	ld.param.f32 	%f95, [antfly_layer_norm_welford_vec4_bf16_param_6];
 	mov.u32 	%r204, %tid.x;
 	mov.u32 	%r2, %ctaid.x;
 	setp.ge.u32 	%p11, %r2, %r36;
@@ -343,7 +343,7 @@ $L__BB0_17:
 	mov.u32 	%r207, %tid.x;
 	shr.u32 	%r102, %r207, 5;
 	shl.b32 	%r103, %r102, 3;
-	mov.u32 	%r104, _ZZ24lighton_bf16_vision_normE8exchange;
+	mov.u32 	%r104, _ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange;
 	add.s32 	%r20, %r104, %r103;
 	and.b32  	%r21, %r207, -33;
 	setp.ne.s32 	%p26, %r21, 64;
@@ -452,16 +452,16 @@ $L__BB0_29:
 	setp.ne.s32 	%p34, %r207, 0;
 	@%p34 bra 	$L__BB0_31;
 
-	st.shared.f32 	[_ZZ24lighton_bf16_vision_normE8exchange], %f469;
+	st.shared.f32 	[_ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange], %f469;
 	cvt.rn.f32.u32 	%f276, %r35;
 	div.rn.f32 	%f277, %f470, %f276;
-	st.shared.f32 	[_ZZ24lighton_bf16_vision_normE8exchange+4], %f277;
+	st.shared.f32 	[_ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange+4], %f277;
 
 $L__BB0_31:
 	setp.ge.u32 	%p35, %r207, %r3;
 	bar.sync 	0;
-	ld.shared.f32 	%f93, [_ZZ24lighton_bf16_vision_normE8exchange];
-	ld.shared.f32 	%f278, [_ZZ24lighton_bf16_vision_normE8exchange+4];
+	ld.shared.f32 	%f93, [_ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange];
+	ld.shared.f32 	%f278, [_ZZ35antfly_layer_norm_welford_vec4_bf16E8exchange+4];
 	add.rn.f32 	%f279, %f278, %f95;
 	rsqrt.approx.f32 	%f94, %f279;
 	@%p35 bra 	$L__BB0_38;
@@ -750,12 +750,12 @@ $L__BB0_38:
 	ret;
 
 }
-	// .globl	lighton_bf16_vision_add
-.visible .entry lighton_bf16_vision_add(
-	.param .u64 lighton_bf16_vision_add_param_0,
-	.param .u64 lighton_bf16_vision_add_param_1,
-	.param .u64 lighton_bf16_vision_add_param_2,
-	.param .u32 lighton_bf16_vision_add_param_3
+	// .globl	antfly_add_bf16
+.visible .entry antfly_add_bf16(
+	.param .u64 antfly_add_bf16_param_0,
+	.param .u64 antfly_add_bf16_param_1,
+	.param .u64 antfly_add_bf16_param_2,
+	.param .u32 antfly_add_bf16_param_3
 )
 {
 	.reg .pred 	%p<2>;
@@ -765,10 +765,10 @@ $L__BB0_38:
 	.reg .b64 	%rd<11>;
 
 
-	ld.param.u64 	%rd1, [lighton_bf16_vision_add_param_0];
-	ld.param.u64 	%rd2, [lighton_bf16_vision_add_param_1];
-	ld.param.u64 	%rd3, [lighton_bf16_vision_add_param_2];
-	ld.param.u32 	%r2, [lighton_bf16_vision_add_param_3];
+	ld.param.u64 	%rd1, [antfly_add_bf16_param_0];
+	ld.param.u64 	%rd2, [antfly_add_bf16_param_1];
+	ld.param.u64 	%rd3, [antfly_add_bf16_param_2];
+	ld.param.u32 	%r2, [antfly_add_bf16_param_3];
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;
@@ -804,11 +804,11 @@ $L__BB1_2:
 	ret;
 
 }
-	// .globl	lighton_bf16_vision_gelu
-.visible .entry lighton_bf16_vision_gelu(
-	.param .u64 lighton_bf16_vision_gelu_param_0,
-	.param .u64 lighton_bf16_vision_gelu_param_1,
-	.param .u32 lighton_bf16_vision_gelu_param_2
+	// .globl	antfly_gelu_tanh_bf16
+.visible .entry antfly_gelu_tanh_bf16(
+	.param .u64 antfly_gelu_tanh_bf16_param_0,
+	.param .u64 antfly_gelu_tanh_bf16_param_1,
+	.param .u32 antfly_gelu_tanh_bf16_param_2
 )
 {
 	.reg .pred 	%p<4>;
@@ -818,9 +818,9 @@ $L__BB1_2:
 	.reg .b64 	%rd<8>;
 
 
-	ld.param.u64 	%rd1, [lighton_bf16_vision_gelu_param_0];
-	ld.param.u64 	%rd2, [lighton_bf16_vision_gelu_param_1];
-	ld.param.u32 	%r2, [lighton_bf16_vision_gelu_param_2];
+	ld.param.u64 	%rd1, [antfly_gelu_tanh_bf16_param_0];
+	ld.param.u64 	%rd2, [antfly_gelu_tanh_bf16_param_1];
+	ld.param.u32 	%r2, [antfly_gelu_tanh_bf16_param_2];
 	mov.u32 	%r3, %ctaid.x;
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %tid.x;
@@ -880,17 +880,17 @@ $L__BB2_2:
 	ret;
 
 }
-	// .globl	lighton_bf16_vision_qkv_rope
-.visible .entry lighton_bf16_vision_qkv_rope(
-	.param .u64 lighton_bf16_vision_qkv_rope_param_0,
-	.param .u64 lighton_bf16_vision_qkv_rope_param_1,
-	.param .u64 lighton_bf16_vision_qkv_rope_param_2,
-	.param .u64 lighton_bf16_vision_qkv_rope_param_3,
-	.param .u64 lighton_bf16_vision_qkv_rope_param_4,
-	.param .u32 lighton_bf16_vision_qkv_rope_param_5,
-	.param .u32 lighton_bf16_vision_qkv_rope_param_6,
-	.param .u32 lighton_bf16_vision_qkv_rope_param_7,
-	.param .f32 lighton_bf16_vision_qkv_rope_param_8
+	// .globl	antfly_bf16_qkv_rope_two_axis_bf16
+.visible .entry antfly_bf16_qkv_rope_two_axis_bf16(
+	.param .u64 antfly_bf16_qkv_rope_two_axis_bf16_param_0,
+	.param .u64 antfly_bf16_qkv_rope_two_axis_bf16_param_1,
+	.param .u64 antfly_bf16_qkv_rope_two_axis_bf16_param_2,
+	.param .u64 antfly_bf16_qkv_rope_two_axis_bf16_param_3,
+	.param .u64 antfly_bf16_qkv_rope_two_axis_bf16_param_4,
+	.param .u32 antfly_bf16_qkv_rope_two_axis_bf16_param_5,
+	.param .u32 antfly_bf16_qkv_rope_two_axis_bf16_param_6,
+	.param .u32 antfly_bf16_qkv_rope_two_axis_bf16_param_7,
+	.param .f32 antfly_bf16_qkv_rope_two_axis_bf16_param_8
 )
 {
 	.local .align 4 .b8 	__local_depot3[28];
@@ -905,15 +905,15 @@ $L__BB2_2:
 
 
 	mov.u64 	%SPL, __local_depot3;
-	ld.param.u64 	%rd15, [lighton_bf16_vision_qkv_rope_param_0];
-	ld.param.u64 	%rd16, [lighton_bf16_vision_qkv_rope_param_1];
-	ld.param.u64 	%rd17, [lighton_bf16_vision_qkv_rope_param_2];
-	ld.param.u64 	%rd18, [lighton_bf16_vision_qkv_rope_param_3];
-	ld.param.u64 	%rd19, [lighton_bf16_vision_qkv_rope_param_4];
-	ld.param.u32 	%r43, [lighton_bf16_vision_qkv_rope_param_5];
-	ld.param.u32 	%r44, [lighton_bf16_vision_qkv_rope_param_6];
-	ld.param.u32 	%r45, [lighton_bf16_vision_qkv_rope_param_7];
-	ld.param.f32 	%f31, [lighton_bf16_vision_qkv_rope_param_8];
+	ld.param.u64 	%rd15, [antfly_bf16_qkv_rope_two_axis_bf16_param_0];
+	ld.param.u64 	%rd16, [antfly_bf16_qkv_rope_two_axis_bf16_param_1];
+	ld.param.u64 	%rd17, [antfly_bf16_qkv_rope_two_axis_bf16_param_2];
+	ld.param.u64 	%rd18, [antfly_bf16_qkv_rope_two_axis_bf16_param_3];
+	ld.param.u64 	%rd19, [antfly_bf16_qkv_rope_two_axis_bf16_param_4];
+	ld.param.u32 	%r43, [antfly_bf16_qkv_rope_two_axis_bf16_param_5];
+	ld.param.u32 	%r44, [antfly_bf16_qkv_rope_two_axis_bf16_param_6];
+	ld.param.u32 	%r45, [antfly_bf16_qkv_rope_two_axis_bf16_param_7];
+	ld.param.f32 	%f31, [antfly_bf16_qkv_rope_two_axis_bf16_param_8];
 	add.u64 	%rd1, %SPL, 0;
 	mov.u32 	%r46, %ntid.x;
 	mov.u32 	%r47, %ctaid.x;

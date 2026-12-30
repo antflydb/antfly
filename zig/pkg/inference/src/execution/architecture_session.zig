@@ -119,19 +119,6 @@ const directQuantEnabled = host_weights.directQuantEnabled;
 
 const gpuHostedQuantExecutionMode = device_weights.gpuHostedQuantExecutionMode;
 
-fn parseMetalGemmaKvDTypeOverride(value: []const u8) ?runtime.kv.pool.KvDType {
-    if (std.ascii.eqlIgnoreCase(value, "f16")) return .f16;
-    if (std.ascii.eqlIgnoreCase(value, "f32")) return .f32;
-    return null;
-}
-
-fn metalGemmaKvDTypeOverride() ?runtime.kv.pool.KvDType {
-    const value = platform.env.getenv("ANTFLY_METAL_GEMMA_KV_DTYPE") orelse
-        platform.env.getenv("ANTFLY_INFERENCE_METAL_GEMMA_KV_DTYPE") orelse
-        return null;
-    return parseMetalGemmaKvDTypeOverride(value);
-}
-
 fn graphRuntimeStrategyEnabled(strategy: ?graph_runtime.Strategy) bool {
     return if (strategy) |s| s != .interpreter else false;
 }
@@ -1902,25 +1889,9 @@ fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, co
 }
 
 /// A BERT's attention takes the F32 TensorOps row schedule by default
-/// (docs/design/inference/plan-execution.md, "BERT against the references");
-/// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=0` restores the generic one-query
-/// kernel.
+/// (docs/design/inference/plan-execution.md, "BERT against the references").
 fn bertTensorAttention(self: *const ArchSession) bool {
-    if (std.meta.activeTag(self.arch_config) != .bert) return false;
-    return bertTensorAttentionEnabled(platform.env.getenv("ANTFLY_METAL_BERT_TENSOR_ATTENTION"));
-}
-
-fn bertTensorAttentionEnabled(setting: ?[]const u8) bool {
-    const value = setting orelse return true;
-    return !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
-}
-
-test "BERT's Metal attention takes the TensorOps rows unless the variable turns them off" {
-    try std.testing.expect(bertTensorAttentionEnabled(null));
-    try std.testing.expect(bertTensorAttentionEnabled("1"));
-    try std.testing.expect(!bertTensorAttentionEnabled("0"));
-    try std.testing.expect(!bertTensorAttentionEnabled("false"));
-    try std.testing.expect(!bertTensorAttentionEnabled("OFF"));
+    return std.meta.activeTag(self.arch_config) == .bert;
 }
 
 fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocator, run_budget: ?*runtime.tier.memory.RunBudget) !ops.ComputeBackend {
@@ -4006,7 +3977,6 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
     var census = (try snapshotQwenWorkspaceOutsideExecution(session, control)) orelse return null;
     var census_owned = true;
     defer if (census_owned) census.deinitOutsideExecution();
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
     // Tie the request to the ACTUAL factory-owned config, not a forwarded
     // model-contract pointer or caller-supplied dimensions. Full table was
     // accepted by the retained target before this context cast.
@@ -5353,7 +5323,7 @@ pub fn recommendedKvDTypeForGptConfig(config: gpt_mod.Config, backend_kind: runt
     return switch (backend_kind) {
         .native => .f32,
         .cuda => if (config.family == .gemma and !isGemma4KvArchitecture(config)) .f32 else .f16,
-        .metal => if (config.family == .gemma) metalGemmaKvDTypeOverride() orelse .f16 else .f16,
+        .metal => .f16,
     };
 }
 
@@ -5373,12 +5343,6 @@ pub fn recommendedKvDTypeForSession(session: Session, backend_kind: runtime.kv.p
         .native => .f32,
         .cuda, .metal => .f16,
     };
-}
-
-test "parseMetalGemmaKvDTypeOverride only accepts staged Gemma Metal dtypes" {
-    try std.testing.expectEqual(runtime.kv.pool.KvDType.f16, parseMetalGemmaKvDTypeOverride("f16").?);
-    try std.testing.expectEqual(runtime.kv.pool.KvDType.f32, parseMetalGemmaKvDTypeOverride("F32").?);
-    try std.testing.expect(parseMetalGemmaKvDTypeOverride("int8") == null);
 }
 
 test "recommendedKvDTypeForGptConfig keeps backend defaults without a session" {
@@ -11585,7 +11549,14 @@ test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contr
         break;
     } else return error.MissingProjectorNormalization;
     try std.testing.expectEqual(@as(u32, 0), contract.deepstack_layer_count);
-    try std.testing.expectError(error.InvalidProjectorContract, format.inspectFileContract(&projector.parsed));
+    // Without the decoder config the generic inspection only knows the
+    // file's own declared layout, and a deepstack-free Qwen3-VL merger is
+    // valid there (Qwen4's mmproj is one). The Qwen 3.5 lineage checks above
+    // need the sidecar, which every LightOnOCR-3 route passes.
+    const generic = try format.inspectFileContract(&projector.parsed);
+    try std.testing.expectEqual(format.Kind.clip_qwen3vl_image, generic.kind);
+    try std.testing.expectEqual(@as(u32, 0), generic.deepstack_layer_count);
+    try std.testing.expectEqual(contract.text_hidden_size, generic.text_hidden_size);
 }
 
 test "Qwen3.5 GGUF separate recurrent parameters map to native decoder names" {

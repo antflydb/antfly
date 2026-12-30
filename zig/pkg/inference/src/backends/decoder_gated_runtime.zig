@@ -295,42 +295,6 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
         std.ascii.eqlIgnoreCase(slice, "on");
 }
 
-fn gemma4MtpVerifyTailFrameEnabled() bool {
-    return getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME") and
-        !getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME");
-}
-
-fn gemma4MtpVerifyInputFrameEnabled() bool {
-    return getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME") and
-        !getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME");
-}
-
-fn supportsMtpVerifyInputFrame(config: gpt_mod.Config, rows: usize, seq_len: usize) bool {
-    return config.family == .gemma and config.global_head_dim != 0 and
-        config.hasPle() and !config.usesMoe() and rows >= 2 and rows <= 4 and seq_len > rows;
-}
-
-// The direct Gemma decoder adopts an already-active frame. Only cancel an
-// input frame we opened if preparation fails or the direct path declines;
-// successful decoding/tail readout has already submitted and consumed it.
-const MtpVerifyInputFrame = struct {
-    cb: *const ops.ComputeBackend,
-    owned: bool,
-
-    fn begin(cb: *const ops.ComputeBackend) !MtpVerifyInputFrame {
-        if (cb.decoderRuntimeHasActiveFrame()) return .{ .cb = cb, .owned = false };
-        var result: MtpVerifyInputFrame = .{ .cb = cb, .owned = try cb.decoderRuntimeBeginFrame() };
-        errdefer result.deinit();
-        if (result.owned) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
-        return result;
-    }
-
-    fn deinit(self: *MtpVerifyInputFrame) void {
-        if (self.owned and self.cb.decoderRuntimeHasActiveFrame()) cancelDecoderRuntimeFrame(self.cb, &self.owned);
-        self.owned = false;
-    }
-};
-
 fn gatedFamilyCompareRequested() bool {
     return getenvBool("ANTFLY_METAL_COMPARE_GATED_FAMILY") or gemmaPrefillCompareRequested();
 }
@@ -1432,14 +1396,9 @@ pub fn supportsConfig(gpt_config: gpt_mod.Config) bool {
         // the retained KV. The remaining unsupported cases are the extra
         // decoder-side sublayers that still branch the block structure.
         .llama, .mistral, .qwen2, .qwen3 => !gpt_config.usesMoe() and !gpt_config.hasPle(),
-        // Qwen3-VL shares the dense Qwen3 decoder block. Keep its prepared
-        // slots unavailable unless the paired per-layer frame is explicitly
-        // enabled: using the slots through the generic synchronous path has
-        // not passed the model-token gate independently.
-        .qwen3_vl => platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
-            platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
-            !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false) and
-            !gpt_config.usesMoe() and !gpt_config.hasPle(),
+        // Qwen3-VL shares the dense Qwen3 decoder block but keeps its prepared
+        // slots unavailable: they have not passed the model-token gate.
+        .qwen3_vl => false,
         .gemma => gemma4_runtime.supportsPreparedDenseRuntimeConfig(gpt_config),
         else => false,
     };
@@ -1508,12 +1467,9 @@ pub const GreedyTokenAndFinalHidden = struct {
 pub const FinalHiddenRows = struct {
     final_hidden: ops.CT,
     rows: usize,
-    prepared_tail_choices: ?[]u32 = null,
-    choices_allocator: ?std.mem.Allocator = null,
 
     pub fn deinit(self: *FinalHiddenRows, cb: *const ops.ComputeBackend) void {
         cb.free(self.final_hidden);
-        if (self.prepared_tail_choices) |choices| self.choices_allocator.?.free(choices);
         self.* = undefined;
     }
 };
@@ -6833,7 +6789,6 @@ fn forwardFinalHiddenRowsInternal(
     input_ids: []const i64,
     seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
-    prepared_tail_suppress_token_ids: ?[]const i32,
     row_output: PrefillRowsOutput,
 ) !?FinalHiddenRows {
     if (!supportsConfig(gpt_config)) return null;
@@ -6845,14 +6800,6 @@ fn forwardFinalHiddenRowsInternal(
         timing_stats.prefill_query_tokens += input_ids.len;
     }
     const phase: BlockTimingPhase = if (decode_context.attention_mode == .paged_decode) .greedy else .prefill;
-    var input_frame: ?MtpVerifyInputFrame = if (cb.kind() == .metal and
-        gemma4MtpVerifyInputFrameEnabled() and supportsMtpVerifyInputFrame(gpt_config, input_ids.len, seq_len) and
-        !disableDirectGatedFamilyRequested() and shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context))
-        try MtpVerifyInputFrame.begin(cb)
-    else
-        null;
-    defer if (input_frame) |*frame| frame.deinit();
-
     const started_at = monotonicNowNs();
     const hidden = try decoder_rms_runtime.embedTokens(cb, allocator, gpt_config, input_ids);
     const finished_at = monotonicNowNs();
@@ -6873,7 +6820,6 @@ fn forwardFinalHiddenRowsInternal(
         input_ids,
         seq_len,
         decode_context,
-        prepared_tail_suppress_token_ids,
         phase,
         row_output,
     );
@@ -6911,7 +6857,6 @@ pub fn forwardFinalHiddenRowsFromEmbeddings(
         ple_ids,
         seq_len,
         decode_context,
-        null,
         .prefill,
         row_output,
     );
@@ -6927,7 +6872,6 @@ fn forwardFinalHiddenRowsFromHidden(
     ple_ids: []const i64,
     seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
-    prepared_tail_suppress_token_ids: ?[]const i32,
     phase: BlockTimingPhase,
     row_output: PrefillRowsOutput,
 ) !?FinalHiddenRows {
@@ -6998,31 +6942,10 @@ fn forwardFinalHiddenRowsFromHidden(
         break :norm normalized;
     };
     errdefer cb.free(final_hidden);
-    var prepared_tail_choices: ?[]u32 = null;
-    errdefer if (prepared_tail_choices) |choices| allocator.free(choices);
-    if (prepared_tail_suppress_token_ids) |suppress_token_ids| {
-        if (gemma4MtpVerifyTailFrameEnabled()) {
-            prepared_tail_choices = try forwardPreparedLmHeadArgmaxRows(
-                cb,
-                gpt_config,
-                configured_layer_count,
-                final_hidden,
-                hidden_result.total_rows,
-                suppress_token_ids,
-                allocator,
-            );
-            // The on-encoder argmax submits and waits the whole frame so the
-            // shared token buffer can be read. Keep the local frame state in
-            // sync and avoid submitting a second, empty frame on return.
-            if (!cb.decoderRuntimeHasActiveFrame()) decoder_frame_active = false;
-        }
-    }
     try completeDecoderRuntimeFrame(cb, &decoder_frame_active);
     return .{
         .final_hidden = final_hidden,
         .rows = hidden_result.total_rows,
-        .prepared_tail_choices = prepared_tail_choices,
-        .choices_allocator = if (prepared_tail_choices != null) allocator else null,
     };
 }
 
@@ -7043,7 +6966,6 @@ pub fn forwardFinalHiddenRows(
         input_ids,
         seq_len,
         decode_context,
-        null,
         .all,
     );
 }
@@ -7051,118 +6973,7 @@ pub fn forwardFinalHiddenRows(
 /// KV-only chunks retain the same planned native kernels and omit the
 /// suffix only after the adapter proves it has no independent KV state.
 pub fn forwardFinalHiddenRowsKvOnly(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, configured_layers: usize, ids: []const i64, total: usize, context: *const gpt_arch.DecodeContext) !?FinalHiddenRows {
-    return forwardFinalHiddenRowsInternal(cb, allocator, config, configured_layers, ids, total, context, null, .kv_only);
-}
-
-pub fn forwardFinalHiddenRowsPreparedArgmax(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    input_ids: []const i64,
-    seq_len: usize,
-    decode_context: *const gpt_arch.DecodeContext,
-    suppress_token_ids: []const i32,
-) !?FinalHiddenRows {
-    return forwardFinalHiddenRowsInternal(
-        cb,
-        allocator,
-        gpt_config,
-        configured_layer_count,
-        input_ids,
-        seq_len,
-        decode_context,
-        suppress_token_ids,
-        .all,
-    );
-}
-
-/// Multi-row lm_head argmax over the prepared final-lm-head slot. The MTP
-/// verify path lands here with 2-3 rows of final (normed) hidden state; the
-/// prepared slot serves the same quantized weight the planned decode frames
-/// use for their tail, unlike the dense lm_head fallback in the generic
-/// linearNoBias path.
-pub fn forwardPreparedLmHeadArgmaxRows(
-    cb: *const ops.ComputeBackend,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    final_hidden: ops.CT,
-    rows: usize,
-    suppress_token_ids: []const i32,
-    allocator: std.mem.Allocator,
-) !?[]u32 {
-    if (!supportsConfig(gpt_config)) return null;
-    if (rows == 0 or rows > 16) return null;
-    const hidden_size: usize = @intCast(gpt_config.hidden_size);
-    const vocab_size: usize = @intCast(gpt_config.vocab_size);
-    const lm_head_slot = finalLmHeadSlot(configured_layer_count);
-    const trace = getenvBool("ANTFLY_GEMMA4_MTP_VERIFY_TRACE");
-    const trace_started_at = if (trace) monotonicNowNs() else 0;
-    const choices = try allocator.alloc(u32, rows);
-    errdefer allocator.free(choices);
-    // Prefer ONE multi-row apply. Eligible Q6_K heads at rows 2-8 can use
-    // r2-reduce when ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE is enabled; pairs
-    // then share a pass over the weight stream. This helper alone does not
-    // guarantee that kernel selection. Fall back to per-row applies below
-    // when the backend does not support this route.
-    if (rows >= 2) multi_row: {
-        const logits = (try cb.decoderRuntimeApplyLinear(&.{
-            .slot = lm_head_slot,
-            .input = final_hidden,
-            .in_dim = hidden_size,
-            .out_dim = vocab_size,
-        })) orelse break :multi_row;
-        defer cb.free(logits);
-        const row_choices = (try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, rows, vocab_size, suppress_token_ids, allocator)) orelse
-            (try cb.argmaxRowsSuppress(logits, 0, rows, vocab_size, suppress_token_ids, allocator)) orelse break :multi_row;
-        defer allocator.free(row_choices);
-        if (row_choices.len < rows) break :multi_row;
-        @memcpy(choices, row_choices[0..rows]);
-        if (trace) {
-            std.debug.print(
-                "prepared-lmhead-argmax-trace: rows={d} suppress={d} total_us={d} multi_row=1\n",
-                .{ rows, suppress_token_ids.len, (monotonicNowNs() - trace_started_at) / std.time.ns_per_us },
-            );
-        }
-        return choices;
-    }
-    // Per-row fallback: the planned decode frames' tail route (bandwidth-bound
-    // mmv, but re-reads the head once per row).
-    for (0..rows) |row| {
-        const row_input = try cb.sliceRows2D(allocator, final_hidden, row, 1, hidden_size);
-        defer cb.free(row_input);
-        const row_logits = (try cb.decoderRuntimeApplyLinear(&.{
-            .slot = lm_head_slot,
-            .input = row_input,
-            .in_dim = hidden_size,
-            .out_dim = vocab_size,
-        })) orelse {
-            allocator.free(choices);
-            return null;
-        };
-        defer cb.free(row_logits);
-        const row_choices = (try cb.argmaxRowsSuppress(row_logits, 0, 1, vocab_size, suppress_token_ids, allocator)) orelse {
-            allocator.free(choices);
-            return null;
-        };
-        defer allocator.free(row_choices);
-        if (row_choices.len == 0) {
-            allocator.free(choices);
-            return null;
-        }
-        choices[row] = row_choices[0];
-    }
-    if (trace) {
-        std.debug.print(
-            "prepared-lmhead-argmax-trace: rows={d} suppress={d} total_us={d}\n",
-            .{
-                rows,
-                suppress_token_ids.len,
-                (monotonicNowNs() - trace_started_at) / std.time.ns_per_us,
-            },
-        );
-    }
-    return choices;
+    return forwardFinalHiddenRowsInternal(cb, allocator, config, configured_layers, ids, total, context, .kv_only);
 }
 
 pub fn forwardPrefillLastLogits(
@@ -7574,30 +7385,6 @@ test "resident sampled decode rejects sampling outside exact nucleus contract be
     try std.testing.expect(!residentSampledNucleusContractSupported(unsupported));
 }
 
-test "Gemma4 MTP verify-tail frame defaults off" {
-    try std.testing.expect(!gemma4MtpVerifyTailFrameEnabled());
-}
-
-test "Gemma4 MTP input frame excludes full prompts and unsupported models" {
-    const base: gpt_mod.Config = .{ .family = .gemma, .global_head_dim = 512, .ple_hidden_size = 256 };
-    for (2..5) |rows| try std.testing.expect(supportsMtpVerifyInputFrame(base, rows, 1024));
-    for ([_]usize{ 0, 1, 5, 16 }) |rows| try std.testing.expect(!supportsMtpVerifyInputFrame(base, rows, 1024));
-    try std.testing.expect(!supportsMtpVerifyInputFrame(base, 3, 3));
-    var other = base;
-    other.family = .qwen3;
-    try std.testing.expect(!supportsMtpVerifyInputFrame(other, 3, 1024));
-    other = base;
-    other.global_head_dim = 0;
-    try std.testing.expect(!supportsMtpVerifyInputFrame(other, 3, 1024));
-    other = base;
-    other.ple_hidden_size = 0;
-    try std.testing.expect(!supportsMtpVerifyInputFrame(other, 3, 1024));
-    other = base;
-    other.num_local_experts = 8;
-    other.num_experts_per_tok = 2;
-    try std.testing.expect(!supportsMtpVerifyInputFrame(other, 3, 1024));
-}
-
 test "gated decoder frame completion propagates a failed submission once" {
     const Probe = struct {
         attempts: usize = 0,
@@ -7631,67 +7418,6 @@ test "gated decoder frame completion propagates a failed submission once" {
     try std.testing.expect(!owned);
     try completeDecoderRuntimeFrame(&cb, &owned);
     try std.testing.expectEqual(@as(usize, 2), probe.attempts);
-}
-
-test "Gemma4 MTP input frame transfers and cancels only owned frames" {
-    const Probe = struct {
-        active: bool = false,
-        fail_regime: bool = false,
-        begins: usize = 0,
-        cancels: usize = 0,
-
-        fn from(raw: *anyopaque) *@This() {
-            return @ptrCast(@alignCast(raw));
-        }
-        fn begin(raw: *anyopaque) !bool {
-            const self = from(raw);
-            try std.testing.expect(!self.active);
-            self.active = true;
-            self.begins += 1;
-            return true;
-        }
-        fn hasActive(raw: *anyopaque) bool {
-            return from(raw).active;
-        }
-        fn regime(raw: *anyopaque, value: ops.DecoderRuntimeFrameRegime) !void {
-            try std.testing.expectEqual(ops.DecoderRuntimeFrameRegime.prefill, value);
-            if (from(raw).fail_regime) return error.DeviceLost;
-        }
-        fn cancel(raw: *anyopaque) !void {
-            const self = from(raw);
-            try std.testing.expect(self.active);
-            self.active = false;
-            self.cancels += 1;
-        }
-    };
-    var table = @import("../ops/native_compute.zig").vtable_impl;
-    table.regions.commands.beginFrame = Probe.begin;
-    table.regions.commands.hasActiveFrame = Probe.hasActive;
-    table.regions.decoder.setActiveFrameRegime = Probe.regime;
-    table.regions.commands.cancelFrame = Probe.cancel;
-    var probe = Probe{};
-    const cb: ops.ComputeBackend = .{ .ptr = &probe, .vtable = &table };
-    var frame = try MtpVerifyInputFrame.begin(&cb);
-    frame.deinit(); // Preparation error/decline leaves an owned frame to cancel.
-    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
-
-    probe.active = true;
-    frame = try MtpVerifyInputFrame.begin(&cb);
-    frame.deinit(); // A borrowed caller frame must survive our cleanup.
-    try std.testing.expect(probe.active);
-    try std.testing.expectEqual(@as(usize, 1), probe.begins);
-    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
-
-    probe.active = false;
-    frame = try MtpVerifyInputFrame.begin(&cb);
-    probe.active = false; // Direct decoder/tail consumed the transferred frame.
-    frame.deinit();
-    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
-
-    probe.fail_regime = true;
-    try std.testing.expectError(error.DeviceLost, MtpVerifyInputFrame.begin(&cb));
-    try std.testing.expect(!probe.active);
-    try std.testing.expectEqual(@as(usize, 2), probe.cancels);
 }
 
 test "raw whole-token gated supports multimodal decode-only gemma config" {

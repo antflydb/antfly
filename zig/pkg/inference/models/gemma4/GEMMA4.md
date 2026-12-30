@@ -179,49 +179,34 @@ current model-level token-parity and runtime evidence is checked in:
 - `ANTFLY_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME=1` enables direct
   donated-KV slot attention on the draft frame. The inherited
   `ANTFLY_METAL_DISABLE_DONATED_SLOT_ATTENTION=1` remains the master rollback.
-- `ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE=1` and
-  `ANTFLY_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE=1` enable the small-row MTP
-  verify kernels. Their corresponding `DISABLE_` variables override opt-ins.
-- `ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH=1` enables the
-  rows-2-to-8 shared-read gate/up kernel; its `DISABLE_` variable overrides it.
+- `ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE=1` enables the small-row Q6_K MTP
+  verify kernel.
 - `ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE=1` enables the
   prepared-tail prefill/hidden-state handoff; its `DISABLE_` variable overrides
   it.
 
-The hand-written Metal chunked flash-prefill path is enabled with
-`ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION=1`; its contiguous direct K/V load
-requires `ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD=1`. Both passed the E4B
-long-prompt token gate, but remain opt-in because the Metal runtime switch is
-process-wide rather than scoped to the loaded model. Their matching `DISABLE_`
-variables remain rollback overrides.
+The hand-written Metal chunked flash-prefill path passed the E4B long-prompt
+token gate but is not enabled.
 
-The baseline M4 Metal path also has three independently reversible policies:
+The baseline M4 Metal path also has three default policies:
 
 - Sliding-window attention clamps the generated flash kernel's K/V scan to the
-  live window by default. `ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP=1` restores the
-  full logical-history scan. The choice is captured once when each Metal
-  runtime is created, so concurrent model runtimes cannot race on policy state.
+  live window.
 - Prepared single-token decode frames use retained-reference command buffers
-  on qualified Apple M4 devices. `ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME=1`
-  restores the diagnostic-safe command-buffer path, and
-  `ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1` forces that path whenever
-  profiling or debugging requires it.
+  on qualified Apple M4 devices.
+  `ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1` forces the
+  diagnostic-safe command-buffer path whenever profiling or debugging
+  requires it.
 - Q4_0 row-one matvec dispatch selects a device/shape-qualified threadgroup
-  portfolio. `ANTFLY_METAL_Q4_0_MMV_VARIANT=auto|legacy|nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4`
-  provides deterministic qualification overrides, while
-  `ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO=1` is the master rollback to the
-  legacy selector.
+  portfolio.
 
-Singleton intermediate Gemma 4 prefill chunks use the planned Metal frame by
-default. `ANTFLY_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME=1` restores
-the scheduled mixed-context path for diagnosis. Final logits and MTP hidden
+Singleton intermediate Gemma 4 prefill chunks use the planned Metal frame.
+Final logits and MTP hidden
 capture never use the planned intermediate-chunk frame.
 
 The typed KV policy stores Gemma 4 sliding-attention layers in a fixed Metal
 ring while global-attention layers retain full KV history. The ring is disabled
-for prompt-cache requests, cache compaction, and non-paged attention;
-`ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING=1` is the master rollback while the
-long-context rollout gate remains experimental.
+for prompt-cache requests, cache compaction, and non-paged attention.
 
 The drafter must use the same tokenizer vocabulary and special token ids as the
 target. Speculative decoding is currently native text-only generation; it is not
@@ -229,7 +214,7 @@ enabled for multimodal prompts or the ONNX direct path.
 
 The Metal pipelined decode frame and the Q4_0 pair-activation gate/up fusion
 are both default-on for M4-qualified devices (`ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME=1`
-and `ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION=1` are their rollbacks).
+is the pipelined frame's rollback).
 The Metal decode split-GQA attention floor (below which every layer falls back
 to the serial `paged_1x` kernel) is a per-model, topology-qualified default
 read once at decode-runtime creation from `ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV`
@@ -245,14 +230,12 @@ projections, fused Q4_0 gate/up, and resident nucleus sampling are also
 default-on; their eligibility rules and rollbacks are in
 [METAL.md, M4 Serving Defaults](../../METAL.md#m4-serving-defaults).
 
-`ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k` remains an explicit diagnostic
-opt-in, not a default: a pinned live-logit quality campaign keeps failing the
+The Q4_K LM-head repack is not used: a pinned live-logit quality campaign keeps failing the
 99% top-1-agreement gate despite a real ~3-5% decode win, so it is not
 promoted. Repacking the LM head to Q4_0 specifically is refuted outright — a
 symmetric no-min 4-bit format on the embedding/output matrix causes instant
 EOT-collapse (matches llama.cpp's practice of never quantizing
-`output.weight` below Q6_K); only Q4_K is a candidate at all, and even that
-stays opt-in.
+`output.weight` below Q6_K); only Q4_K is a candidate at all.
 
 `ANTFLY_GEMMA4_MTP_AUTO_DRAFT_DISCOVERY` (server auto-discovery of a sibling
 MTP assistant when no `draft_model` is requested) defaults off. Any backend
@@ -765,8 +748,7 @@ Ranked; each item needs the gates above and a rollback env.
 2. **A3 Q4_0 scales-plane/interleave relayout**: bit-exact replay spike first
    (promotion floor ≥1.15× kernel-level), then production MMV/pair kernels on
    a per-slot layout tag with staging-time repack.
-3. **Concurrent planned dispatch with hazard-aware reorder**
-   (`ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH`): conservative
+3. **Concurrent planned dispatch with hazard-aware reorder**: conservative
    range-tracked barriers first, then consume the DAG `wave_index` to merge
    independent spans; watchdog-class.
 4. **Dispatch-count fusion** (re-priced after item 3): Q4_0 fused-QKV epilogue

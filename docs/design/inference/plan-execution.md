@@ -373,8 +373,7 @@ relaunched CUDA graph keeps its arguments.
 
 It replaces the hand-written single-query routes: Metal's paged F16 decode
 where the frame runs parallel row kernels
-(`ANTFLY_METAL_DISABLE_SHARED_DECODE=1` restores them; `shared_decode=` in
-`metal_attention_dispatch`), CUDA's wide route
+(`shared_decode=` in `metal_attention_dispatch`), CUDA's wide route
 (`ANTFLY_CUDA_DISABLE_SHARED_DECODE=1`; `gqa_shared=`), and WebGPU's
 single-query cache attention. CUDA sizes the chunk scratch at prefill,
 which no captured step can do. Query heads of one KV group taking one
@@ -467,10 +466,6 @@ alone:
 Q8_0 ties its serial kernel and keeps it. So does a Q6_K vocabulary head,
 where the serial kernel is faster, and Q4_0 at Gemma's shapes.
 
-`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1` turns these kernels on for every
-frame. It is a measurement switch for a decoder that has not moved onto
-plan frames: its tokens may differ from the decoder's recorded history.
-
 **Wide decode attention.** The ordered single-query kernel over a paged
 cache walks a head's keys in a loop on each thread. A loop iteration costs
 about 0.45 µs on an Apple GPU, so SmolLM2-135M's 30 attention calls per
@@ -556,11 +551,135 @@ SmolLM2-135M did not finish 4300 tokens in six minutes.
 Gemma 4's two paths emit the same tokens and spend the same GPU time. On
 E2B the pipeline decoder waits on the host about 0.7 ms longer per token; on
 E4B the two are level. The family stays on the executor. Forcing parallel
-rows (`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1`) moves E2B to 142.5–143.2 on the
+rows moved E2B to 142.5–143.2 on the
 executor and 133.2–133.5 through the pipeline decoder with the same tokens
-on this prompt, and leaves E4B where it was. The executor keeps the ordered
+on this prompt, and left E4B where it was. The executor keeps the ordered
 kernels: the family's qualified token histories depend on their summation
 order, and 2.5% on one checkpoint does not pay for requalifying them.
+
+### Metal environment switches, 2026-12-30
+
+Every case on Metal now takes one path. At 2ad8251590,
+`zig/pkg/inference/src` and `zig/lib/tile` held 737 distinct quoted
+`"ANTFLY_METAL_*"` literals. Not all of them were switches: some were ABI
+macro names, stats fields, name tables or test fixtures. Each literal read at
+runtime was put in one of four classes:
+
+- (a) diagnostics: traces, stats, compare and bisect harnesses;
+- (b) route or kernel switches;
+- (c) tuning thresholds;
+- (d) dead names, set nowhere and read nowhere that matters.
+
+A route switch was folded to its default: the behaviour with the variable
+unset. The other arm was then deleted along with its helpers, harness modes
+and tests. A threshold became a named constant, or the existing shape rule
+where the code already chose by shape. Read helpers that took a variable name
+reduce to the capability or preset they defaulted to:
+
+- `appleSimdgroupFeatureEnabled(X, d)` becomes `appleSimdgroupDeviceDefault()`
+  (the Apple7 family check), with no device-name gate;
+- the LightOnOCR-3 per-feature variables become the `ANTFLY_LIGHTONOCR3_THROUGHPUT`
+  preset.
+
+| Class | Literals at 2ad8251590 | Outcome |
+| --- | ---: | --- |
+| (b) route and kernel switches | 500 or more | deleted: default path kept, other arm removed |
+| (c) tuning thresholds | about 25 | baked: named constants or the existing shape rule |
+| (d) dead names | about 15 | deleted |
+| (a) diagnostics | 113 | kept (list below) |
+| Not environment variables | 21 | kept: `QUANT_FORMAT_*`, `GENERATED_QUANT_EPILOGUE_*`, JIT slot names, `DEPLOYMENT_TARGET`, test fixtures |
+| Out of scope | 77 | kept: the whole-model route and live executor (`decoder_*_runtime.zig`, `gemma4_runtime.zig`, `graph/metal_executor.zig`, `native_generate.zig`'s live-executor switches, `DISABLE_LIVE_WHOLE_MODEL_EXECUTOR`), and the A4B residency and schedule switches (`*A4B*`, `RESIDENCY_KEEP_ALIVE_S`) A4B still uses. These go when the whole-model route is deleted. |
+| Measured | 5 | see below |
+
+In total, 525 of the 737 literals are gone from the source. The split between
+(b), (c) and (d) is approximate: the per-name sheets were lost to a scratch
+wipe, and these figures were rebuilt from the four parts' reports.
+
+Notable deletions:
+
+- **Generated small-batch routes.** All 25 `ENABLE_ANTFLY_*_SMALL_BATCH*`
+  gates are gone, along with `GENERATED_QUANT`,
+  `ENABLE/DISABLE_ANTFLY_GENERATED_QUANT` and the 12
+  `DISABLE_ANTFLY_*_SMALL_BATCH` names. The generated pipelines were off by
+  default and stay reachable through the kernel JIT, keyed by JIT slot:
+  `antfly_metal_runtime_candidate_gate` takes an `ANTFLY_METAL_JIT_SLOT_*`.
+  Metal artifacts in `quant_kernel_artifacts.json` carry no
+  `runtime_gate_env`.
+- **LightOnOCR-3 frame switch table** (`antfly_metal_frame_env_names`, 50
+  entries), the Qwen3.5 core and prefill switches, and the OCR policy-round A/B
+  harness in `server.zig`.
+- **Qwen3-VL prepared prefill fast path.** Both of its variables defaulted to
+  false and nothing set them, so the served route is unchanged.
+- **Gemma 4 vision and audio towers.** Frames, stream-ahead, lead frame,
+  deferred wait and MPP are always on. `ANTFLY_GEMMA4_AUDIO_HOST_OPS` stays.
+- **Metal compute and the partition executor:** 115 route switches, the
+  experimental output pools, resident-input promotion, and the decode
+  compare and dump harnesses.
+- **No measurement needed:**
+  - `DISABLE_PLANNED_COMPUTE_BARRIERS`: barriers always encode;
+  - `PARALLEL_ROW_KERNELS`: it only forced rows on the non-plan executor,
+    and plan frames already request them.
+- **`ROUTED_EXPERT_MMA`'s prompt-row widening** in the resident Inkling 2
+  Metal session. On the laptop (Inkling 2 Mini, 16 greedy tokens,
+  interleaved, identical text) the 4,106-token time to first token had a
+  median of 34.7 s off and 113.6 s on, with "on" slower in every pair. At
+  16,121 tokens the medians were 163.5 s off and 85.4 s on. The host was
+  loaded (load 15–22), so both rows are noisy. "On" was not faster at every
+  size, so the widening is deleted. The 16K result says wider prompt
+  batches may pay at long prompts: the ops session's Metal work should
+  measure its prompt batching width at 16K on a quiet host.
+
+Diagnostics kept, all cheap when off:
+
+- stage timing: `STAGE_TIMING*`, `STAGE_DETAIL_MOE_*`;
+- traces: command-buffer and encoder timing (`TRACE_COMMAND_BUFFERS`,
+  `TRACE_ENCODER_TIMING*`), planned-step and prefill GPU busy, and the
+  partition op stats, loop profile, progress and residency stats;
+- `PLANNED_ACCESS_PROFILE`, `FORCE_DIAGNOSTIC_COMMAND_BUFFERS`, and the
+  owned-allocation peak snapshots;
+- reference and evidence hooks: the quantized-linear reference oracle
+  (`REFERENCE_RUNTIME_QUANT_LINEAR`), raw-logit and teacher-forced evidence
+  (`DUMP_GENERATE_LOGITS_F32`, `TEACHER_FORCE_TOKEN_IDS`), and the
+  per-family `TRACE_*` decline and route reasons.
+
+`ANTFLY_GEMMA4_AUDIO_HOST_OPS` (not an `ANTFLY_METAL_` name) is the audio
+encoder's bisect switch, and it stays.
+
+- **`ENABLE_LIGHTONOCR3_PREFILL_FFN`** (LightOnOCR-3 4B) is deleted, along
+  with its MPP BF16 gate/up fixed library and the `projection.direct` tile
+  entries that only it used. It also needed BF16 prefill inputs, which were
+  already folded off. Measured on stinkbug (ReleaseFast, `read` p50, text
+  identical in every arm), it was never faster than the F32 default:
+
+  | Rows | F32 default | BF16 inputs | BF16 inputs + fused FFN |
+  | ---: | ---: | ---: | ---: |
+  | 131 | 179.7 ms | +11.6% | +15.0% |
+  | 235 | 275.7 ms | +7.9% | +6.7% |
+  | 428 | 477.8 ms | +4.0% | +2.5% |
+  | 652 | 725.4 ms | +2.7% | +1.4% |
+
+- **`Q4_0_BATCH_INVARIANT` / `Q4_0_BATCH_FUSED_TAILS`** are not yet removed.
+  Several-row ops must match their one-row forms bit for bit, so the plan is
+  for the row-invariant cohort kernels to become the only 2–8-row Q4_0 path.
+  That change is on branch `plan-2106-metalenv-q4inv` (ba0241a6da), with text
+  identical everywhere it was checked. It is held because E4B prefill came out
+  slower on stinkbug, with head slower in 5 of 5 pairs at both sizes:
+  - +0.4% at 4,613 tokens (5.745 → 5.767 s);
+  - +0.57% at 18,437 tokens (23.745 → 23.880 s).
+
+  The cohort path reads the weights once per row, not once per chunk. In the
+  OCR cohort route (4 images × 256 tokens), invariant plus fused tails measured
+  −4.1% wall time on E2B and −7.2% on E4B, with batch text identical to
+  singleton text. Default serving runs no multirow Q4_0 decode.
+
+Still open: the GLiNER2 LoRA perf gate relies on two opt-ins,
+`ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION` and `FRAME_CHUNK_OPS`. They stay
+until that gate is measured without them.
+
+Text identity on Metal, base 2ad8251590 against the swept tree, greedy
+decoding with the switches unset: identical for Gemma 4 E2B (text, image,
+audio), Gemma 4 E4B (image), LightOnOCR-3 0.8B and 4B (receipt and letter
+pages), and Qwen3-0.6B text.
 
 ### Backend traits
 
@@ -989,22 +1108,18 @@ On Metal the diarizer declares `MetalPolicy.f32_tensor_attention` and
 `dense_conv1d` and runs on F32 Metal 4 TensorOps tiles:
 
 - An F32 linear of 16 rows or more whose output width is a multiple of 64
-  takes the 16x64 `matmul2d` tile inside the open compute encoder
-  (`ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` returns it to the vendor
-  product). This applies to every Metal model with F32 linear slots, not
+  takes the 16x64 `matmul2d` tile inside the open compute encoder. This
+  applies to every Metal model with F32 linear slots, not
   only the diarizer.
 - The plan rules `linear + geluExact -> linearGeluExact` and
   `linear + add -> linearResidual` fold the consumer into the tile's store.
   The rule needs the projection as the add's first operand, so the
   architecture writes its residual adds that way. A backend without the
-  fused entry runs the two ops. `ANTFLY_METAL_DISABLE_F32_AFFINE_EPILOGUES=1`
-  keeps the tile and runs the consumer as its own kernel.
+  fused entry runs the two ops.
 - Unmasked attention at head width 64 takes
   `antfly_sdpa_f32_hd64_online_tensor_rows` at every step length
-  (`ANTFLY_METAL_DISABLE_SDPA_F32_TENSOR_ROWS=1` restores the earlier
-  split: one query row per threadgroup up to 256 rows and the F32
-  query-tile kernel above, where `ANTFLY_DIARIZATION_TILE_ATTENTION=0` still
-  selects the one-row kernel).
+  (`ANTFLY_DIARIZATION_TILE_ATTENTION=0` keeps the one-row kernel for the
+  diarizer).
 - A stride-1 `conv1d` is unfolded and runs through the same linear
   (`ANTFLY_METAL_DISABLE_DENSE_CONV1D=1` keeps the direct kernel).
 
@@ -1143,7 +1258,6 @@ remove device idle time inside a request:
   vendor product below 16 rows and past a contraction of 2048, and the F32
   linear tile has the same 2048 bound. The GLiNER fused FFN is the one
   caller that takes the tile for its 3072-wide down projection.
-  `ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE=1` restores the vendor product.
 
 - **Workspace recycling.** Products live in a scope workspace sized for two
   encoder layers, and a full workspace drained the scope: a submit and a
@@ -1328,8 +1442,7 @@ image TTFT on an M4 Max, branch against main with identical outputs: E2B
 297 against 488 ms, E4B 424 against 633 ms. The vision tower's BF16
 projections then moved to the MPP tensor-op tiles LightOnOCR uses (F32
 activations and accumulation, the same text over 96 tokens): E2B 269 ms,
-E4B 395 ms (`ANTFLY_METAL_GEMMA4_VISION_MPP=0` keeps the SIMD-group
-kernels). On the GB10 every model and
+E4B 395 ms. On the GB10 every model and
 modality matches main's output hash and speed (best of six interleaved
 rounds).
 
@@ -1974,10 +2087,27 @@ the first positions on and the differences compound; the jump at
 positions 57 to 64 is that, not one tie there. The doc2 text outside vLLM's
 drift is plausibly the same mechanism (inferred).
 
+**DiffusionGemma served at depth against vLLM (measured).** 690 paragraphs
+(31,770 prompt tokens), 512 completion tokens, six requests an arm on the
+GB10 (`~/moeperf/dgserve/run.log`). Each arm's first request (about 77 s on
+ours, 23.5 s on vLLM) is one of the six; the figures are the harness's
+depth summary.
+
+| Arm | Path | Prefill, ms | Decode, ms/token | Total, ms | Device peak, MiB |
+|---|---|---:|---:|---:|---:|
+| ours, base 638101da9c | plan | 19,734 | 1.845 | 20,668 | 62,309 |
+| ours, paired tile deb3dca6f4 | plan | 19,310 | 1.735 | 20,205 | 62,309 |
+| vLLM | reference | 22,731 | 1.283 | 23,386 | 66,339 |
+
+The paired tile takes 6% off decode. Ours leads on prefill and total and
+uses 4 GB less device memory, but decode is 35% slower than vLLM's.
+All three arms answer the same ("The history of Paris spans over/more than
+two thousand years"). vLLM's text keeps the leading "thought" channel word.
+
 Still not done:
 
-- DiffusionGemma's served depth comparison against vLLM at 31,770 tokens
-  with the paired tile (queued on glowworm, `~/moeperf/dgserve.sh`).
+- DiffusionGemma's decode at depth: 1.735 against vLLM's 1.283 ms a token.
+  Next comes a per-pass profile against vLLM at this depth.
 - Route selection's remaining 6.5 us a layer (launch latency and the
   one-lane weight loop).
 - Host-streamed routed experts in `moeRoutedExperts` for banks that do not
@@ -2076,6 +2206,19 @@ the pipeline lane uses) and debug timing remain.
 
 ### Metal
 
+A NaN score among a row's visible keys, from a NaN query or key row, makes
+that row's outputs NaN in the generic prefill attention and in the
+LightOnOCR-3 prefill kernels, as in PyTorch SDPA. Masked keys contribute 0,
+and NaN-free outputs are unchanged. The two paths can differ only when V is
+non-finite. The generic kernel's matrix product multiplies a masked key's
+zero probability by its V row, so an INF or NaN there makes the masking row
+non-finite, as PyTorch's math path does. The LightOnOCR-3 kernels skip zero
+weights and keep that row finite. `check_metal_prefill_attention.m` allows
+exactly this difference. One known gap remains: the generic kernel's
+rescale is a matrix product over its eight-row tile, so a NaN row can turn
+the other rows of that tile NaN too. The fix waits for a detection that
+costs nothing on NaN-free prompts.
+
 - A scheduled step whose items are all prefill runs as one command frame
   (`decoder_step_executor.Executor.forward`), on backends whose traits
   report command frames; scopes opened inside it join the frame instead of
@@ -2143,7 +2286,7 @@ the pipeline lane uses) and debug timing remain.
   `--mode` is unset, which takes the same prompt from 5.3 to 4.3 s and a
   2,460-token prose prompt from 4.3 to 3.6 s on a quiet M4 Max, with the
   same ids and decode at 84 against 80 tok/s. Its fused split-head KV write
-  (`ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES`) is off by default: on a prompt
+  is off: on a prompt
   of three or more 896-row chunks it gave a different continuation from the
   separate head transforms, which match llama.cpp, and it measured no
   faster. The cause is not found.
@@ -2152,7 +2295,7 @@ the pipeline lane uses) and debug timing remain.
   270-token image prompt reaches its first token in 682 ms against 777 for
   `llama-server` (291 prompt tokens on both, warm servers, M4 Max, the same
   ids as before on E2B and A4B image, audio and text prompts). Four changes,
-  each with its switch and its measured cost when turned off alone:
+  each with its measured cost when turned off alone:
   the model-owned GGUF projector binds the tower's BF16 matrices in place
   under one source identity each, so the provider keeps their prepared
   linear slots between requests instead of copying 1.2 GB and preparing 190
@@ -2160,11 +2303,11 @@ the pipeline lane uses) and debug timing remain.
   841 ms; each slot holds a device snapshot made on the first image
   request, the model's load lease is charged the projector's bytes for
   them and media requests charge no device weights); the 1152- and 4304-wide projections take the 32x64 tensor-op
-  tile (`ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES=1`, 929 ms); the
+  tile (929 ms); the
   head-dimension-72 attention runs as `attention.sdpa_f32_tensor`, 16 query
   rows by 96 keys on three SIMD groups with `matmul2d` products over rows
   read in place, 3.7 ms a layer against 7.6
-  (`ANTFLY_METAL_DISABLE_SDPA_TENSOR=1`, 789 ms); and the patch embedding,
+  (789 ms); and the patch embedding,
   a convolution whose stride is its kernel, is one dense product over patch
   rows (`ANTFLY_GEMMA4_PATCH_EMBED_CONV=1`, 694 ms, and 231 against 227 ms
   on E2B). With all four off the prompt takes 1,188 ms. The request is now
@@ -2225,17 +2368,14 @@ are level with it or ahead, as is decode (E2B 135 tok/s against 128, E4B
   split-head-dim one) take their K/V row strides as function constants,
   load four tiles ahead of the multiply-accumulates and unroll the tile
   loops; the accumulation order is unchanged. A pipeline is specialized
-  per stride pair, four per runtime, and
-  `ANTFLY_METAL_DISABLE_PREFILL_SG8_STRIDE_CONSTANTS=1` keeps the kernel
-  that reads its parameters. Unrolling without constant strides gains
+  per stride pair, four per runtime. Unrolling without constant strides gains
   nothing (834 ms against 819 on Qwen3); with them the kernel reaches
   8.5–8.8 TFLOPS at head_dim 128 against 4.1, where llama.cpp's flash
   attention op measures 8.8–9.0.
 - The ordered row RMS kernels (`metalSerialRms`, `packedRowRms`) stage a
   row's values across the 32 lanes of a SIMD group and replay them in
   index order with `simd_shuffle`, which keeps the serial sum bit for bit:
-  0.286 to 0.051 ms for 2,048 rows of 1,536
-  (`ANTFLY_METAL_DISABLE_STAGED_ROW_RMS=1`). On A4B the packed kernel's
+  0.286 to 0.051 ms for 2,048 rows of 1,536. On A4B the packed kernel's
   612 calls cost 391 ms before and 56 after.
 - The F32 to F16 pack ahead of the tiled projection converts four values
   per thread.
@@ -2264,8 +2404,7 @@ equal the scalar kernel's byte for byte at 896, 341, 302, 166, 13 and 9
 rows, and a host loop of `@mulAdd` reproduces both (the unit test "Q4_0
 prefill pair keeps its two-chain block order bit for bit"). 896 rows of
 2816 into two 2048-wide outputs take 4.14 ms against 13.27 (5.0 TFLOPS
-against 1.56); the F16-activation matrix pair takes 1.7.
-`ANTFLY_METAL_DISABLE_Q4_ORDERED_PAIR=1` keeps the scalar kernel. The
+against 1.56); the F16-activation matrix pair takes 1.7. The
 identity with the scalar kernel rests on how today's compiler builds that
 loop under fast math; the ordered kernel's own result is fixed by its
 source.
@@ -19007,38 +19146,494 @@ against F64, the fused Q/K/V head norms, the three PLE residual tests,
 the four greedy Q6_K head tests, the two EmbeddingGemma 2 slot-storage
 tests, GPT plain KV steps through a plan, and the plan rewrite tests.
 
-### Prefill is not planned
+### Planned prefill, round three
 
-`generation.zig` runs PlanCompute only for decode steps.
-- `--mode eager` prefill for E2B is the decoder runtime's shared-KV
-  prefill (`decoder_gated_runtime`, gated by `isGemma4E2bDenseLayout`) on
-  both routes, so its prefill times match.
-- For E4B it is the eager ops forward: 10.5 s against the whole-model
-  route's 9.3 s at 18k, and 138 s against 120 s at 124k. Its dispatch mix
-  matches the whole-model route's to within 8% (r83 profiles), so the gap
-  is per-kernel time or chunking.
-- Both prefill routes are non-plan code. Retiring them needs the prefill
-  forward under PlanCompute, generic across decoders, at least as fast as
-  both routes at 4k, 18k and 124k.
+Prompt chunks now run under the sequence's PlanCompute over its paged KV
+views (`gpt.plainKvPrefill`, `generation.plannedPrefillChunk`). Chunks are
+keyed on (rows, output intent), so equal chunks after the first replay
+guided. This is the default on Metal wherever decode is planned, and the
+measurement switch `ANTFLY_GPT_PLANNED_PREFILL` is gone. Gemma 4 E2B and E4B
+text requests now take this route by default on the CLI and the server
+(`metal_executor.servesConfig`, `GenerationRoute.select`). Their media
+requests keep the prepared runtime. `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1`
+still selects the executor for comparison.
+
+**What failed: attention at depth.** At bin6, planned prefill was 7–12%
+behind the whole-model route, and the gap grew with depth: per-chunk time on
+E2B rose from 71 ms at depth 0 to 485 ms at 124k, about 1.4 times the
+whole-model route's slope. Kernel routes and counts matched, including
+`prefill_direct_kv` 54 and `prefill_paged_kv` 216 at 18k, so the difference
+was in how much work each dispatch did.
+
+**Verified cause.** The dispatch profiles' grid sizes showed it:
+`prefill_attention_dsplit_hd512` ran 3 × 1024 query tiles a chunk on the
+plan and 2 × 1024 + 64 on the whole-model route. The whole-model frame
+(`prefill_output_skip_rows`) runs the last donor layer's attention, output
+projection, FFN and per-layer input for only the last 64 rows. The plan ran
+that layer for every row of every chunk, although the shared-KV layers after
+it read just the last row. With three global layers among E2B's donors,
+that is a third of the depth-dependent attention.
+
+**Fix (f63d234791).** The last donor layer of a planned chunk writes every
+row's keys and values (`PlainKvCache.write`, through `kvCacheWrite`, which
+Metal now implements for paged views). It then attends and goes on through
+the block for the whole-model route's rows: the last row's 32-row tile and
+at least 64 rows before it, so the last row takes the kernels a full chunk
+does. A chunk whose output is the KV only writes, which is less than the
+whole-model route does. After the fix the 18k profile has two full
+hd512 dispatches a chunk, and the last chunk's donor layer has 80 rows.
+
+**Before → after** (wolfspider M4 Max, ReleaseFast, 256 tokens, prefill ms
+and peak MiB; token ids identical in every row; "plan" is planned prefill
+plus planned decode, "whole-model" is the non-plan compiled route):
+
+| | bin6 plan | bin6 whole-model | bin7 plan | bin7 whole-model |
+|---|---|---|---|---|
+| E2B 4k | 590 / 831 | 546 / 1129 | 583, 569 / 830 | 582, 582 / 1132 |
+| E2B 18k | 3307 / 921 | 2950 / 1249 | 3163, 2989 / 922 | 3064, 3056 / 1250 |
+| E2B 124k | 67260 / 1371 | 52342 / 1415 | 51413 / 1376 | 55164 / 1415 |
+| E4B 4k | 1875 / 1230 | 1797 / 1737 | 1860, 1884 / 1194 | 1862, 1844 / 1738 |
+| E4B 18k | 9841 / 1443 | 9197 / 2086 | 9385, 9401 / 1458–1473 | 9367, 9350 / 2087 |
+| E4B 124k | 131830 / 2804 | 115823 / 2838 | 115801 / 2754 | 119785 / 2839 |
+
+bin6 ran on stinkbug, bin7 on wolfspider: two interleaved rounds at 4k and
+18k, one at 124k.
+Five more interleaved rounds on bin7 (medians, ms; ids identical): E2B 18k
+2966 against 3036; E4B 4k 1825 against 1810; E4B 18k 9322 against 9295.
+E4B was 0.3–0.8% behind. Three interleaved 18k pairs with the Q4_0
+pair-activation mm kernel on E4B's gated FFN shape (2560 → 10240) gave
+9261/9255/9265 against 9539/9313/9307 without it, with the same ids, so
+0e78580016 makes it E4B's default as it is E2B's.
+
+**The default route** (bin9 = a8dde95cc6, wolfspider, no environment
+switches, three interleaved rounds, medians; plan = the new default,
+executor = `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1`, the old default;
+prefill ms, decode tok/s at 256 tokens, peak MiB; ids identical):
+
+| | plan | executor |
+|---|---|---|
+| E2B 4k | 556, 136.3, 830 | 562, 134.9, 1129 |
+| E2B 18k | 2970, 129.0, 921 | 3039, 126.4, 1249 |
+| E4B 4k | 1809, 82.4, 1185 | 1807, 82.4, 1673 |
+| E4B 18k | 9265, 80.0, 1443 | 9286, 77.4, 2022 |
+
+Gemma 4 E2B and E4B take planned steps on Metal without
+`ANTFLY_GPT_PLAIN_KV=1`; other Gemma models still ask with it. In the same
+session Qwen3-0.6B (2382d64a) and SmolLM2-135M (f4df9fae) kept their token
+ids, and LightOnOCR-3's output kept its md5 (76f030eb).
+
+Decode is unchanged by this work: E2B 4k 139.0/144.3 against
+144.1/143.6 tok/s, E4B 18k 81.2/81.3 against 80.9/77.8.
+
+**What is left on the plan side.** E4B 4k plan stats show where the host
+time of a planned prefill goes. The first 1536-row chunk records with 11
+segments and 18 eager asks (267 ms of record time, 270 ms of host
+execution). The last chunk (666 rows) is a new row count, so it records
+again: 13 more segments, 21 more asks and 13 more compiled schedules,
+about 348 ms of record time. Agent a29a898dec5f61c05's 5172b6cddc
+(Guides.entry_outcomes) would remove the asks once these plans share
+guides across sequences; they do not yet. The compile would remain.
+
+Tests (Debug, wolfspider, f63d234791, `-Dtest-architectures=gpt`, filters
+`GPT plain KV`, `GPT planned prefill`, `GPT greedy planned`, `shared KV`,
+`shared-kv`, `paged KV view`): 24 selected, 19 passed, 5 skipped (CUDA and
+native-skip cases). The other sub-binaries exit 1 because no test matched.
+
+### Forced drafts on the planned route
+
+A forced Gemma 4 assistant draft (`--speculation-policy force`) on E2B or
+E4B on Metal used to take the dedicated non-plan verify route: the decoder
+runtime's verify-rows forward with the eager shared-KV prefill. Opted-in
+planned rounds (`ANTFLY_GPT_PLAIN_KV=1 ANTFLY_INFERENCE_PLANNED_SPECULATION=1`)
+failed in decode.
+
+**What failed.**
+- The verify route was not lossless. At 4k its token ids left greedy's on
+  both models (E2B c69d514c against 8eb885c1, E4B 6ebeb877 against
+  38d4855c). Short prompts matched.
+- The verify route was also 2–5 times slower than greedy (pf-bin9,
+  wolfspider): E2B 70 / 37 / 25 tok/s against 155 / 136 (short, 4k k=2,
+  4k k=3), E4B 53 / 32 / 22 against 85 / 82.
+- Planned rounds failed with `RingKvRequiresPagedAttention` at the first
+  round on the window ring.
+
+**Verified causes.**
+1. A folded round's drafts query the newest token's position over the
+   rows before it, but read `start + 1` rows. That included the newest
+   token's own row, which the verify writes after the drafts.
+   - On the window ring the read declined to a host gather that rings
+     cannot serve.
+   - On full history the gather read whatever row `start` held (a
+     rejected draft's). Output stayed exact, since the verify decides, but
+     the drafts and the round were degraded.
+2. Moving the drafts' query to `start - 1` (the first try at 1) put a
+   plain rotary position in every round's signature. Each round then
+   diverged from its record and ran unguided: 143 of 153 forwards,
+   20 tok/s.
+
+**Fix (751d3f6ac9).** The drafts keep the newest token's position and read
+only the written rows (`PlainKvCache.read_rows`). Rounds now replay
+guided: 147 of 156 forwards, none diverged. Planned prefill also serves a
+request whose rounds are planned.
+
+**Planned rounds against planned greedy** (stinkbug M4 Max, ReleaseFast
+dev-cli at the e175bddc42 tree, 256 tokens, `--ignore-eos`, two
+interleaved rounds; decode tok/s; every row is plan; acceptance is
+matched / drafted):
+
+| Model, prompt | Planned greedy | Rounds k=2 | Rounds k=3 | Acceptance k=2 / 3 | Peak MiB greedy / k=2 |
+|---|---|---|---|---|---|
+| E2B, 31 | 157.7, 155.1 | 103.5, 107.5 | 92.5, 90.2 | 0.36 / 0.27 | 857 / 968 |
+| E2B, 4k | 139.3, 136.4 | 107.5, 104.9 | 88.0, 86.2 | 0.42 / 0.30 | 826 / 1075 |
+| E2B, 18k | 130.7, 128.0 | 87.5, 87.5 | 75.3, 75.3 | 0.36 / 0.28 | 919 / 1189 |
+| E4B, 31 | 87.0, 89.3 | 67.3, 70.1 | 57.7, 58.9 | 0.33 / 0.26 | 1085 / 1053 |
+| E4B, 4k | 82.1, 82.7 | 74.8, 75.8 | 63.9, 64.7 | 0.46 / 0.37 | 1167 / 1357 |
+| E4B, 18k | 77.2, 78.1 | 68.5, 68.9 | 56.5, 56.2 | 0.49 / 0.35 | 1430 / 1689 |
+
+Every rounds row gives greedy's token ids: E2B 5aa9f64b / 8eb885c1 /
+26ba155c, E4B 98eb6ced / 38d4855c / 6f2bb6ec.
+
+**Decision.** Rounds trail planned greedy at every depth on both models,
+by 8–34% at k = 2. So a forced assistant draft on Metal now decodes as
+planned greedy steps, with the same tokens, and the assistant is not
+loaded (c25ae79431 on the CLI and the server; A4B follows the same rule).
+The round stays for a better drafter behind the measurement flag
+`--planned-rounds`, with its row-invariance and exactness tests.
+
+Break-even for whoever improves the drafter: a k = 2 round costs about
+2.5 greedy steps on E2B at 31 tokens and about 2.2 on E4B at 18k, and it
+yields 1 + 2a tokens. It pays above an acceptance of about 0.75 (E2B) or
+0.6 (E4B). The Gemma 4 assistants reach 0.33–0.49.
+
+**The Metal verify route is deleted** (7f66c183d1). A Gemma 4 assistant
+drafts on Metal only as planned rounds. Removed:
+- the decoder runtime's verify-rows forward on Metal, with its tail and
+  input frames;
+- the prepared-head argmax rows;
+- the Metal verify-commit region;
+- `ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO` and `ANTFLY_GEMMA4_MTP_MULTIMODAL`.
+
+CUDA keeps its verify path.
+
+**Server routes** (stinkbug, the same binary against pf-bin9, ANTFLY_GEN_STAGE_DEBUG):
+- E2B and E4B plain, streamed, prompt-cache-keyed and four concurrent
+  requests all take planned prefill on both binaries. None reaches the
+  shared-KV prefill. The texts match across binaries.
+- Prompt-cache hits never attach on either binary (cached prefix 0, cache
+  enabled and keyed). So the planned prefill of a hit's suffix
+  (8455c4edf6) is reached by no request yet. This is a pre-existing
+  storage bug, not yet traced.
+
+**Shared guides and row bands.**
+- Planned-step sequences share one process-wide guide set per model
+  (698f21803d), using agent a29a898dec5f61c05's shared entry outcomes
+  (969888f847).
+- Optional-entry outcomes are kept per row band (e175bddc42): one row,
+  2–32 rows, more. Before this, a prompt chunk's declined fused norm kept
+  the same plan's decode steps off it, as agent aacfe1cd82b125181 found
+  on A4B.
 
 ### Not done
 
 - Decode: E2B planned decode matches or beats the whole-model route at
   4k, 18k and 124k. E4B is within 0–2%, and the gap is first-step warm-up
   (58–66 ms against 19 ms at 18k). In steady state the plan is ahead.
-- Prefill: plan it (above), then delete the whole-model route, the live
-  executor and the decoder runtime's prefill.
-- The planned Metal route's KV admission estimate (full history) refuses
-  E4B at 124k under memory pressure where the whole-model route runs.
-- The first planned step still costs 25–58 ms more than the whole-model
-  route's (recording and slot preparation). A server pays it on every
-  request, because a sequence's plan has no shared guides.
+- Deletion: E2B and E4B text requests, forced drafts and server requests
+  no longer reach the whole-model route, the live executor or the
+  decoder runtime's shared-KV prefill. All three stay for E2B/E4B media
+  (on the prepared runtime until the vision towers move), A4B, Qwen3-VL
+  and DeepSeek V4.
+- Qwen3-VL generation was not measured. Qwen/Qwen3-VL-2B-Instruct-GGUF
+  (`q4-k-m-bundle-v1`, pulled to stinkbug) fails at prefill on both routes
+  with `InvalidQwen3VlArchitectureContract`: the live executor and
+  `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`, both on text prompts.
+- A planned prefill's last chunk (a new row count) still compiles its
+  schedules again. With shared guides and row-banded outcomes, its
+  optional entries are deferred on the first chunk's record. Not yet
+  re-measured.
+- The first planned step of a server request can now be guided from
+  another sequence's record (shared guides). Not yet measured.
 - The greedy head's Q4_0 proxy of the Q6_K vocabulary (226 MB) is a second
   weight copy on both routes. llama.cpp keeps none. Once parity is reached,
   measure whether screening still pays against that memory.
 - The `antfly-quant-kernel-codegen` compile step exceeds its declared
   memory bound on wolfspider (2.98 GB against 2.55 GB) in a filtered test
   build. Not from this work.
+
+## Qwen3-VL vision towers off the encoder block loop, 2026-12-30
+
+LightOnOCR-3's tower already ran as the planned ops forward (`towerForward`
+on the shared vision block) on Metal and CUDA, but only for resident
+weights. Four routes still took `encoderBlock`, a per-layer loop of
+backend calls:
+- the native backend (`towerOpsServes` was Metal and CUDA only);
+- GGUF projectors (`mmproj`, the documented native-CPU Q4_K_M bundle) and
+  session-shared GGUF projectors on every backend;
+- the qualification encode (`--qwen3vl-parity-json`,
+  `encodeProjectedImagesResidentForQualification`) and its
+  `ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER` digest, which the
+  `qualify_qwen3vl_{cuda,metal}.py` scripts use;
+- Qwen3-VL's DeepStack towers (Qwen4's GGUF vision goes through the same
+  entry).
+
+Shipped LightOnOCR-3 checkpoints are safetensors (resident), so served
+pages took the loop only on native, through GGUF bundles and in
+qualification.
+
+### What changed
+
+- Every route runs `towerForward`. The DeepStack features and the trace
+  layer are read between layers through `Encoder.capture` (`Taps` in
+  `qwen3vl_projector.zig`), on the eager ops forward. A forward without
+  taps runs through the tower's plan, as before.
+- On native the block loop called two BF16 matrix entries,
+  `tryBf16DenseProjection` and `tryBf16UnmaskedAttention`, and an in-place
+  tanh GELU. Native plan rewrites (`ops/native/families/qwen35_vision_rewrites.zig`)
+  put the plan's `linear`, `linear`+`gelu` and `scaledDotProductAttention`
+  nodes on the same entries, only for the Qwen 3.5 tower. The first
+  version had no in-place GELU and cost about 110 MB of RSS and about 8%
+  of the time on a 2,120-token page on the GB10's CPU. The
+  projection-then-GELU rule returns that.
+- The tower's plan key now includes the weight source, the backend and
+  the tower kind.
+- Deleted: `encoderBlock`, `visionAttention`, `visionLinear`'s native
+  branch, `towerOpsServes`, `mergeProjectedNamed`/`mergeProjectedRows` and
+  the loop in `encodePreparedSingleImage`. The patch-projector frontend
+  (`encodeNamedPatchTensorResident`) calls `towerForward` too.
+- `antfly-inference-dev gpt vision --image PATH [--mmproj PATH]
+  [--evidence]` times the tower and prints SHA-256 digests of its rows.
+
+### What failed, verified cause, fix
+
+- A new test cancels a two-layer tower at every checkpoint. Seven
+  allocations leaked. Cause:
+  - `towerForward` fetched the merger's six weights (each lookup checks
+    for cancellation) after the layers, so a cancel there dropped the
+    encoded rows.
+  - `Encoder.layers` dropped a finished layer's rows when the check
+    between layers failed.
+
+  Fixed in both places. While reading `layerBf16` (Inkling 2's BF16
+  rows), the vision block's owner found two more bugs with a consuming
+  layer: its input leaked on early errors, and the attention residual was
+  freed twice when the last residual failed. Fixed; a native test covers
+  the early-error path.
+
+### Equality, before (2ad8251590 plus the dev command) against after
+
+SHA-256 of the projected rows. Every pair was identical:
+
+| Backend | Route | invoice (418 tokens) | dense page (2,120 tokens) |
+|---|---|---|---|
+| native, GB10 CPU | resident | 93144aee... = | 6621581c... = |
+| native, GB10 CPU | GGUF Q4_K_M + F16 mmproj | b7380168... = | a10968ea... = |
+| native, GB10 CPU | qualification encode | | 6621581c... =, positioned 2d496191... = |
+| native, M4 Max | resident | e418be53... = | d9dc33ec... = |
+| Metal, M4 Max | resident (planned) | 241bc3d6... = | 9a441b04... = |
+| Metal, M4 Max | qualification encode, trace layer 5 | | 169bde37... =, trace a6a2d917... = |
+| CUDA, GB10 | resident (planned) | 1014a073... = | ed6f11b4... = |
+| CUDA, GB10 | GGUF Q4_K_M + F16 mmproj | | 702f9495... = |
+| CUDA, GB10 | qualification encode, trace layer 5 | | cf13cd4e... =, trace a2fec05d... = |
+
+### Time and memory (ReleaseFast pruned dev CLI, `gpt vision`, both arms the same build flags, interleaved)
+
+| Backend | Page | before (block loop; Metal planned tower) | after (planned) | peak RSS before / after |
+|---|---|---|---|---|
+| Metal, stinkbug | invoice | 52.4 ms | 52.4 ms | 2,017 / 2,018 MiB |
+| Metal, stinkbug | dense page | 454.8 ms | 454.8 ms | 2,128 / 2,128 MiB |
+| Metal, stinkbug | qualification encode, dense | 673 ms (block loop) | 566 ms | |
+| native, stinkbug | invoice | 2,046 ms | 2,060 ms | 893 / 909 MiB |
+| native, stinkbug | dense page | 44.1 to 45.9 s | 44.2 to 46.4 s | 1,195 / 1,253 MiB |
+| native, GB10 CPU (loaded, ~200 users) | dense page | 19.1 to 20.5 s | 20.5 to 22.7 s | 975 / 1,000 MiB |
+
+The GB10 CPU figures come from a host with a load average of 3 to 5
+from other users. They need a quiet rerun before they count either way.
+The Macs show no difference.
+
+CUDA (glowworm, exclusive priority lane, quiet GPU, no gate window,
+medians of passes 1 to 4 over three interleaved rounds):
+
+| Page | before | after | peak RSS before / after |
+|---|---|---|---|
+| invoice, resident (planned both) | 39.0 ms | 38.7 ms | 916 / 916 MiB |
+| dense page, resident (planned both) | 677.9 ms | 678.2 ms | 916 / 916 MiB |
+| dense page, GGUF mmproj (block loop before) | 1,894 ms | 1,901 ms | 880 / 885 MiB |
+| dense page, qualification encode, trace layer 5 (block loop before), one pass | 1,406 ms | 1,200 ms | |
+
+On CUDA the GGUF tower is 2.8 times slower than the resident one, before
+and after. The F16 mmproj projections do not take the resident BF16
+routes. LightOnOCR-3 GGUF bundles are refused on CUDA by
+`backend_compatibility` (native only), so no served path reaches this.
+
+Tests: filtered `Qwen3-VL`, `LightOnOCR3`, `Qwen 3.5 vision rewrites`,
+`consuming BF16 layer` and `media residency Qwen3`:
+- Metal Debug, stinkbug: 341 selected, 257 passed, 84 skipped.
+- CUDA Debug, glowworm, with the Q4_K_M bundle: 341 selected, 302 passed,
+  38 skipped, 1 failed. The failure is "LightOnOCR3 published Q4_K_M decoder
+  and F16 projector match the CPU contracts": `inspectFileContract`
+  accepts the Qwen 3.5 mmproj without a decoder config, and the test
+  expects `InvalidProjectorContract`. It is in `projector_format.zig`,
+  which this work does not touch, and runs only when
+  `ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR` names a full bundle.
+
+`scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
+
+### Not done
+
+- A quiet rerun of the GB10 CPU native rows.
+- The CUDA GGUF tower's speed (above), if GGUF bundles are ever admitted on
+  CUDA.
+- DeepStack towers have no checkpoint on these hosts (no Qwen3-VL GGUF).
+  The taps are covered only by type checks, and by the eager forward being
+  the same op chain as the deleted loop. "Qwen3-VL external CPU projector
+  publishes DeepStack" needs `ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF`.
+- The taps run the eager ops forward, not the plan. Under the CUDA plan's
+  rewrites the qualification digests can differ from the served rows
+  (resident ed6f11b4 served against cf13cd4e under qualification on CUDA;
+  9a441b04 against 169bde37 on Metal). This was also true before.
+
+## EmbeddingGemma 2 text on CUDA plans against the resident engine, 2026-12-30
+
+Follows "EmbeddingGemma 2 text on plans". The CUDA compact entries
+(`embeddingHeadPrepare`, `maskedMeanSegments`, `maskedMeanBatch`,
+`embeddingModelLinear`, d0daca8cd5 from plan-2106-eg2text) were not yet
+on plan-2106 and are now on this branch. The planned ops forward was then
+run on the GB10 for the first time.
+
+### What failed, verified cause, fix
+
+- Every cohort failed with `UnsupportedTensorType`
+  (`ANTFLY_INFERENCE_CUDA_DEBUG_TENSOR_TYPES=1`: expected f32, actual bf16,
+  shape 12288x512). Cause: CUDA `sliceRows2D` took F32 only, and the
+  encoder slices each layer's rows out of the BF16
+  `per_layer_model_projection`. Fix: `sliceRows2D` views dense F16 and BF16
+  rows too.
+- Cohorts without padding (any batch-1 text) failed with
+  `EmbeddingGemma2OperationUnavailable`. They took the dense forward, which
+  CUDA has no entries for. Fix: on CUDA they run the compact forward, as
+  padded cohorts do.
+- 8,192 x 2 (14,336 active rows) is above the compact forward's 8,192-row
+  bound (`InvalidEmbeddingInputLength`). The resident engine runs it as one
+  cohort. The serving switch below runs such cohorts per item.
+
+### Correctness and time (GB10, exclusive priority lane, `embedding_gemma2 embed --compare --repeat 7`, medians of passes 1 to 6)
+
+The resident engine (`runEmbeddingGemma2`, non-plan) against the planned
+ops forward, with PyTorch 2.14 (transformers 5.25.1) on the same token
+ids (`reference_ids.py`). Item `i` of a padded cohort keeps
+`N - i*N/(2B)` tokens.
+
+| cohort | resident (ms) | planned (ms) | planned, settled passes (ms) | PyTorch f32 / bf16 (ms) | cosine to PyTorch f32: resident / planned |
+|---|---|---|---|---|---|
+| 16 x 1 | 5.4 | 6.6 | 4.1 | 10.2 / 12.2 | 0.999966 / 0.999996 |
+| 16 x 8 | 4.9 | 6.7 | 4.5 to 5.1 | 14.1 / 14.0 | 0.999942 / 0.999992 |
+| 16 x 32 | 7.0 | 10.6 | 7.0 | 27.7 / 16.6 | 0.999927 / 0.999991 |
+| 128 x 8 | 12.1 | 18.4 | 11.8 | 47.5 / 24.6 | 0.999986 / 0.999998 |
+| 128 x 32 | 47.5 | 89.9 | 60.1 | 205 / 113 | 0.999986 / 0.999998 |
+| 512 x 1 | 11.3 | 14.7 | 9.2 | 30.4 / 17.3 | 0.999997 / 0.999999 |
+| 512 x 8 | 67.9 | 94.3 | 62.5 | 219 / 121 | 0.999995 / 0.999999 |
+| 2,048 x 1 | 62.0 | 62.3 | 40.6 | 146 / 73 | 0.999995 / 0.999999 |
+| 2,048 x 4 | 244 | 228 | 151 | 633 / 350 | 0.999995 / 0.999999 |
+| 8,192 x 1 | 611 | 373 | 250 | 1,258 / 631 | 0.999994 / 0.999999 |
+
+The planned rows are closer to PyTorch f32 than the resident engine's at
+every size. Against each other, cosine is at least 0.99993 and the largest
+difference is 1.7e-3 at 16 tokens. That is outside the 1e-3 bound of the
+CUDA mixed-cohort test, which compares with the resident engine; the
+PyTorch comparison above is the better arbiter. Peak process RSS is 700 to
+726 MiB in both arms. PyTorch allocates 1.5 to 4.3 GB on the device.
+
+Planned times are bimodal, in the same pass order at every size. Passes 1,
+5 and 6 are the "settled" column. Passes 2 to 4 are about twice as slow
+(2,048 x 1: 44.9, 86.1, 80.3, 79.6, 40.7, 40.6 ms). The resident engine is
+flat. Settled, the planned forward is faster than the resident engine
+everywhere except 128 x 32 (60.1 against 47.5 ms) and level at 16 x 32. The
+CUDA plan memory/replay owner is diagnosing the slow passes (re-recording
+and executable updates before the frame verifies, not confirmed).
+
+### Not done
+
+- The serving switch is on `plan-2106-nonplan-b-eg2switch` (1e02c17a27,
+  WIP). It moves CUDA text onto the ops forward in four places: the
+  embedding pipeline (cohorts over 8,192 active rows per item), the
+  session's token-id resident text embedding, `gemmarilla_service` and the
+  dev CLI's eager arm. It is held for two reasons: the slow passes, and the
+  plan key, which includes the active row count, so served cohorts often
+  meet a new plan. Plan-2106-qwen3-rerank's shared entry outcomes
+  (5172b6cddc, `Options.share_entry_outcomes`) remove the per-shape entry
+  asks and their segment breaks, and are the next thing to try with it.
+- The 128 x 32 gap.
+- The resident engine stays for media. Projected image, audio and video
+  rows (`inputs_embeds`, `runResidentEmbeddingEncoder`) still run
+  `runEmbeddingGemma2`, as do the vision tower entries the Gemma 4 tower
+  agent is moving.
+
+## Standalone CUDA producers move into lib/tile, 2026-12-29
+
+Branch `plan-2106-standalonemove` (on plan-2106 5ec71d99d2). The hand-written
+standalone CUDA producers under `src/ops/cuda/prototypes/` now live in
+`zig/lib/tile` modules that `tile-kernel-codegen` renders (whole files, or
+regions where a file already had tile regions), and model- or device-named
+images and exports take operation names. `cuda_standalone.zig` has a test
+that every image, family, producer and export is operation-named; the two
+Whisper-logits exports shared with the Metal hook are its only listed
+exception. All standalone PTX is NVCC 13.0.88 through
+`regen_cuda_standalone.py` on glowworm.
+
+Proof of each rename: the regenerated image equals the old image after the
+same symbol rename, including Itanium-mangled statics. These held byte for
+byte for attention_inputs, encoder_block, paged_attention_bf16 (was
+lighton_attention), gated_delta_recurrent (was lighton_recurrent),
+bf16_activation (was lighton_activation), routed_block_scaled_matvec (was
+..._sm120, 46 exports), encoder_decoder_f16 (was florence_fused), the paired
+Q6_K head (was gemma_decode_head) and unmasked_gqa_flash. The verbatim moves
+(dense_bf16_matvec, causal_relative_gqa_training,
+block_scaled_weight_decode, patch_transformer_bf16, merged_lora_q8,
+adamw_f32) kept their PTX. vision_projection_bf16 (was lighton_vision) is
+equal except for three unused rotary constant tables: the checked-in image
+was already stale against `rotary_program.cuh`.
+
+Two producers changed compiler or source, so outputs were compared on the
+GB10 instead:
+
+| replaced | by | result |
+|---|---|---|
+| hand-written `scalar_clamp.ptx` (no source) | lib/tile `precision_boundary_f32` | bit-identical for clamp, widen, non-finite flag, both term splits and the repairing projection finish (short, vector, scalar and F64 paths, NaN/inf/denormal inputs) |
+| Decider NVRTC 12.8 images | `segment_attention`, `grouped_delta_chunk`, `silu_product_f16` (NVCC 13.0) | same probabilities bit for bit as the NVRTC images (below) |
+
+Decider on the NVCC 13.0 producers (glowworm, Debug `decider-cuda-tests`
+of f00fd424c2 against this branch, the PyTorch eager fixtures of
+pplx-decider-flash-v1.2 captured by `decider/decider_reference.sh capture`
+and `long 8192`, shared GPU lane): the v1.2 parity test gives 0 flips and
+max_dprob 0.006729 (679 tokens) and 0.006184 (8,192 tokens) on both
+builds, and every printed option probability is bit-identical between them
+(47 on the short set, 15 at 8,192 tokens); 56 passed, 1 skipped, 0 failed.
+
+The Triton SM121 vision projection images (`projection_{gelu,residual}_sm121_*`,
+`projection_top1_bf16_*`) stay LightOnOCR-3's GELU, residual and top-1
+path. Their lib/tile replacement (`bf16_weight_rows_mma`, bit-identical
+outputs) is on `plan-2106-standalonemove` and is not merged: the top-1 head
+reaches parity, but GELU at K 768 and K 1,024 is still 1.03 to 1.20 times
+Triton between 256 and 8,192 rows, and the residual on small grids (BF16
+K 4,096, 256 to 512 rows) 1.09 to 1.16. Until then the standalone naming
+test lists the three Triton producers as legacy.
+
+What is not done:
+
+- Triton remains only for `paged_causal_prefill_f16.py` (d256), whose
+  callers are the Qwen4 hybrid decoder and an explicit `.mma` prefill
+  profile; the lib/tile `paged_causal_tiles` route already serves the
+  automatic profile. It goes with Qwen4's hybrid decoder.
+- The main-image renames (48 EmbeddingGemma 2 / Gemma 4 exports and two
+  header files) are on `plan-2106-mainimage-names-on-images` 7a014234f2 and
+  wait for the CUDA image owner's next regeneration round; the headers are
+  not yet lib/tile modules.
+- `video_preprocess.cu` (pinned NVRTC 11.8 image), the attention-match
+  kernels and `row_selection_f32.cu`'s Whisper-named exports (shared with
+  the Metal Whisper hook) were not moved. `memorilla_*` and
+  `dense_bf16_matvec`'s width suffixes were kept as static-schedule names.
+- `routed_block_scaled_projection.zig` still gates two fused MoE routes on
+  `compute_minor == 1` (GB10); left to the MoE owner.
 
 ## Not done
 
@@ -19367,8 +19962,7 @@ tests, GPT plain KV steps through a plan, and the plan rewrite tests.
   encode one compute encoder of 143 scopes per step; the planned step
   added a blit encoder for two small device copies (the final hidden row's
   defensive snapshot and a 4-byte scalar). Small aligned copies inside an
-  open frame now run as a compute dispatch (`antfly_buffer_copy4`,
-  `ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY` restores the blit), so a
+  open frame now run as a compute dispatch (`antfly_buffer_copy4`), so a
   planned E2B step has no blit and the same GPU time per frame as the
   executor. Alternating runs of 200 tokens still leave the planned step
   0.4% to 1.9% behind (133.0 against 133.5 on one prompt, 136.8 against
@@ -19835,3 +20429,45 @@ Not done:
 - CUDA chat-prompt identity (first-pass argmax and full-loop text, all arms) is queued behind a gate window.
 - The pruned CUDA diffusion tests are queued.
 - The served A/B was not run.
+
+## DiffusionGemma: self-conditioning inside the planned refinement, 2026-12-30
+
+The self-conditioning soft signal is now projected inside `Planned.refine`. The refinement takes the sampler's widened BF16 rows (`[256, 262144]` F32), adopted by role as before, and runs `projectSoftSignal` as plan nodes: wide-row softmax, the probabilities times the tied `[vocab, hidden]` table in its source layout, scale by sqrt(hidden), BF16 publication. The eager, host-staged projection (`TextModel.projectSignal*`, `projectDeviceSignal`, 16-row tiles with a host upload) is deleted.
+
+What changed:
+- **Two new ComputeBackend entries, both plan-recordable.** `wideRowSoftmax` (`WideRowSoftmaxRequest`) is CUDA's four-elements-per-lane, 1,024-thread row kernel, the former free function `wideRowSoftmaxF32`. `bf16SourceLinear` (`Bf16SourceLinear`, now also the payload of `Bf16SourceOperation.linear`) is the source-layout BF16 GEMM with `reference_weight_layout = .column_major`. The union entry `bf16SourceOperation` can't be recorded, because the plan wrapper classifies a union request as hidden. Both entries decline (null) where the backend has no such arithmetic. The forward then falls back to `primSoftmax`, BF16 rounding, an F32 `primDotGeneral` and BF16 rounding, which is how Metal runs it.
+- **Device sampling on every CUDA GPU.** `TextRequest` samples on the device wherever the categorical-entropy kernel is loaded. `ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING` is gone. The host sampler (Metal, CPU) now writes F32-widened rows, which one upload hands to the refinement.
+- **CUDA source-linear temporaries in plan frames.** Under a framed plan forward with no execution scope, `SourceLinearTemporary` refused capture (`CudaGraphCaptureUnsafeTempAlloc at bf16SourceLinear`). Every conditioned pass declined its frame and ran twice, which took the default 3-pass loop from 0.75 s to 1.58 s. The temporaries now come from the plan arena's operation scratch, the same place the uncaptured path uses. The plan-memory owner took this as 309a41607e.
+- **Unqualified CUDA uses the vendor F32 GEMM for the contraction.** Without BF16 source arithmetic, `primDotGeneral` over a `[K, N]` F32 table copied a transposed table every pass. DiffusionGemma now enables the CUDA graph BLAS handle on such devices, and the product reads the table in place.
+
+Identity, chat-template prompt, 512 tokens (two blocks), seed 17. Per-pass hashes are of the canvas, argmax, sampled ids and entropies (`ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES`); base is d9042928da's planned forward with the eager conditioning.
+
+| Arm (GB10 unless noted) | Per-pass hashes | Committed ids | Passes |
+|---|---|---|---|
+| Default (resident text, uploaded banks) | identical | identical | 5 / 5 |
+| Mapped banks | identical | identical | 5 / 5 |
+| Unqualified, F32 `primDotGeneral` (intermediate build) | argmax and sampled identical; entropies differ (device sampler against host) | identical | 5 / 5 |
+| Unqualified, vendor F32 GEMM (final) | block 0 pass 2 argmax differs | 1 of 512 differs: position 11 is `<end_of_turn>` (106) instead of `<eos>` (1) after "The capital of France is Paris." | 6 / 5 |
+| Metal (wolfspider, banks streamed from the file) | argmax and sampled identical every pass; entropies of conditioned passes differ (one 256-row product instead of 16-row tiles) | identical, and equal to the CUDA ids | 6 / 6 |
+
+The unqualified arm was free to change arithmetic. Its answer text is unchanged, and the one changed token ends the chat turn, as the template expects. It was checked against today's text only, not against vLLM.
+
+Timing: GB10, exclusive priority lane, quiet GPU before each run, no gate window, ReleaseFast pruned dev CLI, base and new interleaved. Full 256-token loop on the chat prompt (3 passes; prefill and block encode included), runs 1–3 after the recording run. All rows run the planned forward. Base's conditioning ran eager, outside the plan.
+
+| Arm | Base loop, s | New loop, s | Passes |
+|---|---|---|---|
+| Default | 0.746 / 0.753 / 0.771 | 0.753 / 0.763 / 0.770 | 3 / 3 |
+| Mapped banks | 0.777 / 0.782 / 0.786 | 0.772 / 0.778 / 0.780 | 3 / 3 |
+| Unqualified | 13.15 / 13.66 / 14.51 | 1.627 / 1.633 / 1.635 | 3 / 4 |
+
+A second default-only round in the same lane (base, new, base, new; runs 1–6 each) gives a pooled median of 0.7365 s for base and 0.739 s for new, a difference of 0.3%, inside run-to-run noise. New's spread was 0.737–0.759 s and base's 0.732–0.757 s.
+
+Unqualified passes drop from about 4.3 s to about 0.33 s (inferred: loop minus about 0.3 s of prefill and encode, divided by passes). The unconditioned unqualified pass is 0.305 s. The first, recording run of a new process is slower than base: 1.66 s against 1.33 s on default, because the conditioned refinement now records with the projection inside it.
+
+Tests (pruned CUDA Debug test binary, GB10): "DiffusionGemma soft-signal projection records in a CUDA plan and matches its eager call bit for bit" (with and without BF16 source arithmetic; recording and guided replay), the CUDA categorical-entropy test, the three host-sampler tests and the request-size test pass. The captured-logits sampler test skips without its fixture. `scripts/check_pruned_builds.sh --families diffusion_gemma` passes all four builds.
+
+Not done:
+- Metal has no device sampler. The CUDA kernel reduces in f64, which Metal lacks, so a port needs its own reduction order and its own qualification.
+- Metal declines both new entries and runs the generic ops. No Metal-specific kernel was added, because nothing measured needs one. Metal per-pass timing was not taken: wolfspider streams the 50 GB checkpoint from a USB drive.
+- The one-off `CudaGraphCaptureUnsafeTempAlloc at logitSoftcap` per process is untouched. The plan-memory owner attributes it to a module loaded lazily inside the first capture.
+- The served A/B and the vLLM text comparison were not run for this change.

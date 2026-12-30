@@ -14,21 +14,6 @@
 // limitations under the License.
 
 #include "../../gpu/depthwise_program.h"
-// Copyright 2026 Antfly, Inc.
-// SPDX-License-Identifier: Apache-2.0
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 #include <math.h>
 
 __device__ __forceinline__ void conv_channel(
@@ -60,7 +45,7 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
-extern "C" __global__ void lighton_normalize(float *conv, int channels, int key_heads) {
+extern "C" __global__ void antfly_gdn_normalize(float *conv, int channels, int key_heads) {
     __shared__ float partial[4];
     int d = threadIdx.x;
     int head = blockIdx.x % (2 * key_heads);
@@ -133,7 +118,7 @@ __device__ __forceinline__ void recurrent_head(
         state[(vh * 128 + key_partition * 32 + i) * 128 + column] = memory[i];
 }
 
-extern "C" __global__ void lighton_recurrent(
+extern "C" __global__ void antfly_gdn_recurrent(
     const float *conv, const float *beta, const float *a,
     const float *a_log, const float *dt_bias, float *state, float *out,
     int seq, int key_heads, int value_heads, int initialized) {
@@ -144,7 +129,7 @@ extern "C" __global__ void lighton_recurrent(
 // The final output buffer is private and not consumed until gated_norm.
 // Its first two values per token/head hold exact FP32 gates temporarily.
 // This removes 512 identical nonlinear evaluations per head and token.
-extern "C" __global__ void lighton_conv_cached_gates(
+extern "C" __global__ void antfly_gdn_conv_cached_gates(
     const float *x, const float *weight, const float *history,
     float *next_history, float *out, int seq, int channels, int initialized,
     const float *beta, const float *a, const float *a_log, const float *dt_bias,
@@ -163,7 +148,7 @@ extern "C" __global__ void lighton_conv_cached_gates(
     }
 }
 
-extern "C" __global__ void lighton_recurrent_cached_gates(
+extern "C" __global__ void antfly_gdn_recurrent_cached_gates(
     const float *conv, const float *beta, const float *a,
     const float *a_log, const float *dt_bias, float *state, float *out,
     int seq, int key_heads, int value_heads, int initialized, const float* cached) {
@@ -172,7 +157,7 @@ extern "C" __global__ void lighton_recurrent_cached_gates(
                    cached + blockIdx.y * 128);
 }
 
-extern "C" __global__ void lighton_gated_norm(
+extern "C" __global__ void antfly_gdn_gated_norm(
     const float *core, const float *z, const float *weight, float *out,
     int value_heads, float eps) {
     __shared__ float partial[4];
@@ -203,7 +188,7 @@ struct BatchParams {
     BatchPage pages[64];
 };
 static_assert(sizeof(BatchPage) == 24 && sizeof(BatchParams) == 1640, "batch ABI");
-extern "C" __global__ void lighton_batch_conv(const __grid_constant__ BatchParams p) {
+extern "C" __global__ void antfly_gdn_batch_conv(const __grid_constant__ BatchParams p) {
     int page = blockIdx.y;
     int channels = (2 * p.key_heads + p.value_heads) * 128;
     conv_channel(p.mixed + page * channels, p.conv_weight,
@@ -211,7 +196,7 @@ extern "C" __global__ void lighton_batch_conv(const __grid_constant__ BatchParam
         p.conv + page * channels, 1, channels, 1,
         blockIdx.x * blockDim.x + threadIdx.x);
 }
-extern "C" __global__ void lighton_batch_recurrent(const __grid_constant__ BatchParams p) {
+extern "C" __global__ void antfly_gdn_batch_recurrent(const __grid_constant__ BatchParams p) {
     int page = blockIdx.y / p.value_heads;
     int head = blockIdx.y % p.value_heads;
     int channels = (2 * p.key_heads + p.value_heads) * 128;
@@ -282,22 +267,22 @@ __device__ __forceinline__ void batch_recurrent_norm(const BatchParams& p, bool 
     }
 }
 
-extern "C" __global__ void lighton_batch_conv_normalize(const __grid_constant__ BatchParams p) {
+extern "C" __global__ void antfly_gdn_batch_conv_normalize(const __grid_constant__ BatchParams p) {
     batch_conv_normalize(p, false);
 }
-extern "C" __global__ void lighton_batch_recurrent_norm(const __grid_constant__ BatchParams p) {
+extern "C" __global__ void antfly_gdn_batch_recurrent_norm(const __grid_constant__ BatchParams p) {
     batch_recurrent_norm(p, false);
 }
-extern "C" __global__ void lighton_batch_conv_normalize_cached_gates(const __grid_constant__ BatchParams p) {
+extern "C" __global__ void antfly_gdn_batch_conv_normalize_cached_gates(const __grid_constant__ BatchParams p) {
     batch_conv_normalize(p, true);
 }
-extern "C" __global__ void lighton_batch_recurrent_norm_cached_gates(const __grid_constant__ BatchParams p) {
+extern "C" __global__ void antfly_gdn_batch_recurrent_norm_cached_gates(const __grid_constant__ BatchParams p) {
     batch_recurrent_norm(p, true);
 }
 
 // Exactly split a packed FP32 projection at its original public boundaries.
 // Packing BF16 checkpoint rows changes neither operand precision nor layout.
-extern "C" __global__ void lighton_split_projections(
+extern "C" __global__ void antfly_gdn_split_projections(
     float* mixed, float* z, float* beta, float* a, const float* joined,
     unsigned count, unsigned mixed_dim, unsigned z_dim, unsigned heads) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -313,7 +298,7 @@ extern "C" __global__ void lighton_split_projections(
 
 // Prefix tokens do not depend on each other's convolution outputs. Give each
 // token/channel head its own block, preserving the scalar F32 arithmetic and
-// the exact normalization reduction used by lighton_normalize.
+// the exact normalization reduction used by antfly_gdn_normalize.
 __device__ __forceinline__ void prefix_conv_normalize_cached_gates(
     const float *x, const float *weight, const float *history,
     float *next_history, float *out, int seq, int channels, int initialized,
@@ -350,7 +335,7 @@ __device__ __forceinline__ void prefix_conv_normalize_cached_gates(
     }
 }
 
-extern "C" __global__ void lighton_prefix_conv_normalize_cached_gates(
+extern "C" __global__ void antfly_gdn_prefix_conv_normalize_cached_gates(
     const float *x, const float *weight, const float *history,
     float *next_history, float *out, int seq, int channels, int initialized,
     const float *beta, const float *a, const float *a_log, const float *dt_bias,
@@ -365,7 +350,7 @@ extern "C" __global__ void lighton_prefix_conv_normalize_cached_gates(
 
 struct PrefixBatchParams { BatchParams base; int seq, reserved; };
 static_assert(sizeof(PrefixBatchParams) == 1648, "prefix batch ABI");
-extern "C" __global__ void lighton_prefix_batch_conv_normalize(const __grid_constant__ PrefixBatchParams p) {
+extern "C" __global__ void antfly_gdn_prefix_batch_conv_normalize(const __grid_constant__ PrefixBatchParams p) {
     const int page = blockIdx.y / p.seq;
     const int t = blockIdx.y % p.seq;
     const int channels = (2 * p.base.key_heads + p.base.value_heads) * 128;
@@ -379,7 +364,7 @@ extern "C" __global__ void lighton_prefix_batch_conv_normalize(const __grid_cons
         p.base.a_log, p.base.dt_bias, p.base.out + page * p.seq * width,
         p.base.value_heads, blockIdx.x, t);
 }
-extern "C" __global__ void lighton_prefix_batch_recurrent(const __grid_constant__ PrefixBatchParams p) {
+extern "C" __global__ void antfly_gdn_prefix_batch_recurrent(const __grid_constant__ PrefixBatchParams p) {
     const int page = blockIdx.y / p.base.value_heads;
     const int head = blockIdx.y % p.base.value_heads;
     const int channels = (2 * p.base.key_heads + p.base.value_heads) * 128;
@@ -440,7 +425,7 @@ for (int i = 0; i < 32; ++i) p.base.pages[page].state[(vh * 128 + partition * 32
 // Fresh-prefix Q/K staging preserves the original per-element arithmetic.
 // Padding each 32-key partition avoids shared-memory bank conflicts between
 // the four partitions in a warp. Eight tokens amortize both block barriers.
-extern "C" __global__ void lighton_prefix_batch_recurrent_shared_qk(const __grid_constant__ PrefixBatchParams p) {
+extern "C" __global__ void antfly_gdn_prefix_batch_recurrent_shared_qk(const __grid_constant__ PrefixBatchParams p) {
     const int page = blockIdx.y / p.base.value_heads;
     const int vh = blockIdx.y % p.base.value_heads;
     const int kh = vh / (p.base.value_heads / p.base.key_heads);
@@ -466,7 +451,7 @@ struct RaggedParams {
     int offsets[64], lengths[64], initialized[64];
 };
 static_assert(sizeof(RaggedParams) == 2408, "ragged ABI");
-extern "C" __global__ void lighton_ragged_conv_normalize_cached_gates(const __grid_constant__ RaggedParams p) {
+extern "C" __global__ void antfly_gdn_ragged_conv_normalize_cached_gates(const __grid_constant__ RaggedParams p) {
     const int row = blockIdx.y;
     int lo = 0, hi = p.base.items;
     while (lo + 1 < hi) {
@@ -485,7 +470,7 @@ extern "C" __global__ void lighton_ragged_conv_normalize_cached_gates(const __gr
         p.base.value_heads, blockIdx.x, t);
 }
 
-extern "C" __global__ void lighton_ragged_recurrent_shared_qk(const __grid_constant__ RaggedParams p) {
+extern "C" __global__ void antfly_gdn_ragged_recurrent_shared_qk(const __grid_constant__ RaggedParams p) {
     const int page = blockIdx.y / p.base.value_heads;
     const int vh = blockIdx.y % p.base.value_heads;
     const int seq = p.lengths[page], offset = p.offsets[page];
@@ -506,7 +491,7 @@ extern "C" __global__ void lighton_ragged_recurrent_shared_qk(const __grid_const
     ANTFLY_GDN_SHARED_QK_SCAN(seq)
 }
 
-extern "C" __global__ void lighton_ragged_prefix_conv(const __grid_constant__ RaggedParams p) {
+extern "C" __global__ void antfly_gdn_ragged_prefix_conv(const __grid_constant__ RaggedParams p) {
     const int row = blockIdx.y;
     int lo = 0, hi = p.base.items;
     while (lo + 1 < hi) {
@@ -528,7 +513,7 @@ extern "C" __global__ void lighton_ragged_prefix_conv(const __grid_constant__ Ra
 
 
 
-extern "C" __global__ void lighton_ragged_recurrent_prefix_only(const __grid_constant__ RaggedParams p) {
+extern "C" __global__ void antfly_gdn_ragged_recurrent_prefix_only(const __grid_constant__ RaggedParams p) {
     const int page = blockIdx.y / p.base.value_heads;
     const int vh = blockIdx.y % p.base.value_heads;
     const int seq = p.lengths[page], offset = p.offsets[page];
@@ -663,7 +648,7 @@ template<int P, bool Bound = false, bool Deferred = false> __device__ __forceinl
     __syncthreads();
     if(tid<128){int i=row*width+vh*128+tid;float z=p.base.z[i];p.base.out[i]=results[tid]*sq[0]*p.base.norm_weight[tid]*(z/(1.f+expf(-z)));}
 }
-extern "C" __global__ void lighton_decode_fused_p2(const __grid_constant__ RaggedParams p){fused_decode_head<2>(p);}
+extern "C" __global__ void antfly_gdn_decode_fused_p2(const __grid_constant__ RaggedParams p){fused_decode_head<2>(p);}
 extern "C" __global__ void antfly_gdn_decode_p2_device_pages(
     const __grid_constant__ RaggedParams p, const BatchPage* pages, int step) {
     fused_decode_head<2, true>(p, pages, step);
@@ -698,7 +683,7 @@ extern "C" __global__ void antfly_gdn_commit_matching_pair_f32(
     float& value = binding.state[head * 128 * 128 + index];
     value = replay_gdn_update(value, binding.updates[head], index / 128, index % 128);
 }
-extern "C" __global__ void lighton_ragged_prefix_gated_norm(const __grid_constant__ RaggedParams p){
+extern "C" __global__ void antfly_gdn_ragged_prefix_gated_norm(const __grid_constant__ RaggedParams p){
     int row=blockIdx.x/p.base.value_heads,vh=blockIdx.x%p.base.value_heads;
     int lo=0,hi=p.base.items;while(lo+1<hi){int mid=lo+(hi-lo)/2;if(p.offsets[mid]<=row)lo=mid;else hi=mid;}
     if(p.lengths[lo]==1)return;

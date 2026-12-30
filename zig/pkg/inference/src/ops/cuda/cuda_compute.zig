@@ -41,6 +41,8 @@ const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
 test {
     _ = @import("attention_bit_identity.zig");
+    _ = @import("compact_rows.zig");
+    _ = @import("compact_rows_ops.zig");
     _ = deberta_family;
     _ = embedding_gemma2_family;
     _ = florence_family;
@@ -4758,7 +4760,7 @@ pub const CudaCompute = struct {
     ocr_temp_cache_budget_bytes: ?usize = null,
     ocr_deferred_free_budget_bytes: ?usize = null,
     lighton: lightonocr_family.State = .{},
-    gemma_decode_head: @import("gemma_decode_head.zig").Module = .{},
+    q6_k_pair_head: @import("q6_k_pair_head.zig").Module = .{},
     temp_scan_profile: OcrTempScanProfile = .{},
     dense_gate_schedules_observed: [2][2]u32 = @splat(@splat(0)),
     ocr_pinned_inputs_enabled: bool = false,
@@ -7316,7 +7318,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_attention_chunk128_calls={d}\n", .{self.lighton.attention.chunk128_calls});
         self.lighton.attention.deinit(&self.ctx);
-        self.gemma_decode_head.deinit(&self.ctx);
+        self.q6_k_pair_head.deinit(&self.ctx);
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
             std.debug.print("LIGHTONOCR3 cuda_bucketed_linear_calls={d}\n", .{self.stats.bf16_bucketed_linear_calls});
             if (self.cublaslt) |*blas| std.debug.print("LIGHTONOCR3 cuda_canonical_gdn_calls={d} plans={d}\n", .{ blas.canonical_gdn_calls, blas.canonical_gdn_plans });
@@ -14201,6 +14203,33 @@ pub const EncoderOperations = struct {
 
 /// Audio projections retain F32 outputs. Only immutable BF16 weights pack;
 /// use the existing F32-output linear dispatch, not the backbone's BF16 GEMM.
+/// The packed Q/K/V and gate/up projections of one EmbeddingGemma 2 layer
+/// by kind, for forwards that cannot pass weight names (a plan): the
+/// same packed weights and GEMM as `linearPackedNamed`. Null for single
+/// projections and when packing is off.
+fn embeddingModelLinearOp(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingModelProjection, input: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    var buffers: [3][128]u8 = undefined;
+    const suffixes: []const []const u8 = switch (kind) {
+        .packed_qkv => &.{ "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight" },
+        .packed_ffn => &.{ "mlp.gate_proj.weight", "mlp.up_proj.weight" },
+        else => return null,
+    };
+    var names: [3][]const u8 = undefined;
+    var widths: [3]usize = undefined;
+    var total: usize = 0;
+    for (suffixes, 0..) |suffix, i| {
+        names[i] = try std.fmt.bufPrint(&buffers[i], "language_model.layers.{d}.{s}", .{ layer, suffix });
+        const weight = try self.embeddingGemma2Weight(names[i]);
+        if (weight.shape.len != 2 or weight.shape[1] != @as(i64, @intCast(in_dim))) return error.InvalidTensorShape;
+        widths[i] = @intCast(weight.shape[0]);
+        total += widths[i];
+    }
+    if (total != out_dim) return error.InvalidTensorShape;
+    return embeddingGemma2PackedNamed(ctx, input, names[0..suffixes.len], widths[0..suffixes.len], rows, in_dim);
+}
+
 fn embeddingGemma2PackedNamed(ctx: *anyopaque, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.packed_projections) return null;
@@ -22068,7 +22097,7 @@ pub fn sourceLinearSharedInput(
     return results;
 }
 
-fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation, "linear")) !CT {
+fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
     const geometry = try SourceLinearGeometry.resolve(request.rows, request.source_rows, request.width, request.columns);
     const rows = geometry.rows;
     const whole = [_]usize{rows.physical};
@@ -22377,6 +22406,15 @@ fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs
         try module.launchBf16ToF32(&self.ctx, output_buffer, y, @intCast(count));
     }
     return output;
+}
+
+/// `ComputeBackend.tryBf16SourceLinear`: `Bf16SourceOperation.linear` as a
+/// plan-recordable entry. It always allocates its result.
+fn bf16SourceLinearOp(ctx: *anyopaque, request: *const ops.Bf16SourceLinear) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.output != null) return error.InvalidAssignedOutputAuthority;
+    if (sourceScalarStorageOp(ctx, .linear) != .bf16) return null;
+    return try sourceLinear(self, request.*);
 }
 
 fn bf16SourceOperationOp(ctx: *anyopaque, request: *const ops.Bf16SourceOperation) anyerror!?CT {
@@ -23439,13 +23477,15 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
     if (sourceScalarStorageOp(cb.ptr, .linear) != .bf16) return error.SourceArithmeticUnavailable;
 }
 
-/// Four adjacent vocabulary elements per lane in a 1024-thread row reduction.
-pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize) !CT {
-    if (!owns(cb) or width == 0) return error.UnsupportedShape;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const tensor = tensorFromCt(scores);
+/// `ComputeBackend.wideRowSoftmax`: four adjacent elements per lane in a
+/// 1024-thread row reduction, for rows a multiple of 4,096 wide.
+fn wideRowSoftmaxOp(ctx: *anyopaque, request: *const ops.WideRowSoftmaxRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const width = request.width;
+    if (width % 4096 != 0 or self.kernels.row_softmax_f32_vec4_block1024 == null) return null;
+    const tensor = tensorFromCt(request.input);
     try ensureF32(tensor);
-    if (tensor.elem_count % width != 0) return error.InvalidShape;
+    if (tensor.elem_count == 0 or tensor.elem_count % width != 0) return error.InvalidShape;
     var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
     defer output.deinit();
     try self.kernels.launchWideRowSoftmaxF32(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count / width, width);
@@ -24189,15 +24229,22 @@ pub fn sliceRows2DOp(
 ) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
-    try ensureF32(input_tensor);
+    // A row range of dense F32, F16 or BF16 storage (BF16 weights slice by
+    // layer, as EmbeddingGemma 2's per-layer projection does) is a view of
+    // the same dtype.
+    if (input_tensor.quant_type != null or (input_tensor.dtype != .f32 and input_tensor.dtype != .f16 and input_tensor.dtype != .bf16)) {
+        try ensureF32(input_tensor);
+        return error.UnsupportedTensorType;
+    }
+    const element_bytes = input_tensor.dtype.byteSize();
     if (cols == 0) return error.InvalidShape;
     if (input_tensor.elem_count % cols != 0) return error.InvalidShape;
     const total_rows = input_tensor.elem_count / cols;
     if (start_row > total_rows or row_count > total_rows - start_row) return error.InvalidShape;
 
     const out_count = try checkedMul(row_count, cols);
-    const byte_offset = try checkedMul(try checkedMul(start_row, cols), @sizeOf(f32));
-    const byte_len = try checkedMul(out_count, @sizeOf(f32));
+    const byte_offset = try checkedMul(try checkedMul(start_row, cols), element_bytes);
+    const byte_len = try checkedMul(out_count, element_bytes);
     if (byte_offset > input_tensor.buffer.len or byte_len > input_tensor.buffer.len - byte_offset) return error.InvalidShape;
 
     const shape = try allocShape2(self.allocator, row_count, cols);
@@ -27065,9 +27112,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         };
                         // A two-row head reuses each dequantized weight tile
                         // while preserving the singleton row's arithmetic.
-                        if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_PAIRED_HEAD", true) and
-                            try self.gemma_decode_head.run(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim))
-                        {
+                        if (try self.q6_k_pair_head.run(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim)) {
                             self.dispatch_stats.note(self.allocator, .linear_no_bias, .q6_k, .q6_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                             self.stats.launch_linear += 1;
                             return;
@@ -31367,7 +31412,14 @@ fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixReque
     const addend: buffer_mod.DeviceBuffer = if (request.addend) |t| tensorFromCt(t).buffer else .{};
     var output = try bf16Output(self, request.rows, request.width, request.gamma == null);
     defer output.deinit();
-    if (request.gamma) |gamma| {
+    // A decode step's or a verifier's rows mix in stages, the same bits as
+    // the fused kernels (`mixStaged`); a prompt's rows fill the device one
+    // block a row.
+    if (request.rows <= mix.Module.staged_rows and self.residual_mix.training_schedule == null) {
+        var lease = try takeOpScratch(self, .depth_mix, try mix.Module.stagedScratchBytes(shape, request.gamma != null), 0);
+        defer lease.release(self);
+        try self.residual_mix.mixStaged(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, if (request.gamma) |g| tensorFromCt(g).buffer else null, request.norm_epsilon, lease.buffer, output.buffer);
+    } else if (request.gamma) |gamma| {
         try self.residual_mix.mixAndNorm(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, tensorFromCt(gamma).buffer, request.norm_epsilon, output.buffer);
     } else {
         try self.residual_mix.mix(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, output.buffer);
@@ -31731,7 +31783,7 @@ pub fn fixedLayout(self: *const CudaCompute) bool {
     return plan_arena.active(self) or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
 }
 
-pub const OpScratch = enum { gated_residual, routed_experts, relative_attention };
+pub const OpScratch = enum { gated_residual, routed_experts, relative_attention, depth_mix };
 
 /// Scratch an op needs only during its own call (`takeOpScratch`).
 pub const OpScratchLease = struct {
@@ -38435,6 +38487,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .roundOwnedBf16F32 = &roundOwnedBf16F32Op,
     .sourceScalarStorage = &sourceScalarStorageOp,
     .bf16SourceOperation = &bf16SourceOperationOp,
+    .bf16SourceLinear = &bf16SourceLinearOp,
+    .wideRowSoftmax = &wideRowSoftmaxOp,
     .provisionKvDeviceWriteHook = &provisionKvDeviceWriteHook,
     .getWeight = &getWeight,
     .acquireWeight = &acquireWeight,
@@ -38547,6 +38601,11 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .boundaryKernel = &resident_structured.boundaryKernel,
     .relativeBoundaryAttention = &resident_structured.relativeBoundaryAttention,
     .embeddingLookup = &embeddingLookup,
+    .embeddingHeadPrepare = &@import("compact_rows_ops.zig").embeddingHeadPrepareOp,
+    .embeddingModelLinear = &embeddingModelLinearOp,
+    .maskedMeanSegments = &@import("compact_rows_ops.zig").maskedMeanSegmentsOp,
+    .maskedMeanSegmentsDevice = &@import("compact_rows_ops.zig").maskedMeanSegmentsDeviceOp,
+    .maskedMeanBatch = &@import("compact_rows_ops.zig").maskedMeanBatchOp,
     .embeddingLookupScaled = &embeddingLookupScaled,
     .embeddingLookupTensor = &embeddingLookupTensor,
     .transducerJointInput = &@import("transducer_core.zig").jointInputOp,

@@ -1060,12 +1060,6 @@ pub fn firstTokenCoalesceLimit() usize {
     return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS") orelse 2048;
 }
 
-/// Whether a prefill chunk runs as one command frame (see
-/// `decoder_step_executor.Executor.forward`).
-fn prefillFrameEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true);
-}
-
 const PreparedEmbeddingOutput = decoder_routes.PrefillOutputIntent;
 
 pub const Runtime = struct {
@@ -1188,7 +1182,7 @@ pub const Runtime = struct {
         // already active is left to its owner, and a host readback inside
         // the chunk flushes the frame first.
         const cb = self.forward.context.cb;
-        const frame_eligible = prefillFrameEnabled() and cb.traits().command_frames;
+        const frame_eligible = cb.traits().command_frames;
         const framed = if (frame_eligible) cb.decoderRuntimeBeginFrame() catch false else false;
         if (framed) cb.decoderRuntimeSetActiveFrameRegime(.prefill) catch {};
         errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};

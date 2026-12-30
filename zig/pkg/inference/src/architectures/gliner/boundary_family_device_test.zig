@@ -40,7 +40,7 @@ const admission_memory = @import("../../runtime/tier/memory.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const HardCancellationWatchdog = @import("../../hard_cancellation_watchdog.zig").HardCancellationWatchdog;
 
-const disable_fused_ffn_env = "ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN";
+const boundary_math = @import("boundary_device_math.zig");
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -313,9 +313,7 @@ fn optimizedClassificationArm(
     var hard_cancellation = try control.enterUninterruptible(session.interruption());
     defer hard_cancellation.deinit();
 
-    if (disable_fused_ffn) {
-        if (setenv(disable_fused_ffn_env, "1", 1) != 0) return error.EnvironmentUpdateFailed;
-    } else if (unsetenv(disable_fused_ffn_env) != 0) return error.EnvironmentUpdateFailed;
+    boundary_math.test_disable_fused_ffn = disable_fused_ffn;
 
     var compiled = try schema_mod.compile(a, request.native_schema_json, .{});
     defer compiled.deinit();
@@ -391,8 +389,7 @@ fn expectWatchdogIdle(watchdog: *HardCancellationWatchdog) !void {
 fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-    if (std.c.getenv(disable_fused_ffn_env) != null) return error.SkipZigTest;
-    defer _ = unsetenv(disable_fused_ffn_env);
+    defer boundary_math.test_disable_fused_ffn = false;
     const directory = platform.env.getenv(checkpoint.environment_prefix ++ "_MODEL_DIR") orelse return error.SkipZigTest;
     const capture_environment = (checkpoint.capture_environment_prefix orelse checkpoint.environment_prefix) ++ "_CAPTURE";
     const a = std.testing.allocator;
