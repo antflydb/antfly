@@ -2909,6 +2909,132 @@ no GGUF loader. Training and fine-tuning (`inkling2_train*.zig`,
 resident attention matching (`ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH`) is
 opt-in only.
 
+#### Q8_0 attention, Q8_0 experts and the GGUF on the ops path, 2026-12-30
+
+Three mechanisms close the gaps the ops session had against the resident
+sessions (code; measurements below where noted):
+
+- **Q8_0 dense weights.** `bf16Linear` takes `weight_format = .q8_0`, a
+  weight made once by `denseQ8FromBlocks` from GGUF Q8_0 blocks (`out_width`
+  rows of `q8RowBytes(in_width)` bytes, so a byte range of whole rows views
+  a slice). CUDA stores each row's codes, then its F16 scales, and projects
+  1 to 24 rows through the rows projection's Q8 entries
+  (`antfly_q8_rows_projection_*`, split32 like the BF16 ones): each 32-wide
+  chunk is one block, summed from zero by its two m16n8k16 products and
+  scaled into the output's F32 total by one fma, so a row's outputs do not
+  depend on the row count. Wider calls restore the BF16 products of code
+  and scale (`antfly_q8_rows_restore_bf16`) and run the BF16 GEMM. Metal
+  reads the GGUF blocks through the dense projection's byte weights; its
+  Q8_0 dispatch now keeps the per-row SIMD dot through eight rows (it took
+  the 32x32 matrix tile at eight rows, which changed the bits of a verifier's
+  rows). `Model.LoadOptions.attention_format` (`inkling2 generate
+  --attention-format`) quantizes the BF16 checkpoint's attention projections
+  after any adapter merge, with the resident decoders' arithmetic
+  (`quantizeQ8Blocks`); it halves the 2.58 GB of attention weights a step
+  reads.
+- **Q8_0 routed experts.** `BlockScaledFormat.q8_0` in `moeRoutedExperts`.
+  CUDA: `antfly_routed_q8_0_projection_bf16` (lib/tile
+  `block_scaled.cuda_routed_q8_header`) computes one output of one route
+  per warp; lane `l` takes blocks `l, l + 32, ...`, sums each block's 32
+  products in order from zero, adds the block with one fma of its scale,
+  and the warp adds lanes by an exchange butterfly. `routedQ8Reference` is
+  the same arithmetic on the host. The capped SwiGLU and the route sum are
+  the other formats' kernels. Metal: `RoutedBlockScaledFfn`'s Q8_0 stages,
+  the kernels the resident Metal decoder serves the GGUF with.
+- **GGUF.** `Model.loadGguf` reads the released GGUF through a weight
+  source: Q8_0 attention projections (stacked as blocks) and vocabulary head
+  stay Q8_0, NVFP4 and Q8_0 expert banks keep their encodings, the token
+  table is widened to BF16 on the host, and the tower loads from the
+  projector GGUF (`Vision.loadGguf`). The ops session serves GGUF manifests.
+  A Q8_0 head has no greedy head; DSpark drafts against it (base logits and
+  fold bias through the Q8_0 weight, the latent fold projected by the head
+  and transposed at load) when a drafter sits beside the GGUF; the released
+  GGUF bundle ships none.
+- Batched steps (`stepBatchHead`) choose each lane on the greedy head, as
+  one-row steps do.
+- The routed block-scaled one-row BF16 routes key on the block-scaled MMA
+  ISA (`blockScaledMmaIsa`) instead of SM 12.1; the banded pipelined
+  prefill tile keys on its shape (tuned on the GB10, the only SM 12.x part
+  measured).
+
+Correctness (measured; GB10 shared lane, Debug pruned test binary and
+ReleaseFast dev CLI on a local NVCC 13.0.88 image build, not the r4 images):
+
+- `CUDA Q8_0 routed projection is bit identical to its host reference over
+  Q8_0 experts`: GGUF layer 23's experts, 16 routes (one past the expert
+  count), 36,864 outputs, every one bit identical to `routedQ8Reference`.
+- `CUDA Q8_0 routed FFN gives each row the bits of its one-row FFN from 1
+  to 8 rows`, `Q8 rows projection gives every row the bits of its one-row
+  projection and restores exact BF16 products` (2304 and 3072 wide, 1 to
+  24 rows, against an F64 dot within 1e-3), and the BF16 rows test: pass.
+- `inkling2 generate --check-ops 8`: every op 0/8 mismatched rows with BF16
+  and with Q8_0 attention, NVFP4 and MXFP8 expert layers included, after
+  the routed gates moved off SM 12.1. `check-rows` with Q8_0 attention: 0 of
+  98 rows differ at 4 and at 8 rows.
+- Metal (stinkbug, synthetic Inkling shapes): `Q8_0 projections and Q8_0
+  routed experts give each row its one-row bits from 1 to 8 rows` failed at
+  eight rows before the dispatch change above, and passes after it.
+- Metal GGUF on the laptop (`inkling2 generate --gguf`, plan, correctness
+  only: the laptop held 7.5 GB of swap): coherent answers on the code, list
+  and short prompts ("Here's a Python function that returns the first n
+  prime numbers, along with a docstring and tests: ..."). llama.cpp's own
+  chat template opens a thinking block on the same questions, so the texts
+  are not comparable token for token, so the dev CLI prints its prompt ids
+  (`prompt-ids:`) and llama.cpp 1.2.0 (Metal, `/completion` on those ids,
+  top-k 1) continues the same prompt: the ops session's 64 greedy tokens
+  equal llama.cpp's 64 on the code prompt and on the list prompt; on the
+  short prompt the first 10 agree, then the ops session takes "tiny
+  molecules" where llama.cpp takes "air molecules" and both finish the same
+  sentence.
+
+- Metal serving (laptop, `antfly-inference-dev run`, b5e058106f, correctness
+  only): every ops-session load was refused (`ResourceLimitExceeded`,
+  HTTP 400 `MODEL_RESOURCE_LIMIT` even at a 29 GB budget). Cause (read in
+  code, confirmed by the fix): off CUDA the loader requires the measured
+  resident weights to be at most the load estimate, the ops session counts
+  the DSpark drafter it loads, and the Metal estimate left
+  `mtp.safetensors` out. With the drafter counted the load admits
+  (estimate 20,162 MB, measured 19,627 MB) and requests serve.
+- LoRA (laptop, served, greedy, 48 tokens, "List five facts about the
+  planet Mars, one per line."): a seeded random adapter
+  (`random_adapter.py --rank 8 --std 0.03 --head`, q/k/v/o and the head)
+  turns both sessions' answers into the same new opening ("1. Mars is the
+  fourth planet from the Sun and is often called the Red Planet because of
+  the iron oxide"); the ops session (merged at load, BF16 attention) and the
+  resident session (unmerged, Q8_0 attention and head) part after about 20
+  tokens ("(rust) on its surface" against "dust covering its surface"), as
+  their base answers part after about 6 ("Here are five facts about the
+  planet Mars:" against "Here are five facts about Mars:"). At std 0.02
+  the adapter left the resident answer unchanged; at 0.06 it was noise.
+
+Timing (measured, exclusive priority lane, quiet GPU, ReleaseFast dev CLI,
+code prompt, 128 tokens, plan; this was before the relaunch fixes of
+plan-2106-ink2relaunch, so its steps did not relaunch):
+
+| Arm (aea28f34a3) | tok/s, rounds 1 / 2 / 3 |
+| --- | --- |
+| greedy head | 30.79 / 30.87 / 30.94 |
+| logits head | 30.82 / 30.96 / 30.96 |
+
+The greedy head reads about a third of the head's bytes, and decode did not
+move: the step was bound elsewhere (steps without relaunch).
+
+Served images (m1, d408ea5c93 ops session, plan, priority lane; time to
+first token, medians of three; vLLM from the 2026-12-28 table above, not
+this session):
+
+| Image (tokens) | Ops session TTFT ms | vLLM | Ops device MiB |
+| --- | ---: | ---: | ---: |
+| 640×480 (225) | 249 | 194 | 19,349 |
+| 1000×750 (508) | 385 | 305 | 19,533 |
+| invoice (296) | 290 | 233 | 19,352 |
+| two images (275) | 276 | 202 | 19,469 |
+| 1280×960 (801) | 507 | 413 | 19,874 |
+| 2048×1536 (2,061) | **1,060** | 1,104 | 21,218 |
+| 4096×4096 (10,642) | 10,060 | 6,617 | 23,142 |
+
+RESULTS-PENDING
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
