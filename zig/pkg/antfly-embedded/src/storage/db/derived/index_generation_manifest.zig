@@ -85,6 +85,23 @@ pub const Manifest = struct {
     physical_format: PhysicalFormat,
     index_name: []u8,
 
+    /// Bind the selected locator to the entire authenticated READY record.
+    /// The relative path survives a move of the owning database directory.
+    pub fn identity(self: Manifest, relative: []const u8) [32]u8 {
+        var fixed: [42]u8 = undefined;
+        std.mem.writeInt(u128, fixed[0..16], self.generation_id, .little);
+        std.mem.writeInt(u64, fixed[16..24], self.config_hash, .little);
+        std.mem.writeInt(u64, fixed[24..32], self.ready_applied_sequence, .little);
+        std.mem.writeInt(u16, fixed[32..34], @backingInt(self.physical_format), .little);
+        std.mem.writeInt(u64, fixed[34..42], self.index_name.len, .little);
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("antfly/ready/v1");
+        h.update(&fixed);
+        h.update(self.index_name);
+        h.update(relative);
+        return h.finalResult();
+    }
+
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         alloc.free(self.index_name);
         self.* = undefined;
@@ -285,19 +302,24 @@ pub fn loadReadyWithStorage(
     expected_index_name: []const u8,
     expected_config_hash: u64,
 ) !Manifest {
+    var manifest = try loadNamedWithStorage(context, alloc, index_path, expected_index_name);
+    errdefer manifest.deinit(alloc);
+    if (expected_generation_id) |generation_id| {
+        if (manifest.generation_id != generation_id) return error.IndexGenerationManifestMismatch;
+    }
+    if (manifest.config_hash != expected_config_hash) return error.IndexGenerationManifestMismatch;
+    return manifest;
+}
+
+/// Active-root selection checks the policy binding on this same read.
+/// New candidates always require an exact definition via loadReadyWithStorage.
+pub fn loadNamedWithStorage(context: Context, alloc: Allocator, index_path: []const u8, expected_index_name: []const u8) !Manifest {
     var manifest = loadWithStorage(context, alloc, index_path) catch |err| switch (err) {
         error.FileTooBig, error.StreamTooLong => return error.InvalidIndexGenerationManifest,
         else => return err,
     };
     errdefer manifest.deinit(alloc);
-    if (expected_generation_id) |generation_id| {
-        if (manifest.generation_id != generation_id) return error.IndexGenerationManifestMismatch;
-    }
-    if (!std.mem.eql(u8, manifest.index_name, expected_index_name) or
-        manifest.config_hash != expected_config_hash)
-    {
-        return error.IndexGenerationManifestMismatch;
-    }
+    if (!std.mem.eql(u8, manifest.index_name, expected_index_name)) return error.IndexGenerationManifestMismatch;
     return manifest;
 }
 

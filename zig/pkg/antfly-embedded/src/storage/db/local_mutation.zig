@@ -441,6 +441,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const chunkCacheTupleKeyAlloc = materialization.chunkCacheTupleKeyAlloc;
         pub const chunkEmbeddingSourcesForRequest = materialization.chunkEmbeddingSourcesForRequest;
         pub const clampReplayTruncationForRepairPins = commit.clampReplayTruncationForRepairPins;
+        pub const extraConsumerMinAppliedSequenceCallback = commit.extraConsumerMinAppliedSequenceCallback;
         pub const clearGeneratedDenseMemoJobs = preparation.clearGeneratedDenseMemoJobs;
         pub const clearGeneratedSparseMemoJobs = preparation.clearGeneratedSparseMemoJobs;
         pub const clearGraphArtifactStatePaged = materialization.clearGraphArtifactStatePaged;

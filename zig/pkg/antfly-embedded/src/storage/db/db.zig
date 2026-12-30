@@ -4330,11 +4330,7 @@ pub const DB = struct {
         errdefer if (row_policy_lease) |*lease| lease.release();
         const policy_generation = self.local_execution.row_policy_gate.generation.load(.acquire);
         const policy_epoch = self.local_execution.row_policy_gate.catalog_epoch.load(.acquire);
-        if (names.len != 0) {
-            try self.requireGraphEndpointCleanupReady();
-            if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
-        }
-        try self.lockApplySharedForPortableRuntime();
+        if (names.len != 0) try self.lockApplySharedForGraphRead() else try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         var view = self.core.acquireSchemaView();
         defer if (view) |*schema| schema.release();
@@ -4349,7 +4345,7 @@ pub const DB = struct {
         const graphs = try self.alloc.alloc(GraphStatementSnapshot, names.len);
         var captured_graphs: usize = 0;
         errdefer {
-            for (graphs[0..captured_graphs]) |*graph| graph.read.deinit();
+            for (graphs[0..captured_graphs]) |*graph| graph.deinit();
             self.alloc.free(graphs);
         }
         const source = if (names.len == 0) null else try GraphSourceCut.capture(self, &read);
@@ -4357,6 +4353,10 @@ pub const DB = struct {
         for (names, 0..) |name, index| {
             for (names[0..index]) |prior| if (std.mem.eql(u8, name, prior)) return error.InvalidQueryRequest;
             try self.failIfIndexQuarantined(name);
+            // Retain the directory before acquiring an entry mutex. Backing
+            // transactions alone cannot prevent reuse of a retired root.
+            const owner = try self.core.index_manager.retainGraphReadOwner(name);
+            errdefer owner.release();
             const entry = self.core.index_manager.graphIndex(name) orelse return error.IndexNotFound;
             // Never wait for a replay worker while holding a cohort fence.
             if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
@@ -4364,7 +4364,7 @@ pub const DB = struct {
             const checkpoint = try source.?.requireProjection(&read, entry);
             var pinned = try entry.index.retainEdgeReadWithProof(.both);
             errdefer pinned.deinit();
-            graphs[index] = .{ .read = pinned, .proof = .{
+            graphs[index] = .{ .owner = owner, .read = pinned, .proof = .{
                 .source_sequence = source.?.sequence,
                 .source_graph_sequence = checkpoint.graph_sequence,
                 .applied_sequence = checkpoint.applied_sequence,
@@ -6509,6 +6509,7 @@ pub const DB = struct {
         // second retirement scheduling another pass.
         async_resources.index_manager.artifact_cleanup_lane = self.backend_runtime.durable_jobs;
         async_resources.index_manager.artifact_cleanup_owner_id = self.repair_cleanup_owner_id;
+        async_resources.index_manager.repair_cleanup_checkpoint = async_resources.index_repair_checkpoint;
         self.async_context.* = .{
             .publication_root_generation = self.core.root_generation,
             .alloc = self.runtime_alloc,
@@ -6530,6 +6531,9 @@ pub const DB = struct {
             .visibility_observer = .{},
             .text_merge_runtime = null,
         };
+        // Bind before any producer can request retirement, including a
+        // recovered repair on a DB without background index workers.
+        self.core.store.setExtraConsumerProgressProvider(self.async_context, local_mutation.extraConsumerMinAppliedSequenceCallback);
         self.core.index_manager.setRelationalBaseRows(self.async_context.relational_base_rows);
         // The async context outlives every index and tracks the attached
         // enrichment runtime, so it is the re-embedder's stable context.
@@ -9697,9 +9701,14 @@ pub const DB = struct {
     }
 
     /// Pin the catalog and admission checks for one logical graph read.
-    /// The caller releases shared apply after disposing its edge snapshot.
+    /// Once the snapshot retains its definition, owner and stores, release
+    /// shared apply before traversing the graph.
     pub fn lockApplySharedForGraphRead(self: *DB) !void {
-        try self.lockApplySharedForPortableRuntime();
+        return self.lockApplySharedForGraphReadControlled(null, null);
+    }
+
+    fn lockApplySharedForGraphReadControlled(self: *DB, cancellation: ?types.CancellationToken, deadline_ns: ?u64) !void {
+        try self.lockApplySharedControlled(cancellation, deadline_ns);
         errdefer self.core.unlockApplyShared();
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
@@ -21661,6 +21670,7 @@ pub const DB = struct {
         replace_candidate_path: bool = false,
         previous_pointer_captured: ?bool = null,
         previous_active_relative_path: ?[]const u8 = null,
+        previous_graph: ?index_repair_state.GraphPredecessor = null,
         replace_previous_active_path: bool = false,
         candidate_applied_sequence: ?u64 = null,
         build_floor_sequence: ?u64 = null,
@@ -21916,12 +21926,14 @@ pub const DB = struct {
         if (update.replace_candidate_path) {
             if (entry.intent.candidate_relative_path) |value| alloc.free(value);
             entry.intent.candidate_relative_path = replacement_candidate_path;
+            entry.intent.previous_graph = null;
             replacement_candidate_path_owned = false;
         }
         if (update.previous_pointer_captured) |value| entry.intent.previous_pointer_captured = value;
         if (update.replace_previous_active_path) {
             if (entry.intent.previous_active_relative_path) |value| alloc.free(value);
             entry.intent.previous_active_relative_path = replacement_previous_active_path;
+            entry.intent.previous_graph = update.previous_graph;
             replacement_previous_active_path_owned = false;
         }
         if (update.candidate_applied_sequence) |value| entry.intent.candidate_applied_sequence = value;
@@ -23511,6 +23523,8 @@ pub const DB = struct {
             defer structural_guard.deinit();
             try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
+            if (entry.intent.root_generation != self.core.root_generation or
+                entry.intent.group_id != self.localRepairGroupId()) return error.RepairOwnershipLost;
 
             const active_pointer = try self.core.index_manager.capturePublishedIndexRootPointerForRecovery(
                 entry.intent.index_name,
@@ -23555,12 +23569,12 @@ pub const DB = struct {
                     entry.intent.index_name,
                     entry.intent.repair_id,
                 );
-                try self.updateIndexRepairIntent(alloc, repair_id, .{
+                try self.updateIndexRepairIntentWithBindingEffect(alloc, repair_id, .{
                     .phase = .rolling_back,
                     .next_retry_at_ms = 0,
                     .last_error = if (rollback_certification_failure) |failure| failure.reason() else null,
                     .replace_last_error = true,
-                });
+                }, .retain, entry.intent.revision);
                 checkpointed = true;
             }
             if (candidate_active) {
@@ -23580,6 +23594,28 @@ pub const DB = struct {
                         entry.intent.previous_active_relative_path,
                     );
                 }
+            }
+            // The durable rollback decision and the exact pointer have
+            // both been verified. Restore the predecessor's projection
+            // before its normal READY validation, also after a crash
+            // between pointer restoration and checkpoint restoration.
+            if (entry.intent.previous_graph) |prior| {
+                const current = try self.core.loadProjectionCheckpoint(alloc, entry.intent.index_name);
+                if (current.config_hash != entry.intent.config_hash or current.generation < prior.generation or
+                    current.applied_sequence < prior.applied_sequence) return error.IndexRepairConfigurationChanged;
+                // Even a crash between saving the applied sequence and
+                // publishing the generation can leave the cursor ahead.
+                if (current.generation != prior.generation or current.applied_sequence != prior.applied_sequence) {
+                    self.retirePendingProgressLocked(entry.intent.index_name);
+                    try self.core.saveProjectionCheckpoint(entry.intent.index_name, .{
+                        .generation = prior.generation,
+                        .applied_sequence = prior.applied_sequence,
+                        .status = .clean,
+                        .config_hash = entry.intent.config_hash,
+                    });
+                }
+                // Also cover a retry after a lost checkpoint acknowledgement.
+                self.core.store.retirement_queue.noteCursorRestored();
             }
         }
 
@@ -27631,14 +27667,27 @@ pub const DB = struct {
         const previous_active_pointer = try self.core.index_manager.captureActiveIndexRootPointer(cfg.name);
         defer if (previous_active_pointer) |value| self.core.index_manager.alloc.free(value);
         try self.ensureRepairActivationDeadline(activation_deadline_ns);
-        if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
-            .phase = .activating,
-            .candidate_applied_sequence = reached_target,
-            .target_sequence = final_target,
-            .previous_pointer_captured = true,
-            .previous_active_relative_path = previous_active_pointer,
-            .replace_previous_active_path = true,
-        });
+        if (durable_repair_id) |repair_id| {
+            // Pin the previous root and its actual cursor together under
+            // the apply fence. A successor may publish a newer generation
+            // before its final certification survives a crash.
+            var previous_graph: ?index_repair_state.GraphPredecessor = null;
+            if (cfg.kind == .graph and self.core.index_manager.graphIndex(cfg.name) != null) {
+                const prior = try self.core.loadProjectionCheckpoint(alloc, cfg.name);
+                if (prior.status == .clean and prior.config_hash == types.indexConfigHash(cfg) and prior.applied_sequence <= reached_target) {
+                    previous_graph = .{ .generation = prior.generation, .applied_sequence = prior.applied_sequence };
+                }
+            }
+            try self.updateIndexRepairIntent(alloc, repair_id, .{
+                .phase = .activating,
+                .candidate_applied_sequence = reached_target,
+                .target_sequence = final_target,
+                .previous_pointer_captured = true,
+                .previous_active_relative_path = previous_active_pointer,
+                .previous_graph = previous_graph,
+                .replace_previous_active_path = true,
+            });
+        }
         try self.ensureRepairActivationDeadline(activation_deadline_ns);
 
         // Final replay may advance beyond the preliminary ready marker. Make
@@ -45652,9 +45701,9 @@ pub const DB = struct {
         return resolved_finalized;
     }
 
-    /// A bounded owner operation keeps shared apply until its result is
-    /// owned. No acquired graph context may outlive this primary or its
-    /// physical generation. Reopenings and continuations repeat admission.
+    /// Capture the primary and graph readers under shared apply. Retain this
+    /// primary through the last physical graph read even when the graph owner
+    /// allows early release of apply. Continuations repeat admission.
     const GraphReadCut = struct {
         primary: docstore_mod.DocStore.Txn,
         published: bool,
@@ -45693,14 +45742,14 @@ pub const DB = struct {
         }
 
         fn edges(self: *@This(), database: *DB, entry: *index_manager_mod.IndexManager.GraphIndex, direction: graph_mod.EdgeDirection, partial: bool) !graph_mod.GraphIndex.EdgeReadContext {
+            // Replay may commit base edges and contributor selections separately,
+            // even for an unpublished source. Never wait for the projection worker.
+            if (self.published) try database.failIfIndexQuarantined(entry.config.name);
+            if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
+            defer entry.apply_mutex.unlock();
             if (!self.published) {
                 return if (partial) entry.index.beginEdgeReadContextWithProof(direction) else entry.index.beginEdgeReadContext(direction);
             }
-            // Never wait for a projection worker behind a capture. Authorize
-            // the paired read under the same ownership as its checkpoint.
-            try database.failIfIndexQuarantined(entry.config.name);
-            if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
-            defer entry.apply_mutex.unlock();
             const source = try GraphSourceCut.capture(database, &self.primary);
             _ = try source.requireProjection(&self.primary, entry);
             var context = try entry.index.beginEdgeReadContextWithProof(direction);
@@ -45712,48 +45761,95 @@ pub const DB = struct {
 
     /// Physical graph reads retain the same admission, identity fence, and
     /// scan budget through selection and the owned result.
+    pub const GraphColumnRead = struct {
+        cut: GraphReadCut,
+        owner: *index_manager_mod.IndexManager.GraphReadOwner,
+        session: graph_mod.GraphIndex.GraphMetricReadSession,
+
+        pub fn deinit(self: *@This()) void {
+            self.session.deinit();
+            self.owner.release();
+            self.cut.deinit();
+        }
+    };
+
+    pub fn retainGraphMetricColumnsForInternalRead(
+        self: *DB,
+        alloc: Allocator,
+        request: @import("../../api/graph.zig").GraphHydrateRequest,
+        names: []const []const u8,
+        policies: []const graph_mod.GraphIndex.GraphMetricColumnReadPolicy,
+    ) !GraphColumnRead {
+        const binding = try request.metric_index_identity.fence(request.metric_index_name) orelse return error.IndexGenerationMismatch;
+        try self.lockApplySharedForGraphReadControlled(request.cancellation, request.execution_deadline_ns);
+        defer self.core.unlockApplyShared();
+        var cut = try GraphReadCut.open(self, request.identity_read_generation);
+        errdefer cut.deinit();
+        try self.validateIndexFence(binding);
+        try self.requireGraphProjectionReady(binding.name);
+        const owner = try self.core.index_manager.retainGraphReadOwner(binding.name);
+        errdefer owner.release();
+        const entry = self.core.graphIndex(binding.name) orelse return error.IndexNotFound;
+        if (cut.published) try self.failIfIndexQuarantined(binding.name);
+        if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
+        defer entry.apply_mutex.unlock();
+        if (cut.published) {
+            const source = try GraphSourceCut.capture(self, &cut.primary);
+            _ = try source.requireProjection(&cut.primary, entry);
+        }
+        return .{ .cut = cut, .owner = owner, .session = try entry.index.retainGraphMetricColumns(alloc, names, policies) };
+    }
+
     pub fn graphEdgesForInternalRead(
         self: *DB,
         alloc: Allocator,
         request: @import("../../api/graph.zig").GraphEdgesRequest,
     ) !@import("../../api/graph.zig").GraphEdgesResponse {
-        var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
+        const check = @import("../../api/query_execution_contract.zig").checkQueryDeadline;
+        const control = types.SearchRequest{ .cancellation = request.cancellation, .execution_deadline_ns = request.execution_deadline_ns };
+        try check(control);
+        var row_policy_lease = try self.beginRawGraphReadLease();
         defer row_policy_lease.release();
-        try self.lockApplySharedControlled(request.cancellation, request.execution_deadline_ns);
-        defer self.core.unlockApplyShared();
-        try self.requireGraphEndpointCleanupReady();
-        if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
-        // Read the recorded producer audience and the canonical edge winner
-        // under one apply lease, including batch continuations.
-        if (request.artifact_scope) |scope| {
-            try scope.validate();
-            const active = self.core.index_manager.coverageGenerationForIndex(request.index_name) orelse return error.CatalogGenerationChanged;
-            if (active != scope.incarnation) return error.CatalogGenerationChanged;
-            try self.requireRecordedContextAudience(scope.audience);
-        }
-        var cut = try GraphReadCut.open(self, request.identity_read_generation);
-        defer cut.deinit();
-        if (hierarchy_graph.isIndex(request.index_name)) {
-            var result = try self.hierarchyEdgesForInternalRead(alloc, request);
-            errdefer result.deinit(alloc);
-            try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
-            return result;
-        }
-        try self.requireGraphProjectionReady(request.index_name);
-        const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
-        // Preserve batched key prefixes and generation-fenced continuation
-        // cursors through the storage owner, just as direct native readers do.
+        // Only hold apply until the native readers own their definition and
+        // stores. The policy lease stays live until delivery.
         if (request.physical_scan_observation) |observed| observed.* = 0;
-        var paired = try cut.edges(self, entry, request.direction, request.allow_partial_keys);
-        defer paired.deinit();
-        var result = try @import("../../api/graph.zig").readGraphEdgesInContext(
-            alloc,
-            &paired,
-            request,
-            if (request.ttl_now_ns == 0) entry.index.clock.nowRealtimeNs() else request.ttl_now_ns,
-        );
+        var now_ns = request.ttl_now_ns;
+        var cut: ?GraphReadCut = null;
+        defer if (cut) |*held| held.deinit();
+        var owner: ?*index_manager_mod.IndexManager.GraphReadOwner = null;
+        defer if (owner) |handle| handle.release();
+        var pinned = capture: {
+            try self.lockApplySharedForGraphReadControlled(request.cancellation, request.execution_deadline_ns);
+            defer self.core.unlockApplyShared();
+            // The document generation can remain unchanged across graph
+            // replacement. Bind the producer and audience to the edge winner
+            // under one apply lease, including batch continuations.
+            if (try request.index_identity.fence(request.index_name)) |binding| try self.validateIndexFence(binding);
+            if (request.artifact_scope) |scope| {
+                try scope.validate();
+                const active = self.core.index_manager.coverageGenerationForIndex(request.index_name) orelse return error.CatalogGenerationChanged;
+                if (active != scope.incarnation) return error.CatalogGenerationChanged;
+                try self.requireRecordedContextAudience(scope.audience);
+            }
+            cut = try GraphReadCut.open(self, request.identity_read_generation);
+            if (hierarchy_graph.isIndex(request.index_name)) {
+                var result = try self.hierarchyEdgesForInternalRead(alloc, request);
+                errdefer result.deinit(alloc);
+                try check(control);
+                try row_policy_lease.check();
+                return result;
+            }
+            try self.requireGraphProjectionReady(request.index_name);
+            owner = try self.core.index_manager.retainGraphReadOwner(request.index_name);
+            const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
+            if (now_ns == 0) now_ns = entry.index.clock.nowRealtimeNs();
+            break :capture try cut.?.edges(self, entry, request.direction, request.allow_partial_keys and request.keys.len != 0);
+        };
+        defer pinned.deinit();
+        var result = try @import("../../api/graph.zig").readGraphEdgesInContext(alloc, &pinned, request, now_ns);
         errdefer result.deinit(alloc);
-        try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+        try check(control);
+        try row_policy_lease.check();
         return result;
     }
 
@@ -47439,7 +47535,13 @@ pub const DB = struct {
             const promoted = promote: {
                 try self.lockApplyForPortableRuntime();
                 defer self.core.unlockApply();
-                if (self.core.graphIndex(cfg.name) == null) break :promote false;
+                const existing = self.core.graphIndex(cfg.name) orelse break :promote false;
+                if (std.mem.eql(u8, existing.config.config_json, cfg.config_json)) break :promote false;
+                // A repair may still need its original definition to certify
+                // the selected candidate or restore the previous generation.
+                if (!try self.beginIndexRepairLease(cfg.name)) return error.IndexRepairInProgress;
+                defer self.endIndexRepairLease(cfg.name);
+                if (try self.indexRepairIdForIndex(self.alloc, cfg.name) != null) return error.IndexRepairInProgress;
                 var read = try self.core.store.beginProbeTxn();
                 defer read.abort();
                 try self.requireOnlineArtifactCatalogMutableWithContextLocked(&read, context);
@@ -52594,6 +52696,15 @@ pub const DB = struct {
                 before.skip_by_hash_count,
             });
         }
+        // The outer drain consumes generated records after the producer
+        // finishes. An inline visibility wait inside the producer would
+        // require dense artifacts that only the next repair phase rebuilds.
+        // Keep the journal intact across cancellation and resume as well.
+        const inline_replay = !self.executor.hasWorkers();
+        if (inline_replay and self.async_context.restore_drain_owns_projection.swap(true, .acq_rel))
+            return error.RestoreRuntimeRepairIncomplete;
+        defer if (inline_replay) self.async_context.restore_drain_owns_projection.store(false, .release);
+
         // Do not truncate the replay journal here: subsequent restore repair
         // phases still use its durable target to prove derived-state coverage.
         try self.drainReplayStagesUntilStableWithOptions(.{
@@ -63269,14 +63380,19 @@ pub const DB = struct {
         return try self.searchLockedWithExecutionContext(alloc, try self.searchRequestAtCurrentIdentityGeneration(req), .{});
     }
 
+    fn validateIndexFence(self: *DB, binding: types.IndexAliasFence) !void {
+        if (self.core.index_manager.coverageIdentityForIndex(binding.name)) |actual| {
+            if (binding.matches(actual.generation, actual.config_fingerprint)) return;
+        }
+        if (binding.config_hash != null) return error.IndexGenerationMismatch;
+        return error.CatalogGenerationChanged;
+    }
+
     pub fn searchRequestAtCurrentIdentityGeneration(self: *DB, req: types.SearchRequest) !types.SearchRequest {
         if (comptime storage_engine.enabled) return storage_engine.call("searchRequestAtCurrentIdentityGeneration", .{ self, req });
         // Caller owns apply-shared or a published catalog lease. Validation
         // and lookup therefore observe the same incarnation as execution.
-        for (req.index_alias_fences) |fence| {
-            const incarnation = self.core.index_manager.coverageGenerationForIndex(fence.name) orelse return error.CatalogGenerationChanged;
-            if (incarnation != fence.incarnation) return error.CatalogGenerationChanged;
-        }
+        for (req.index_alias_fences) |fence| try self.validateIndexFence(fence);
         if (req.recorded_context_audience) |audience| try self.requireRecordedContextAudience(audience);
         // A failed disk reservation is recoverable, but an incomplete text
         // index must not answer a search as though replay were current.
@@ -87049,6 +87165,7 @@ fn projectCommittedPrefix(ctx: *const BatchExecutionContext, sequence: u64, defe
     if (ctx.executor.hasWorkers()) {
         ctx.executor.forceSequence(sequence);
     } else if (!defer_projection) {
+        if (ctx.async_context) |owner| if (owner.restore_drain_owns_projection.load(.acquire)) return;
         try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
     }
 }
@@ -105036,6 +105153,86 @@ test "db portable restore starts replay after imported document generations" {
     }
 }
 
+test "statement repair restore drains generated records before repairing missing dense coverage" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try TestDirectory.init("restore-producer");
+    defer tmp.cleanup();
+    const options: OpenOptions = .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+        .enrichment = .{ .owner_id = "restore", .enable_without_producers = true },
+    };
+    {
+        var db = try DB.open(a, tmp.path(), options);
+        defer db.close();
+        try db.addIndex(.{
+            .name = "dense_idx",
+            .kind = .dense_vector,
+            .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+        });
+        try db.batch(.{ .writes = &.{
+            .{ .key = "with-url", .value = "{\"url\":\"data:text/plain;base64,YWxwaGE=\",\"_embeddings\":{\"dense_idx\":[1,0]}}" },
+            .{ .key = "without-url", .value = "{\"title\":\"beta\",\"_embeddings\":{\"dense_idx\":[0,1]}}" },
+        }, .sync_level = .full_index });
+        try db.addEnrichment(.{
+            .name = "units",
+            .kind = .asset,
+            .field = "url",
+            .content_type = "application/json",
+            .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+        });
+        // The artifacts and count survive a restore without the native graph.
+        // A manifest write and a retirement both reach the producer callback.
+        {
+            const manager = db.core.index_manager;
+            var guard = try manager.lockManagedIndexApply(.{ .name = "dense_idx", .kind = .dense_vector });
+            defer guard.unlock();
+            const entry = manager.denseIndex("dense_idx") orelse return error.IndexNotFound;
+            try std.testing.expectEqual(@as(u64, 2), entry.index.stats().active_count);
+            for ([_][]const u8{ "with-url", "without-url" }) |key| {
+                const vector_id = try manager.lookupDenseVectorId(db.core.store, "dense_idx", key) orelse return error.MissingDenseVectorMapping;
+                try entry.index.deleteVectorForTest(vector_id);
+            }
+            try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
+        }
+        try DB.markRestorePrimaryRestoredForPathWithArtifact(a, tmp.path(), "snapshot", "file:///backup", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "snapshots/test", 7);
+        try db.updateRestoreRuntimeRepairPhaseWithIo(a, io, "replay_enrichments", false);
+        try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
+        const Bound = struct {
+            polls: usize = 0,
+            fn expired(ptr: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.polls += 1;
+                return self.polls > 64;
+            }
+        };
+        var bound = Bound{};
+        try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIoAndRepairOptions(a, io, .{
+            .cancel_check = .{ .ptr = &bound, .is_requested = Bound.expired },
+        }));
+        try std.testing.expect(!db.async_context.restore_drain_owns_projection.load(.acquire));
+        var pending = (try DB.readRestoreStateForPathWithIo(a, io, tmp.path())) orelse return error.TestUnexpectedResult;
+        defer pending.deinit(a);
+        try std.testing.expectEqualStrings("rebuild_replayed_artifacts", pending.phase);
+        try std.testing.expect(!pending.runtime_repair_complete);
+        for (0..32) |_| {
+            if (!try db.restoreRuntimeRepairNeeded()) break;
+            _ = try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io);
+        }
+        try std.testing.expect(!try db.restoreRuntimeRepairNeeded());
+    }
+    var reopened = try DB.open(a, tmp.path(), options);
+    defer reopened.close();
+    const restored = reopened.core.index_manager.denseIndex("dense_idx") orelse return error.IndexNotFound;
+    try std.testing.expectEqual(@as(u64, 2), restored.index.stats().active_count);
+    var artifact = (try reopened.getDocumentArtifactManifest(a, "with-url", "units")) orelse return error.TestUnexpectedResult;
+    defer artifact.deinit(a);
+    try std.testing.expect((try reopened.getDocumentArtifactManifest(a, "without-url", "units")) == null);
+}
+
 test "db portable restore cancellation leaves the enrichment drain resumable" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -105082,6 +105279,7 @@ test "db portable restore cancellation leaves the enrichment drain resumable" {
     }
     try std.testing.expect(runtime.stats().applied_sequence < db.core.nextEnrichmentSequence());
     try std.testing.expect(runtime.stats().retrying);
+    try std.testing.expect(!db.async_context.restore_drain_owns_projection.load(.acquire));
     runtime.retrying = false;
     runtime.next_retry_at_ms = 0;
     try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
@@ -174924,10 +175122,20 @@ test "db enrichment graph ttl replay honors source tombstone" {
 }
 
 test "db storage kernel graph edges retain typed filters and physical scan budgets" {
+    const graph = @import("antfly_server_test_sources").local_test_sources.api_distributed_graph;
+    try checkGraphEdgeOwner(graph, false);
+    try checkGraphEdgeOwner(graph, true);
+}
+
+fn checkGraphEdgeOwner(comptime graph: type, comptime lite: bool) !void {
     const alloc = std.testing.allocator;
-    var directory = try TestDirectory.init("db-kernel-graph-edge-budgets");
+    var directory = try TestDirectory.init(if (lite) "kernel-edges.aflite" else "db-kernel-graph-edge-budgets");
     defer directory.cleanup();
-    var db = try DB.open(alloc, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    var handle = if (lite) try @import("../lite/backend.zig").Handle.createWithOptions(alloc, directory.path(), .{ .no_sync = true, .io = std.testing.io, .reclamation = .{ .enabled = false } }) else {};
+    defer if (lite) handle.deinit();
+    var opts = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
+    if (lite) try handle.configureDbOpenOptions(&opts);
+    var db = try DB.open(alloc, directory.path(), opts);
     defer db.close();
     try db.addEnrichment(.{ .name = "relations", .kind = .asset, .field = "relations", .content_type = "application/json" });
     try db.addIndex(.{ .name = "relations_graph", .kind = .graph, .config_json =
@@ -174937,7 +175145,6 @@ test "db storage kernel graph edges retain typed filters and physical scan budge
         \\{"relations":[{"type":"links","target":{"document_id":"doc:b"},"weight":2},{"type":"mentions","target":{"document_id":"doc:c"},"weight":3}]}
     }}, .sync_level = .enrichments });
     try db.runUntilIdle();
-    const graph = @import("antfly_server_test_sources").local_test_sources.api_distributed_graph;
     const access = algebraic_mod.ir.graphEdgeAccessPath("relations_graph");
     var request = graph.GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "relations_graph"),
@@ -174957,6 +175164,34 @@ test "db storage kernel graph edges retain typed filters and physical scan budge
     };
     defer request.deinit(alloc);
     const local = @import("../query.zig");
+    const current = (try db.cypherGraphIndexIdentity(alloc, request.index_name)).?;
+    request.index_identity = .{ .incarnation = current.incarnation, .config_hash = current.config_hash };
+    {
+        var expansion = try graph.makeGraphExpandRequest(alloc, .{
+            .name = "walk",
+            .query = .{ .query_type = .neighbors, .index_name = request.index_name, .start_nodes = .{ .keys = &.{"doc:a"} } },
+        }, &.{.{ .key = @constCast("doc:a") }}, &.{0}, &.{}, &.{}, false);
+        defer expansion.deinit(alloc);
+        expansion.index_identity = request.index_identity;
+        expansion.ttl_now_ns = 1;
+        var result = try local.executeStorageKernelGraphExpand(alloc, &db, "docs", expansion);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), result.expansions.len);
+
+        // Leave the rows untouched. Losing either producer component must
+        // invalidate every path, including an empty first key on a batch.
+        inline for (.{ "incarnation", "config_hash" }) |field| {
+            var stale = request;
+            @field(stale.index_identity, field) = if (@field(current, field) == 1) 2 else 1;
+            expansion.index_identity = stale.index_identity;
+            try std.testing.expectError(error.IndexGenerationMismatch, local.executeStorageKernelGraphExpand(alloc, &db, "docs", expansion));
+            try std.testing.expectError(error.IndexGenerationMismatch, local.executeStorageKernelGraphEdges(alloc, &db, stale));
+            stale.key = @constCast("missing");
+            stale.keys = @constCast(&[_][]const u8{ "missing", "doc:a" });
+            stale.allow_partial_keys = true;
+            try std.testing.expectError(error.IndexGenerationMismatch, local.executeStorageKernelGraphEdges(alloc, &db, stale));
+        }
+    }
     {
         // The storage-owner bridge must preserve complete key prefixes,
         // including an empty first key; a scalar read silently drops both
@@ -204319,10 +204554,18 @@ test "db graph fact enrichment observes pending graph replay" {
     try db.batch(.{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R", .edge_id = "f", .owner_document = "f" }}, .sync_level = .write });
     const pending = db.core.nextDerivedSequence();
     const graph_checkpoint = try db.core.loadAppliedSequence(alloc, "g");
-    try db.enrichment_runtime.?.catchUpUntilForDrain(pending);
-    // Source refresh must not certify this consumer while its producer runs.
+    // Read the producer's view before it can publish its generated batch.
+    // Refreshing this view must not certify a pending graph consumer.
+    try std.testing.expect(graph_checkpoint < pending);
+    {
+        const source_cap = db.enrichment_runtime.?.config.neighbor_context_graph_source.?;
+        const lease = try source_cap.acquire_fn(source_cap.ptr, "g");
+        defer lease.release();
+        const observed = try db.core.index_manager.graphIndex("g").?.index.getEdges(alloc, "a", "R", .out);
+        defer graph_mod.GraphIndex.freeEdges(alloc, observed);
+        try std.testing.expectEqual(@as(usize, 1), observed.len);
+    }
     try std.testing.expectEqual(graph_checkpoint, try db.core.loadAppliedSequence(alloc, "g"));
-    try std.testing.expect(producer.successful_requests.load(.acquire) > previous);
     const RefreshAllocationFixture = struct {
         fn run(failing_alloc: Allocator, resident: *DB) !void {
             var ctx = resident.async_context.*;
@@ -204354,6 +204597,12 @@ test "db graph fact enrichment observes pending graph replay" {
         defer graph_mod.GraphIndex.freeEdges(alloc, restored);
         try std.testing.expectEqual(@as(usize, 1), restored.len);
     }
+    try std.testing.expectEqual(graph_checkpoint, try db.core.loadAppliedSequence(alloc, "g"));
+    // With no index workers, publishing the producer output synchronously
+    // replays the committed prefix, including the graph dependency.
+    try db.enrichment_runtime.?.catchUpUntilForDrain(pending);
+    try std.testing.expect(producer.successful_requests.load(.acquire) > previous);
+    try std.testing.expect(try db.core.loadAppliedSequence(alloc, "g") >= pending);
     try db.runDerivedUntil(db.core.nextDerivedSequence());
     try db.enrichment_runtime.?.catchUpUntilForDrain(db.core.nextDerivedSequence());
     const current = producer.successful_requests.load(.acquire);
@@ -215246,16 +215495,41 @@ test "db graph transaction effects preserve internal producer transport across c
     }
     var reopened = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
     defer reopened.close();
-    var cut = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
-    defer cut.deinit();
-    var page = try reopened.relationalGraphSnapshotPage(&cut, a, .{ .index = "g", .key = "root", .edge_types = &.{"R"} });
-    defer page.deinit(a);
-    try std.testing.expectEqual(@as(usize, 3), page.page.edges.len);
-    for (page.page.edges, page.owner_documents.?) |edge, owners| {
-        try std.testing.expectEqual(@as(usize, 1), owners.len);
-        const expected = if (std.mem.eql(u8, edge.target, "tuple")) "fact:tuple" else if (std.mem.eql(u8, edge.target, "explicit")) "fact:explicit" else "root";
-        try std.testing.expectEqualStrings(expected, owners[0]);
+    {
+        var cut = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
+        defer cut.deinit();
+        {
+            var second = try reopened.captureRelationalStatementSnapshotWithGraphs(&.{"g"});
+            defer second.deinit();
+            try std.testing.expect(try reopened.deleteIndex("g"));
+            try std.testing.expectError(error.IndexGenerationStillActive, reopened.core.index_manager.finalizeRetiredIndexStorage(reopened.core.store, "g"));
+        }
+        // Only the first snapshot still retains this retired namespace. The
+        // reverse producer rows and their backing stores must remain readable.
+        try std.testing.expectError(error.IndexGenerationStillActive, reopened.core.index_manager.finalizeRetiredIndexStorage(reopened.core.store, "g"));
+        var page = try reopened.relationalGraphSnapshotPage(&cut, a, .{ .index = "g", .key = "root", .edge_types = &.{"R"} });
+        defer page.deinit(a);
+        try std.testing.expectEqual(@as(usize, 3), page.page.edges.len);
+        for (page.page.edges, page.owner_documents.?) |edge, owners| {
+            try std.testing.expectEqual(@as(usize, 1), owners.len);
+            const expected = if (std.mem.eql(u8, edge.target, "tuple")) "fact:tuple" else if (std.mem.eql(u8, edge.target, "explicit")) "fact:explicit" else "root";
+            try std.testing.expectEqualStrings(expected, owners[0]);
+        }
     }
+    for (0..5000) |_| {
+        switch (try reopened.advanceGeneratedArtifactCleanupPage("g")) {
+            .idle => break,
+            .progressed => continue,
+            .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    } else return error.GraphRetirementTimeout;
+    reopened.backend_runtime.durable_jobs.drainOwner(reopened.repair_cleanup_owner_id);
+    try reopened.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try reopened.runUntilIdle();
+    const entry = reopened.core.graphIndex("g") orelse return error.IndexNotFound;
+    const fresh_edges = try entry.index.getEdges(a, "root", "R", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, fresh_edges);
+    try std.testing.expectEqual(@as(usize, 0), fresh_edges.len);
 }
 
 test "privacy primed roots preserve durable retry deadlines and healthy consumers" {
@@ -222357,12 +222631,22 @@ test "db DAG staged publication preview fences upload incarnations" {
 }
 
 test "db DAG catalog activation on a fresh root enforces field edges after reopen" {
-    try testDagFieldActivation(false, false);
-    try testDagFieldActivation(true, false);
-    try testDagFieldActivation(true, true);
+    try testDagFieldActivation(.empty);
+    try testDagFieldActivation(.populated);
+    try testDagFieldActivation(.promotion);
 }
 
-fn testDagFieldActivation(populated: bool, promote: bool) !void {
+test "db DAG catalog activation promotes an adopted graph generation without losing its physical identity" {
+    try testDagFieldActivation(.repaired);
+}
+
+test "db DAG catalog activation retains the lagging canonical graph during successor cleanup" {
+    try testDagFieldActivation(.canonical_rollback);
+}
+
+fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_rollback, repaired }) !void {
+    const populated = origin != .empty;
+    const promote = origin == .promotion or origin == .canonical_rollback or origin == .repaired;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -222375,17 +222659,33 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
     const source_path = try std.fs.path.join(a, &.{ dir.path(), "source" });
     const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
     var db = try DB.open(alloc, source_path, options);
-    defer db.close();
+    var open = true;
+    defer if (open) db.close();
     const ns = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
     const cfg: types.IndexConfig = .{ .kind = .graph, .name = "taxonomy", .coverage_generation = 41, .config_json =
         \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
     };
+    var adopted: ?[]u8 = null;
+    defer if (adopted) |pointer| alloc.free(pointer);
     if (promote) {
         var old = cfg;
         old.config_json =
             \\{"edge_types":[{"name":"broader","field":"parents"}]}
         ;
         try db.addIndex(old);
+        if (origin == .repaired) {
+            var repair = try db.repairArtifactIssuesWithRequest(alloc, .{
+                .target = .index,
+                .artifact_kind = .graph,
+                .index_name = cfg.name,
+                .limit = 1,
+                .force = true,
+            });
+            defer repair.deinit(alloc);
+            try std.testing.expectEqual(1, repair.indexes_rebuilt);
+            try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
+            adopted = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
+        }
         try std.testing.expectError(error.GraphConstraintNotReady, db.admitManagedIndex(cfg));
     } else try std.testing.expectError(error.GraphConstraintNotReady, db.addIndex(cfg));
     const candidate: effects.CandidateRequest = .{ .namespace = ns, .index_name = cfg.name, .generation = cfg.coverage_generation, .config_json = cfg.config_json };
@@ -222435,14 +222735,78 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         defer read.abort();
         try std.testing.expect(try inventory.awaitingDagProjection(&read));
     }
+    const replay_tip = db.core.store.lastReplaySequence(0);
     if (promote) {
+        // The same physical graph now enforces an additional constraint.
+        // Keep the exact replay prefix, including any outstanding work.
+        var progress = (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?;
+        try std.testing.expectEqual(types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*), progress.config_hash);
+        try std.testing.expect(progress.config_hash != types.indexConfigHash(cfg));
+
+        if (adopted != null) {
+            {
+                try std.testing.expect(try db.beginIndexRepairLease(cfg.name));
+                defer db.endIndexRepairLease(cfg.name);
+                try std.testing.expectError(error.IndexRepairInProgress, db.admitManagedIndex(cfg));
+            }
+            const manager = db.core.index_manager;
+            const path = try manager.activeIndexPath(cfg.name);
+            defer alloc.free(path);
+            const context = manager.generationContext();
+            var physical = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, null, cfg.name, progress.config_hash);
+            defer physical.deinit(alloc);
+            const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
+            // Even a valid replacement with the old definition must match
+            // the physical generation opened before promotion.
+            const other: u128 = if (physical.generation_id == 1) 2 else 1;
+            try write(context, alloc, path, other, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+            try std.testing.expectError(error.IndexRootPointerChanged, db.admitManagedIndex(cfg));
+            try write(context, alloc, path, physical.generation_id, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+        }
+
+        // An unrelated checkpoint must roll back both the in-memory change
+        // and the catalog write. A failed attempt cannot consume the fence.
+        const original = try apply_state.loadProjectionCheckpoint(alloc, db.core.store, cfg.name);
+        var unrelated = original;
+        unrelated.config_hash = 123;
+        try apply_state.saveProjectionCheckpoint(db.core.store, cfg.name, unrelated);
+        try std.testing.expectError(error.ArtifactRepairRequired, db.admitManagedIndex(cfg));
+        try std.testing.expectEqual(progress.config_hash, types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*));
+        try std.testing.expectEqualDeep(unrelated, try apply_state.loadProjectionCheckpoint(alloc, db.core.store, cfg.name));
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(try inventory.awaitingDagProjection(&read));
+        }
+        try apply_state.saveProjectionCheckpoint(db.core.store, cfg.name, original);
+        progress.config_hash = types.indexConfigHash(cfg);
+        progress.published_count = null;
         try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
+        try std.testing.expectEqualDeep(progress, (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?);
+        try std.testing.expect(progress.applied_sequence < replay_tip);
     } else try db.addIndex(cfg);
     db.close();
+    open = false;
     db = try DB.open(alloc, source_path, options);
+    open = true;
+    if (adopted) |pointer| {
+        const reopened = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(reopened);
+        try std.testing.expectEqualStrings(pointer, reopened);
+        try std.testing.expect(db.core.index_manager.failedIndexLoadSnapshot(cfg.name) == null);
+        try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+    }
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
+        if (promote) {
+            // Workerless open drains the real backlog. Binding the new hash
+            // must neither skip replay nor force an artifact repair.
+            const replayed = (try apply_state.loadProgressTxn(&read, cfg.name)).?;
+            try std.testing.expectEqual(types.indexConfigHash(cfg), replayed.config_hash);
+            try std.testing.expectEqual(replay_tip, replayed.applied_sequence);
+            try std.testing.expectEqual(.clean, replayed.status);
+        }
         const resolver = @import("catalog/resolver_catalog.zig");
         try std.testing.expectError(error.UnsupportedDatabaseReaderVersion, resolver.readMinimumReaderVersion(&read, resolver.dag_constraint_reader_version - 1));
         try std.testing.expectError(error.CoordinatedConstraintRestoreRequired, DB.requireDagRestoreCut(a, &read, .historical_table));
@@ -222450,6 +222814,137 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable_backup.requireUncoordinatedIntegrityState(a, &read, null));
         try std.testing.expect(!try inventory.awaitingDagProjection(&read));
         try std.testing.expect((try inventory.activationCandidate(a, &read, candidate)) == null);
+    }
+    var next_position = offset + 6;
+    if (origin == .canonical_rollback or origin == .repaired) {
+        // A successor can publish its checkpoint before the repair owner
+        // certifies and retires the intent. Losing just its READY identity
+        // must leave the exact promoted predecessor available for rollback.
+        var stage: enum { build, checkpoint, rewind, pinned, pointer, reload, reopen, retry } = .build;
+        errdefer std.debug.print("DAG rollback from {s} stopped at {s}\n", .{ @tagName(origin), @tagName(stage) });
+        const Crash = struct {
+            fn snapshot(_: *anyopaque, _: *DB, _: []const u8, _: u64) !void {}
+            fn checkpoint(_: *anyopaque, _: *DB, _: []const u8) !void {
+                return error.TestCrashAfterCleanCheckpoint;
+            }
+        };
+        // Leave an unapplied graph edge between the old cursor and the
+        // new build floor. The new root will contain it, the old one
+        // will need that journal entry after a rollback.
+        try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "child", .value =
+            \\{"parents":"ancestor"}
+        }}, .timestamp_ns = 99 }, .{ .term = 2, .index = next_position }, false);
+        next_position += 1;
+        const predecessor = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
+        const target = db.core.store.lastReplaySequence(0);
+        try std.testing.expect(predecessor.applied_sequence < target);
+        var hook: u8 = 0;
+        db.shadow_index_repair_hook = .{ .ptr = &hook, .after_snapshot_build = Crash.snapshot, .after_clean_checkpoint = Crash.checkpoint };
+        try std.testing.expectError(error.TestCrashAfterCleanCheckpoint, db.repairArtifactIssuesWithRequest(alloc, .{
+            .target = .index,
+            .artifact_kind = .graph,
+            .index_name = cfg.name,
+            .limit = 1,
+            .force = true,
+        }));
+        db.shadow_index_repair_hook = null;
+        stage = .checkpoint;
+        const id = (try db.indexRepairIdForIndex(alloc, cfg.name)) orelse return error.TestUnexpectedResult;
+        {
+            var interrupted = try db.loadIndexRepairEntryById(alloc, id);
+            defer interrupted.deinit(alloc);
+            try std.testing.expectEqual(.validating, interrupted.intent.phase);
+            try std.testing.expect(interrupted.intent.previous_pointer_captured);
+            try std.testing.expectEqualDeep(adopted, interrupted.intent.previous_active_relative_path);
+            const prior = interrupted.intent.previous_graph orelse return error.TestMissingGraphRollbackCursor;
+            try std.testing.expectEqual(predecessor.applied_sequence, prior.applied_sequence);
+            try std.testing.expectEqual(predecessor.generation, prior.generation);
+            try std.testing.expect((try db.core.loadProjectionCheckpoint(alloc, cfg.name)).generation > prior.generation);
+            stage = .pinned;
+            const manager = db.core.index_manager;
+            // A previous repair may already have queued a cleanup pass.
+            // Its ownership must be checked again when it actually runs.
+            while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+            db.core.store.requestRetirement(target + 1);
+            _ = try db.core.store.serviceRetirement(alloc, true, .{});
+            const replay = try db.core.store.iterateReplayFrom(alloc, predecessor.applied_sequence + 1);
+            defer {
+                for (replay) |*record| record.deinit(alloc);
+                alloc.free(replay);
+            }
+            try std.testing.expect(replay.len != 0);
+            const path = try manager.activeIndexPath(cfg.name);
+            defer alloc.free(path);
+            const context = manager.generationContext();
+            var next = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, id, cfg.name, interrupted.intent.config_hash);
+            defer next.deinit(alloc);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(context, alloc, path, if (id == 1) 2 else 1, cfg.name, next.config_hash, next.ready_applied_sequence, next.physical_format);
+        }
+        db.close();
+        open = false;
+        var recovery = options;
+        recovery.open_mode = .writer_no_replay;
+        db = try DB.open(alloc, source_path, recovery);
+        open = true;
+        // Lose the successor between sampling the progress-v2 cursor
+        // and sampling the repair pin. Neither sample alone is stale.
+        stage = .rewind;
+        const Rollback = struct {
+            database: *DB,
+            repair_id: u128,
+            result: ?DB.IndexRepairAdvanceResult = null,
+
+            fn duringClamp(raw: *anyopaque, allocator: Allocator) anyerror!u64 {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try std.testing.expect(self.result == null);
+                self.result = try self.database.advanceIndexRepairIntent(allocator, self.repair_id, .{});
+                return local_mutation.extraConsumerMinAppliedSequenceCallback(self.database.async_context, allocator);
+            }
+        };
+        var rollback = Rollback{ .database = &db, .repair_id = id };
+        {
+            const store = db.core.store;
+            store.setExtraConsumerProgressProvider(&rollback, Rollback.duringClamp);
+            defer store.setExtraConsumerProgressProvider(db.async_context, local_mutation.extraConsumerMinAppliedSequenceCallback);
+            store.requestRetirement(target + 1);
+            const retired = try store.serviceRetirement(alloc, true, .{});
+            try std.testing.expect(retired.retired_through <= predecessor.applied_sequence);
+        }
+        const result = rollback.result orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("rollback result {any}\n", .{result});
+        try std.testing.expect(!result.terminal);
+        try std.testing.expect(result.attempted and result.deferred);
+        {
+            _ = try db.core.store.serviceRetirement(alloc, true, .{});
+            const remaining = try db.core.store.iterateReplayFrom(alloc, target);
+            defer {
+                for (remaining) |*record| record.deinit(alloc);
+                alloc.free(remaining);
+            }
+            try std.testing.expect(remaining.len > 0 and remaining[0].sequence == target);
+        }
+        stage = .pointer;
+        const previous = try db.core.index_manager.captureActiveIndexRootPointer(cfg.name);
+        defer if (previous) |path| alloc.free(path);
+        try std.testing.expectEqualDeep(adopted, previous);
+        stage = .reload;
+        const restored = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
+        try std.testing.expectEqual(predecessor.applied_sequence, restored.applied_sequence);
+        try std.testing.expectEqual(predecessor.generation, restored.generation);
+        try std.testing.expect(db.core.index_manager.failedIndexLoadSnapshot(cfg.name) == null);
+        try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+        db.close();
+        open = false;
+        stage = .reopen;
+        db = try DB.open(alloc, source_path, options);
+        open = true;
+        try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+        try std.testing.expectEqual(target, (try db.core.loadProjectionCheckpoint(alloc, cfg.name)).applied_sequence);
+        stage = .retry;
+        const completed = try db.advanceIndexRepairIntent(alloc, id, repair_completion_test_options);
+        errdefer std.debug.print("repair result {any}\n", .{completed});
+        try std.testing.expect(completed.repaired);
+        try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
     }
     const status_query = try std.json.Stringify.valueAlloc(a, .{
         .mode = @as(enum { dag_activation_index_status }, .dag_activation_index_status),
@@ -222460,16 +222955,16 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
     try std.testing.expectEqualStrings("\"active\"", observed.json);
     try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "a", .value =
         \\{"parents":["b","c"]}
-    }}, .timestamp_ns = 100 }, .{ .term = 2, .index = offset + 6 }, false);
+    }}, .timestamp_ns = 100 }, .{ .term = 2, .index = next_position }, false);
     try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "b", .value =
         \\{"parents":"a"}
-    }}, .timestamp_ns = 101 }, .{ .term = 2, .index = offset + 7 }, false));
+    }}, .timestamp_ns = 101 }, .{ .term = 2, .index = next_position + 1 }, false));
     if (populated) {
         const opposite: types.BatchWrite = .{ .key = "n", .value =
             \\{"parents":"m"}
         };
-        try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 102 }, .{ .term = 2, .index = offset + 8 }, false));
-        try db.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "m", .value = "{}" } }, .timestamp_ns = 103 }, .{ .term = 2, .index = offset + 9 }, false);
+        try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 102 }, .{ .term = 2, .index = next_position + 2 }, false));
+        try db.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "m", .value = "{}" } }, .timestamp_ns = 103 }, .{ .term = 2, .index = next_position + 3 }, false);
     }
     if (promote) {
         _ = try db.snapshotNative("dag");
@@ -222488,8 +222983,8 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         try std.testing.expectEqualDeep(try db.orderedApplyReceipt(), try replica.orderedApplyReceipt());
         try std.testing.expectError(error.CoordinatedConstraintTopologyUnsupported, replica.finalizeSplit(.{ .start = "", .end = "m" }));
         const opposite: types.BatchWrite = .{ .key = "m", .value = "{\"parents\":\"n\"}" };
-        try std.testing.expectError(error.GraphCycle, replica.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 104 }, .{ .term = 3, .index = offset + 10 }, false));
-        try replica.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "n", .value = "{}" } }, .timestamp_ns = 105 }, .{ .term = 3, .index = offset + 11 }, false);
+        try std.testing.expectError(error.GraphCycle, replica.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 104 }, .{ .term = 3, .index = next_position + 4 }, false));
+        try replica.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "n", .value = "{}" } }, .timestamp_ns = 105 }, .{ .term = 3, .index = next_position + 5 }, false);
     }
 }
 

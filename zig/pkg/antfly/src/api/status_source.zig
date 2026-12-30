@@ -268,6 +268,8 @@ pub const StatusSource = struct {
                 if (parsed.value) |table| try table.requireRequestAccess(context.native_service, context.sql_relation_owner);
             },
             .resolve_many => {
+                const access = api_operation.CatalogTiming.begin(context.catalog_timing, "access_ns");
+                defer access.stop();
                 var parsed = try std.json.parseFromSlice(system_catalog.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 // A peer that omitted the requested policy cut cannot attest

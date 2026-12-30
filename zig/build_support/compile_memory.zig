@@ -54,7 +54,9 @@ pub const StrippedRemote = enum {
     const MB = 1_000_000;
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
-        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 20_360_331_264 },
+        // Native arm64 macOS, Zig 0.17, stripped fast, no local inference.
+        // The compiler reported this exact peak on a4179b8098.
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 25_020_006_400 },
         .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
         .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },

@@ -547,11 +547,13 @@ fn AdapterFor(comptime Group: type) type {
                     }
                 }
                 const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
+                const admission = operation.CatalogTiming.begin(request.catalog_timing, "barrier_ns");
                 if (session.catalog_worker != null) {
                     try session.ensureLinearizableReadWithContext(request);
                 } else {
                     _ = try observe(self, request, .quorum, required);
                 }
+                admission.stop();
                 const cfg = self.peer.log.config;
                 // Check before projecting. A later activation cannot certify a
                 // route built without live grant confirmation. Ordinary tables

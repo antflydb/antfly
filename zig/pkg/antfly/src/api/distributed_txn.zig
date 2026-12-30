@@ -4221,6 +4221,15 @@ fn releaseExternalHistory(a: std.mem.Allocator, authority: ExternalAuthority, re
     return authority.advance(authority.ptr, a, record, .{ .history_released = released });
 }
 
+// A temporary delivery failure and a lost reply both allow observing an
+// existing proof. Only the former can authorize resubmission.
+fn mayObserveParticipantReply(err: anyerror) bool {
+    return retryStatementDelivery(err) or
+        err == error.RaftBatchWriteOutcomeUnknown or
+        err == error.RaftBatchWriteTransportOutcomeUnknown or
+        isTransportUnavailable(err);
+}
+
 fn releaseParticipantReceipts(
     a: std.mem.Allocator,
     worker: ParticipantWorker,
@@ -4301,10 +4310,7 @@ fn deliverExternalPhase(
         } else if (slot.err) |err| {
             // These errors permit observing an existing ACK, never blind
             // resubmission of an ambiguous command.
-            if (isTransportUnavailable(err) or retryStatementDelivery(err) or
-                err == error.RaftBatchWriteOutcomeUnknown or err == error.RaftBatchWriteTransportOutcomeUnknown or
-                (operation == .visibility and err == error.EnrichmentWaitTimeout))
-            {
+            if (mayObserveParticipantReply(err) or (operation == .visibility and err == error.EnrichmentWaitTimeout)) {
                 lost |= bit;
             } else if (definite == null) definite = err;
         }
@@ -4354,6 +4360,55 @@ pub fn statelessCommitOutcome(record: ExternalRecord) ?CommitOutcome {
         .visibility_pending = repair,
         .visibility_repair_required = repair,
     } };
+}
+
+fn handoffResolvedTransaction(
+    a: std.mem.Allocator,
+    worker: ParticipantWorker,
+    authority: ExternalAuthority,
+    owner: external_registry.Owner,
+    record: ExternalRecord,
+    options: ExecuteOptions,
+) !ExternalRecord {
+    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+    // A durable capture terminal proves this peer retained its local ACK,
+    // including an aborted capture whose original vote reply was lost.
+    // Capacity and an abort-absence fence alone create no such debt.
+    const captured = if (record.identity.kind == .replication) 0 else capturedTerminalMask(record);
+    const retired = record.nativeRetirementMask() | record.catalog_retired;
+    // Release local rosters before the coordinator's full roster.
+    for (record.participants, 0..) |participant, index| {
+        const bit = @as(u64, 1) << @intCast(index);
+        if (index == 0 or retired & bit != 0) continue;
+        const native = participant.route.route.execution == .native_local;
+        const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
+        if (!native and !dag_handoff and captured & bit == 0) continue;
+        // A history follower enlists the original coordinator
+        // as its single durable roster member.
+        const id = if (record.identity.history_completion) |admission|
+            (try admission.coordinatorMember()).locator
+        else
+            try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
+        defer if (record.identity.history_completion == null) a.free(id);
+        try releaseParticipantReceipts(a, worker, authority, options, record, participant, owner, &.{id});
+    }
+    if (record.participants.len != 0 and retired & 1 == 0) {
+        const ids = try a.alloc([]const u8, record.participants.len);
+        var initialized: usize = 0;
+        defer {
+            for (ids[0..initialized]) |id| a.free(id);
+            a.free(ids);
+        }
+        for (record.participants, ids) |p, *id| {
+            id.* = try participantIdForGroupScoped(a, p.table_name, p.route.route.group_id, null, null);
+            initialized += 1;
+        }
+        const coordinator = record.participants[0];
+        // The durable resolved record is the metadata handoff.
+        // Include the coordinator only after every primary ACK.
+        try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
+    }
+    return authority.advance(authority.ptr, a, record, .handoff);
 }
 
 /// Bind every recovery pass to the admission selected by the caller. The
@@ -4411,63 +4466,31 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try deliverExternalPhase(a, worker, authority, owner, record, .visibility, &slots, options);
                     continue;
                 }
-                if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+                // Each publication step checks its own deadline. Once those
+                // proofs are complete, expiry concerns only receipt cleanup.
                 record = try collectPublicationTerminals(a, authority, record, options.external_deadline_ns);
                 if (record.publication_capacities.len != record.publication_terminals.len + record.publication_abort_fences.len)
                     return error.CatalogPublicationProofPending;
                 if (record.identity.history_completion != null and record.decision.?.status == .committed and record.history_certificate == null) {
+                    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
                     const publish = authority.publish_history orelse return error.UnsupportedOperation;
                     const digest = (try publish(authority.ptr, a, record)) orelse return error.CatalogPublicationProofPending;
                     record = try authority.advance(authority.ptr, a, record, .{ .history_published = digest });
                     continue;
                 }
                 if (record.history_certificate != null and record.history_released != record.mask()) {
+                    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
-                // A durable capture terminal proves this peer retained its local ACK,
-                // including an aborted capture whose original vote reply was lost.
-                // Capacity and an abort-absence fence alone create no such debt.
-                const captured = if (record.identity.kind == .replication) 0 else capturedTerminalMask(record);
-                const retired = record.nativeRetirementMask() | record.catalog_retired;
-                // Release local rosters before the coordinator's full roster.
-                for (record.participants, 0..) |participant, index| {
-                    const bit = @as(u64, 1) << @intCast(index);
-                    if (index == 0 or retired & bit != 0) continue;
-                    const native = participant.route.route.execution == .native_local;
-                    const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
-                    if (!native and !dag_handoff and captured & bit == 0) continue;
-                    // A history follower enlists the original coordinator
-                    // as its single durable roster member.
-                    const id = if (record.identity.history_completion) |admission|
-                        (try admission.coordinatorMember()).locator
-                    else
-                        try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
-                    defer if (record.identity.history_completion == null) a.free(id);
-                    try releaseParticipantReceipts(a, worker, authority, options, record, participant, owner, &.{id});
-                }
-                if (record.participants.len != 0 and retired & 1 == 0) {
-                    const ids = try a.alloc([]const u8, record.participants.len);
-                    var initialized: usize = 0;
-                    defer {
-                        for (ids[0..initialized]) |id| a.free(id);
-                        a.free(ids);
-                    }
-                    for (record.participants, ids) |p, *id| {
-                        id.* = try participantIdForGroupScoped(a, p.table_name, p.route.route.group_id, null, null);
-                        initialized += 1;
-                    }
-                    const coordinator = record.participants[0];
-                    // The durable resolved record is the metadata handoff.
-                    // Include the coordinator only after every primary ACK.
-                    try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
-                }
-                // Only the winning CAS can reconstruct a retired postimage.
-                // If another worker removed the operation after all releases,
-                // the exact resolved preimage can still prove an anonymous
-                // commit. An absent initial lookup carries no such proof.
-                return authority.advance(authority.ptr, a, record, .handoff) catch |err| {
-                    if (err == error.SqlPreparedTransactionNotFound and statelessCommitOutcome(record) != null) return record;
+                // Losing a receipt-release or final handoff reply cannot
+                // undo a proved anonymous commit. Keep its exact visibility
+                // result without inferring retirement from an absent row.
+                return handoffResolvedTransaction(a, worker, authority, owner, record, options) catch |err| {
+                    const ambiguous = err == error.SqlPreparedTransactionNotFound or
+                        err == error.MetadataMutationOutcomeUnknown or err == error.CommitDecisionUnknown or
+                        mayObserveParticipantReply(err);
+                    if (ambiguous and statelessCommitOutcome(record) != null) return record;
                     return err;
                 };
             },
@@ -15633,6 +15656,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         local_acknowledgements: usize = 0,
         lose_local_ack: bool = false,
         unknown_local_ack: bool = false,
+        handoff_error: anyerror = error.SqlPreparedTransactionNotFound,
         admissions: usize = 0,
         begins: usize = 0,
         votes: usize = 0,
@@ -15644,6 +15668,17 @@ test "distributed txn external coordinator freezes authority and resumes every l
         reservation_reads: usize = 0,
         reservation_failure: ?anyerror = null,
         retirement_checks: usize = 0,
+
+        const lost_replies = [_]anyerror{
+            error.SqlPreparedTransactionNotFound,
+            error.MetadataMutationOutcomeUnknown,
+            error.CommitDecisionUnknown,
+            error.RaftBatchWriteOutcomeUnknown,
+            error.RaftBatchWriteTransportOutcomeUnknown,
+            error.ConnectionResetByPeer,
+            error.Timeout,
+            error.GroupLeaderUnavailable,
+        };
 
         fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
             return error.TestUnexpectedStatusProbe;
@@ -15746,8 +15781,10 @@ test "distributed txn external coordinator freezes authority and resumes every l
         }
         fn loseHandoff(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
             const advanced = try advance(raw, a, prior, action);
-            // The other worker committed the handoff and removed the row.
-            if (action == .handoff) return error.SqlPreparedTransactionNotFound;
+            // Either worker may have committed the handoff. The caller
+            // cannot observe a successful CAS in either case.
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (action == .handoff) return self.handoff_error;
             return advanced;
         }
         fn winVisibilityBeforeRead(raw: *anyopaque, a: std.mem.Allocator, id: [16]u8) anyerror!?ExternalRecord {
@@ -15859,6 +15896,11 @@ test "distributed txn external coordinator freezes authority and resumes every l
             try std.testing.expectEqual(@as(usize, 2), request.participants.len);
             if (self.unsupported_ack) return error.UnsupportedOperation;
             self.acknowledgements += 1;
+            if (self.handoff_error != error.SqlPreparedTransactionNotFound and self.handoff_error != error.MetadataMutationOutcomeUnknown) {
+                // A peer completed the cleanup before our ACK came back.
+                _ = try advance(raw, allocator, self.record, .handoff);
+                return self.handoff_error;
+            }
         }
         fn acknowledgeLocal(raw: *anyopaque, allocator: std.mem.Allocator, group: u64, table: []const u8, request: TxnAcknowledgeRequest) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -16090,33 +16132,44 @@ test "distributed txn external coordinator freezes authority and resumes every l
         graph.operation_id = graph.txn_id;
         graph.manifest_digest = try external_registry.manifestDigest(a, &graph_parts, graph.metadata_incarnation);
         const graph_owner = try graph.owner(a);
-        for ([_]u64{ 0, 2 }) |repair| {
-            var delivered: Harness = .{ .record = .{
-                .identity = graph,
-                .participants = &graph_parts,
-                .phase = .resolved,
-                .was_prepared = true,
-                .votes = 3,
-                .activations = 3,
-                .resolutions = 3,
-                .decision = .{ .status = .committed, .version = 20, .sync_level = .full_index },
-            } };
-            try delivered.record.validateOwned(a, graph_owner);
-            try std.testing.expect(statelessCommitOutcome(delivered.record) == null);
-            delivered.record.visibility = 3;
-            delivered.record.visibility_repairs = repair;
-            try delivered.record.validateOwned(a, graph_owner);
-            var authority = delivered.authority();
-            authority.advance = Harness.loseHandoff;
-            delivered.resolved = 3;
-            const confirmed = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{});
-            try std.testing.expectEqual(1, delivered.acknowledgements);
-            try std.testing.expectEqual(.resolved, confirmed.phase);
-            try std.testing.expectEqual(.retired, delivered.record.phase);
-            const outcome = statelessCommitOutcome(confirmed).?;
-            try std.testing.expectEqual(repair != 0, outcome.committed.visibility_repair_required);
-            authority.read = Harness.missing;
-            try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{}));
+        for (Harness.lost_replies) |lost| {
+            for ([_]u64{ 0, 2 }) |repair| {
+                var delivered: Harness = .{ .handoff_error = lost, .record = .{
+                    .identity = graph,
+                    .participants = &graph_parts,
+                    .phase = .resolved,
+                    .was_prepared = true,
+                    .votes = 3,
+                    .activations = 3,
+                    .resolutions = 3,
+                    .decision = .{ .status = .committed, .version = 20, .sync_level = .full_index },
+                } };
+                try delivered.record.validateOwned(a, graph_owner);
+                try std.testing.expect(statelessCommitOutcome(delivered.record) == null);
+                delivered.record.visibility = 3;
+                delivered.record.visibility_repairs = repair;
+                try delivered.record.validateOwned(a, graph_owner);
+                var authority = delivered.authority();
+                authority.advance = Harness.loseHandoff;
+                delivered.resolved = 3;
+                if (lost == error.Timeout) {
+                    // The original barrier is complete before the foreground
+                    // deadline. A later owner can finish releasing the roster.
+                    const expired = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{ .external_deadline_ns = 0 });
+                    try std.testing.expectEqual(0, delivered.acknowledgements);
+                    try std.testing.expectEqual(.resolved, delivered.record.phase);
+                    try std.testing.expectEqualDeep(delivered.record, expired);
+                    try std.testing.expectEqual(repair != 0, statelessCommitOutcome(expired).?.committed.visibility_repair_required);
+                }
+                const confirmed = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{});
+                try std.testing.expectEqual(1, delivered.acknowledgements);
+                try std.testing.expectEqual(.resolved, confirmed.phase);
+                try std.testing.expectEqual(.retired, delivered.record.phase);
+                const outcome = statelessCommitOutcome(confirmed).?;
+                try std.testing.expectEqual(repair != 0, outcome.committed.visibility_repair_required);
+                authority.read = Harness.missing;
+                try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{}));
+            }
         }
     }
     // Concurrent recovery can overtake the initiating worker through
@@ -16179,10 +16232,12 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(manifest.len, race.visibility_calls);
         authority.read = Harness.read;
 
-        race = .{ .record = prepared };
         authority.advance = Harness.loseHandoff;
-        try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
-        try std.testing.expectEqual(.retired, race.record.phase);
+        for (Harness.lost_replies) |lost| {
+            race = .{ .record = prepared, .handoff_error = lost };
+            try std.testing.expectError(lost, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+            try std.testing.expectEqual(.retired, race.record.phase);
+        }
         authority.read = Harness.missing;
         try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
         try std.testing.expectEqual(manifest.len, race.row_resolution_calls);

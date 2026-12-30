@@ -10300,15 +10300,30 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             probe = function_flow(source, "probeIncomingEdges")
             self.assertIn("keys,catalog_identity,", probe)
         storage = ROOT / "antfly-embedded/src/storage"
-        for path, function in (
-            (api / "table_reads.zig", "graphHydrateOnPreparedDb"),
-            (storage / "query.zig", "executeStorageKernelGraphHydrate"),
+        # The local transport can only discharge routing. Producer identity
+        # and recorded audience must reach the common owner unchanged.
+        local = function_flow(
+            (api / "table_reads.zig").read_text(), "graphHydrateOnPreparedDb"
+        )
+        self.assertEqual(
+            local.split("{", 1)[1],
+            "varlocal=req;local.topology_epoch=0;"
+            "returnexecuteStorageKernelGraphHydrate(alloc,db,local);}",
+        )
+        transport = function_flow(
+            (storage / "query.zig").read_text(), "executeStorageKernelGraphHydrate"
+        )
+        admission, incoming = transport.split(
+            "graphHasIncomingEdgesForInternalReadBoundedAt("
+        )
+        self.assertIn("tryreq.validateRecordedAudience();", admission)
+        for field in (
+            "req.incoming_index_identity.incarnation",
+            "req.incoming_index_identity.config_hash",
+            "req.identity_read_generation",
+            "req.recorded_context_audience",
         ):
-            transport = function_flow(path.read_text(), function)
-            incoming = transport.split(
-                "graphHasIncomingEdgesForInternalReadBoundedAt("
-            )[1]
-            self.assertIn("req.recorded_context_audience", incoming.split("else")[0])
+            self.assertIn(field, incoming.split("else")[0])
         owner = function_flow(
             (storage / "db/db.zig").read_text(),
             "graphHasIncomingEdgesForInternalReadBoundedAt",
@@ -10547,9 +10562,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn(f"{field}=self.source.{field};", inherited)
         self.assertIn("self.source.exclusion_query_json", inherited)
         self.assertIn("self.source.filter_query_json", inherited)
+        # Read the physical graph configuration once. Both endpoint ownership
+        # and edge routing must refer to that same admitted generation.
+        descriptor = "if(allowed)tryself.graphDescriptor(owned_name)"
+        self.assertIn(descriptor, inherited)
+        self.assertLess(
+            inherited.index(descriptor),
+            inherited.index(
+                "!fence.matches(graph_index.identity.incarnation,graph_index.identity.config_hash)"
+            ),
+        )
+        configuration = function_flow(graph, "readGraphDescriptor")
         self.assertIn(
-            "catalogGraphProjectsEndpoints(self.alloc,self.catalog,owned_name,",
-            inherited,
+            ".projects_endpoints=graphSourceProjectsEndpoints(lookup.config),",
+            configuration,
+        )
+        self.assertIn(
+            ".canonical_edges=(trygraphConfigNeedsCanonicalEdges(lookup.config))ortable.statement_timeline!=null,",
+            configuration,
         )
 
     def test_graph_projection_requires_target_owner_admission(self):
@@ -12707,10 +12737,31 @@ class StorageKeyPolicy(unittest.TestCase):
         ):
             with self.subTest(method=method):
                 body = function_flow(db, method)
-                self.assertLess(
-                    body.index("enterRawRead()"), body.index("GraphReadCut.open(")
-                )
-                self.assertLess(body.index("defercut.deinit()"), body.index(operation))
+                lease, release = "enterRawRead()", "defercut.deinit()"
+                if method == "graphEdgesForInternalRead":
+                    lease = "beginRawGraphReadLease()"
+                    release = "deferif(cut)|*held|held.deinit()"
+                    self.assertLess(
+                        body.index(lease),
+                        body.index("lockApplySharedForGraphReadControlled("),
+                    )
+                    self.assertLess(
+                        body.index("validateIndexFence("),
+                        body.index("GraphReadCut.open("),
+                    )
+                    self.assertLess(
+                        body.index("requireRecordedContextAudience("),
+                        body.index("GraphReadCut.open("),
+                    )
+                    self.assertLess(
+                        body.index("retainGraphReadOwner("), body.index("cut.?.edges(")
+                    )
+                    self.assertLess(body.index("cut.?.edges("), body.index(operation))
+                    self.assertLess(
+                        body.index(operation), body.rindex("trycheck(control)")
+                    )
+                self.assertLess(body.index(lease), body.index("GraphReadCut.open("))
+                self.assertLess(body.index(release), body.index(operation))
                 self.assertLess(
                     body.index(operation), body.rindex("row_policy_lease.check")
                 )
