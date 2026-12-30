@@ -10562,7 +10562,8 @@ What changed (code, read and measured as noted):
   loads Inkling 2 on the ops forward instead of the resident session
   (CUDA or Metal, safetensors only), through a plan by default
   (`ANTFLY_INKLING2_OPS_PLAN=0` turns the plan off). One request at a
-  time; no DSpark, prompt lookup or KV matching yet.
+  time; no DSpark or KV matching yet. (Updated: prompt lookup drafts,
+  verified by several-row steps, landed in 4e0d3c8bfe.)
 - **Backend fixes found on the way:** CUDA `indexedRowRms` norms each run
   of consecutive ids in one launch (a block of stack rows was one launch a
   row) and gathers long scattered id lists by device ids; Metal's takes
@@ -10792,7 +10793,8 @@ tensor-core prefill tiles use at most 2 (about 390 MB to save).
 - **Answer agreement counts** for the ops session against vLLM and
   llama.cpp, and the GGUF/mmproj pair on the ops path (safetensors only).
 - **Serving features** of the resident session absent from the ops one:
-  DSpark, prompt lookup, KV matching, concurrent requests, admission.
+  DSpark, KV matching, concurrent requests, admission. (Prompt lookup
+  landed later, in 4e0d3c8bfe.)
 
 ### Batched decode on the ops session: design, 2026-12-28
 
@@ -12475,11 +12477,12 @@ executor, not kernels: the 4,096-word row, which is GPU-bound, is within
 
 **Not done.**
 
-- The plan is not the default (`planned_by_default = false`): CUDA is 25 to
-  55% behind the direct path at 80 and 384 words and 2–7% behind on the
-  long rows; Metal is level or ahead except 80 words (5% behind). Until
-  that holds, the direct path, the `relative_boundary` region and the
-  captured program path stay; nothing was deleted.
+- (Updated: superseded by c85f6c443b, which deleted the `relative_boundary`
+  region and GLiNER2.5's direct path; the plan is the only extraction
+  route.) At the time the plan was not the default (`planned_by_default =
+  false`): CUDA was 25 to 55% behind the direct path at 80 and 384 words
+  and 2–7% behind on the long rows; Metal was level or ahead except 80
+  words (5% behind).
 - The `relative_boundary` region also serves Laya and GLiNER fine-tuning
   (`finetune/seeded_device_state.zig`, `finetune/gliner/boundary_train_step.zig`)
   and the resident preparation of the Metal owner (`publishDerived`); those
@@ -15302,8 +15305,11 @@ The planned forward is the default wherever the backend has the ops
 serving session and in `generate`; `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` keeps
 the resident forward. Removed: the direct-call flash adapters as public
 functions (now private to the op) and the phase-1 forward with host
-routes. Not removed: the resident forward, because Metal still serves from
-it (below) and it is the `=0` control.
+routes. Not removed then: the resident forward, because Metal still served
+from it (below) and it was the `=0` control. (Updated: since ca48830974
+Metal serves from the planned forward too, streaming its BF16 expert
+banks; the resident forward and the switch were deleted afterwards, see
+DiffusionGemma: the planned forward is the only text forward.)
 
 ### Tests
 
@@ -18019,10 +18025,9 @@ peak memory goes.
   (above).
 - The planned decoder's peak memory is 14 to 152 MiB over the eager
   one's. Small's is 14% over PyTorch's (1,010 against 884 MiB).
-- The non-plan Whisper code shared with Native and Metal is not deleted,
-  because Metal's float16 and quantized checkpoints and Native still need
-  it. That code includes the `profile.assigned` branches, the slot paths
-  and the CUDA dense-program opt-out.
+- (Updated.) The non-plan Whisper code shared with Native and Metal was
+  deleted the next day; the plan is the only Whisper decoder on every
+  backend (see Whisper on every backend: the plan is the only decoder).
 
 
 ## Whisper on every backend: the plan is the only decoder, 2026-12-28
@@ -18764,17 +18769,6 @@ tests, GPT plain KV steps through a plan, and the plan rewrite tests.
   prefill is still on the resident sessions, not the ops/plan forward,
   which is where further image work belongs.
 
-- **Whisper on CUDA** (see Whisper on CUDA: planned decode steps
-  relaunch one recording): the planned decoder relaunches one CUDA graph
-  per step. It is at or ahead of the eager one and of the fastest
-  reference on every size and clip, with two dense-clip exceptions: small
-  against whisper.cpp (which returns 24 words) and large-v3-turbo against
-  PyTorch). The dense clip's dropped words are fixed for every backend
-  (re-decoding a context-limited window without the previous text,
-  openai-whisper's prompt reset, and faster-whisper's choice of a failed
-  window): word error is now ahead of the best reference on every size but
-  tiny (74.3% against whisper.cpp's 70.8%). The plan's peak memory is 14 to 152 MiB over the eager
-  decoder's, and small's is 14% over PyTorch's.
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
   float32 one-row projections and encoder attention), the Nemotron 3
@@ -19327,3 +19321,113 @@ tests, GPT plain KV steps through a plan, and the plan rewrite tests.
   fused attention-output and FFN entries eager BERT calls. The stateful
   regions (`decoder` runtime, `replay`, `speculative`, `audio_execution`,
   `relative_boundary`) stay fallbacks.
+
+## Parakeet dictionary biasing on the planned TDT decoder: design, 2026-12-30
+
+`architectures/parakeet.zig:tdtGreedy` is the last non-plan Parakeet
+decode. It serves three cases: requests with dictionary biasing
+(`TranscribeOptions.dictionary_sequences`), `ANTFLY_PARAKEET_TDT_PLAN=0`,
+and backends without the transducer programs (the browser's
+`WasmCompute`). The goal is to delete it, so every case has to run on
+`DeviceDecoder`.
+
+**What biasing does today.** Each step, the host reads one joint row
+(`vocab + durations` logits). It takes the plain argmax and, through
+`parakeet_dictionary.State.choose`, lets an active phrase prefix win when
+the phrase's remaining budget covers the logit shortfall. A changed token
+is tentative: `DictionarySearch.begin` saves the prediction network
+(hidden, cell, output) and the match set. The phrase then has to complete
+within 18 frames and 32 tokens. If it doesn't, `rollback` restores the
+saved state and re-takes the plain token. All of this is bounded:
+- one checkpoint;
+- at most 1,024 phrases of at most 32 tokens;
+- at most 12 rejected decoder steps per window.
+
+### Options
+
+1. **Host token overrides.** `DeviceDecoder` runs one iteration per planned
+   forward and reads the joint row back. The host runs `choose` and
+   `advance`. A new `override` operand on `transducerGreedyAdvance` takes
+   the host's `[batch]` token and duration. Rollback copies the live
+   hidden and cell rows to checkpoint tensors (`cacheWrite`, which every
+   backend already has) and restores them, along with the state row and
+   the label count.
+   - Kernel change: only the override operand.
+   - Cost: one device-to-host sync per step, as `tdtGreedy` has today. It
+     can't be slower than the current biased path, but a biased batch
+     can't run ahead of the host.
+2. **Biasing as a planned program step (preferred).** The dictionary state
+   machine runs on the device, so the host makes no decision per token.
+   - Operands:
+     - the compiled phrase table (`Dictionary.sequences`, constant per
+       request);
+     - a per-window match set, the bounded `State.matches`;
+     - a checkpoint block: saved match set, frame, symbols, label count,
+       plain token, duration, step;
+     - a per-window rewind flag.
+   - Two `lib/tile` `transducer_step` entries, with a Zig reference plus
+     Metal and CUDA lowerings, like `greedyAdvance`:
+     - `biasedAdvance`: `choose`, `advance`, the begin and complete rules,
+       the span, token and rejected-step limits, and the rewind decision,
+       rule for rule with `tdtGreedy`.
+     - `checkpointRows`: a masked copy of the LSTM hidden and cell rows
+       and the label input into checkpoint tensors, or back on rewind.
+       It is gated by the state row, as `lstmStepMasked` is.
+   - Rollback is then in-device: a rewind iteration restores the rows and
+     re-takes the logged plain token. The host reads the decode state once
+     per forward, as for unbiased windows. Biased and unbiased windows
+     share one batch, since an empty phrase table is a no-op.
+   - Cost: new kernel text on CUDA (a source commit for the image owner)
+     and Metal (shader regen). Native and Wasm run the Zig reference.
+
+**WebGPU (`WasmCompute`).** The transducer entries are plain Zig in
+`lib/tile` (`transducer_step`). Native runs them on the CPU, and Wasm can
+call the same functions. So `WasmCompute` gets `lstmStepMasked`,
+`transducerJointInput`, `transducerGreedyAdvance` and the two new entries
+as CPU Wasm SIMD ops, rather than Parakeet being dropped there. The
+browser's host decoder (`web/parakeet_api.zig`, a `NativeCompute`)
+already has the first three.
+
+**`ANTFLY_PARAKEET_TDT_PLAN=0`.** This becomes `DeviceDecoder` with no
+plan (its eager `run` branch). The switch goes, and a dev CLI flag keeps
+the eager arm.
+
+**Validation.**
+- Transcripts identical with and without biasing on the existing Parakeet
+  tests and fixtures, on CUDA, Metal and Native. That covers the
+  dictionary tests in `parakeet_dictionary.zig` and the biased transcript
+  fixtures.
+- A new several-row check: one biased window inside a batch of unbiased
+  ones gives the same tokens as decoding it alone.
+- Timing: biased requests at least as fast as `tdtGreedy` today, and
+  unbiased requests unchanged against the current planned decode.
+
+**Not done.** Everything above is design; nothing is implemented yet.
+
+## DiffusionGemma: the planned forward is the only text forward, 2026-12-30
+
+The resident hand-built text forward is deleted, along with its switches, the CUDA reference router and the rotary sources. In `diffusion_gemma.zig` that took the file from 3,596 lines to 1,336; the deletion commit removes 3,418 lines in all.
+
+The planned forward now covers every case the resident one served:
+- **Any CUDA device.** The BF16 expert banks are on the device on any compute capability. Before, they were gated by the SM 12.1 resident-text qualification. A qualified device also loads the resident BF16 text weights; any other device loads F32 projections.
+- **Load admission short of the banks.** The admission plan charges the uploaded banks first. Where that can't be funded, a coherent device (SM 12.1 with pageable addresses) maps the banks from the GGUF as host pages (`session_loader.reserveLoadPlan`, the CLI's `runDiffusionText`). This is now automatic; `ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE` and `..._RESIDENT_EXPERT_SOURCE` are gone.
+- **Refused cases.** A discrete GPU that can't fund the banks is refused with the bytes it needs. Host-streamed routed experts in `moeRoutedExperts` are requested from the MoE owner. A non-BF16 expert checkpoint (the q8_0-expert export, which failed qualification) is refused with `UnsupportedDiffusionBackend`.
+
+Measured on the GB10, exclusive priority lane, no gate window, ReleaseFast pruned dev CLI (`antfly-inference-dev diffusion_gemma generate`), 14-token prompt. Each pass is a 256-row refinement pass, steady state. All "new" rows run the planned forward; the base fallback row is the resident forward.
+
+| Arm | Path | Pass, s | Prefill replay, s | Load, s |
+|---|---|---|---|---|
+| Base 2ad8251590, default | planned | 0.168–0.184 | 0.141–0.153 | 117 |
+| New, default (resident text, uploaded banks) | planned | 0.162–0.163 | 0.141–0.153 | 115 |
+| New, unqualified (F32 projections, uploaded banks) | planned | 0.305–0.336 | 0.22–0.24 | 125 |
+| New, unfunded (resident text, mapped banks) | planned | 0.171–0.172 | 0.146–0.152 | 58 |
+| Base fallback: no banks, mapped GGUF (unqualified or unfunded load) | resident | 3.58 | 18.7 (cold) | 18.5 |
+
+The full 256-token loop took the same number of passes on base planned, new default and new mapped (45). Unqualified is slow in the full loop, at about 7.8 s a pass. The phase trace attributes that to the host self-conditioning projection (`projectSignalWithControl`'s F32 `primDotGeneral` over the 262,144-word vocabulary) plus host sampling. Both are gated on resident text, and the old fallback paid the same cost. Moving conditioning into the planned refine forward is follow-up work on plan-2106-dg-conditioning.
+
+Metal (laptop, identity only, under load): with the chat-template prompt, the new planned forward's first-pass argmax ids equal the deleted resident forward's at all 256 positions ("The capital of France is Paris."). Base's dev CLI, which ran the planned forward after the resident one in one process, gave different ids. That points to state the two forwards shared, which is now gone. It was not investigated further.
+
+Not done:
+- CUDA chat-prompt identity (first-pass argmax and full-loop text, all arms) is queued behind a gate window.
+- The pruned CUDA diffusion tests are queued.
+- The served A/B was not run.

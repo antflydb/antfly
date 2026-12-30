@@ -6387,44 +6387,27 @@ const ColdWhisperEncoder = union(enum) {
 
 const WhisperConstructionObservation = struct {
     const diagnostics = @import("diagnostics.zig");
-    program: diagnostics.NativeProgramConstruction = .{ .scope = .whisper_cold_preparation_result, .producer = .whisper_single_token_schedule, .outcome = .not_attempted },
-    templates: ?diagnostics.NativeDefinitionTemplates = null,
+    program: diagnostics.NativeProgramConstruction = .{ .scope = .whisper_cold_preparation_result, .producer = .whisper_planned_decoder, .outcome = .not_attempted },
     numerical_observation_entered: bool = false,
     fn enabled(session: Session) bool {
         const capability = session.invocation_diagnostics orelse return false;
         return capability.diagnostics.isEnabled();
     }
-    fn sampleTemplates(self: *@This(), session: Session) void {
-        if (!enabled(session) or session.vtable != &arch_vtable) return;
-        const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-        if (std.meta.activeTag(owner.arch_config) != .whisper) return;
-        switch (owner.backend_type) {
-            .native, .metal, .cuda => {},
-            .pjrt, .wasm => return,
-        }
-        const stats = owner.dense_decoder_definitions.trySnapshot();
-        self.templates = .{ .scope = .model_whisper_cache_lifetime_at_constructor_observation, .phase = .decode_prefix, .availability = if (stats != null) .sampled else .busy, .stats = stats };
-    }
-    fn prepared(self: *@This(), session: Session) void {
-        self.sampleTemplates(session);
-    }
     fn binding(self: *const @This(), session: Session) ?incremental_observation.Binding {
         var selected = session.invocation_diagnostics orelse return null;
         if (!selected.diagnostics.isEnabled()) return selected;
         selected.native_program_construction = self.program;
-        selected.native_definition_templates = self.templates;
         return selected;
     }
     fn failure(self: *@This(), session: Session, err: anyerror) void {
         if (!enabled(session) or self.numerical_observation_entered) return;
-        self.sampleTemplates(session);
         publishFailure(self, session, err);
     }
     noinline fn publishFailure(self: *const @This(), session: Session, err: anyerror) void {
         // This is cold preparation, not an entered numerical interval. Never
         // sample an independently active backend or replay its last program.
         const selected = session.invocation_diagnostics.?;
-        selected.diagnostics.publish(.{ .scope = .session_preparation, .operation = .decoder_init, .outcome = .failed, .error_name = diagnostics.Text.init(@errorName(err)), .native_program_construction = self.program, .native_definition_templates = self.templates, .batch = if (selected.batch) |batch| batch.* else null, .pending_interval = if (selected.pending_interval) |pending| pending.* else null });
+        selected.diagnostics.publish(.{ .scope = .session_preparation, .operation = .decoder_init, .outcome = .failed, .error_name = diagnostics.Text.init(@errorName(err)), .native_program_construction = self.program, .batch = if (selected.batch) |batch| batch.* else null, .pending_interval = if (selected.pending_interval) |pending| pending.* else null });
     }
 };
 
@@ -6601,7 +6584,6 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         .{ .shared_provider = .{ .value = source.value, .backend = source.backend } }
     else
         .{ .resident = source.value };
-    construction_observation.prepared(session);
     // Source authority precedes BOTH the destination lane and its older
     // compute/provider acquisition path. Raw sessions with no published lane
     // preserve their existing caller-guaranteed exclusive-use contract.
@@ -6801,7 +6783,6 @@ fn createHostIncrementalDecoderObserved(
     const geometry = try whisper_arch.CacheGeometry.init(cfg, enc_seq);
     var base_permit = try incrementalBasePermit(session, cfg, geometry, encoder_hidden.readback != null, false, options.expected_initial_query_rows);
     errdefer base_permit.deinit();
-    construction_observation.prepared(session);
     const gate = session.execution_gate;
     if (gate) |mutex| {
         if (control) |active| try active.lock(mutex) else while (!mutex.tryLock()) std.atomic.spinLoopHint();
@@ -13122,9 +13103,6 @@ test "native incremental actual Metal owned provider preserves source lease and 
         try std.testing.expect(compute.shared_provider_lease_io == null);
         try std.testing.expect(source_compute.shared_provider_lease_io != null);
         try std.testing.expect(decoder.cb.owns_backend and decoder.source_resources != null);
-        const templates = observation.templates orelse return error.MissingDefinitionLifetimeStatistics;
-        try std.testing.expectEqual(.decode_prefix, templates.phase);
-        try std.testing.expectEqual(.sampled, templates.availability);
         const decoder_token = decoder.cb.backend.operationToken() orelse return error.ExpectedMetalDecoderOperation;
         var decoder_epoch = (try decoder_token.retainCleanupEpoch()) orelse return error.ExpectedMetalDecoderEpoch;
         defer decoder_epoch.release();
@@ -22501,7 +22479,7 @@ test "Native Whisper constructor diagnostics report cancelled and invalid constr
     try std.testing.expectError(error.InvalidInputShape, whisperNativeDecoder(session, a, null, &.{1}, 2));
     const unattempted = diagnostics.snapshot().?;
     try std.testing.expectEqual(.not_attempted, unattempted.native_program_construction.?.outcome);
-    try std.testing.expect(unattempted.native_program_construction.?.error_name == null and unattempted.native_program_construction.?.metadata == null);
+    try std.testing.expect(unattempted.native_program_construction.?.error_name == null);
     try std.testing.expectEqualStrings("InvalidInputShape", unattempted.error_name.?.view());
     // Enabling observation cannot manufacture a stale constructor after disable.
     diagnostics.configure(false);
@@ -22809,7 +22787,7 @@ pub fn createSessionFromManifestWithCudaOptions(
             if (backend == .metal) return resident.Runtime(.metal).load(allocator, manifest);
         }
         if (comptime build_options.enable_cuda) {
-            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded, cuda_options.allow_automatic_plan);
+            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded);
         }
         return error.UnsupportedBackend;
     }

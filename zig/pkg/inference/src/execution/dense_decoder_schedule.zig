@@ -49,10 +49,9 @@ pub const BoundParameter = struct {
     source_data: ?*const anyopaque = null,
 };
 pub const ProgramSpec = struct {
-    family: enum { whisper, florence },
     phase: enum { decode, initial },
     geometry: struct { layers: usize, width: usize, heads: usize, ffn_dim: usize, vocab_size: usize, encoder_rows: usize, capacity: usize, query_rows: usize },
-    semantics: struct { epsilon: f32 = 1e-5, activation: enum { gelu, gelu_exact }, norm_order: enum { pre, post }, position_offset: usize, global_final_norm: bool, all_keys_visible: bool = false },
+    semantics: struct { epsilon: f32 = 1e-5, position_offset: usize, global_final_norm: bool, all_keys_visible: bool = false },
     parameters: []const ParameterSpec,
 
     fn validate(self: *const ProgramSpec) !void {
@@ -82,8 +81,8 @@ const SliceSpecSource = struct {
     }
 };
 fn hashSpecHeader(hash: *std.crypto.hash.sha2.Sha256, spec: *const ProgramSpec, count: usize) void {
-    hash.update("dense.semantic.binding.recipe.v1");
-    const header = [_]u64{ @backingInt(spec.family), @backingInt(spec.phase), spec.geometry.layers, spec.geometry.width, spec.geometry.heads, spec.geometry.ffn_dim, spec.geometry.vocab_size, spec.geometry.encoder_rows, spec.geometry.capacity, spec.geometry.query_rows, @as(u32, @bitCast(spec.semantics.epsilon)), @backingInt(spec.semantics.activation), @backingInt(spec.semantics.norm_order), spec.semantics.position_offset, @intFromBool(spec.semantics.global_final_norm), @intFromBool(spec.semantics.all_keys_visible), count };
+    hash.update("dense.semantic.binding.recipe.v2");
+    const header = [_]u64{ @backingInt(spec.phase), spec.geometry.layers, spec.geometry.width, spec.geometry.heads, spec.geometry.ffn_dim, spec.geometry.vocab_size, spec.geometry.encoder_rows, spec.geometry.capacity, spec.geometry.query_rows, @as(u32, @bitCast(spec.semantics.epsilon)), spec.semantics.position_offset, @intFromBool(spec.semantics.global_final_norm), @intFromBool(spec.semantics.all_keys_visible), count };
     hash.update(std.mem.sliceAsBytes(&header));
 }
 fn hashParameter(hash: *std.crypto.hash.sha2.Sha256, parameter: ParameterSpec) void {
@@ -112,7 +111,7 @@ pub fn specKey(spec: *const ProgramSpec) ![32]u8 {
     return specKeySource(spec, SliceSpecSource{ .entries = spec.parameters });
 }
 fn equalHeader(a: *const ProgramSpec, b: *const ProgramSpec) bool {
-    return a.family == b.family and a.phase == b.phase and std.meta.eql(a.geometry, b.geometry) and std.meta.eql(a.semantics, b.semantics);
+    return a.phase == b.phase and std.meta.eql(a.geometry, b.geometry) and std.meta.eql(a.semantics, b.semantics);
 }
 fn equalParameter(a: ParameterSpec, b: ParameterSpec) bool {
     return std.meta.eql(a.role, b.role) and a.shape.eq(b.shape) and a.source_kind == b.source_kind and std.mem.eql(u8, a.source_name, b.source_name);
@@ -610,9 +609,6 @@ pub const Builder = struct {
         attrs.limits[1] = @intCast(width);
         return self.operation(.{ .slice = attrs }, &.{input}, .{ .operation = .{ .slice = slice }, .input_count = 1, .output_shape = Shape.init(.f32, &.{ 1, @intCast(width) }), .input_shapes = .{ self.logicalShape(input), undefined, undefined } });
     }
-    pub fn gelu(self: *Builder, x: Node) !Node {
-        return self.operation(.{ .fused_gelu = {} }, &.{x}, .{ .operation = .{ .unary = .gelu }, .output_shape = self.logicalShape(x), .input_shapes = .{ self.logicalShape(x), undefined, undefined }, .input_count = 1 });
-    }
     pub fn geluExact(self: *Builder, x: Node) !Node {
         return self.operation(.{ .fused_gelu_exact = {} }, &.{x}, .{ .operation = .{ .unary = .gelu_exact }, .output_shape = self.logicalShape(x), .input_shapes = .{ self.logicalShape(x), undefined, undefined }, .input_count = 1 });
     }
@@ -642,8 +638,7 @@ const SemanticGraphAuthor = struct {
 /// immutable semantic Spec. No family/config/checkpoint/backend dispatch or
 /// execution owner is read here. Optional roles and explicit operation policies
 /// determine ingress normalization and the vocabulary/hidden-state graph tail.
-/// The exact residual operand order is part of this program, including delayed
-/// pre-norm fc2 consumption at the next layer and after the final layer.
+/// The exact residual operand order is part of this program.
 pub fn authorSemanticGraph(builder: *Builder) !SemanticNodes {
     const spec = builder.program_spec orelse return error.DenseDefinitionChanged;
     if (spec.semantics.epsilon != 1e-5 or builder.graph.nodeCount() != 0 or builder.values.items.len != 0 or builder.bindings.items.len != 0 or builder.immutable_resident.items.len != 0 or builder.planes.items.len != 0 or builder.parameter_recipe.items.len != 0 or builder.steps.items.len != 0 or builder.descriptors.items.len != 0) return error.DenseDefinitionChanged;
@@ -674,15 +669,11 @@ pub fn authorSemanticGraph(builder: *Builder) !SemanticNodes {
     const positioned = try builder.gather(try author.weight(.positions, null, .weight), position_node, g.width);
     var hidden = try builder.add(embedded, positioned);
     if (try builder.hasParameterRole(.{ .kind = .embed_norm, .part = .weight })) hidden = try author.norm(hidden, .embed_norm, null);
-    const pre_norm = spec.semantics.norm_order == .pre;
-    var pending: ?Node = null;
     for (0..g.layers) |index| {
         const layer: u32 = @intCast(index);
-        if (pending) |value| hidden = try builder.add(value, hidden);
-        const self_input = if (pre_norm) try author.norm(hidden, .self_norm, layer) else hidden;
-        const q = try author.linear(self_input, .self_q, layer, g.query_rows, g.width, g.width);
-        const k = try author.linear(self_input, .self_k, layer, g.query_rows, g.width, g.width);
-        const v = try author.linear(self_input, .self_v, layer, g.query_rows, g.width, g.width);
+        const q = try author.linear(hidden, .self_q, layer, g.query_rows, g.width, g.width);
+        const k = try author.linear(hidden, .self_k, layer, g.query_rows, g.width, g.width);
+        const v = try author.linear(hidden, .self_v, layer, g.query_rows, g.width, g.width);
         try builder.output(k);
         try builder.output(v);
         const self_attention = if (spec.phase == .initial)
@@ -693,10 +684,8 @@ pub fn authorSemanticGraph(builder: *Builder) !SemanticNodes {
             break :prefix try builder.prefix(q, self_k, self_v, g.heads, g.width / g.heads, g.capacity);
         };
         const self_out = try author.linear(self_attention, .self_o, layer, g.query_rows, g.width, g.width);
-        var after_self = if (pre_norm) try builder.add(self_out, hidden) else try builder.add(hidden, self_out);
-        if (!pre_norm) after_self = try author.norm(after_self, .self_norm, layer);
-        const cross_input = if (pre_norm) try author.norm(after_self, .cross_norm, layer) else after_self;
-        const cross_q = try author.linear(cross_input, .cross_q, layer, g.query_rows, g.width, g.width);
+        const after_self = try author.norm(try builder.add(hidden, self_out), .self_norm, layer);
+        const cross_q = try author.linear(after_self, .cross_q, layer, g.query_rows, g.width, g.width);
         const cross_k = try builder.parameterRole(.{ .kind = .cross_slab_k, .layer = layer });
         const cross_v = try builder.parameterRole(.{ .kind = .cross_slab_v, .layer = layer });
         const cross_attention = if (spec.phase == .initial)
@@ -704,18 +693,11 @@ pub fn authorSemanticGraph(builder: *Builder) !SemanticNodes {
         else
             try builder.prefix(cross_q, cross_k, cross_v, g.heads, g.width / g.heads, g.encoder_rows);
         const cross_out = try author.linear(cross_attention, .cross_o, layer, g.query_rows, g.width, g.width);
-        hidden = if (pre_norm) try builder.add(cross_out, after_self) else try builder.add(after_self, cross_out);
-        if (!pre_norm) hidden = try author.norm(hidden, .cross_norm, layer);
-        const ffn_input = if (pre_norm) try author.norm(hidden, .ffn_norm, layer) else hidden;
-        const fc1 = try author.linear(ffn_input, .fc1, layer, g.query_rows, g.width, g.ffn_dim);
-        const activated = switch (spec.semantics.activation) {
-            .gelu => try builder.gelu(fc1),
-            .gelu_exact => try builder.geluExact(fc1),
-        };
-        const fc2 = try author.linear(activated, .fc2, layer, g.query_rows, g.ffn_dim, g.width);
-        if (pre_norm) pending = fc2 else hidden = try author.norm(try builder.add(hidden, fc2), .ffn_norm, layer);
+        hidden = try author.norm(try builder.add(after_self, cross_out), .cross_norm, layer);
+        const fc1 = try author.linear(hidden, .fc1, layer, g.query_rows, g.width, g.ffn_dim);
+        const fc2 = try author.linear(try builder.geluExact(fc1), .fc2, layer, g.query_rows, g.ffn_dim, g.width);
+        hidden = try author.norm(try builder.add(hidden, fc2), .ffn_norm, layer);
     }
-    if (pending) |value| hidden = try builder.add(value, hidden);
     if (spec.semantics.global_final_norm) hidden = try author.norm(hidden, .final_norm, null);
     if (try builder.hasParameterRole(.{ .kind = .lm_head, .part = .weight })) {
         const last = if (g.query_rows == 1) hidden else try builder.lastRow(hidden, g.query_rows, g.width);
@@ -941,30 +923,6 @@ pub const Schedule = struct {
     pub fn nextDescriptor(self: *const Schedule) !*const ops.kernel_descriptor.Descriptor {
         return if (self.descriptors[try self.nextNodeId()]) |*descriptor| descriptor else error.DenseScheduleOrderChanged;
     }
-    /// The next two nodes, a linear and the GELU that only consumes it, as
-    /// one call (Metal: the GELU in the projection's store). Null when the
-    /// backend is not Metal or the nodes are not that pair.
-    pub fn executeLinearGelu(self: *Schedule, inputs: []const CT) !?CT {
-        if (self.backend.kind() != .metal) return null;
-        if (self.cursor > self.steps.len or self.steps.len - self.cursor < 2) return error.DenseScheduleOrderChanged;
-        const linear, const gelu = self.steps[self.cursor..][0..2].*;
-        const linear_op = (self.descriptors[linear] orelse return null).operation;
-        const gelu_op = (self.descriptors[gelu] orelse return null).operation;
-        if (linear_op != .linear or linear_op.linear.rows != 1 or gelu_op != .unary or gelu_op.unary != .gelu) return null;
-        const gelu_node = self.graph.node(gelu);
-        if (gelu_node.num_inputs != 1 or gelu_node.inputs[0] != linear) return null;
-        const node = self.graph.node(linear);
-        if (inputs.len != node.num_inputs) return error.DenseScheduleOrderChanged;
-        for (node.getInputs(), inputs) |source, value| self.values[source] = value;
-        const frame = self.frame orelse return error.DenseScheduleNotEntered;
-        const output = try frame.executePreparedLinearActivation(&self.backend, self.values, linear, @backingInt(ops.DecoderRuntimeActivationKind.gelu));
-        self.values[linear] = output;
-        self.values[gelu] = output;
-        self.cursor += 2;
-        if (self.cursor == self.steps.len) try frame.recordProgramCompletion();
-        return output;
-    }
-
     /// Stand in for the next node, a gather over a host index input, with a
     /// value the caller computed on the device (a pipelined step's
     /// device-chosen token, or a position known ahead). The node's host
@@ -1166,10 +1124,9 @@ fn semanticRecipeCase(a: std.mem.Allocator) !void {
     for (parameters[2..][0..state_count], 0..) |*parameter, index| parameter.* = .{ .role = .{ .kind = .self_slab_k, .layer = @intCast(index) }, .shape = shape, .source_kind = .external };
     parameters[state_count + 2] = .{ .role = token_role, .shape = token_shape, .source_kind = .host };
     const spec = ProgramSpec{
-        .family = .whisper,
         .phase = .decode,
         .geometry = .{ .layers = state_count, .width = 4, .heads = 1, .ffn_dim = 4, .vocab_size = 4, .encoder_rows = 1, .capacity = 4, .query_rows = 1 },
-        .semantics = .{ .activation = .gelu, .norm_order = .pre, .position_offset = 0, .global_final_norm = true },
+        .semantics = .{ .position_offset = 0, .global_final_norm = true },
         .parameters = &parameters,
     };
     var bound: [parameters.len]BoundParameter = undefined;
@@ -1264,7 +1221,7 @@ fn semanticRecipeCase(a: std.mem.Allocator) !void {
     changed_parameters[0].source_name = "";
     try std.testing.expect(!definition.matchesSpec(&changed));
     changed = spec;
-    changed.semantics.activation = .gelu_exact;
+    changed.semantics.position_offset = 2;
     try std.testing.expect(!definition.matchesSpec(&changed));
     changed = spec;
     changed.phase = .initial;
@@ -1472,7 +1429,7 @@ fn packedSpecNameCase(a: std.mem.Allocator) !void {
         .{ .role = .{ .kind = .self_k, .layer = 0, .part = .weight }, .shape = Shape.init(.f32, &.{ 1, 4 }), .source_kind = .held_weight, .source_name = "key" },
         .{ .role = .{ .kind = .token_ids }, .shape = Shape.init(.i64, &.{1}), .source_kind = .host },
     };
-    const header = ProgramSpec{ .family = .whisper, .phase = .decode, .geometry = .{ .layers = 1, .width = 4, .heads = 1, .ffn_dim = 4, .vocab_size = 1, .encoder_rows = 1, .capacity = 4, .query_rows = 1 }, .semantics = .{ .activation = .gelu, .norm_order = .pre, .position_offset = 0, .global_final_norm = true }, .parameters = &.{} };
+    const header = ProgramSpec{ .phase = .decode, .geometry = .{ .layers = 1, .width = 4, .heads = 1, .ffn_dim = 4, .vocab_size = 1, .encoder_rows = 1, .capacity = 4, .query_rows = 1 }, .semantics = .{ .position_offset = 0, .global_final_norm = true }, .parameters = &.{} };
     var fills: usize = 0;
     var counts: usize = 0;
     const source = Source{ .parameters = &parameters, .fills = &fills, .counts = &counts };
@@ -1576,22 +1533,6 @@ test "owned_names semantic spec exact name sizing and partial current source fai
 // is copied independently from the two pre-consolidation architecture owners.
 // Production uses only authorSemanticGraph; no reference executes a kernel.
 const OriginalSemanticAuthors = struct {
-    const Pre = struct {
-        b: *Builder,
-        spec: *const ProgramSpec,
-        fn weight(self: @This(), kind: @FieldType(RoleKey, "kind"), layer: ?u32, part: @FieldType(RoleKey, "part")) !Node {
-            return self.b.parameterRole(.{ .kind = kind, .layer = layer, .part = part });
-        }
-        fn linear(self: @This(), x: Node, kind: @FieldType(RoleKey, "kind"), layer: ?u32, rows: usize, width: usize, out: usize) !Node {
-            const w = try self.weight(kind, layer, .weight);
-            const bias = RoleKey{ .kind = kind, .layer = layer, .part = .bias };
-            const b = if (try self.b.hasParameterRole(bias)) try self.b.parameterRole(bias) else null;
-            return self.b.linearRows(x, w, b, rows, width, out);
-        }
-        fn norm(self: @This(), x: Node, kind: @FieldType(RoleKey, "kind"), layer: ?u32) !Node {
-            return self.b.norm(x, try self.weight(kind, layer, .weight), try self.weight(kind, layer, .bias), self.spec.geometry.width);
-        }
-    };
     const Post = struct {
         builder: *Builder,
         spec: *const ProgramSpec,
@@ -1605,52 +1546,6 @@ const OriginalSemanticAuthors = struct {
             return self.builder.norm(input, try self.weight(kind, layer, .weight), try self.weight(kind, layer, .bias), self.spec.geometry.width);
         }
     };
-    fn pre(b: *Builder, spec: *const ProgramSpec) !SemanticNodes {
-        const author = Pre{ .b = b, .spec = spec };
-        const g = spec.geometry;
-        const token_node = try b.parameterRole(.{ .kind = .token_ids });
-        const position_node = try b.parameterRole(.{ .kind = .position_ids });
-        const embedded = try b.gather(try author.weight(.embedding, null, .weight), token_node, g.width);
-        const positioned = try b.gather(try author.weight(.positions, null, .weight), position_node, g.width);
-        var sum = try b.add(embedded, positioned);
-        var pending: ?Node = null;
-        for (0..g.layers) |index| {
-            const layer: u32 = @intCast(index);
-            if (pending) |p| sum = try b.add(p, sum);
-            const norm = try author.norm(sum, .self_norm, layer);
-            const q = try author.linear(norm, .self_q, layer, g.query_rows, g.width, g.width);
-            const k = try author.linear(norm, .self_k, layer, g.query_rows, g.width, g.width);
-            const v = try author.linear(norm, .self_v, layer, g.query_rows, g.width, g.width);
-            try b.output(k);
-            try b.output(v);
-            const self_attention = if (spec.phase == .initial)
-                try b.attentionRows(.causal, q, k, v, g.heads, g.width / g.heads, g.query_rows, g.query_rows)
-            else prefix: {
-                const self_k = try b.parameterRole(.{ .kind = .self_slab_k, .layer = layer });
-                const self_v = try b.parameterRole(.{ .kind = .self_slab_v, .layer = layer });
-                break :prefix try b.prefix(q, self_k, self_v, g.heads, g.width / g.heads, g.capacity);
-            };
-            const self_out = try author.linear(self_attention, .self_o, layer, g.query_rows, g.width, g.width);
-            const after_self = try b.add(self_out, sum);
-            const cross_norm = try author.norm(after_self, .cross_norm, layer);
-            const cross_q = try author.linear(cross_norm, .cross_q, layer, g.query_rows, g.width, g.width);
-            const cross_k = try b.parameterRole(.{ .kind = .cross_slab_k, .layer = layer });
-            const cross_v = try b.parameterRole(.{ .kind = .cross_slab_v, .layer = layer });
-            const cross_attention = if (spec.phase == .initial) try b.attentionRows(.cross, cross_q, cross_k, cross_v, g.heads, g.width / g.heads, g.query_rows, g.encoder_rows) else try b.prefix(cross_q, cross_k, cross_v, g.heads, g.width / g.heads, g.encoder_rows);
-            const cross_out = try author.linear(cross_attention, .cross_o, layer, g.query_rows, g.width, g.width);
-            sum = try b.add(cross_out, after_self);
-            const ffn_norm = try author.norm(sum, .ffn_norm, layer);
-            const fc1 = try author.linear(ffn_norm, .fc1, layer, g.query_rows, g.width, g.ffn_dim);
-            const activated = try b.gelu(fc1);
-            pending = try author.linear(activated, .fc2, layer, g.query_rows, g.ffn_dim, g.width);
-        }
-        if (pending) |p| sum = try b.add(p, sum);
-        const norm = try author.norm(sum, .final_norm, null);
-        const last = if (g.query_rows == 1) norm else try b.lastRow(norm, g.query_rows, g.width);
-        const logits = try b.linear(last, try author.weight(.lm_head, null, .weight), null, g.width, g.vocab_size);
-        try b.output(logits);
-        return .{ .token_node = token_node, .position_node = position_node, .output_node = logits };
-    }
     fn post(builder: *Builder, spec: *const ProgramSpec) !SemanticNodes {
         const writer = Post{ .builder = builder, .spec = spec };
         const g = spec.geometry;
@@ -1689,11 +1584,7 @@ const OriginalSemanticAuthors = struct {
 };
 
 const SemanticAuthorCase = struct {
-    pre: bool,
-    phase: @FieldType(ProgramSpec, "phase") = .decode,
     layers: usize = 2,
-    rows: usize = 1,
-    missing_bias: bool = false,
     final_norm: bool = true,
 };
 const SemanticParameterFixture = struct {
@@ -1722,7 +1613,7 @@ const SemanticParameterFixture = struct {
     }
     fn linear(self: *@This(), kind: @FieldType(RoleKey, "kind"), layer: u32, input: usize, output: usize) !void {
         try self.add(.{ .kind = kind, .layer = layer, .part = .weight }, Shape.init(.f32, &.{ @intCast(output), @intCast(input) }), .held_weight);
-        if (!self.configuration.pre or !self.configuration.missing_bias or (kind != .self_k and kind != .fc2)) try self.add(.{ .kind = kind, .layer = layer, .part = .bias }, Shape.init(.f32, &.{@intCast(output)}), .held_weight);
+        try self.add(.{ .kind = kind, .layer = layer, .part = .bias }, Shape.init(.f32, &.{@intCast(output)}), .held_weight);
     }
     fn populate(self: *@This()) !void {
         const g = self.geometry;
@@ -1730,7 +1621,7 @@ const SemanticParameterFixture = struct {
         try self.add(.{ .kind = .position_ids }, Shape.init(.i64, &.{@intCast(g.query_rows)}), .host);
         try self.add(.{ .kind = .embedding, .part = .weight }, Shape.init(.f32, &.{ @intCast(g.vocab_size), @intCast(g.width) }), .held_weight);
         try self.add(.{ .kind = .positions, .part = .weight }, Shape.init(.f32, &.{ @intCast(g.capacity + 3), @intCast(g.width) }), .held_weight);
-        if (!self.configuration.pre) try self.norm(.embed_norm, null);
+        try self.norm(.embed_norm, null);
         for (0..g.layers) |index| {
             const layer: u32 = @intCast(index);
             try self.norm(.self_norm, layer);
@@ -1741,18 +1632,17 @@ const SemanticParameterFixture = struct {
             try self.norm(.ffn_norm, layer);
             try self.linear(.fc1, layer, g.width, g.ffn_dim);
             try self.linear(.fc2, layer, g.ffn_dim, g.width);
-            if (self.configuration.phase != .initial) for ([_]@FieldType(RoleKey, "kind"){ .self_slab_k, .self_slab_v }) |kind| try self.add(.{ .kind = kind, .layer = layer }, Shape.init(.f32, &.{ @intCast(g.capacity), @intCast(g.width) }), .external);
+            for ([_]@FieldType(RoleKey, "kind"){ .self_slab_k, .self_slab_v }) |kind| try self.add(.{ .kind = kind, .layer = layer }, Shape.init(.f32, &.{ @intCast(g.capacity), @intCast(g.width) }), .external);
             for ([_]@FieldType(RoleKey, "kind"){ .cross_slab_k, .cross_slab_v }) |kind| try self.add(.{ .kind = kind, .layer = layer }, Shape.init(.f32, &.{ @intCast(g.encoder_rows), @intCast(g.width) }), .external);
         }
         if (self.configuration.final_norm) try self.norm(.final_norm, null);
-        if (self.configuration.pre) try self.add(.{ .kind = .lm_head, .part = .weight }, Shape.init(.f32, &.{ @intCast(g.vocab_size), @intCast(g.width) }), .held_weight);
     }
 };
 fn semanticAuthorOrderCase(a: std.mem.Allocator, configuration: SemanticAuthorCase) !void {
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer store.deinitOwned();
-    const geometry = @FieldType(ProgramSpec, "geometry"){ .layers = configuration.layers, .width = 4, .heads = 2, .ffn_dim = 8, .vocab_size = 7, .encoder_rows = 3, .capacity = 6, .query_rows = configuration.rows };
+    const geometry = @FieldType(ProgramSpec, "geometry"){ .layers = configuration.layers, .width = 4, .heads = 2, .ffn_dim = 8, .vocab_size = 7, .encoder_rows = 3, .capacity = 6, .query_rows = 1 };
     var fixture = SemanticParameterFixture{ .allocator = a, .store = &store, .geometry = geometry, .configuration = configuration };
     defer fixture.parameters.deinit(a);
     try fixture.populate();
@@ -1787,10 +1677,10 @@ fn semanticAuthorOrderCase(a: std.mem.Allocator, configuration: SemanticAuthorCa
         if (parameter.source_kind == .held_weight) try held.append(a, value.?);
     }
     try native.NativeCompute.stampHeldF32WeightSources(&backend, &store, held.items);
-    const spec = ProgramSpec{ .family = if (configuration.pre) .whisper else .florence, .phase = configuration.phase, .geometry = geometry, .semantics = .{ .epsilon = 1e-5, .activation = if (configuration.pre) .gelu else .gelu_exact, .norm_order = if (configuration.pre) .pre else .post, .position_offset = if (configuration.pre) 0 else 2, .global_final_norm = configuration.final_norm }, .parameters = fixture.parameters.items };
+    const spec = ProgramSpec{ .phase = .decode, .geometry = geometry, .semantics = .{ .epsilon = 1e-5, .position_offset = 2, .global_final_norm = configuration.final_norm }, .parameters = fixture.parameters.items };
     var reference = Builder.initSpec(a, &backend, null, &spec, bound);
     defer reference.deinit();
-    const expected = if (configuration.pre) try OriginalSemanticAuthors.pre(&reference, &spec) else try OriginalSemanticAuthors.post(&reference, &spec);
+    const expected = try OriginalSemanticAuthors.post(&reference, &spec);
     var actual = Builder.initSpec(a, &backend, null, &spec, bound);
     defer actual.deinit();
     const found = try authorSemanticGraph(&actual);
@@ -1859,12 +1749,9 @@ fn semanticAuthorOrderCase(a: std.mem.Allocator, configuration: SemanticAuthorCa
     try std.testing.expectEqual(@as(usize, 0), wrong_host.graph.nodeCount());
 }
 const semantic_author_cases = [_]SemanticAuthorCase{
-    .{ .pre = true, .layers = 0 },
-    .{ .pre = true, .missing_bias = true },
-    .{ .pre = true, .phase = .initial },
-    .{ .pre = true, .phase = .initial, .rows = 3, .missing_bias = true },
-    .{ .pre = false, .final_norm = false },
-    .{ .pre = false },
+    .{ .layers = 0 },
+    .{ .final_norm = false },
+    .{},
 };
 test "shared semantic decoder graph preserves every original role operation descriptor and output order" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
@@ -1873,6 +1760,5 @@ test "shared semantic decoder graph preserves every original role operation desc
 
 test "shared semantic decoder author and original reference graphs unwind every allocation failure" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, semanticAuthorOrderCase, .{SemanticAuthorCase{ .pre = true, .phase = .initial, .rows = 3, .layers = 1, .missing_bias = true }});
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, semanticAuthorOrderCase, .{SemanticAuthorCase{ .pre = false, .layers = 1 }});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, semanticAuthorOrderCase, .{SemanticAuthorCase{ .layers = 1 }});
 }

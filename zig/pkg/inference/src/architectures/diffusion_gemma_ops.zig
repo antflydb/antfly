@@ -32,15 +32,13 @@
 //!
 //! Arithmetic: activations stay F32 between ops and the backend's BF16
 //! matrix products round their inputs to BF16, as a BF16 runtime (vLLM)
-//! does; the explicit BF16 publication after every operation that the
-//! resident session (`diffusion_gemma.zig`) uses to match Transformers'
-//! bits is not repeated here. Routing ties at the eighth expert therefore
-//! resolve on F32 logits. Outputs are qualified against vLLM and the
-//! resident session by answers, not bits.
+//! does. Routing ties at the eighth expert therefore resolve on F32 logits.
+//! Outputs are qualified against vLLM by answers, not bits.
 //!
-//! The weights are the resident session's `diffusion_gemma.TextModel`
-//! (loaded with resident BF16 expert banks and compact BF16 projections);
-//! this file owns only the per-layer device expert scales.
+//! This is DiffusionGemma's only text forward. The weights are
+//! `diffusion_gemma.TextModel` (resident BF16 expert banks and compact BF16
+//! projections on CUDA, banks mapped from the BF16 GGUF on Metal); this file
+//! owns only the per-layer device expert scales.
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
@@ -52,16 +50,9 @@ const block_diffusion = @import("../pipelines/block_diffusion.zig");
 const projector_mod = @import("gemma4_projector.zig");
 const roundBf16Value = @import("antfly_tile").fexpr.roundBf16Value;
 
-/// `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` serves from the resident forward. The
-/// planned forward is the default wherever `supported` holds (CUDA with
-/// resident BF16 expert banks): on the GB10 it is faster than the resident
-/// forward at every measured depth and media case.
-pub fn requested() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_PLANNED", true);
-}
-
 /// Whether `text` can run here: grouped attention, device routes and BF16
-/// routed experts over resident banks.
+/// routed experts over resident banks (or, on Metal, banks mapped from the
+/// file). A session refuses a model this returns false for.
 pub fn supported(cb: *const ComputeBackend, text: *const model.TextModel) bool {
     if (cb.vtable.groupedAttention == null or cb.vtable.moeSelectRoutesTensor == null or cb.vtable.moeRoutedExperts == null) return false;
     for (text.layers) |layer| {
@@ -607,23 +598,6 @@ pub const Planned = struct {
 
     const LayerResult = struct { hidden: CT, key: CT, value: CT, kept: usize };
 
-    /// One decoder-side layer over a canvas outside any plan, for the
-    /// `diffusion_gemma generate --bisect-layers` comparison with the resident
-    /// layer on the same input rows.
-    /// One encoder-side layer over `rows` prompt rows from an empty prefix,
-    /// outside any plan, for `--bisect-layers`.
-    pub fn debugEncoderLayer(self: *Planned, index: usize, input: CT, rows: usize) !CT {
-        const result = try self.layerForward(&self.cb, self.text.layers[index], index, input, rows, rows, 0, .{}, .encoder, &.{}, true);
-        self.cb.free(result.key);
-        self.cb.free(result.value);
-        return result.hidden;
-    }
-
-    pub fn debugDecoderLayer(self: *Planned, index: usize, input: CT, cache: *const Cache) !CT {
-        const result = try self.layerForward(&self.cb, self.text.layers[index], index, input, block_diffusion.canvas_length, block_diffusion.canvas_length, cache.positions, cache.layers[index], .decoder, &.{}, true);
-        return result.hidden;
-    }
-
     /// One decoder layer. The encoder side attends causally over the
     /// retained prefix and the new rows and returns the new retained
     /// keys and values (in the result; the caller detaches them); the
@@ -936,88 +910,3 @@ fn injectMedia(f: *const ComputeBackend, allocator: std.mem.Allocator, embedding
     }
     return f.embeddingLookup(joined, index, rows, width);
 }
-
-/// A duck-typed `block_diffusion.TextRequest` over the planned forward, for
-/// the `diffusion_gemma generate` dev command: the same block loop and host sampler, with
-/// the prompt, committed blocks and refinement passes planned.
-pub const OpsTextRequest = struct {
-    allocator: std.mem.Allocator,
-    planned: *Planned,
-    prompt: []const i64,
-    cache: Cache,
-    rng: std.Random.DefaultPrng,
-    signal: []u16,
-    has_signal: bool = false,
-    sink: Sink,
-
-    pub const Sink = struct {
-        context: *anyopaque,
-        publish: *const fn (*anyopaque, []const u32) anyerror!void,
-    };
-
-    pub fn init(allocator: std.mem.Allocator, planned: *Planned, prompt: []const i64, seed: u64, sink: Sink) !OpsTextRequest {
-        const text = planned.text;
-        if (prompt.len == 0 or text.cfg.vocab_size == 0) return error.InvalidShape;
-        var cache = try Cache.init(allocator, text.layers.len);
-        errdefer cache.deinit(allocator, &planned.cb);
-        const signal = try allocator.alloc(u16, try std.math.mul(usize, block_diffusion.canvas_length, text.cfg.vocab_size));
-        return .{ .allocator = allocator, .planned = planned, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .sink = sink };
-    }
-
-    pub fn deinit(self: *OpsTextRequest) void {
-        self.cache.deinit(self.allocator, &self.planned.cb);
-        self.allocator.free(self.signal);
-    }
-
-    pub fn check(self: *OpsTextRequest) !void {
-        _ = self;
-    }
-
-    pub fn encodePrompt(self: *OpsTextRequest) !void {
-        try self.planned.encode(self.prompt, &self.cache, null);
-    }
-
-    pub fn beginCanvas(self: *OpsTextRequest, canvas: *block_diffusion.Tokens) !void {
-        self.has_signal = false;
-        for (canvas) |*id| id.* = self.rng.random().uintLessThan(u32, self.planned.text.cfg.vocab_size);
-    }
-
-    pub fn encodeBlock(self: *OpsTextRequest, canvas: *const block_diffusion.Tokens) !void {
-        var ids: [block_diffusion.canvas_length]i64 = undefined;
-        for (&ids, canvas) |*dst, id| dst.* = id;
-        try self.planned.encode(&ids, &self.cache, null);
-    }
-
-    pub fn emitCommitted(self: *OpsTextRequest, ids: []const u32) !void {
-        self.has_signal = false;
-        try self.sink.publish(self.sink.context, ids);
-    }
-
-    pub fn decodePass(self: *OpsTextRequest, canvas: *const block_diffusion.Tokens, temperature_value: f32, pass: *block_diffusion.Pass) !void {
-        const cb = &self.planned.cb;
-        const text = self.planned.text;
-        var ids: [block_diffusion.canvas_length]i64 = undefined;
-        for (&ids, canvas) |*dst, id| dst.* = id;
-        const soft = if (self.has_signal) try text.projectSignalWithControl(cb, self.signal, null) else null;
-        defer if (soft) |value| cb.free(value);
-        const logits = try self.planned.refine(&ids, &self.cache, soft);
-        defer cb.free(logits);
-        const data = try cb.toFloat32(logits, self.allocator);
-        defer self.allocator.free(data);
-        var uniforms: block_diffusion.Entropies = undefined;
-        for (&uniforms, &pass.noise) |*uniform, *noise| {
-            uniform.* = self.rng.random().float(f32);
-            noise.* = self.rng.random().uintLessThan(u32, text.cfg.vocab_size);
-        }
-        if (data.len != self.signal.len) return error.InvalidShape;
-        const vocab = text.cfg.vocab_size;
-        for (&uniforms, 0..) |uniform, i| {
-            const row = data[i * vocab ..][0..vocab];
-            const position = try block_diffusion.Position.fromLogits(row, temperature_value, uniform, row, self.signal[i * vocab ..][0..vocab]);
-            pass.entropy[i] = position.entropy;
-            pass.argmax[i] = position.argmax;
-            pass.sampled[i] = position.sampled;
-        }
-        self.has_signal = true;
-    }
-};

@@ -73,7 +73,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "generate", .summary = "<prompt> [--backend native|metal|cuda] [--max-tokens N] [--prefill-chunk N] [--image PATH]: ops-path decode with load/prefill/decode timing", .run = forward(@import("../native_qwen4_ops.zig"), &.{}) },
         },
         .diffusion_gemma => &.{
-            .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers]: ops path against the hand-built session", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
+            .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--max-tokens N]: planned prefill and refinement timing, or the full block loop", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
         },
         .gpt => &.{
             .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through the architecture session", .run = @import("gpt.zig").generate },

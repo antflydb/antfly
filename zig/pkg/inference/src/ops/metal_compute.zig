@@ -1701,7 +1701,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         /// freed buffer's address is reused, so the cache would serve a copy
         /// of an earlier step's weights.
         mutable_state: bool = false,
-        streamed_projection: bool = false,
     };
 
     /// The only resident tensors with a retained host representation are
@@ -8105,10 +8104,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return in_dim >= 64 and out_dim >= 64 and self.isImmutableGlinerF32Pair(weight, bias);
     }
 
-    pub fn markStreamedProjection(weight: CT) void {
-        toBuf(weight).streamed_projection = true;
-    }
-
     /// Keep this request's slots over checkpoint-mapped dense weights on the
     /// shared provider, so the next request reuses them instead of preparing
     /// and freeing one slot per projection (248 for the Decider: 18 ms of
@@ -8135,9 +8130,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         prefer_dense_mirror: bool,
     ) !?usize {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
-        // Paging expert slices through the finite slot pool would switch
-        // projection precision when a later request exhausts the pool.
-        if (toBuf(weight).streamed_projection) return null;
         // Slots hold a private copy of the weight, keyed by buffer identity.
         if (toBuf(weight).mutable_state or toBuf(bias).mutable_state) return null;
         if (try self.ensureEmbeddingGemma2LinearSlot(weight, bias, in_dim, out_dim)) |slot| return slot;
@@ -15584,27 +15576,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 defer self.endActivePlannedComputeScope(scope);
                 if (self.quantizedSlot(linear_slot.?)) {
                     if (request.prepared_route == null) return error.PreparedKernelBindingChanged;
-                    if (!try metal_runtime.tryApplyQuantizedRuntimeLinearAssigned(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor)) break :blk false;
-                    if (request.epilogue_activation) |activation| {
-                        break :blk (try metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, out_tensor, activation, linear.rows, linear.out_dim, out_tensor)) != null;
-                    }
-                    break :blk true;
+                    break :blk try metal_runtime.tryApplyQuantizedRuntimeLinearAssigned(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor);
                 }
-                if (request.epilogue_activation) |activation| {
-                    // One row through a half slot takes the activation in the
-                    // row kernel's store; otherwise the projection, then the
-                    // activation over its output in place.
-                    if (linear.rows == 1 and try metal_runtime.decoderRuntimeApplyLinearActivationDeviceInto(self.provider_impl, linear_slot.?, input, linear.in_dim, linear.out_dim, out_tensor, activation)) break :blk true;
-                }
-                const projected = if (request.prepared_route != null)
+                break :blk if (request.prepared_route != null)
                     try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor)
                 else
                     try metal_runtime.decoderRuntimeApplyLinearDeviceInto(self.provider_impl, linear_slot.?, input, linear.rows, linear.in_dim, linear.out_dim, out_tensor);
-                if (!projected) break :blk false;
-                if (request.epilogue_activation) |activation| {
-                    break :blk (try metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, out_tensor, activation, linear.rows, linear.out_dim, out_tensor)) != null;
-                }
-                break :blk true;
             },
         };
         // A bound admitted operation cannot be replayed after an uncertain

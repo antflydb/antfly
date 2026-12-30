@@ -24258,53 +24258,6 @@ fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, mode: enum {
     return output.intoTensor();
 }
 
-/// Rotate each head from compact per-position coefficients. Both products and
-/// the final sum publish BF16 independently, as in the source operators.
-pub fn rotaryTableProducts(cb: *const ops.ComputeBackend, input_ct: CT, cos_ct: CT, sin_ct: CT, rows: usize, heads: usize, dim: usize) !?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.kernels.rotary_table_products_bf16_f32 == null) return null;
-    const input = tensorFromCt(input_ct);
-    const cos = tensorFromCt(cos_ct);
-    const sin = tensorFromCt(sin_ct);
-    const chunks = try checkedMul(rows, heads);
-    for ([_]*const CudaTensor{ input, cos, sin }, [_]usize{ chunks, rows, rows }) |tensor, height| {
-        try ensureF32(tensor);
-        if (tensor.shape.len != 2 or tensor.shape[0] != height or tensor.shape[1] != dim) return error.InvalidShape;
-    }
-    const width = try checkedMul(heads, dim);
-    var output = try OwnedF32Output.alloc2(self, rows, width, try checkedMul(rows, width));
-    defer output.deinit();
-    try self.kernels.launchRotaryTableProducts(&self.ctx, output.buffer, input.buffer, cos.buffer, sin.buffer, rows, heads, dim);
-    return output.intoTensor();
-}
-
-/// Gather expert-sorted rows, weight by router rank, then publish the BF16
-/// sum using the same four pair reductions as the decomposed CUDA path.
-pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, inverse: []const usize, weights: []const f32, rows: usize, width: usize) !?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.kernels.gather_weighted_pairs8_bf16_f32 == null) return null;
-    const count = try checkedMul(rows, width);
-    const slots = try checkedMul(rows, 8);
-    if (count == 0 or slots > std.math.maxInt(u32) or inverse.len != slots or weights.len != slots) return error.InvalidShape;
-    const grouped = tensorFromCt(grouped_ct);
-    try ensureF32(grouped);
-    if (grouped.shape.len != 2 or grouped.shape[0] != slots or grouped.shape[1] != width) return error.InvalidShape;
-    const pairs = try self.allocator.alloc([2]u32, slots);
-    defer self.allocator.free(pairs);
-    for (pairs, inverse, weights) |*pair, slot, weight| {
-        if (slot >= slots) return error.InvalidShape;
-        pair.* = .{ @intCast(slot), @bitCast(weight) };
-    }
-    const bytes = std.mem.sliceAsBytes(pairs);
-    var metadata = try allocOperationScratch(self, bytes.len);
-    defer releaseDeviceBuffer(self, &metadata);
-    var output = try OwnedF32Output.alloc2(self, rows, width, count);
-    defer output.deinit();
-    try copyFromHostTracked(self, metadata, bytes);
-    try self.kernels.launchGatherWeightedPairs8(&self.ctx, output.buffer, grouped.buffer, metadata, rows, width);
-    return output.intoTensor();
-}
-
 /// Prepare source BF16 projections before uploading a model that requires them.
 /// The CUDA device owns the verified handle for all requests on this session.
 pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
@@ -24331,12 +24284,6 @@ pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize
     defer output.deinit();
     try self.kernels.launchWideRowSoftmaxF32(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count / width, width);
     return output.intoTensor();
-}
-
-/// Match the per-lane accumulation and XOR reduction of contiguous short rows.
-pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: u32) !CT {
-    if (cb.kind() != .cuda or width > 1024) return error.UnsupportedShape;
-    return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
 }
 
 /// Causal grouped-query attention over dense head-major F32 operands through
@@ -24791,44 +24738,6 @@ fn decoderRuntimeSetPrefillVisibleSpansOp(ctx: *anyopaque, spans: []const [2]u32
     const set = self.kernels.setPrefillVisibleSpans(&self.ctx, self.allocator, spans) catch false;
     if (spans.len != 0 and set) self.kernels.prefill_visible_span_launches = 0;
     return set;
-}
-
-pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
-    if (!owns(cb)) return false;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    return self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        self.kernels.probability_top8_f32_128 != null;
-}
-
-/// Select from resident FP32 probabilities. Only the eight ID/weight pairs per
-/// row cross the device boundary for the host expert-grouping step.
-pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities: CT, allocator: std.mem.Allocator) !?ops.MoeRouteSelection {
-    if (!owns(cb)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.kernels.probability_top8_f32_128 == null) return null;
-    const input = tensorFromCt(probabilities);
-    try ensureF32(input);
-    if (input.shape.len != 2 or input.shape[0] <= 0 or input.shape[1] != 128) return error.InvalidShape;
-    const rows: usize = @intCast(input.shape[0]);
-    const count = try checkedMul(rows, 8);
-    const pairs = try allocator.alloc([2]u32, count);
-    defer allocator.free(pairs);
-    const bytes = std.mem.sliceAsBytes(pairs);
-    var output = try allocOperationScratch(self, bytes.len);
-    defer releaseDeviceBuffer(self, &output);
-    try self.kernels.launchProbabilityTop8F32_128(&self.ctx, input.buffer, output, rows);
-    try copyToHostTrackedAndSync(self, output, bytes);
-
-    const ids = try allocator.alloc(u32, count);
-    errdefer allocator.free(ids);
-    const weights = try allocator.alloc(f32, count);
-    errdefer allocator.free(weights);
-    for (pairs, ids, weights) |pair, *id, *weight| {
-        if (pair[0] >= 128) return error.InvalidMoeConfig;
-        id.* = pair[0];
-        weight.* = @bitCast(pair[1]);
-    }
-    return .{ .expert_ids = ids, .route_weights = weights, .rows = rows, .top_k = 8 };
 }
 
 pub const CategoricalPosition = extern struct { argmax: u32, sampled: u32, entropy: f32 };
