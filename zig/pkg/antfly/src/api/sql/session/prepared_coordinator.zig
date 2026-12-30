@@ -1589,9 +1589,15 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         const winner = (try reconcileDelivery(&source, a, plan, owner, prepared)).committed;
         try std.testing.expectEqual(level == .full_index, winner.visibility_repair_required);
         try std.testing.expectEqual(1, winner.participant_count);
+        probe.reads = 0;
+        const lost_prepare = try observeFailure(&source, a, plan, owner, error.MetadataMutationOutcomeUnknown);
+        try std.testing.expectEqualDeep(winner, lost_prepare.resolved.committed);
 
         _ = try registry.advance(a, completed, completed.revision, owner, .handoff);
         probe.records = &.{};
+        probe.reads = 0;
+        // Without a confirmed PREPARE, absence cannot prove handoff.
+        try std.testing.expect(try observeFailure(&source, a, plan, owner, error.MetadataMutationOutcomeUnknown) == .absent);
         probe.reads = 0;
         try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, first));
         // A failed read and a stale prepared owner both lack a handoff proof.
@@ -1684,8 +1690,12 @@ fn observeFailure(source: *Registry, a: A, plan: constraints.Plan, owner: regist
     if (cut.records.len > 1 or cut.receipts.len != 0) return error.CommitDecisionUnknown;
     if (cut.records.len == 1) {
         const record = cut.records[0];
-        if (record.identity.matchesOwner(a, owner) catch return error.CommitDecisionUnknown)
+        if (record.identity.matchesOwner(a, owner) catch return error.CommitDecisionUnknown) {
+            // A recovery worker can finish before either PREPARE or delivery
+            // returns. Their lost replies have the same completion proof.
+            if (distributed.statelessCommitOutcome(record)) |outcome| return .{ .resolved = outcome };
             return .{ .owned = record };
+        }
     }
     if (try plan.reconcile(source, a, cut, owner, preparation_error)) |prior| return .{ .resolved = prior };
     if (cut.records.len != 0) return error.CommitDecisionUnknown;
@@ -1705,12 +1715,8 @@ fn reconcileDelivery(source: *Registry, scratch: A, plan: constraints.Plan, owne
             if (prepared.identity.graph_request == null and !plan.retainsOutcome() and prepared.identity.commit_sync_level == .write)
                 return .{ .committed = .{ .participant_count = prepared.participants.len } };
         },
-        .owned => |pending| {
-            // Recovery can win the same resolution CAS after our PREPARE.
-            // Apply the same completion rules as successful foreground delivery.
-            if (distributed.statelessCommitOutcome(pending)) |outcome| return outcome;
-            if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
-        },
+        .owned => |pending| if (pending.decision == null or pending.decision.?.status != .committed)
+            return error.CommitDecisionUnknown,
     }
     return error.CommitPropagationIncomplete;
 }
