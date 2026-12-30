@@ -82,16 +82,75 @@ pub fn cloneSearchAggregationResultLabelsDeep(alloc: Allocator, result: *SearchA
 
 pub const containsDateHistogram = contract.containsDateHistogram;
 
+/// A borrowed domain. Each participant has its own ordinal space.
+pub const StatementText = struct {
+    snapshot: *const @import("../../index.zig").IndexSnapshot,
+    scope: ?*const doc_set.ResolvedDocFilter = null,
+    analysis: ?*const introducer_mod.TextAnalysisConfig = null,
+
+    const Control = @import("../../search/query.zig").ExecutionControl;
+    fn backgroundBitmap(domain: StatementText, alloc: Allocator, background_query: BackgroundQuery, background_analyzer: ?*const analysis_mod.Analyzer, control: Control) !roaring.RoaringBitmap {
+        try control.check();
+        const snap = domain.snapshot;
+        var background_docs = try executeBackgroundQueryBitmap(
+            alloc,
+            snap,
+            background_query,
+            background_analyzer,
+        );
+        errdefer background_docs.deinit();
+        if (domain.scope) |scope| {
+            if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
+                return error.UnsupportedAggregation;
+            const Membership = struct {
+                filter: *const doc_set.ResolvedDocFilter,
+                pub fn contains(self: @This(), ordinal: u32) bool {
+                    return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
+                }
+            };
+            var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, control, true) orelse return error.UnsupportedAggregation;
+            defer visible.deinit();
+            background_docs.andWith(&visible);
+        }
+        return background_docs;
+    }
+
+    /// Only counts leave this owner. Use the same visibility bitmap
+    /// as the in-process significant terms reduction.
+    pub fn countBackground(domain: StatementText, alloc: Allocator, request: contract.BackgroundCandidates, control: Control) !contract.BackgroundCounts {
+        try request.validate();
+        const analyzer = switch (request.query) {
+            .match => |match| try analyzerForConfig(domain.analysis, match.field),
+            else => null,
+        };
+        var visible = try domain.backgroundBitmap(alloc, request.query, analyzer, control);
+        defer visible.deinit();
+        const counts = try alloc.alloc(u32, request.terms.len);
+        errdefer alloc.free(counts);
+        for (request.terms, counts) |term, *count| {
+            try control.check();
+            count.* = std.math.cast(u32, try domain.snapshot.countFilterIntersection(alloc, .{ .term = .{ .field = request.field, .term = term } }, &visible)) orelse return error.QueryCandidateBudgetExceeded;
+        }
+        try control.check();
+        return .{ .documents = std.math.cast(u32, visible.cardinality()) orelse return error.QueryCandidateBudgetExceeded, .frequencies = counts };
+    }
+};
+
 pub const Context = struct {
     histogram_output_budget: ?*contract.HistogramOutputBudget = null,
     /// Scoped to one histogram; nested histograms establish their own reservation.
     histogram_budget_reserved: ?*bool = null,
     temporal_materializations_exact: bool = false,
+    /// Borrowed through the last materialized expression in this statement.
+    statement_txn: ?*docstore_mod.DocStore.Txn = null,
+    temporal_changes: ?[]const algebraic_mod.index.TemporalChange = null,
     temporal_scan_budget: ?*algebraic_mod.index.TemporalScanBudget = null,
     control: @import("../../search/query.zig").ExecutionControl = .{},
     index_manager: ?*index_manager_mod.IndexManager = null,
     doc_store: ?*docstore_mod.DocStore = null,
     full_text_index_name: ?[]const u8 = null,
+    /// Borrowed from the ranked statement through the final nested bucket.
+    statement_texts: []const StatementText = &.{},
     algebraic_index_name: ?[]const u8 = null,
     algebraic_scope: AlgebraicScope = .disabled,
     algebraic_available: bool = false,
@@ -102,6 +161,7 @@ pub const Context = struct {
     /// index manager from which to acquire a generation-pinned text lease.
     text_analysis: ?*const introducer_mod.TextAnalysisConfig = null,
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats = &.{},
+    statement_background: bool = false,
     distributed_background_text_stats: []const DistributedBackgroundTextStats = &.{},
 };
 
@@ -170,6 +230,42 @@ const HistogramBucketAccum = struct {
     }
 };
 
+pub const supportsStatementRows = contract.supportsStatementRows;
+pub const supportsStatementDomain = contract.supportsStatementDomain;
+
+/// Result labels must survive release of the request arena. Keep ownership
+/// transfer and cleanup identical for embedded and Lake statements.
+pub fn reduceStatementRows(alloc: Allocator, requests: []const SearchAggregationRequest, rows: types.SearchResult, ctx: Context) ![]SearchAggregationResult {
+    if (!supportsStatementDomain(requests, ctx.statement_texts.len != 0)) return error.UnsupportedQueryRequest;
+    const results = try computeSearchAggregations(alloc, requests, rows, ctx);
+    errdefer deinitResults(alloc, results);
+    for (results) |*result| {
+        try ctx.control.check();
+        try cloneSearchAggregationResultLabelsDeep(alloc, result);
+    }
+    return results;
+}
+
+/// Assign slots once in the same preorder used for collecting candidates.
+/// Bucket expansion and pipeline splitting copy requests and retain the slot.
+fn bindStatementBackground(a: Allocator, requests: []const SearchAggregationRequest, ctx: Context, cursor: *usize) ![]const SearchAggregationRequest {
+    if (requests.len == 0) return &.{};
+    const bound = try a.dupe(SearchAggregationRequest, requests);
+    for (bound) |*node| {
+        try ctx.control.check();
+        if (std.mem.eql(u8, node.type, "significant_terms")) {
+            if (cursor.* >= ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+            const stats = ctx.distributed_background_text_stats[cursor.*];
+            if (!std.mem.eql(u8, stats.aggregation_name, node.name) or !std.mem.eql(u8, stats.field, node.field))
+                return error.InvalidAggregation;
+            node.statement_background_slot = cursor.*;
+            cursor.* += 1;
+        }
+        node.aggregations = try bindStatementBackground(a, node.aggregations, ctx, cursor);
+    }
+    return bound;
+}
+
 pub fn computeSearchAggregations(
     alloc: Allocator,
     requests: []const SearchAggregationRequest,
@@ -182,6 +278,14 @@ pub fn computeSearchAggregations(
     var budget = contract.HistogramOutputBudget{};
     var controlled = ctx;
     if (controlled.histogram_output_budget == null) controlled.histogram_output_budget = &budget;
+    if (ctx.statement_background) {
+        var plan = std.heap.ArenaAllocator.init(alloc);
+        defer plan.deinit();
+        var cursor: usize = 0;
+        const bound = try bindStatementBackground(plan.allocator(), requests, controlled, &cursor);
+        if (cursor != ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+        return try computeSearchAggregationsAtDepth(alloc, bound, result, controlled, true);
+    }
     return try computeSearchAggregationsAtDepth(alloc, requests, result, controlled, true);
 }
 
@@ -729,21 +833,51 @@ fn computeAlgebraicAggregation(
 }
 
 fn resolveAlgebraicIndex(manager: *index_manager_mod.IndexManager, preferred_name: ?[]const u8) ?*index_manager_mod.IndexManager.AlgebraicIndex {
-    return manager.algebraicIndex(preferred_name);
+    return manager.servingAlgebraicIndex(preferred_name);
+}
+
+pub const TemporalSelection = union(enum) {
+    ready: *index_manager_mod.IndexManager.AlgebraicIndex,
+    decline: @import("../../api/query_execution_contract.zig").TemporalDecline,
+};
+
+/// Call under the statement capture fence or query lease. A catalog entry
+/// under repair is useful for diagnostics, but its unpublished namespace must
+/// never escape to the planner. A retained serving generation remains usable.
+pub fn selectTemporalAlgebraicIndex(
+    manager: *index_manager_mod.IndexManager,
+    preferred_name: ?[]const u8,
+) TemporalSelection {
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    return selectTemporalAlgebraicIndexAssumeCatalog(manager, preferred_name);
+}
+
+pub fn selectTemporalAlgebraicIndexAssumeCatalog(
+    manager: *index_manager_mod.IndexManager,
+    preferred_name: ?[]const u8,
+) TemporalSelection {
+    const missing: TemporalSelection = .{ .decline = .scan_missing_temporal_index };
+    const entry = manager.algebraicIndex(preferred_name) orelse blk: {
+        // A captured retrieval name is not an aggregate-index hint. Reuse a
+        // unique aggregate index only for an ordinary full-primary projection.
+        const name = preferred_name orelse return missing;
+        const text = manager.textIndexEntry(name) orelse return missing;
+        if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return missing;
+        break :blk manager.algebraicIndex(null) orelse return missing;
+    };
+    if (manager.repairUnavailableAssumeCatalog(entry.config.name)) return .{ .decline = .scan_temporal_index_not_ready };
+    return .{ .ready = entry };
 }
 
 pub fn resolveTemporalAlgebraicIndex(
     manager: *index_manager_mod.IndexManager,
     preferred_name: ?[]const u8,
 ) ?*index_manager_mod.IndexManager.AlgebraicIndex {
-    if (preferred_name) |name| {
-        if (manager.algebraicIndex(name)) |entry| return entry;
-        // A captured retrieval name is not an aggregate-index hint. Reuse a
-        // unique aggregate index only for an ordinary full-primary projection.
-        const text = manager.textIndexEntry(name) orelse return null;
-        if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return null;
-    }
-    return manager.algebraicIndex(null);
+    return switch (selectTemporalAlgebraicIndex(manager, preferred_name)) {
+        .ready => |entry| entry,
+        .decline => null,
+    };
 }
 
 fn isAlgebraicMetricType(agg_type: []const u8) bool {
@@ -7070,48 +7204,99 @@ fn computeNumericMetricAggregation(
 ) !SearchAggregationResult {
     if (request.field.len == 0) return error.InvalidAggregation;
 
-    var sum: f64 = 0;
-    var sum_squares: f64 = 0;
-    var count: i64 = 0;
-    var min_value: f64 = std.math.inf(f64);
-    var max_value: f64 = -std.math.inf(f64);
-
+    var metric: NumericMetric = .{};
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
-        defer field.deinit();
-        const value = field.value;
-        accumulateNumericJsonValue(value, &sum, &sum_squares, &count, &min_value, &max_value);
+        try metric.add(alloc, request.field, stored);
+    }
+    return metric.finish(alloc, request, kind);
+}
+
+/// One accumulator per requested metric, independent of row or batch count.
+/// Reuse the ordinary source-value parser and serializer in both paths.
+pub const NumericMetric = struct {
+    sum: f64 = 0,
+    sum_squares: f64 = 0,
+    count: i64 = 0,
+    min_value: f64 = std.math.inf(f64),
+    max_value: f64 = -std.math.inf(f64),
+
+    pub fn supports(requests: []const SearchAggregationRequest) bool {
+        if (requests.len == 0 or !supportsStatementRows(requests)) return false;
+        for (requests) |request| {
+            if (request.aggregations.len != 0 or request.field.len == 0 or std.meta.stringToEnum(NumericMetricKind, request.type) == null) return false;
+        }
+        return true;
     }
 
-    const value_json = switch (kind) {
-        .sum => try std.fmt.allocPrint(alloc, "{d}", .{sum}),
-        .min => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{min_value}),
-        .max => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{max_value}),
-        .avg => if (count == 0)
-            try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0}")
-        else
-            try std.fmt.allocPrint(alloc, "{{\"count\":{d},\"sum\":{d},\"avg\":{d}}}", .{ count, sum, sum / @as(f64, @floatFromInt(count)) }),
-        .sumsquares => try std.fmt.allocPrint(alloc, "{d}", .{sum_squares}),
-        .stats => blk: {
-            if (count == 0) break :blk try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0,\"min\":null,\"max\":null,\"sum_squares\":0,\"variance\":0,\"std_dev\":0}");
-            const avg = sum / @as(f64, @floatFromInt(count));
-            const variance = (sum_squares / @as(f64, @floatFromInt(count))) - (avg * avg);
-            const non_negative_variance = if (variance < 0) 0 else variance;
-            break :blk try std.fmt.allocPrint(
-                alloc,
-                "{{\"count\":{d},\"sum\":{d},\"avg\":{d},\"min\":{d},\"max\":{d},\"sum_squares\":{d},\"variance\":{d},\"std_dev\":{d}}}",
-                .{ count, sum, avg, min_value, max_value, sum_squares, non_negative_variance, @sqrt(non_negative_variance) },
-            );
-        },
-    };
-    return .{
-        .name = request.name,
-        .field = request.field,
-        .type = request.type,
-        .value_json = value_json,
-    };
-}
+    pub fn add(self: *@This(), alloc: Allocator, path: []const u8, stored: []const u8) !void {
+        var field = try storedFieldValue(alloc, stored, path) orelse return;
+        defer field.deinit();
+        accumulateNumericJsonValue(field.value, &self.sum, &self.sum_squares, &self.count, &self.min_value, &self.max_value);
+    }
+
+    pub const Batch = @import("query/projected_batch.zig").ScalarBatch(f64, jsonValueToF64, .decline);
+
+    pub fn drain(batch: *Batch, metrics: []NumericMetric) void {
+        for (metrics, batch.slots) |*metric, slot| {
+            for (batch.columns[slot][0..batch.used]) |value| {
+                if (value) |number| accumulateNumericJsonValue(.{ .float = number }, &metric.sum, &metric.sum_squares, &metric.count, &metric.min_value, &metric.max_value);
+            }
+        }
+        batch.used = 0;
+    }
+
+    pub fn results(alloc: Allocator, requests: []const SearchAggregationRequest, metrics: []const NumericMetric) ![]SearchAggregationResult {
+        const out = try alloc.alloc(SearchAggregationResult, metrics.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (out[0..initialized]) |*item| item.deinit(alloc);
+            alloc.free(out);
+        }
+        for (requests, metrics, out) |request, metric, *item| {
+            const kind = std.meta.stringToEnum(NumericMetricKind, request.type) orelse return error.InvalidAggregation;
+            item.* = try metric.finish(alloc, request, kind);
+            initialized += 1;
+            try cloneSearchAggregationResultLabelsDeep(alloc, item);
+        }
+        return out;
+    }
+
+    fn finish(self: @This(), alloc: Allocator, request: SearchAggregationRequest, kind: NumericMetricKind) !SearchAggregationResult {
+        const sum = self.sum;
+        const sum_squares = self.sum_squares;
+        const count = self.count;
+        const min_value = self.min_value;
+        const max_value = self.max_value;
+        const value_json = switch (kind) {
+            .sum => try std.fmt.allocPrint(alloc, "{d}", .{sum}),
+            .min => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{min_value}),
+            .max => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{max_value}),
+            .avg => if (count == 0)
+                try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0}")
+            else
+                try std.fmt.allocPrint(alloc, "{{\"count\":{d},\"sum\":{d},\"avg\":{d}}}", .{ count, sum, sum / @as(f64, @floatFromInt(count)) }),
+            .sumsquares => try std.fmt.allocPrint(alloc, "{d}", .{sum_squares}),
+            .stats => blk: {
+                if (count == 0) break :blk try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0,\"min\":null,\"max\":null,\"sum_squares\":0,\"variance\":0,\"std_dev\":0}");
+                const avg = sum / @as(f64, @floatFromInt(count));
+                const variance = (sum_squares / @as(f64, @floatFromInt(count))) - (avg * avg);
+                const non_negative_variance = if (variance < 0) 0 else variance;
+                break :blk try std.fmt.allocPrint(
+                    alloc,
+                    "{{\"count\":{d},\"sum\":{d},\"avg\":{d},\"min\":{d},\"max\":{d},\"sum_squares\":{d},\"variance\":{d},\"std_dev\":{d}}}",
+                    .{ count, sum, avg, min_value, max_value, sum_squares, non_negative_variance, @sqrt(non_negative_variance) },
+                );
+            },
+        };
+        return .{
+            .name = request.name,
+            .field = request.field,
+            .type = request.type,
+            .value_json = value_json,
+        };
+    }
+};
 
 fn computeCardinalityAggregation(
     alloc: Allocator,
@@ -7169,6 +7354,7 @@ fn computeTermsAggregation(
     defer child_aggs.deinit(alloc);
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7202,6 +7388,7 @@ fn computeTermsAggregation(
         alloc.free(buckets);
     }
     for (entries.items[0..limit], 0..) |entry, idx| {
+        try ctx.control.check();
         const grouped_hits = grouped.get(entry.key).?.items;
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -7211,6 +7398,7 @@ fn computeTermsAggregation(
                 .total_hits = @intCast(grouped_hits.len),
             }, ctx, false);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.json.Stringify.valueAlloc(alloc, entry.key, .{}),
             .count = entry.count,
@@ -7262,6 +7450,7 @@ fn computeCompositeTermsAggregation(
     defer child_aggs.deinit(alloc);
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var components = try alloc.alloc(CompositeTermComponents, request.fields.len);
         var components_filled: usize = 0;
@@ -7311,6 +7500,7 @@ fn computeCompositeTermsAggregation(
         alloc.free(buckets);
     }
     for (entries.items[0..limit], 0..) |entry, idx| {
+        try ctx.control.check();
         const grouped_hits = grouped.get(entry.key).?.items;
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -7337,6 +7527,15 @@ fn computeCompositeTermsAggregation(
     };
 }
 
+// Keep borrowed tokens out of the owning maps, including on OOM.
+fn insertOwnedTerm(comptime Value: type, alloc: Allocator, map: *std.StringHashMap(Value), term: []const u8, initial: Value) !*Value {
+    if (map.getPtr(term)) |slot| return slot;
+    const key = try alloc.dupe(u8, term);
+    errdefer alloc.free(key);
+    try map.putNoClobber(key, initial);
+    return map.getPtr(key).?;
+}
+
 fn computeSignificantTermsAggregation(
     alloc: Allocator,
     request: SearchAggregationRequest,
@@ -7347,10 +7546,17 @@ fn computeSignificantTermsAggregation(
     const size: usize = @intCast(if (request.size > 0) request.size else 10);
     const candidate_limit = try significantTermsCandidateLimit(size);
     const manager = ctx.index_manager;
+    if (ctx.statement_texts.len != 0 and (manager != null or ctx.distributed_text_stats.len != 0 or ctx.distributed_background_text_stats.len != 0))
+        return error.UnsupportedAggregation;
+    // Even an implicit whole-index background must obey statement visibility.
+    const background: ?BackgroundQuery = if ((ctx.statement_background or ctx.statement_texts.len > 1 or (ctx.statement_texts.len == 1 and ctx.statement_texts[0].scope != null)) and request.background_query == null)
+        .{ .match_all = {} }
+    else
+        request.background_query;
     var analyzer_fields_buf: [2][]const u8 = undefined;
     analyzer_fields_buf[0] = request.field;
     var analyzer_field_count: usize = 1;
-    if (request.background_query) |background_query| switch (background_query) {
+    if (background) |background_query| switch (background_query) {
         .match => |match| if (!std.mem.eql(u8, match.field, request.field)) {
             analyzer_fields_buf[1] = match.field;
             analyzer_field_count = 2;
@@ -7362,14 +7568,18 @@ fn computeSignificantTermsAggregation(
     else
         null;
     defer if (text_lease) |*lease| lease.deinit();
-    const snapshot = if (text_lease) |*lease| lease.snapshot else null;
+    const snapshot: ?*const @import("../../index.zig").IndexSnapshot = if (text_lease) |*lease| lease.snapshot else if (ctx.statement_texts.len != 0) ctx.statement_texts[0].snapshot else null;
     const field_analyzer = if (text_lease) |*lease|
         lease.analyzerForField(request.field) orelse return error.InvalidIndexConfig
     else
         try aggregationAnalyzerForField(ctx, request.field);
     const distributed_stats = findDistributedTextStats(ctx.distributed_text_stats, request.field);
-    const distributed_background_stats = findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
-    if (text_lease == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
+    const distributed_background_stats: ?DistributedBackgroundTextStats = if (ctx.statement_background) blk: {
+        const slot = request.statement_background_slot orelse return error.InvalidAggregation;
+        if (slot >= ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+        break :blk ctx.distributed_background_text_stats[slot];
+    } else findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
+    if (snapshot == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
 
     var foreground = std.StringHashMap(i64).init(alloc);
     defer {
@@ -7392,25 +7602,21 @@ fn computeSignificantTermsAggregation(
     else
         0;
 
-    if (request.background_query != null) {
+    if (background != null) {
         if (distributed_background_stats) |stats| {
             background_doc_count = @intCast(stats.background_doc_count);
             for (stats.term_doc_freqs) |term| {
-                if (!background_counts.contains(term.term) and background_counts.count() >= candidate_limit)
+                if (!background_counts.contains(term.term) and background_counts.count() >= (if (ctx.statement_background) contract.max_significant_terms_candidates else candidate_limit))
                     return error.QueryCandidateBudgetExceeded;
-                const bg_entry = try background_counts.getOrPut(term.term);
-                if (bg_entry.found_existing) {
-                    bg_entry.value_ptr.* = @intCast(term.doc_freq);
-                } else {
-                    bg_entry.key_ptr.* = try alloc.dupe(u8, term.term);
-                    bg_entry.value_ptr.* = @intCast(term.doc_freq);
-                }
+                const slot = try insertOwnedTerm(i64, alloc, &background_counts, term.term, 0);
+                slot.* = @intCast(term.doc_freq);
             }
         } else _ = snapshot orelse return error.UnsupportedAggregation;
     }
 
     var foreground_memberships: usize = 0;
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7442,19 +7648,15 @@ fn computeSignificantTermsAggregation(
                 return error.QueryCandidateBudgetExceeded;
             if (foreground_memberships > max_significant_terms_memberships)
                 return error.QueryCandidateBudgetExceeded;
-            const count_entry = try foreground.getOrPut(term);
-            if (count_entry.found_existing) {
-                count_entry.value_ptr.* += 1;
-            } else {
-                count_entry.key_ptr.* = try alloc.dupe(u8, term);
-                count_entry.value_ptr.* = 1;
-            }
+            const slot = try insertOwnedTerm(i64, alloc, &foreground, term, 0);
+            slot.* += 1;
         }
     }
 
-    if (request.background_query) |background_query| {
+    if (background) |background_query| {
         if (distributed_background_stats == null) {
-            const snap = snapshot orelse return error.UnsupportedAggregation;
+            const single = [_]StatementText{.{ .snapshot = snapshot orelse return error.UnsupportedAggregation }};
+            const domains = if (ctx.statement_texts.len != 0) ctx.statement_texts else &single;
             const background_analyzer: ?*const analysis_mod.Analyzer = switch (background_query) {
                 .match => |match| if (text_lease) |*lease|
                     lease.analyzerForField(match.field) orelse return error.InvalidIndexConfig
@@ -7462,26 +7664,28 @@ fn computeSignificantTermsAggregation(
                     try aggregationAnalyzerForField(ctx, match.field),
                 else => null,
             };
-            var background_docs = try executeBackgroundQueryBitmap(
-                alloc,
-                snap,
-                background_query,
-                background_analyzer,
-            );
-            defer background_docs.deinit();
-            background_doc_count = @intCast(background_docs.cardinality());
+            // Consume one local bitmap at a time. Aggregate counts, never
+            // ordinal IDs, before computing a single global significance score.
+            background_doc_count = 0;
+            for (domains) |domain| {
+                try ctx.control.check();
+                const snap = domain.snapshot;
+                var background_docs = try domain.backgroundBitmap(alloc, background_query, background_analyzer, ctx.control);
+                defer background_docs.deinit();
+                background_doc_count += @intCast(background_docs.cardinality());
 
-            var foreground_it = foreground.keyIterator();
-            while (foreground_it.next()) |term_ptr| {
-                const term = term_ptr.*;
-                if ((foreground.get(term) orelse 0) < min_doc_count) continue;
-                const count = try snap.countFilterIntersection(alloc, .{ .term = .{
-                    .field = request.field,
-                    .term = term,
-                } }, &background_docs);
-                const bg_entry = try background_counts.getOrPut(term);
-                if (!bg_entry.found_existing) bg_entry.key_ptr.* = try alloc.dupe(u8, term);
-                bg_entry.value_ptr.* = @intCast(count);
+                var foreground_it = foreground.keyIterator();
+                while (foreground_it.next()) |term_ptr| {
+                    try ctx.control.check();
+                    const term = term_ptr.*;
+                    if ((foreground.get(term) orelse 0) < min_doc_count) continue;
+                    const count = try snap.countFilterIntersection(alloc, .{ .term = .{
+                        .field = request.field,
+                        .term = term,
+                    } }, &background_docs);
+                    const slot = try insertOwnedTerm(i64, alloc, &background_counts, term, 0);
+                    slot.* += @intCast(count);
+                }
             }
         }
     }
@@ -7497,20 +7701,27 @@ fn computeSignificantTermsAggregation(
 
     var it = foreground.iterator();
     while (it.next()) |entry| {
+        try ctx.control.check();
         const term = entry.key_ptr.*;
         const fg_count = entry.value_ptr.*;
         if (fg_count < min_doc_count) continue;
 
-        const bg_count: i64 = if (request.background_query != null)
-            background_counts.get(term) orelse 0
+        const bg_count: i64 = if (background != null)
+            background_counts.get(term) orelse (if (ctx.statement_background) return error.InvalidAggregation else 0)
         else blk: {
             var whole_bg_count: i64 = if (distributed_stats) |stats|
                 @intCast(stats.termDocFreq(term) orelse 0)
             else blk2: {
                 const snap = snapshot orelse return error.UnsupportedAggregation;
-                break :blk2 @intCast(try snap.termDocFreq(alloc, request.field, term));
+                // Dictionary frequencies used by BM25 include superseded
+                // postings until compaction. Bucket counts must use the same
+                // live documents as the denominator, even without a filter.
+                break :blk2 @intCast(try snap.countFilter(alloc, .{ .term = .{
+                    .field = request.field,
+                    .term = term,
+                } }));
             };
-            if (whole_bg_count == 0) whole_bg_count = fg_count;
+            if (distributed_stats != null and whole_bg_count == 0) whole_bg_count = fg_count;
             break :blk whole_bg_count;
         };
 
@@ -7550,6 +7761,7 @@ fn computeSignificantTermsAggregation(
         for (scored.items[0..limit]) |entry| try grouped.put(entry.key, .empty);
         var selected_memberships: usize = 0;
         for (hits) |hit| {
+            try ctx.control.check();
             const stored = hit.stored_data orelse continue;
             var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
             defer field.deinit();
@@ -7633,7 +7845,17 @@ pub fn significantTermsCandidateLimit(size: usize) !usize {
 }
 
 fn aggregationAnalyzerForField(ctx: Context, field: []const u8) !*const analysis_mod.Analyzer {
-    const cfg = ctx.text_analysis orelse return &analysis_mod.default_analyzer;
+    if (ctx.statement_texts.len == 0) return analyzerForConfig(ctx.text_analysis, field);
+    const first = try analyzerForConfig(ctx.statement_texts[0].analysis, field);
+    for (ctx.statement_texts[1..]) |domain| {
+        try ctx.control.check();
+        if (try analyzerForConfig(domain.analysis, field) != first) return error.InvalidIndexConfig;
+    }
+    return first;
+}
+
+fn analyzerForConfig(config: ?*const introducer_mod.TextAnalysisConfig, field: []const u8) !*const analysis_mod.Analyzer {
+    const cfg = config orelse return &analysis_mod.default_analyzer;
     var analyzer_name: ?[]const u8 = null;
     for (cfg.field_analyzers) |item| {
         if (!std.mem.eql(u8, item.field_name, field)) continue;
@@ -7712,6 +7934,7 @@ fn computeHistogramAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7748,11 +7971,13 @@ fn computeHistogramAggregation(
     defer if (keys.len > 0) alloc.free(keys);
 
     var buckets = try alloc.alloc(SearchAggregationBucket, keys.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets[0..keys.len]) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (keys, 0..) |bucket_index, i| {
+        try ctx.control.check();
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
             if (grouped.get(bucket_index)) |list| {
@@ -7764,11 +7989,13 @@ fn computeHistogramAggregation(
             }
             break :blk try alloc.alloc(SearchAggregationResult, 0);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[i] = .{
             .key_json = try std.fmt.allocPrint(alloc, "{d}", .{@as(f64, @floatFromInt(bucket_index)) * request.interval}),
             .count = bucket_counts.get(bucket_index) orelse 0,
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -7777,6 +8004,415 @@ fn computeHistogramAggregation(
         .type = request.type,
         .buckets = buckets,
     };
+}
+
+/// An arena-owned, additive reduction over visible primary rows. Only the
+/// boundary keys and occupied cells survive a row. Use the ordinary histogram
+/// extractor and interval code so replay coverage never changes the answer.
+pub const ExactDateHistograms = struct {
+    const Cell = struct { instant: i128, count: u64 };
+    const Control = @import("../../search/query.zig").ExecutionControl;
+
+    arena: Allocator,
+    requests: []const SearchAggregationRequest,
+    bins: []search_agg_mod.SignedDateHistogramAgg,
+    control: Control,
+    budget: contract.HistogramOutputBudget = .{},
+    first: []const u8 = "",
+    last: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn init(arena: Allocator, requests: []const SearchAggregationRequest, control: Control) !@This() {
+        if (requests.len == 0) return error.StatementScanRequired;
+        for (requests) |h| {
+            if (!std.mem.eql(u8, h.type, "date_histogram") or h.field.len == 0 or
+                h.min_doc_count != 1 or h.sort_order.len != 0 or h.size != 0 or h.from != 0 or
+                h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or
+                h.algebraic_join != null or h.aggregations.len != 0) return error.StatementScanRequired;
+        }
+        try contract.validateTemporalRequests(requests);
+        const bins = try arena.alloc(search_agg_mod.SignedDateHistogramAgg, requests.len);
+        for (bins, requests) |*bin, h| bin.* = .init(arena, try parseDateInterval(h));
+        return .{ .arena = arena, .requests = requests, .bins = bins, .control = control };
+    }
+
+    fn acceptKey(self: *@This(), id: []const u8) !void {
+        // The coordinator can prove disjointness from two keys only when
+        // every owner observes strictly increasing logical document IDs.
+        if (id.len == 0 or std.mem.order(u8, self.last.items, id) != .lt) return error.StatementScanRequired;
+        if (self.first.len == 0) self.first = try self.arena.dupe(u8, id);
+        self.last.clearRetainingCapacity();
+        try self.last.appendSlice(self.arena, id);
+    }
+
+    fn add(self: *@This(), bin: *search_agg_mod.SignedDateHistogramAgg, ns: i128) !i128 {
+        const before = bin.buckets.count();
+        const key = try bin.collectWithKey(ns);
+        if (bin.buckets.count() != before) try self.budget.charge(1, 0);
+        return key;
+    }
+
+    /// Combine repeats within a projected page. Only UTC intervals that divide
+    /// the full timestamp domain can reuse both validation and truncation.
+    /// Charge a new bucket in row order. A map resize cannot invalidate a key.
+    fn addColumn(self: *@This(), bin: *search_agg_mod.SignedDateHistogramAgg, values: []const ?i128) !usize {
+        const width: i128 = switch (bin.interval) {
+            .minute => std.time.ns_per_min,
+            .hour => std.time.ns_per_hour,
+            .day => std.time.ns_per_day,
+            else => 0,
+        };
+        var local: [4]Cell = undefined;
+        var used: usize = 0;
+        defer {
+            for (local[0..used]) |cell| {
+                if (cell.count != 0) bin.buckets.getPtr(cell.instant).?.* += cell.count;
+            }
+        }
+        var combine = width != 0;
+        var reused: usize = 0;
+        rows: for (values) |value| {
+            const ns = value orelse continue;
+            if (combine) {
+                for (local[0..used]) |*cell| {
+                    if (ns >= cell.instant and ns < cell.instant + width) {
+                        cell.count += 1;
+                        reused += 1;
+                        continue :rows;
+                    }
+                }
+            }
+            const key = try self.add(bin, ns);
+            if (!combine) continue;
+            if (used == local.len) {
+                combine = false;
+                continue;
+            }
+            local[used] = .{ .instant = key, .count = 0 };
+            used += 1;
+        }
+        return reused;
+    }
+
+    pub fn collect(self: *@This(), scratch: Allocator, id: []const u8, stored: []const u8) !void {
+        try self.acceptKey(id);
+        for (self.requests, self.bins) |h, *bin| {
+            try self.control.check();
+            const ns = try extractTimestampFieldFromStoredJson(scratch, stored, h.field) orelse continue;
+            _ = try self.add(bin, ns);
+        }
+    }
+
+    /// One typed column per distinct timestamp path, reused for the next
+    /// visible page. The row arena and borrowed documents can be released
+    /// immediately after projection, including for repeated intervals.
+    pub const ProjectedBatch = struct {
+        const Rows = @import("query/projected_batch.zig").TimestampBatch(timestampFromValue);
+        pub const capacity = Rows.capacity;
+        rows: Rows,
+        reused_cells: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
+        pub fn init(a: Allocator, fold: *ExactDateHistograms, filters: anytype) !?@This() {
+            return .{ .rows = try Rows.init(a, fold.arena, fold.requests, filters) orelse return null };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.rows.deinit();
+        }
+
+        pub fn project(self: *@This(), fold: *ExactDateHistograms, filters: anytype, scratch: Allocator, id: []const u8, stored: []const u8) !?bool {
+            try fold.control.check();
+            const matched = try self.rows.project(filters, scratch, id, stored) orelse return null;
+            if (matched) try fold.acceptKey(id);
+            return matched;
+        }
+
+        pub fn drain(self: *@This(), fold: *ExactDateHistograms) !void {
+            for (fold.bins, self.rows.slots) |*bin, slot| {
+                try fold.control.check();
+                const reused = try fold.addColumn(bin, self.rows.columns[slot][0..self.rows.used]);
+                if (@import("builtin").is_test) self.reused_cells += reused;
+            }
+            self.rows.reset();
+        }
+    };
+
+    pub fn finish(self: *@This()) ![]const []const Cell {
+        const histograms = try self.arena.alloc([]const Cell, self.bins.len);
+        for (self.bins, histograms) |*bin, *histogram| {
+            try self.control.check();
+            const keys = try bin.sortedKeys(self.arena);
+            const cells = try self.arena.alloc(Cell, keys.len);
+            for (cells, keys) |*cell, instant| {
+                try self.control.check();
+                cell.* = .{ .instant = instant, .count = bin.getCount(instant) };
+            }
+            histogram.* = cells;
+        }
+        return histograms;
+    }
+};
+
+test "time series projected batches preserve scoped exact predicates and hourly bins across scratch resets" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var include = try Matcher.init(a,
+        \\{"range":{"amount":{"gt":9007199254740992}}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"/meta/status":"blocked"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), &include, &exclude);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "hours", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 },
+        .{ .name = "days", .type = "date_histogram", .field = "at", .calendar_interval = "day", .min_doc_count = 1 },
+        .{ .name = "other_hours", .type = "date_histogram", .field = "other", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var actual = try ExactDateHistograms.init(arena.allocator(), &requests, .{});
+    var expected = try ExactDateHistograms.init(arena.allocator(), &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expectEqual(2, batch.rows.columns.len);
+    const rows = [_][]const u8{
+        \\{"at":"2026-12-01T00:15:00Z","amount":9007199254740992}
+        ,
+        \\{"at":"2026-12-01T00:15:00Z","other":-1,"amount":9007199254740993}
+        ,
+        \\{"at":0,"meta":{"status":"blocked"},"amount":9007199254740993}
+        ,
+        \\{"at":"2026-12-01T01:15:00Z","amount":9007199254740993}
+        ,
+        \\{"other":0,"amount":9007199254740993}
+        ,
+    };
+    for (rows, 0..) |row, i| {
+        const id = "abcde"[i..][0..1];
+        const temp = scratch.allocator();
+        const matched = try filters.matchesStored(temp, id, row);
+        if (matched) try expected.collect(temp, id, row);
+        try std.testing.expectEqual(matched, (try batch.project(&actual, &filters, temp, id, row)).?);
+        _ = scratch.reset(.free_all);
+        if (i == 2) try batch.drain(&actual);
+    }
+    try batch.drain(&actual);
+    try std.testing.expectEqualStrings("b", actual.first);
+    try std.testing.expectEqualStrings("e", actual.last.items);
+    const bins = try actual.finish();
+    try std.testing.expectEqual(2, bins[0].len);
+    try std.testing.expectEqual(2, bins[1][0].count);
+    try std.testing.expectEqual(2, bins[2].len);
+    try std.testing.expectEqualDeep(try expected.finish(), bins);
+}
+
+test "time series projected batches share the hourly range instant only with its histogram field" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var include = try Matcher.init(a,
+        \\{"bool":{"must":[{"date_range":{"path":"/at","start_ns":1796083200000000000,"end_ns":1796169600000000000}},
+        \\{"term":{"path":"/other","value":"2026-12-01T00:00:00Z"}}]}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T01:00:00Z"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(aa, &include, &exclude);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "h", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 },
+        .{ .name = "x", .type = "date_histogram", .field = "other", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var actual = try ExactDateHistograms.init(aa, &requests, .{});
+    var expected = try ExactDateHistograms.init(aa, &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    const suffix = ",\"other\":\"2026-12-01T00:00:00Z\"}";
+    const rows = [_][]const u8{
+        "{\"at\":\"2026-12-01T11:00:00Z\"" ++ suffix,
+        "{\"at\":\"invalid\"" ++ suffix,
+        "{\"at\":\"2026-12-01\"" ++ suffix,
+        "{\"at\":\"2026-12-01T13:02:03.456+02:00\"" ++ suffix,
+        "{\"at\":\"2026-12-02T00:00:00Z\"" ++ suffix,
+        // Arrays and integral floats can pass a predicate but do not
+        // contribute an instant to the exact histogram.
+        "{\"at\":[\"2026-12-01T09:00:00Z\"]" ++ suffix,
+        "{\"at\":1796083200000000000.0" ++ suffix,
+        "{\"at\":\"2026-12-01T03:00:00Z\",\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00Z\"]}",
+    };
+    for (rows, "abcdefgh", [_]bool{ true, false, true, true, false, true, true, false }) |row, id, matched| {
+        const key = [_]u8{id};
+        if (matched) try expected.collect(aa, &key, row);
+        try std.testing.expectEqual(matched, (try batch.project(&actual, &filters, aa, &key, row)).?);
+    }
+    // Under exclusion an invalid timestamp passes the filter. The row
+    // still contributes to the other field's histogram.
+    const complement = try Matcher.RowFilters.init(aa, null, &include);
+    try std.testing.expect((try batch.project(&actual, &complement, aa, "i", rows[1])).?);
+    try expected.collect(aa, "i", rows[1]);
+    try batch.drain(&actual);
+    const bins = try actual.finish();
+    try std.testing.expectEqualDeep(try expected.finish(), bins);
+    try std.testing.expectEqual(2, bins[0].len);
+    try std.testing.expectEqual(2, bins[0][1].count);
+    try std.testing.expectEqual(6, bins[1][0].count);
+}
+
+test "time series projected batches preserve date-only UTC midnight before the epoch" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try @import("query/graph_exec.zig").PreparedPatternFilter.RowFilters.init(aa, null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "hours", .type = "date_histogram", .field = "at", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var expected = try ExactDateHistograms.init(aa, &requests, .{});
+    var actual = try ExactDateHistograms.init(aa, &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expect(batch.rows.scalar_object);
+    const row =
+        \\{"at":"1969-12-31"}
+    ;
+    try expected.collect(aa, "key", row);
+    try std.testing.expect((try batch.project(&actual, &filters, std.testing.failing_allocator, "key", row)).?);
+    try batch.drain(&actual);
+    const got = try actual.finish();
+    try std.testing.expectEqualDeep(try expected.finish(), got);
+    try std.testing.expectEqual(1, got[0].len);
+    try std.testing.expectEqual(-@as(i128, std.time.ns_per_day), got[0][0].instant);
+    try std.testing.expectEqual(1, got[0][0].count);
+}
+
+test "time series projected batches share nested fields without array fanout" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try Matcher.RowFilters.init(aa, null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "hours", .type = "date_histogram", .field = "nested.at", .calendar_interval = "hour", .min_doc_count = 1 },
+        .{ .name = "days", .type = "date_histogram", .field = "nested.at", .calendar_interval = "day", .min_doc_count = 1 },
+        .{ .name = "backup", .type = "date_histogram", .field = "nested.extra.at", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var actual = try ExactDateHistograms.init(aa, &requests, .{});
+    var expected = try ExactDateHistograms.init(aa, &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expectEqual(2, batch.rows.columns.len);
+    const rows = [_][]const u8{
+        "{\"nested\":{\"at\":0,\"extra\":{\"at\":-1}}}",
+        "{\"nested.at\":100,\"nested\":{\"at\":\"2026-12-01T01:30:00Z\"}}",
+        "{\"nested\":[{\"at\":123}]}",
+        "{\"nested\":null}",
+        "{\"nested\":{\"extra\":{\"at\":0}}}",
+        "{\"nested\":{\"\\u0061t\":0}}",
+    };
+    for (rows, 0..) |row, i| {
+        const id = [_]u8{@intCast('a' + i)};
+        try expected.collect(aa, &id, row);
+        try std.testing.expect((try batch.project(&actual, &filters, aa, &id, row)).?);
+    }
+    try batch.drain(&actual);
+    const got = try actual.finish();
+    try std.testing.expectEqualDeep(try expected.finish(), got);
+    try std.testing.expectEqual(2, got[0].len);
+    try std.testing.expectEqual(2, got[2].len);
+}
+
+test "time series projected batches decline unsupported paths and scalar roots before counting" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), null, null);
+    var nested = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "nested..at", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
+    try std.testing.expect(try ExactDateHistograms.ProjectedBatch.init(a, &nested, &filters) == null);
+    var scalar = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "body", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &scalar, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expect(try batch.project(&scalar, &filters, arena.allocator(), "a", "0") == null);
+    try std.testing.expectEqual(0, batch.rows.used);
+    try scalar.collect(arena.allocator(), "a", "0");
+    try std.testing.expectEqual(1, (try scalar.finish())[0][0].count);
+}
+
+test "time series projected batches check cancellation and owner order on repeated timestamps" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try Matcher.RowFilters.init(aa, null, null);
+    var stop = std.atomic.Value(bool).init(false);
+    var fold = try ExactDateHistograms.init(aa, &.{.{ .name = "h", .type = "date_histogram", .field = "at", .fixed_interval = "1h", .min_doc_count = 1 }}, .{ .worker_stop = &stop });
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &fold, &filters)).?;
+    defer batch.deinit();
+    const row = "{\"at\":0}";
+    try std.testing.expect((try batch.project(&fold, &filters, aa, "a", row)).?);
+    stop.store(true, .release);
+    try std.testing.expectError(error.Cancelled, batch.project(&fold, &filters, aa, "b", row));
+    try std.testing.expectEqual(1, batch.rows.used);
+    stop.store(false, .release);
+    try std.testing.expect((try batch.project(&fold, &filters, aa, "b", row)).?);
+    try std.testing.expectEqual(1, batch.rows.dictionary.hits);
+    try batch.drain(&fold);
+    try std.testing.expectEqual(0, batch.rows.dictionary.count);
+    try std.testing.expectEqual(2, (try fold.finish())[0][0].count);
+    try std.testing.expect((try batch.project(&fold, &filters, aa, "c", row)).?);
+    try std.testing.expectError(error.StatementScanRequired, batch.project(&fold, &filters, aa, "c", row));
+}
+
+test "time series primary histogram reduction keeps ordered boundaries even for missing dates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const requests = [_]SearchAggregationRequest{.{ .name = "hours", .type = "date_histogram", .field = "when", .fixed_interval = "1h", .min_doc_count = 1 }};
+    var fold = try ExactDateHistograms.init(a, &requests, .{});
+    try fold.collect(a, "a", "{}");
+    try fold.collect(a, "b", "{\"when\":0}");
+    try fold.collect(a, "c", "{\"when\":1}");
+    try fold.collect(a, "d", "{\"when\":-1}");
+    try fold.collect(a, "e", "{}");
+    try std.testing.expectError(error.StatementScanRequired, fold.collect(a, "e", "{}"));
+    try std.testing.expectError(error.StatementScanRequired, fold.collect(a, "b", "{}"));
+    try std.testing.expectEqualStrings("a", fold.first);
+    try std.testing.expectEqualStrings("e", fold.last.items);
+    const cells = (try fold.finish())[0];
+    try std.testing.expectEqual(2, cells.len);
+    try std.testing.expectEqual(-@as(i128, std.time.ns_per_hour), cells[0].instant);
+    try std.testing.expectEqual(1, cells[0].count);
+    try std.testing.expectEqual(0, cells[1].instant);
+    try std.testing.expectEqual(2, cells[1].count);
+}
+
+test "time series primary histogram reduction respects cancellation, shape and shared output bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hour = SearchAggregationRequest{ .name = "by_hour", .type = "date_histogram", .field = "ts", .fixed_interval = "1h" };
+    try std.testing.expectError(error.StatementScanRequired, ExactDateHistograms.init(a, &.{hour}, .{}));
+    hour.min_doc_count = 1;
+    const stopped = std.atomic.Value(bool).init(true);
+    var cancelled = try ExactDateHistograms.init(a, &.{hour}, .{ .worker_stop = &stopped });
+    try std.testing.expectError(error.Cancelled, cancelled.collect(a, "a", "{\"ts\":0}"));
+    try std.testing.expectError(error.Cancelled, cancelled.finish());
+    var day = hour;
+    day.name = "by_day";
+    day.fixed_interval = "24h";
+    var limited = try ExactDateHistograms.init(a, &.{ hour, day }, .{});
+    limited.budget.remaining_cells = 2;
+    try limited.collect(a, "a", "{\"ts\":0}");
+    try limited.collect(a, "b", "{\"ts\":1}");
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, limited.collect(a, "c", "{\"ts\":3600000000000}"));
 }
 
 fn computeDateHistogramAggregation(
@@ -7799,10 +8435,14 @@ fn computeDateHistogramAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         const value = try extractTimestampFieldFromStoredJson(alloc, stored, request.field);
         if (value) |ns| {
             try agg.collect(ns);
+            // Pipelines consume the completed buckets. Only primary
+            // children require retaining every matching row by hour.
+            if (child_aggs.primary.len == 0) continue;
             const bucket_key = try search_agg_mod.truncateSignedToInterval(ns, interval);
             const entry = try grouped.getOrPut(bucket_key);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -7834,7 +8474,7 @@ fn computeDateHistogramAggregation(
     var buckets = try alloc.alloc(SearchAggregationBucket, keys.len);
     var filled: usize = 0;
     errdefer {
-        for (buckets[0..filled]) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (keys, 0..) |key, idx| {
@@ -7877,17 +8517,20 @@ fn computeRangeAggregation(
 
     if (has_numeric) {
         var buckets = try alloc.alloc(SearchAggregationBucket, request.ranges.len);
+        var filled: usize = 0;
         errdefer {
-            for (buckets) |*bucket| bucket.deinit(alloc);
+            for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
             alloc.free(buckets);
         }
         for (request.ranges, 0..) |range_spec, idx| {
+            try ctx.control.check();
             var count: i64 = 0;
             var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
             defer matched.deinit(alloc);
             for (hits) |hit| {
+                try ctx.control.check();
                 const stored = hit.stored_data orelse continue;
-                const value = extractNumericFieldFromStoredJson(alloc, stored, request.field) catch null;
+                const value = try extractNumericFieldFromStoredJson(alloc, stored, request.field);
                 if (value) |numeric| {
                     if (matchesNumericRangeValue(numeric, range_spec)) {
                         count += 1;
@@ -7900,11 +8543,13 @@ fn computeRangeAggregation(
                 .hits = matched.items,
                 .total_hits = @intCast(matched.items.len),
             }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+            errdefer deinitResults(alloc, nested);
             buckets[idx] = .{
                 .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
                 .count = count,
                 .aggregations = nested,
             };
+            filled += 1;
         }
         try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
         return .{
@@ -7917,19 +8562,22 @@ fn computeRangeAggregation(
 
     if (has_date) {
         var buckets = try alloc.alloc(SearchAggregationBucket, request.date_ranges.len);
+        var filled: usize = 0;
         errdefer {
-            for (buckets) |*bucket| bucket.deinit(alloc);
+            for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
             alloc.free(buckets);
         }
         for (request.date_ranges, 0..) |range_spec, idx| {
+            try ctx.control.check();
             var count: i64 = 0;
             var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
             defer matched.deinit(alloc);
             const start_ns = if (range_spec.start) |start| try parseRfc3339ToSignedNs(start) else null;
             const end_ns = if (range_spec.end) |end| try parseRfc3339ToSignedNs(end) else null;
             for (hits) |hit| {
+                try ctx.control.check();
                 const stored = hit.stored_data orelse continue;
-                const value = extractTimestampFieldFromStoredJson(alloc, stored, request.field) catch null;
+                const value = try extractTimestampFieldFromStoredJson(alloc, stored, request.field);
                 if (value) |timestamp| {
                     if (matchesDateRangeValue(timestamp, start_ns, end_ns)) {
                         count += 1;
@@ -7942,11 +8590,13 @@ fn computeRangeAggregation(
                 .hits = matched.items,
                 .total_hits = @intCast(matched.items.len),
             }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+            errdefer deinitResults(alloc, nested);
             buckets[idx] = .{
                 .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
                 .count = count,
                 .aggregations = nested,
             };
+            filled += 1;
         }
         try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
         return .{
@@ -7960,6 +8610,7 @@ fn computeRangeAggregation(
     var bands = try alloc.alloc(search_agg_mod.GeoDistanceRange, request.distance_ranges.len);
     defer alloc.free(bands);
     for (request.distance_ranges, 0..) |range_spec, idx| {
+        try ctx.control.check();
         bands[idx] = .{
             .from = if (range_spec.from) |from| try distanceToMeters(from, request.distance_unit) else null,
             .to = if (range_spec.to) |to| try distanceToMeters(to, request.distance_unit) else null,
@@ -7973,26 +8624,30 @@ fn computeRangeAggregation(
     defer agg.deinit();
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+        const point = try extractGeoPointFieldFromStoredJson(alloc, stored, request.field);
         if (point) |geo_point| {
             agg.collect(geo_point);
         }
     }
 
     var buckets = try alloc.alloc(SearchAggregationBucket, request.distance_ranges.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (request.distance_ranges, 0..) |range_spec, idx| {
+        try ctx.control.check();
         var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
         defer matched.deinit(alloc);
         const from_meters = if (range_spec.from) |from| try distanceToMeters(from, request.distance_unit) else null;
         const to_meters = if (range_spec.to) |to| try distanceToMeters(to, request.distance_unit) else null;
         for (hits) |hit| {
+            try ctx.control.check();
             const stored = hit.stored_data orelse continue;
-            const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+            const point = try extractGeoPointFieldFromStoredJson(alloc, stored, request.field);
             if (point) |geo_point| {
                 const dist = geo_mod.haversineDistance(.{ .lat = request.center_lat, .lon = request.center_lon }, geo_point);
                 if (matchesGeoDistanceValue(dist, from_meters, to_meters)) try matched.append(alloc, hit);
@@ -8003,11 +8658,13 @@ fn computeRangeAggregation(
             .hits = matched.items,
             .total_hits = @intCast(matched.items.len),
         }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
             .count = @intCast(agg.bands[idx].count),
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -8024,7 +8681,7 @@ fn computeGeohashGridAggregation(
     hits: []const types.SearchHit,
     ctx: Context,
 ) anyerror!SearchAggregationResult {
-    if (request.field.len == 0 or request.geohash_precision == 0) return error.InvalidAggregation;
+    if (request.field.len == 0 or request.geohash_precision == 0 or request.geohash_precision > 12) return error.InvalidAggregation;
     const child_aggs = try splitAggregationRequests(alloc, request.aggregations);
     defer child_aggs.deinit(alloc);
 
@@ -8041,14 +8698,16 @@ fn computeGeohashGridAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+        const point = try extractGeoPointFieldFromStoredJson(alloc, stored, request.field);
         if (point) |geo_point| {
             try agg.collect(geo_point);
             const hash = geo_mod.encode(geo_point, request.geohash_precision);
             const key = hash[0..request.geohash_precision];
             const gop = try grouped.getOrPut(key);
             if (!gop.found_existing) {
+                errdefer _ = grouped.remove(key);
                 gop.key_ptr.* = try alloc.dupe(u8, key);
                 gop.value_ptr.* = .empty;
             }
@@ -8061,11 +8720,13 @@ fn computeGeohashGridAggregation(
     defer alloc.free(entries);
 
     var buckets = try alloc.alloc(SearchAggregationBucket, entries.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (entries, 0..) |entry, idx| {
+        try ctx.control.check();
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
             const grouped_hits = grouped.get(entry.geohash) orelse break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -8075,11 +8736,13 @@ fn computeGeohashGridAggregation(
                 .total_hits = @intCast(grouped_hits.items.len),
             }, ctx, false);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{entry.geohash}),
             .count = @intCast(entry.count),
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -8641,14 +9304,33 @@ fn collectSignificantTermsFromValue(
             for (tokens) |tok| {
                 if (!seen_terms.contains(tok.term) and seen_terms.count() >= candidate_limit)
                     return error.QueryCandidateBudgetExceeded;
-                const entry = try seen_terms.getOrPut(tok.term);
-                if (entry.found_existing) continue;
-                entry.key_ptr.* = try alloc.dupe(u8, tok.term);
-                entry.value_ptr.* = {};
+                _ = try insertOwnedTerm(void, alloc, seen_terms, tok.term, {});
             }
         },
         else => {},
     }
+}
+
+test "published text query pins owned term allocation and candidate limits" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var counts = std.StringHashMap(i64).init(a);
+            defer {
+                var keys = counts.keyIterator();
+                while (keys.next()) |key| a.free(key.*);
+                counts.deinit();
+            }
+            const count = try insertOwnedTerm(i64, a, &counts, "one", 3);
+            try std.testing.expectEqual(count, try insertOwnedTerm(i64, a, &counts, "one", 9));
+            try std.testing.expectEqual(@as(i64, 3), count.*);
+            var hits = [_]types.SearchHit{.{ .id = @constCast("a"), .stored_data = @constCast("{\"v\":1}") }};
+            const results = try reduceStatementRows(a, &.{.{ .name = "metric", .type = "sum", .field = "v" }}, .{ .alloc = a, .hits = &hits, .total_hits = 1 }, .{});
+            defer deinitResults(a, results);
+            try std.testing.expect(results[0].owns_labels);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, significantTermsCandidateLimit(max_significant_terms_candidates + 1));
 }
 
 fn matchesNumericRangeValue(value: f64, range_spec: NumericRangeRequest) bool {
@@ -8928,6 +9610,74 @@ test "significant_terms uses the configured field analyzer for foreground and ba
     try std.testing.expectEqualStrings("New \"York", parsed_key.value.string);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[0].bg_count.?);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[1].bg_count.?);
+}
+
+test "nested statement histogram and grouped reductions unwind allocation failures" {
+    const Fixture = struct {
+        const hits = [_]types.SearchHit{
+            .{ .id = @constCast("a"), .stored_data = @constCast("{\"n\":1,\"s\":\"alpha\",\"p\":{\"lat\":40,\"lon\":10}}") },
+            .{ .id = @constCast("b"), .stored_data = @constCast("{\"n\":2,\"s\":\"beta\",\"p\":{\"lat\":-20,\"lon\":30}}") },
+        };
+        fn run(a: Allocator, req: SearchAggregationRequest) !void {
+            var result = if (std.mem.eql(u8, req.type, "terms"))
+                try computeTermsAggregation(a, req, &hits, .{})
+            else if (std.mem.eql(u8, req.type, "range"))
+                try computeRangeAggregation(a, req, &hits, .{})
+            else if (std.mem.eql(u8, req.type, "histogram"))
+                try computeHistogramAggregation(a, req, &hits, .{})
+            else
+                try computeGeohashGridAggregation(a, req, &hits, .{});
+            defer result.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), result.buckets.len);
+        }
+    };
+    try std.testing.expectError(error.InvalidAggregation, computeGeohashGridAggregation(std.testing.allocator, .{ .name = "cells", .type = "geohash_grid", .field = "p", .geohash_precision = 13 }, &Fixture.hits, .{}));
+    for ([_]SearchAggregationRequest{
+        .{ .name = "numbers", .type = "histogram", .field = "n", .interval = 1 },
+        .{ .name = "terms", .type = "terms", .field = "s" },
+        .{ .name = "pairs", .type = "terms", .field = "s", .fields = &.{ "s", "n" } },
+        .{ .name = "ranges", .type = "range", .field = "n", .ranges = &.{ .{ .name = "low", .end = 2 }, .{ .name = "high", .start = 2 } } },
+        .{ .name = "cells", .type = "geohash_grid", .field = "p", .geohash_precision = 3 },
+    }) |parent| {
+        var request = parent;
+        request.aggregations = &.{.{ .name = "labels", .type = "terms", .field = "s" }};
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{request});
+    }
+}
+
+test "nested statement histogram unwinds after partial child reduction" {
+    const a = std.testing.allocator;
+    var hits: [258]types.SearchHit = undefined;
+    var rows: [hits.len][64]u8 = undefined;
+    for (&hits, &rows, 0..) |*hit, *row, i| {
+        hit.* = .{ .id = @constCast("doc"), .stored_data = try std.fmt.bufPrint(row, "{{\"n\":{d},\"body\":\"term{d}\"}}", .{ @intFromBool(i != 0), i }) };
+    }
+    const request: SearchAggregationRequest = .{ .name = "numbers", .type = "histogram", .field = "n", .interval = 1, .aggregations = &.{.{ .name = "sig", .type = "significant_terms", .field = "body", .size = 10 }} };
+    var ctx: Context = .{ .distributed_text_stats = &.{.{ .field = "body", .global_doc_count = hits.len, .global_total_field_len = 0, .term_doc_freqs = &.{} }} };
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, computeHistogramAggregation(a, request, &hits, ctx));
+    const Counter = struct {
+        left: usize,
+        fn cancelled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.left == 0) return true;
+            self.left -= 1;
+            return false;
+        }
+    };
+    var canceled: usize = 0;
+    for (0..64) |stop| {
+        var counter = Counter{ .left = stop };
+        ctx.control = .{ .cancellation = .{ .ptr = &counter, .is_cancelled_fn = Counter.cancelled } };
+        var result = computeHistogramAggregation(a, request, hits[0..2], ctx) catch |err| {
+            try std.testing.expectEqual(error.Canceled, err);
+            canceled += 1;
+            continue;
+        };
+        defer result.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), result.buckets.len);
+        break;
+    }
+    try std.testing.expect(canceled >= 4 and canceled < 64);
 }
 
 test "significant_terms rejects candidate growth at the admission boundary" {
@@ -15986,6 +16736,7 @@ fn appendTermAggregationValues(
             if (count_entry.found_existing) {
                 count_entry.value_ptr.* += 1;
             } else {
+                errdefer _ = counts.remove(key);
                 count_entry.key_ptr.* = try alloc.dupe(u8, key);
                 count_entry.value_ptr.* = 1;
             }
@@ -16042,6 +16793,7 @@ fn appendCompositeTermAggregationValuesAt(
         if (count_entry.found_existing) {
             count_entry.value_ptr.* += 1;
         } else {
+            errdefer _ = counts.remove(key);
             count_entry.key_ptr.* = try alloc.dupe(u8, key);
             count_entry.value_ptr.* = 1;
         }
@@ -16218,7 +16970,10 @@ fn extractNumericFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, fie
 fn extractTimestampFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, field_path: []const u8) !?i128 {
     var field = try storedFieldValue(alloc, raw_json, field_path) orelse return null;
     defer field.deinit();
-    const value = field.value;
+    return timestampFromValue(field.value);
+}
+
+fn timestampFromValue(value: std.json.Value) ?i128 {
     return switch (value) {
         .integer => value.integer,
         .float => null,
@@ -16247,12 +17002,7 @@ fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
     return era * 146_097 + doe - 719_468;
 }
 
-fn formatRfc3339Bucket(alloc: Allocator, ns: i128) ![]const u8 {
-    const formatted = try @import("../../datetime.zig").formatDateTimeSignedNsAlloc(alloc, ns);
-    if (@mod(ns, std.time.ns_per_s) != 0) return formatted;
-    defer alloc.free(formatted);
-    return std.fmt.allocPrint(alloc, "{s}Z", .{formatted[0..19]});
-}
+const formatRfc3339Bucket = @import("../../datetime.zig").formatRfc3339Bucket;
 
 const CivilDate = struct { year: i64, month: i64, day: i64 };
 
@@ -16335,18 +17085,7 @@ fn wholeStoredFieldValue(alloc: Allocator, stored: []const u8, field_path: []con
     return .{ .parsed = parsed, .value = value };
 }
 
-fn extractValueAtPath(root: std.json.Value, field_path: []const u8) ?std.json.Value {
-    if (root != .object and std.mem.eql(u8, field_path, "body")) return root;
-    var current = root;
-    var parts = std.mem.splitScalar(u8, field_path, '.');
-    while (parts.next()) |part| {
-        switch (current) {
-            .object => |obj| current = obj.get(part) orelse return null,
-            else => return null,
-        }
-    }
-    return current;
-}
+const extractValueAtPath = contract.extractValueAtPath;
 
 test "time series fixed buckets preserve offsets origin empty metrics and bounds" {
     const alloc = std.testing.allocator;
@@ -16396,12 +17135,8 @@ const TemporalShape = struct {
 };
 
 fn temporalShape(request: SearchAggregationRequest) ?TemporalShape {
-    const histogram = if (std.mem.eql(u8, request.type, "date_histogram")) request else blk: {
-        if (!std.mem.eql(u8, request.type, "terms") or !request.exclude_null or request.aggregations.len != 1 or (request.fields.len == 0 and request.field.len == 0)) return null;
-        if (request.background_query != null or request.term_prefix.len != 0 or request.term_pattern.len != 0 or request.algebraic_join != null) return null;
-        break :blk request.aggregations[0];
-    };
-    if (!std.mem.eql(u8, histogram.type, "date_histogram") or histogram.algebraic_join != null or algebraicBucketName(histogram) == null) return null;
+    const histogram = contract.temporalHistogram(request) orelse return null;
+    if (histogram.algebraic_join != null or algebraicBucketName(histogram) == null) return null;
     for (histogram.aggregations) |child| if (!isAlgebraicFoldMetricType(child.type)) return null;
     return .{ .request = request, .histogram = histogram };
 }
@@ -16472,8 +17207,31 @@ const TemporalPlan = struct {
 };
 
 fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, request: SearchAggregationRequest, constraints: []const FixedConstraint) !?TemporalPlan {
+    // A valid equality predicate need not be expressible in the materialized
+    // field's scalar domain. Let the pinned scan evaluate it in that case.
+    return compileTemporalPlanAlloc(a, index, request, constraints) catch |err| switch (err) {
+        error.IncompatibleTemporalPredicate => null,
+        else => return err,
+    };
+}
+
+// The exact operator reads document paths. An algebraic field alias is
+// valid for the index planner, but it cannot substitute for a document
+// field with a different path. Check both directions before passing the
+// configured name to materialization selection or pending-row correction.
+fn temporalSourceField(index: *const algebraic_mod.index.Index, path: []const u8, class: algebraic_mod.index.FieldClass) ?algebraic_mod.index.FieldConfig {
+    const field = index.fieldConfig(path, class) orelse return null;
+    if (!std.mem.eql(u8, field.path, path)) return null;
+    if (!std.mem.eql(u8, field.name, path)) {
+        const canonical = index.fieldConfig(field.name, class) orelse return null;
+        if (!std.mem.eql(u8, canonical.name, field.name)) return null;
+    }
+    return field;
+}
+
+fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, request: SearchAggregationRequest, constraints: []const FixedConstraint) !?TemporalPlan {
     const shape = temporalShape(request) orelse return null;
-    const time = index.fieldConfig(shape.histogram.field, .time) orelse return null;
+    const time = temporalSourceField(index, shape.histogram.field, .time) orelse return null;
     var fixed = std.ArrayList(FixedConstraint).empty;
     defer {
         for (fixed.items) |constraint| {
@@ -16490,15 +17248,22 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
             if (try search_agg_mod.truncateSignedToInterval(bounds.start_ns, interval) != bounds.start_ns or try search_agg_mod.truncateSignedToInterval(bounds.end_ns, interval) != bounds.end_ns) return null;
             range = bounds;
         } else {
-            const raw_field = if (std.mem.startsWith(u8, constraint.field, "/")) constraint.field[1..] else constraint.field;
-            const group = index.fieldConfig(raw_field, .group) orelse return null;
+            const path = @import("query/predicate.zig").nativeFilterFieldAlloc(a, constraint.field) catch |err| switch (err) {
+                error.InvalidArgument => return null,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer if (constraint.field[0] == '/') a.free(path);
+            const group = temporalSourceField(index, path, .group) orelse return null;
             var decoded: ?[][]u8 = null;
             defer if (decoded) |parts| {
                 for (parts) |part| a.free(part);
                 a.free(parts);
             };
             const value = if (std.mem.startsWith(u8, constraint.field, "/")) blk: {
-                decoded = algebraic_mod.token.decodeTupleAlloc(a, constraint.value) catch return null;
+                decoded = algebraic_mod.token.decodeTupleAlloc(a, constraint.value) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return null,
+                };
                 const parts = decoded.?;
                 if (parts.len != 2) return null;
                 const kind = algebraic_mod.value.kindFromFieldType(group.type);
@@ -16517,7 +17282,7 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
     // time predicate excludes them. Do not substitute temporal counts otherwise.
     if (shape.groupCount() > 0 and range == null) return null;
     for (0..shape.groupCount()) |i| {
-        const field = index.fieldConfig(shape.groupField(i), .group) orelse return null;
+        const field = temporalSourceField(index, shape.groupField(i), .group) orelse return null;
         for (0..i) |j| {
             const prior = index.fieldConfig(shape.groupField(j), .group).?;
             if (std.mem.eql(u8, field.name, prior.name)) return null;
@@ -16525,13 +17290,17 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
     }
     const metrics = try algebraicChildMetricsAlloc(a, shape.histogram.aggregations);
     defer a.free(metrics);
+    for (metrics) |metric| {
+        if (metric.op != .count and temporalSourceField(index, metric.field, .measure) == null) return null;
+    }
     var plan = try algebraic_mod.planner.planBucketQueryAlloc(a, index, .{
         .kind = .date_histogram,
         .aggregation_name = shape.histogram.name,
         .time_field = time.name,
         .time_bucket = algebraicBucketName(shape.histogram),
-        .bucket_fields = request.fields,
+        .bucket_fields = if (shape.groupCount() > 0) request.fields else &.{},
         .bucket_field = if (shape.groupCount() > 0 and request.fields.len == 0) request.field else null,
+        .require_group_coverage = true,
         .constraints = fixed.items,
         .child_metrics = metrics,
     });
@@ -16547,24 +17316,6 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
             return null;
         }
     }
-    // A materialization omits documents missing one of its group fields. An
-    // extra dimension may be reduced only when the source predicate proves its
-    // presence; a schema mapping alone is not a required-field coverage proof.
-    for (count.materialization.group_by) |materialized_field| {
-        var covered = false;
-        for (0..shape.groupCount()) |i| if (std.mem.eql(u8, materialized_field, index.fieldConfig(shape.groupField(i), .group).?.name)) {
-            covered = true;
-            break;
-        };
-        for (fixed.items) |constraint| if (std.mem.eql(u8, materialized_field, constraint.field)) {
-            covered = true;
-            break;
-        };
-        if (!covered) {
-            plan.deinit(a);
-            return null;
-        }
-    }
     // Compile dimension predicates once, rather than canonicalizing tokens and
     // allocating for every maintained row during export and final folding.
     const predicates = try a.alloc(TemporalPredicateToken, fixed.items.len);
@@ -16576,7 +17327,10 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
     for (fixed.items, 0..) |constraint, i| {
         predicates[i] = .{
             .position = fieldPosition(count.materialization.group_by, constraint.field).?,
-            .token = try index.constraintTokenAlloc(a, constraint.field, constraint.value),
+            .token = index.constraintTokenAlloc(a, constraint.field, constraint.value) catch |err| switch (err) {
+                error.InvalidCharacter, error.Overflow, error.InvalidScalarToken => return error.IncompatibleTemporalPredicate,
+                else => return err,
+            },
         };
         initialized += 1;
     }
@@ -16609,12 +17363,12 @@ const TemporalGroup = struct {
     }
 };
 
-fn temporalSortKeyAlloc(a: Allocator, key_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, key_json, .{});
-    defer parsed.deinit();
-    // Scalar terms rank by their public text, while composite terms rank by
-    // their canonical JSON tuple. Escaping must not change scalar tie order.
-    return a.dupe(u8, if (parsed.value == .string) parsed.value.string else key_json);
+fn temporalTermKeyAlloc(a: Allocator, index: *const algebraic_mod.index.Index, encoded: []const u8) ![]const u8 {
+    const scalar = try algebraic_mod.value.parseScalarAlloc(a, encoded);
+    if (scalar.kind == .string or scalar.kind == .datetime) return scalar.canonical;
+    defer algebraic_mod.value.deinitScalar(a, scalar);
+    // Numeric and boolean tokens already render as unquoted term text.
+    return try index.scalarTokenJsonAlloc(a, encoded);
 }
 
 const TemporalAxis = struct {
@@ -16688,11 +17442,14 @@ fn foldTemporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, pl
         const decoded = axis.group;
         const projected = try tmp.alloc([]const u8, shape.groupCount());
         for (projected, 0..) |*value, i| value.* = decoded[fieldPosition(count_plan.materialization.group_by, index.fieldConfig(shape.groupField(i), .group).?.name).?];
-        const group_key = try algebraic_mod.token.canonicalTupleAlloc(tmp, projected);
+        // Single-field terms group by public text, even when two physical
+        // types spell the same term. Composite keys retain their JSON types.
+        const scalar = projected.len == 1;
+        const group_key = if (scalar) try temporalTermKeyAlloc(tmp, index, projected[0]) else try algebraic_mod.token.canonicalTupleAlloc(tmp, projected);
         const group_index = by_group.get(group_key) orelse blk: {
-            const key_json = if (projected.len == 1) try index.scalarTokenJsonAlloc(a, projected[0]) else try compositeTermsKeyJsonAlloc(a, index, group_key);
+            const key_json = if (scalar) try std.json.Stringify.valueAlloc(a, group_key, .{}) else try compositeTermsKeyJsonAlloc(a, index, group_key);
             errdefer a.free(key_json);
-            const sort_key = try temporalSortKeyAlloc(a, key_json);
+            const sort_key = try a.dupe(u8, if (scalar) group_key else key_json);
             errdefer a.free(sort_key);
             const owned_key = try a.dupe(u8, group_key);
             errdefer a.free(owned_key);
@@ -16820,7 +17577,10 @@ fn computeTemporalMaterializedAggregation(a: Allocator, index: *algebraic_mod.in
     // The bounded scanner enforces configured and request-wide limits in one pass.
     var local_scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     const scan_budget = ctx.temporal_scan_budget orelse &local_scan_budget;
-    const materialized = (index.scanMaterializedExpressionRowsBounded(store, names, scan_budget) catch |err| switch (err) {
+    const materialized = ((if (ctx.statement_txn) |txn|
+        index.scanMaterializedExpressionRowsBudgetedTxn(txn, names, scan_budget)
+    else
+        index.scanMaterializedExpressionRowsBounded(store, names, scan_budget)) catch |err| switch (err) {
         error.QueryCandidateBudgetExceeded => return null,
         else => return err,
     }) orelse return null;
@@ -16864,6 +17624,12 @@ pub fn tryTemporalMaterializedAggregations(a: Allocator, requests: []const Searc
     };
     var budget = contract.HistogramOutputBudget{};
     var controlled = ctx;
+    var local_txn: ?docstore_mod.DocStore.Txn = null;
+    defer if (local_txn) |*txn| txn.abort();
+    if (controlled.statement_txn == null) {
+        local_txn = try store.beginReadTxn();
+        controlled.statement_txn = &local_txn.?;
+    }
     controlled.histogram_output_budget = &budget;
     var scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     if (controlled.temporal_scan_budget == null) controlled.temporal_scan_budget = &scan_budget;
@@ -16894,6 +17660,28 @@ test "time series signed origins and request wide gap budget" {
     try std.testing.expectError(error.InvalidAggregation, computeSearchAggregations(a, &.{invalid}, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, .{}));
     var budget = contract.HistogramOutputBudget{ .remaining_cells = 6 };
     try std.testing.expectError(error.QueryCandidateBudgetExceeded, computeSearchAggregations(a, &.{ request, request }, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, .{ .histogram_output_budget = &budget }));
+}
+
+test "statement repair proves input coverage before choosing a named or ambiguous time layout" {
+    const a = std.testing.allocator;
+    const config =
+        \\{"version":1,"table":"docs","group_fields":[{"name":"region","path":"region","type":"string"}],"time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"by_region","op":"count","time":"ts","group_by":["region"],"bucket":"hour"},{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    ;
+    var index = try algebraic_mod.index.Index.open(a, "hours", config);
+    defer index.close();
+    // A histogram's user-visible label cannot make it safe to omit records
+    // which have a timestamp but no region.
+    for ([_][]const u8{ "by_region", "alias", "rows" }) |name| {
+        const request: SearchAggregationRequest = .{ .name = name, .type = "date_histogram", .field = "ts", .calendar_interval = "hour", .min_doc_count = 1 };
+        const all = (try temporalMaterializationsAlloc(a, &index, request, &.{})) orelse return error.MissingTemporalPlan;
+        defer freeAlgebraicDistributedMaterializations(a, all);
+        try std.testing.expectEqual(1, all.len);
+        try std.testing.expectEqualStrings("rows", all[0]);
+        const west = (try temporalMaterializationsAlloc(a, &index, request, &.{.{ .field = "region", .value = "west" }})) orelse return error.MissingTemporalPlan;
+        defer freeAlgebraicDistributedMaterializations(a, west);
+        try std.testing.expectEqual(1, west.len);
+        try std.testing.expectEqualStrings("by_region", west[0]);
+    }
 }
 
 test "time series grouped materializations merge globally and reduce extra dimensions" {
@@ -17026,6 +17814,21 @@ test "time series grouped materializations merge globally and reduce extra dimen
     legacy_pipeline.min_doc_count = 0;
     legacy_pipeline.aggregations = &legacy_pipeline_children;
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), LegacyAllocation.run, .{ &left, &left_store, legacy_pipeline });
+    {
+        // A commit between the local fold and owner export must not move
+        // either operation beyond the caller's existing statement.
+        var txn = try left_store.beginReadTxn();
+        defer txn.abort();
+        try left.applyBatch(&left_store, .{ .documents = &.{
+            .{ .key = "new_axis", .action = .upsert, .cleaned_value = "{\"device\":\"s4\",\"region\":\"west\",\"ts\":\"2026-11-06T12:01:00Z\",\"v\":70}" },
+        } });
+        const pinned = (try temporalPartialsAlloc(a, &left, &left_store, request, &constraints, .{ .statement_txn = &txn })) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(pinned));
+        const current = (try temporalPartialsAlloc(a, &left, &left_store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(current));
+        try std.testing.expectEqual(lp.len, pinned.len);
+        try std.testing.expectEqual(lp.len + 3, current.len);
+    }
     const limited_config = try std.fmt.allocPrint(a, "{{\"max_result_buckets\":1,{s}", .{config[1..]});
     defer a.free(limited_config);
     var limited = try algebraic_mod.index.Index.open(a, "limited", limited_config);
@@ -17047,7 +17850,10 @@ pub fn temporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, st
     // The bounded scanner enforces configured and request-wide limits in one pass.
     var local_scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     const scan_budget = ctx.temporal_scan_budget orelse &local_scan_budget;
-    const rows = (index.scanMaterializedExpressionRowsBounded(store, names, scan_budget) catch |err| switch (err) {
+    const rows = ((if (ctx.statement_txn) |txn|
+        index.scanMaterializedExpressionRowsBudgetedTxn(txn, names, scan_budget)
+    else
+        index.scanMaterializedExpressionRowsBounded(store, names, scan_budget)) catch |err| switch (err) {
         error.QueryCandidateBudgetExceeded => return null,
         else => return err,
     }) orelse return null;
@@ -17083,7 +17889,21 @@ pub fn temporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, st
             try partials.append(a, .{ .canonical_axis = axis, .metric = metric, .law_id = binding.law_id, .value = state });
         };
     }
-    return try partials.toOwnedSlice(a);
+    const base = try partials.toOwnedSlice(a);
+    const changes = ctx.temporal_changes orelse return base;
+    defer algebraic_mod.distributed.freePartials(a, base);
+    if (names.len != 1) return null;
+    const Selection = struct {
+        plan: TemporalPlan,
+        pub fn accept(self: @This(), tmp: Allocator, axis: []const u8) !bool {
+            return try selectTemporalAxisAlloc(tmp, self.plan, axis) != null;
+        }
+    };
+    return try index.temporalCountDeltaAlloc(a, ctx.statement_txn orelse return null, names[0], base, changes, scan_budget, Selection{ .plan = plan });
+}
+
+test {
+    _ = @import("temporal_delta.zig");
 }
 
 test "time series histogram allocation and in-flight cancellation are failure atomic" {
@@ -17333,4 +18153,331 @@ test "time series wide metric fold preserves bounded cells across measurement wi
             try std.testing.expectEqualStrings(bucket.aggregations[0].value_json.?, bucket.aggregations[width - 1].value_json.?);
         }
     }
+}
+
+test "time series pinned pending changes correct hourly partials without observing subsequent replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try algebraic_mod.index.Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const early = "{\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"ts\":\"2026-11-06T13:02:00Z\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = early },
+        .{ .key = "b", .action = .upsert, .cleaned_value = early },
+    } });
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "later", .action = .upsert, .cleaned_value = early },
+    } });
+    const req: SearchAggregationRequest = .{ .name = "points", .type = "date_histogram", .field = "ts", .fixed_interval = "1h" };
+    const partials = (try temporalPartialsAlloc(a, &index, &store, req, &.{}, .{
+        .statement_txn = &txn,
+        .temporal_changes = &.{
+            .{ .key = "a", .document = late },
+            .{ .key = "b", .document = null },
+            .{ .key = "c", .document = late, .allow_missing_base = true },
+        },
+    })) orelse return error.MissingTemporalResult;
+    defer algebraic_mod.distributed.freePartials(a, @constCast(partials));
+    try std.testing.expectEqual(1, partials.len);
+    try std.testing.expectEqualStrings("2", partials[0].value);
+    try std.testing.expect((try temporalPartialsAlloc(a, &index, &store, req, &.{}, .{
+        .statement_txn = &txn,
+        .temporal_changes = &.{.{ .key = "unknown", .document = null }},
+    })) == null);
+}
+
+test "time series pinned pending grouped hourly counts match exact rows across region changes and replay" {
+    const a = std.testing.allocator;
+    var keys = std.heap.ArenaAllocator.init(a);
+    defer keys.deinit();
+    const tmp = keys.allocator();
+    const primary = @import("../internal_keys.zig").documentKeyAlloc;
+    var backend = @import("../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try algebraic_mod.index.Index.open(a, "series",
+        \\{"version":1,"table":"readings",
+        \\ "group_fields":[{"name":"region","path":"region","type":"string"},{"name":"device","path":"device","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["region","device"],"time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const a12 = "{\"region\":\"west\",\"device\":\"a\",\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const a13 = "{\"region\":\"west\",\"device\":\"a\",\"ts\":\"2026-11-06T13:02:00Z\"}";
+    const b12 = "{\"region\":\"west\",\"device\":\"b\",\"ts\":\"2026-11-06T12:03:00Z\"}";
+    const b13 = "{\"region\":\"west\",\"device\":\"b\",\"ts\":\"2026-11-06T13:04:00Z\"}";
+    const east = "{\"region\":\"east\",\"device\":\"a\",\"ts\":\"2026-11-06T12:05:00Z\"}";
+    const base = [_]derived_types.DerivedDocument{
+        .{ .key = "keep", .cleaned_value = a12 },
+        .{ .key = "move", .cleaned_value = a12 },
+        .{ .key = "drop", .cleaned_value = a13 },
+        .{ .key = "enter", .cleaned_value = east },
+        .{ .key = "leave", .cleaned_value = a13 },
+        .{ .key = "end", .cleaned_value = east },
+    };
+    for (base) |doc| try store.put(try primary(tmp, doc.key), doc.cleaned_value.?);
+    try index.applyBatch(&store, .{ .documents = &base });
+    const pending = [_]derived_types.DerivedDocument{
+        .{ .key = "move", .cleaned_value = b13 },
+        .{ .key = "enter", .cleaned_value = b13 },
+        .{ .key = "leave", .cleaned_value = east },
+        .{ .key = "end", .cleaned_value = "{\"region\":\"west\",\"device\":\"b\",\"ts\":\"2026-11-06T14:00:00Z\"}" },
+        .{ .key = "insert", .cleaned_value = b12 },
+    };
+    for (pending) |doc| try store.put(try primary(tmp, doc.key), doc.cleaned_value.?);
+    try store.delete(try primary(tmp, "drop"));
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+
+    // Replay replaces the old facts. A later write also moves the only
+    // remaining row for device a, so a fresh read would lose that group.
+    try index.applyBatch(&store, .{ .documents = &pending, .deleted_keys = &.{"drop"} });
+    try store.put(try primary(tmp, "keep"), b13);
+    try index.applyBatch(&store, .{ .documents = &.{.{ .key = "keep", .cleaned_value = b13 }} });
+    const request: SearchAggregationRequest = .{ .name = "devices", .type = "terms", .field = "device", .exclude_null = true, .aggregations = &.{
+        .{ .name = "hours", .type = "date_histogram", .field = "ts", .fixed_interval = "1h", .min_doc_count = 1 },
+    } };
+    const dt = @import("../../datetime.zig");
+    const constraints = [_]FixedConstraint{
+        .{ .field = "region", .value = "west" },
+        .{ .field = "ts", .value = "", .time_range = .{
+            .start_ns = dt.parseRfc3339ToSignedNs("2026-11-06T12:00:00Z").?,
+            .end_ns = dt.parseRfc3339ToSignedNs("2026-11-06T14:00:00Z").?,
+        } },
+    };
+    var current = (try computeTemporalMaterializedAggregation(a, &index, &store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+    defer current.deinit(a);
+    try std.testing.expectEqual(1, current.buckets.len);
+    try std.testing.expectEqualStrings("\"b\"", current.buckets[0].key_json);
+    try std.testing.expectEqual(4, current.buckets[0].count);
+
+    try std.testing.expectError(error.NotFound, txn.get(try primary(tmp, "drop")));
+    var changes: [pending.len + 1]algebraic_mod.index.TemporalChange = undefined;
+    changes[0] = .{ .key = "drop", .document = null };
+    for (pending, changes[1..]) |doc, *change| change.* = .{
+        .key = doc.key,
+        .document = try txn.get(try primary(tmp, doc.key)),
+        .allow_missing_base = std.mem.eql(u8, doc.key, "insert"),
+    };
+    const ctx = Context{ .statement_txn = &txn, .temporal_changes = &changes };
+    const partials = (try temporalPartialsAlloc(a, &index, &store, request, &constraints, ctx)) orelse return error.MissingTemporalResult;
+    defer algebraic_mod.distributed.freePartials(a, @constCast(partials));
+    try std.testing.expectEqual(3, partials.len);
+    var merged = try algebraic_mod.distributed.mergePartialsAlloc(a, partials);
+    defer merged.deinit(a);
+    var result = (try temporalAggregationFromDistributedPartialsAlloc(a, &index, request, &constraints, merged, ctx)) orelse return error.MissingTemporalResult;
+    defer result.deinit(a);
+
+    // Reduce the four matching primary rows independently of the index.
+    const ids = [_][]const u8{ "keep", "move", "enter", "insert" };
+    var hits: [ids.len]types.SearchHit = undefined;
+    for (ids, &hits) |id, *hit| hit.* = .{ .id = @constCast(id), .stored_data = @constCast(try txn.get(try primary(tmp, id))) };
+    var exact = try computeTermsAggregation(a, request, &hits, .{});
+    defer exact.deinit(a);
+    for ([_]SearchAggregationResult{ exact, result }) |got| {
+        try std.testing.expectEqual(2, got.buckets.len);
+        try std.testing.expectEqualStrings("\"b\"", got.buckets[0].key_json);
+        try std.testing.expectEqual(3, got.buckets[0].count);
+        const b_hours = got.buckets[0].aggregations[0].buckets;
+        try std.testing.expectEqual(2, b_hours.len);
+        try std.testing.expectEqualStrings("\"2026-11-06T12:00:00Z\"", b_hours[0].key_json);
+        try std.testing.expectEqual(1, b_hours[0].count);
+        try std.testing.expectEqualStrings("\"2026-11-06T13:00:00Z\"", b_hours[1].key_json);
+        try std.testing.expectEqual(2, b_hours[1].count);
+        try std.testing.expectEqualStrings("\"a\"", got.buckets[1].key_json);
+        try std.testing.expectEqual(1, got.buckets[1].count);
+        const a_hours = got.buckets[1].aggregations[0].buckets;
+        try std.testing.expectEqual(1, a_hours.len);
+        try std.testing.expectEqualStrings("\"2026-11-06T12:00:00Z\"", a_hours[0].key_json);
+        try std.testing.expectEqual(1, a_hours[0].count);
+    }
+
+    // A fact published after the pin cannot prove absence at the base.
+    for (&changes) |*change| change.allow_missing_base = false;
+    try std.testing.expect((try temporalPartialsAlloc(a, &index, &store, request, &constraints, ctx)) == null);
+}
+
+test "time series pinned pending replacements rank scalar terms by text and preserve typed composite keys" {
+    const a = std.testing.allocator;
+    var backend = @import("../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try algebraic_mod.index.Index.open(a, "series",
+        \\{"version":1,"table":"readings",
+        \\ "group_fields":[{"name":"active","path":"active","type":"boolean"},{"name":"tier","path":"tier","type":"integer"},{"name":"device","path":"device","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["active","device","tier"],"time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",";
+    const prefix = at ++ "\"active\":true,\"tier\":-3,\"device\":";
+    const text = prefix ++ "\"-2\"}";
+    const numeric = prefix ++ "-2}";
+    const newline = prefix ++ "\"\\n\"}";
+    const bang = prefix ++ "\"!\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "text", .cleaned_value = text },
+        .{ .key = "move", .cleaned_value = prefix ++ "\"old\"}" },
+        .{ .key = "newline", .cleaned_value = newline },
+        .{ .key = "bang", .cleaned_value = bang },
+        .{ .key = "other", .cleaned_value = at ++ "\"active\":true,\"tier\":3,\"device\":\"!\"}" },
+        .{ .key = "off", .cleaned_value = at ++ "\"active\":false,\"tier\":-3,\"device\":\"!\"}" },
+    } });
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    try index.applyBatch(&store, .{ .documents = &.{.{ .key = "move", .cleaned_value = numeric }} });
+    const tier = try algebraic_mod.token.canonicalTupleAlloc(a, &.{ "number", "-3" });
+    defer a.free(tier);
+    const active = try algebraic_mod.token.canonicalTupleAlloc(a, &.{ "bool", "true" });
+    defer a.free(active);
+    const dt = @import("../../datetime.zig");
+    const constraints = [_]FixedConstraint{
+        .{ .field = "/tier", .value = tier },
+        .{ .field = "/active", .value = active },
+        .{ .field = "ts", .value = "", .time_range = .{
+            .start_ns = dt.parseRfc3339ToSignedNs("2026-11-06T12:00:00Z").?,
+            .end_ns = dt.parseRfc3339ToSignedNs("2026-11-06T13:00:00Z").?,
+        } },
+    };
+    const hits = [_]types.SearchHit{
+        .{ .id = @constCast("text"), .stored_data = @constCast(text) },
+        .{ .id = @constCast("move"), .stored_data = @constCast(numeric) },
+        .{ .id = @constCast("newline"), .stored_data = @constCast(newline) },
+        .{ .id = @constCast("bang"), .stored_data = @constCast(bang) },
+    };
+    for ([_]bool{ false, true }) |composite| {
+        const request = SearchAggregationRequest{
+            .name = "devices",
+            .type = "terms",
+            .field = "device",
+            .fields = if (composite) &.{ "device", "active" } else &.{},
+            .size = if (composite) 4 else 2,
+            .exclude_null = true,
+            .aggregations = &.{.{ .name = "hours", .type = "date_histogram", .field = "ts", .fixed_interval = "1h", .min_doc_count = 1 }},
+        };
+        // Compile the boolean first so refusing an out-of-domain integer
+        // also exercises cleanup of a partially prepared predicate list.
+        for ([_][]const u8{ "-2.5", "9223372036854775808" }) |number| {
+            const encoded = try algebraic_mod.token.canonicalTupleAlloc(a, &.{ "number", number });
+            defer a.free(encoded);
+            const unsupported = [_]FixedConstraint{ constraints[1], .{ .field = "/tier", .value = encoded }, constraints[2] };
+            try std.testing.expect(try temporalMaterializationsAlloc(a, &index, request, &unsupported) == null);
+        }
+        var exact = try computeTermsAggregation(a, request, &hits, .{});
+        defer exact.deinit(a);
+        if (composite) {
+            try std.testing.expectEqual(4, exact.buckets.len);
+        } else {
+            // The numeric replacement joins "-2" before ranking. A raw
+            // newline sorts before ! even though its JSON escape sorts later.
+            try std.testing.expectEqual(2, exact.buckets.len);
+            try std.testing.expectEqualStrings("\"-2\"", exact.buckets[0].key_json);
+            try std.testing.expectEqual(2, exact.buckets[0].count);
+            try std.testing.expectEqualStrings("\"\\n\"", exact.buckets[1].key_json);
+        }
+        const partials = (try temporalPartialsAlloc(a, &index, &store, request, &constraints, .{
+            .statement_txn = &txn,
+            .temporal_changes = &.{.{ .key = "move", .document = numeric }},
+        })) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(partials));
+        try std.testing.expectEqual(4, partials.len);
+        var merged = try algebraic_mod.distributed.mergePartialsAlloc(a, partials);
+        defer merged.deinit(a);
+        var corrected = (try temporalAggregationFromDistributedPartialsAlloc(a, &index, request, &constraints, merged, .{})) orelse return error.MissingTemporalResult;
+        defer corrected.deinit(a);
+        var replayed = (try computeTemporalMaterializedAggregation(a, &index, &store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+        defer replayed.deinit(a);
+        for ([_]SearchAggregationResult{ corrected, replayed }) |result| {
+            try std.testing.expectEqual(exact.buckets.len, result.buckets.len);
+            for (exact.buckets, result.buckets) |want, got| {
+                try std.testing.expectEqualStrings(want.key_json, got.key_json);
+                try std.testing.expectEqual(want.count, got.count);
+                const hours = got.aggregations[0].buckets;
+                try std.testing.expectEqual(1, hours.len);
+                try std.testing.expectEqual(want.count, hours[0].count);
+            }
+        }
+    }
+}
+
+test "time series projected numeric metrics preserve exact row order on partial projection fallback" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const filters = try @import("query/graph_exec.zig").PreparedPatternFilter.RowFilters.init(arena.allocator(), null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "total", .type = "sum", .field = "v" },
+        .{ .name = "peak", .type = "max", .field = "other" },
+        .{ .name = "mean", .type = "avg", .field = "v" },
+    };
+    var batch = (try NumericMetric.Batch.init(a, arena.allocator(), &requests, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expectEqual(2, batch.columns.len);
+    var expected: [requests.len]NumericMetric = @splat(.{});
+    var actual = expected;
+    const cases = [_][]const u8{
+        "{\"v\":1e20}",
+        "{\"v\":-1e20,\"other\":[1,[2,3]]}",
+        "{\"v\":1,\"other\":4}",
+        "{\"v\":2,\"v\":5}",
+        "{\"v\":1,",
+        "{\"\\u0076\":7,\"other\":null}",
+    };
+    for (0..140) |i| {
+        const row = if (i < 128) "{\"v\":3.5,\"other\":2}" else cases[(i - 128) % cases.len];
+        const temp = scratch.allocator();
+        for (&expected, requests) |*metric, request| try metric.add(temp, request.field, row);
+        const previous = batch.used;
+        if (try batch.project(&filters, temp, "id", row)) |matched| {
+            try std.testing.expect(matched);
+        } else {
+            try std.testing.expectEqual(previous, batch.used);
+            NumericMetric.drain(&batch, &actual);
+            for (&actual, requests) |*metric, request| try metric.add(temp, request.field, row);
+        }
+        _ = scratch.reset(.free_all);
+        if (batch.used == NumericMetric.Batch.capacity) NumericMetric.drain(&batch, &actual);
+    }
+    NumericMetric.drain(&batch, &actual);
+    try std.testing.expectEqualDeep(expected, actual);
+}
+
+test "time series projected numeric array declines before materializing a large DOM" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const filters = try @import("query/graph_exec.zig").PreparedPatternFilter.RowFilters.init(arena.allocator(), null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "scalar", .type = "sum", .field = "s" },
+        .{ .name = "array", .type = "sum", .field = "v" },
+    };
+    var batch = (try NumericMetric.Batch.init(a, arena.allocator(), &requests, &filters)).?;
+    defer batch.deinit();
+    var storage: [16384]u8 = undefined;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(a);
+    try doc.appendSlice(a, "{\"s\":1,\"v\":[");
+    for (0..4095) |_| try doc.appendSlice(a, "1,");
+    try doc.appendSlice(a, "1]}");
+    var metrics: [2]NumericMetric = @splat(.{});
+    for (0..32) |_| {
+        var row = std.heap.FixedBufferAllocator.init(&storage);
+        try std.testing.expect(try batch.project(&filters, row.allocator(), "key", doc.items) == null);
+        try std.testing.expectEqual(0, batch.used);
+        for (&metrics, requests) |*metric, request| try metric.add(a, request.field, doc.items);
+    }
+    try std.testing.expectEqual(@as(f64, 32), metrics[0].sum);
+    try std.testing.expectEqual(@as(f64, 32 * 4096), metrics[1].sum);
 }

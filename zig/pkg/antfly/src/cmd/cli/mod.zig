@@ -158,8 +158,9 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     \\  --fields <names>                  Comma-separated response fields
     \\  --aggregations <json>             Named aggregations (`from` names a relation)
     \\  --pruner <json>                   Result pruner configuration
-    \\  --limit <n>                       Result limit
+    \\  --limit <n>                       Result limit (0 for aggregation-only queries)
     \\  --offset <n>                      Result offset
+    \\  --explain --analyze              Execute and include the plan and runtime statistics in profile
     \\  --wait-ready-ms <n>               Wait for this query to serve within n milliseconds
     \\
     \\  Older spellings stay accepted through v0.4 but cannot mix with the above:

@@ -83,7 +83,6 @@ def test_public_metadata_catalog_dispatch(
 ):
     """Drive DDL through metadata's public listener and read it on a data server."""
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     # Every voter must expose the same application contract, even when
     # only one of them currently owns background maintenance.
     contracts = []
@@ -229,7 +228,6 @@ def test_public_metadata_catalog_dispatch(
 def test_catalog_reopens_after_admin_listener_conflict(three_by_three_backup_cluster):
     """A failed public bind must leave the same peer, roots and journal usable."""
     cluster = three_by_three_backup_cluster
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         before = backups._create_cluster_table_when_admitted(
             cluster, session, "before_bind_failure", {"num_shards": 1}
@@ -501,7 +499,6 @@ def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
 ):
     cluster = three_by_three_backup_cluster
     table = "windowed_batch_recovery"
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
@@ -595,7 +592,6 @@ def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
 def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "large_batch_recovery"
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1}
@@ -807,7 +803,6 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
     cluster = three_by_three_backup_cluster
     table = "replication_recovery"
     survivors = (1, 2)
-    cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
@@ -923,14 +918,14 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         )
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
     three_by_three_backup_cluster, record_property
 ):
     _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=0)
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_rolling_restarts_replay_index_backlog(
     three_by_three_backup_cluster, record_property
 ):

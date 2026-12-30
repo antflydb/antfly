@@ -15,6 +15,9 @@
 
 //! Compiled owner of the distributed runtime entry points.
 
+const options = @import("build_options");
+pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
+pub const statement_test_faults = @hasDecl(options, "statement_test_faults") and options.statement_test_faults;
 pub const antfly_sources = @import("source_owner_control.zig");
 
 /// Inline compatibility owner; native builds select the separate control root.

@@ -58,6 +58,71 @@ factory captures policy, wait context, and telemetry pointers; copying a binding
 preserves its configuration snapshot without an allocation or mutable global
 policy. Semantic equality belongs to the adapter.
 
+## Client retries and promotion
+
+[Mutation admission](statement-visibility.md#mutation-admission-and-execution)
+distinguishes the client key from the ordered apply cursor, replication LSN
+and index watermark. Local storage owns the receipt. A keyed write stores
+the original digest in the primary batch with its postimages and required
+outbox entries. A keyed admission remains exclusive through group durability.
+An unkeyed write keeps its existing payload and batching behavior.
+
+The log carries the original client identity alongside the expanded rows.
+An old reader that ignores unknown fields must reject the versioned
+envelope. A standby installs the receipt and its LSN with the row effects.
+Redelivery of the same identity at another log position consumes the new
+position without overwriting later edits. A different payload cannot
+reuse that identity. A synchronous write still owes any unfulfilled
+replication acknowledgement even if the primary can already read its row.
+
+A synchronous outbox entry (`AHO2`) records the minimum receiver progress,
+required count and eligible voter selection at admission. Recovery must
+use the same electorate and at least the original count and progress
+level. A receive acknowledgement cannot discharge an apply requirement.
+Changing the publisher or weakening its policy after a restart leaves
+the obligation pending. Existing `AHO1` entries remain readable and have
+no encoded minimum. The receipt identifies which effects ran. The outbox
+determines which acknowledgements are still owed.
+
+A synchronous publisher links its local client marker to the original
+batch and optional replay outbox keys atomically with the document. A
+single storage read checks the marker and both keys. A completed request
+therefore remains independently replayable when a later request cannot
+obtain acknowledgement. Pending records still require ordered recovery.
+Old markers without links use the conservative queue drain. The link
+stays private to the publishing owner. It changes neither the replicated
+effects nor the result returned by the owner API. A reader that only
+recognizes the original fixed-size marker rejects an extended value.
+
+Compiled owners receive a copy of the publisher and the pinned role gate
+alongside the physical owner configuration. Storage commits the mutation,
+its original receipt and required outgoing records together. A second
+host callback must never append those records. Inbound replication advances
+the applied LSN without publishing the same row back to its source.
+
+The public write path checks the current credential, physical table grant
+and owner before probing a receipt. A match returns its original outcome
+before evaluating present-day schema checks, defaults or triggers. Only
+an explicit miss on a primary accepting new writes permits preparation.
+The ordered storage operation still checks the key atomically with the
+mutation, so concurrent misses cannot apply twice. An unavailable owner
+or ambiguous lookup never becomes a fresh write.
+
+A role change fences the former primary and checks the promoted prefix.
+If the standby received the mutation and receipt, retry returns the stored
+outcome even if a graph constraint became active or replay still lags.
+When a promoted primary has no synchronous peer, the authenticated document
+route can look up a previously committed key. That operation cannot create
+an intent, claim, row or new log position. It returns a conflict for a
+different payload and the normal HA rejection for an unknown key. Revoked
+principals and fenced primaries cannot redeem a receipt.
+
+A minimum-revision read must independently satisfy its requested floor.
+An asynchronous promotion across a missing suffix may lose a committed
+write and its receipt. No local retry protocol can reconstruct that missing
+suffix. Keep the failover loss signal, slot ownership and epoch fences
+under the replication controller.
+
 ## Commit and recovery ordering
 
 Fail-closed preflight still runs under the publication lock before local commit.

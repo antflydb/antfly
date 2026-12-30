@@ -66,3 +66,20 @@ test "threaded connector accepts already-connected completion" {
     try std.testing.expect(connector.classifyConnectErrno(.AGAIN) == null);
     try std.testing.expectError(error.WouldBlock, connector.connectError(.AGAIN));
 }
+
+test "threaded connector retries only transient local address failure before sending" {
+    const Fixture = struct {
+        threadlocal var attempts: usize = 0;
+        fn dial(_: std.Io, _: *const std.Io.net.IpAddress, _: std.Io.net.IpAddress.ConnectOptions, _: ?std.Io.Clock.Timestamp) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+            attempts += 1;
+            return if (attempts == 1) error.AddressUnavailable else error.ConnectionRefused;
+        }
+    };
+    var address: std.Io.net.IpAddress = undefined;
+    Fixture.attempts = 0;
+    try std.testing.expectError(error.ConnectionRefused, connector.connectWithLocalBackoff(std.testing.io, &address, .{ .mode = .stream }, Fixture.dial));
+    try std.testing.expectEqual(@as(usize, 2), Fixture.attempts);
+    Fixture.attempts = 0;
+    try std.testing.expectError(error.AddressUnavailable, connector.connectWithLocalBackoff(std.testing.io, &address, .{ .mode = .stream, .timeout = .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } } }, Fixture.dial));
+    try std.testing.expectEqual(@as(usize, 1), Fixture.attempts);
+}

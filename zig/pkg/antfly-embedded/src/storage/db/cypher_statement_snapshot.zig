@@ -91,8 +91,8 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             stage = "capture";
             var readonly: ReadDB = if (comptime durable) physical: {
                 var cut: @import("native_query_cut.zig").Request = .{ .id = &copied.cut_id, .table_id = copied.table_id, .expires_ms = copied.expires_ms, .create = true, .indexes = copied.indexes };
-                errdefer db.releaseStatementQueryCut(cut);
                 try db.captureQueryCutAtStatementFence(cut, fence, cancellation);
+                errdefer db.releaseStatementQueryCut(cut);
                 cut.create = false;
                 stage = "open";
                 break :physical try db.openQueryCut(cut, cancellation);

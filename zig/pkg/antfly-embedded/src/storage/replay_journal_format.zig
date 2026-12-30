@@ -31,7 +31,7 @@ const std = @import("std");
 const internal_keys = @import("internal_keys.zig");
 
 /// `next_sequence`'s key in the base layout.
-pub const legacy_next_sequence_key = [3]u8{ internal_keys.replay_namespace, 0xff, 0x02 };
+pub const legacy_next_sequence_key = internal_keys.globalReplayPrefix(.legacy_next_sequence);
 
 pub const State = enum {
     /// No journal yet: the first append initializes and stamps it.

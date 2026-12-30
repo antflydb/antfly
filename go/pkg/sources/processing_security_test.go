@@ -53,11 +53,28 @@ func TestTranscriptionPresetUsesNativeTimedUnits(t *testing.T) {
 	require.Equal(t, "document_extraction", producer["type"])
 	config := producer["config"].(map[string]any)
 	require.Equal(t, "explicit_only", config["route_preset"])
+	require.Equal(t, map[string]any{"version_field": "content.resource.version", "content_type_field": "content.resource.mime_type"}, config["source"])
 	require.Equal(t, "whisper-1", config["transcription"].(map[string]any)["transcriber"].(map[string]any)["model"])
 	require.Equal(t, "provenance", preview.Stream.LocationField)
 	raw, err := BuildSearchQuery(Binding{SearchVersion: 2, Streams: []SearchStream{preview.Stream}, Filter: SourceFilter(testSourceID)}, SearchRequest{Stream: "speech", Mode: "full_text", Text: "launch"})
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"fields":["text","provenance"]`)
+}
+func TestExtractionResourceReceiptBindings(t *testing.T) {
+	input := map[string]any{"route_preset": "explicit_only"}
+	preview, err := PreviewProcessing(management.ProcessingPreset{Name: "pdf", Kind: "extract", ProducerConfig: input})
+	require.NoError(t, err)
+	unit := preview.Processing.Indexes[0].Config["enrichments"].([]any)[0].(map[string]any)
+	config := unit["producer"].(map[string]any)["config"].(map[string]any)
+	require.Equal(t, map[string]any{"version_field": "content.resource.version", "content_type_field": "content.resource.mime_type"}, config["source"])
+	require.NotContains(t, input, "source")
+	custom := map[string]any{"source": map[string]any{"etag_field": "my_etag"}}
+	require.Equal(t, custom, extractionResourceConfig("resource", custom))
+	legacy := map[string]any{"version_field": "rev"}
+	require.Equal(t, map[string]any{"content_type_field": "audio.mime_type"}, extractionResourceConfig("audio", legacy)["source"])
+	require.NotContains(t, legacy, "source")
+	literals := map[string]any{"version": "release-1", "content_type": "application/pdf"}
+	require.Equal(t, literals, extractionResourceConfig("pdf", literals))
 }
 func TestStandaloneProcessingOmissionPreservesAndEmptyClears(t *testing.T) {
 	s, _, _ := serviceFixture(t)
@@ -103,4 +120,5 @@ func TestTranscriptionBuildersRejectMisleadingOutputProjection(t *testing.T) {
 	require.Equal(t, "text", stream.Field)
 	unit := plan.Indexes[0].Config["enrichments"].([]any)[0].(map[string]any)
 	require.Equal(t, "document_extraction", unit["producer"].(map[string]any)["type"])
+	require.NotContains(t, unit["producer"].(map[string]any)["config"], "source")
 }

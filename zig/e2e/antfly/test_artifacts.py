@@ -4385,7 +4385,7 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
         sync_level="full_index",
     )
 
-    def query(predicate, allow_scan=False):
+    def query(predicate, allow_scan=False, **options):
         return stateful_api.post(
             f"{path}/query",
             {
@@ -4395,6 +4395,7 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
                 "hierarchy": {"ancestors": {"source": {"fields": ["filename"]}}},
                 "fields": ["unit_id", "text"],
                 "limit": 4,
+                **options,
             },
         )["responses"][0]
 
@@ -4459,22 +4460,64 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             == original
         )
 
-    # The primary snapshot can still be catching up after the text index
-    # becomes queryable. Only retry the server's transient responses.
-    parent = wait_until(
-        lambda: stateful_api.post(
-            path + "/query",
-            {
+    predicate = {"match": "PAGE", "field": "text"}
+    ordered = {"order_by": [{"field": "_id"}], "profile": True}
+    if stateful_api.uses_stateful_raft:
+        from test_hourly_statement import statement_read_time
+
+        live = query(predicate, **ordered)
+        statement_read_time(live, 1, "published")
+        assert live["live_read"] and not live.get("remote_snapshot")
+        assert len(live["hits"]["hits"]) == 2
+        for hit in live["hits"]["hits"]:
+            source = hit["hierarchy"]["ancestors"]["source"]
+            assert source == {"id": "parent", "document": {"filename": "two.pdf"}}
+        for parent_id, expected in (("parent", 2), ("missing", 0)):
+            filtered = query(
+                predicate, filter_query={"doc_id": {"ids": [parent_id]}}, **ordered
+            )
+            statement_read_time(filtered, 1, "published")
+            assert len(filtered["hits"]["hits"]) == expected
+            assert filtered["hits"]["total"] == {"value": expected, "relation": "exact"}
+
+    # Capture a full cut. The same token must also support literal hints,
+    # source predicates and indexed page queries on the original generation.
+    def capture():
+        result = requests.post(
+            stateful_api.url + path + "/query",
+            headers={"Prefer": "retained-snapshot"},
+            json={
                 "query": {"match_all": {}},
                 "fields": ["filename"],
                 "limit": 1,
                 "order_by": [{"field": "_id"}],
             },
-        )["responses"][0],
-        timeout_s=30,
-    )
-    assert parent is not None
+            timeout=30,
+        )
+        result.raise_for_status()
+        return result.json()["responses"][0]
+
+    parent = wait_until(capture, timeout_s=30)
+    assert parent is not None and not parent.get("live_read")
     snapshot = parent["remote_snapshot"]
+    if stateful_api.uses_stateful_raft:
+        assert snapshot.startswith("native2:")
+        retained = query(predicate, remote_snapshot=snapshot, **ordered)
+        assert retained["remote_snapshot"] == snapshot
+
+        def identities(response):
+            return [
+                (hit["_id"], hit["_sort"], hit["_source"])
+                for hit in response["hits"]["hits"]
+            ]
+
+        assert identities(retained) == identities(live)
+        cursor = retained["hits"]["hits"][0]["_sort"]
+        after = query(
+            predicate, remote_snapshot=snapshot, search_after=cursor, **ordered
+        )
+        assert after["remote_snapshot"] == snapshot
+        assert identities(after) == identities(live)[1:]
 
     def members(hint=None, predicate=None):
         children = {

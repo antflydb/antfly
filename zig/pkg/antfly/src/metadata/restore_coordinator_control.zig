@@ -113,6 +113,10 @@ fn applyInner(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, 
     action.* = command.value.action;
     if (compact and !staging.Command.isProgressOnly(command.value.action)) return error.InvalidRestoreStaging;
     stage.* = .admission;
+    if (command.value.action == .reserve) {
+        const plan = command.value.plan orelse return error.InvalidRestoreStaging;
+        try plan.requireDistributedTimelines(alloc);
+    }
     if (@hasDecl(@TypeOf(svc.*), "prepareRestoreChange")) try svc.prepareRestoreChange(request);
     stage.* = .decoder;
     try metadata_service.ensureQueryPopulationDecoderWithContext(svc, command_json, request);

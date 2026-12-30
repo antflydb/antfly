@@ -166,7 +166,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries, compacted_history_range, learner_snapshot_chunk, sealed_history_prefix, capability_read_probe };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required, maintenance_probe, voter_history_range, voter_history_entries, compacted_history_range, learner_snapshot_chunk, sealed_history_prefix, capability_read_probe, statement_probe, statement_capability };
         /// Handoff info is independent of the requested slot. This request
         /// index opts into a reply that can report the compaction boundary.
         pub const handoff_compaction_probe_index = 2;
@@ -305,10 +305,12 @@ pub fn Protocol(comptime voters: usize) type {
             /// A read bound conditional on live application capabilities.
             /// Keep this tag distinct so an old receiver cannot acknowledge it.
             capability_read_probe: struct { nonce: [32]u8, required: u64 },
+            statement_probe: [32]u8,
+            statement_capability: u16,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range, .compacted_history_range, .learner_snapshot_chunk, .sealed_history_prefix, .capability_read_probe => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk, .maintenance_probe, .voter_history_range, .compacted_history_range, .learner_snapshot_chunk, .sealed_history_prefix, .capability_read_probe, .statement_probe => true,
                     else => false,
                 };
             }
@@ -340,9 +342,9 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .vote => vote_payload_size,
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
-                .fetch, .read_probe, .decoder_probe, .successor_plan_probe, .maintenance_probe => 32,
+                .fetch, .read_probe, .decoder_probe, .successor_plan_probe, .maintenance_probe, .statement_probe => 32,
                 .capability_read_probe => 40,
-                .decoder_version => 2,
+                .decoder_version, .statement_capability => 2,
                 .handoff_snapshot => 4,
                 .handoff_image => |bytes| bytes.len,
                 .handoff_snapshot_chunk, .voter_snapshot_chunk, .learner_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
@@ -392,13 +394,13 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .learn, .learned, .content => |c| try content(&w, c),
                 .fetch => |value| try w.writeInt(u256, value, .big),
-                .read_probe, .decoder_probe, .successor_plan_probe, .maintenance_probe => |nonce| try w.writeAll(&nonce),
+                .read_probe, .decoder_probe, .successor_plan_probe, .maintenance_probe, .statement_probe => |nonce| try w.writeAll(&nonce),
                 .capability_read_probe => |probe| {
                     if (probe.required == 0) return error.InvalidFrame;
                     try w.writeAll(&probe.nonce);
                     try w.writeInt(u64, probe.required, .little);
                 },
-                .decoder_version => |version| try w.writeInt(u16, version, .little),
+                .decoder_version, .statement_capability => |version| try w.writeInt(u16, version, .little),
                 .handoff_snapshot => |limit| {
                     if (limit == 0) return error.InvalidFrame;
                     try w.writeInt(u32, limit, .little);
@@ -591,6 +593,8 @@ pub fn Protocol(comptime voters: usize) type {
                 .decoder_probe => .{ .decoder_probe = (try r.take(32)).* },
                 .maintenance_probe => .{ .maintenance_probe = (try r.take(32)).* },
                 .decoder_version => .{ .decoder_version = try r.int(u16) },
+                .statement_probe => .{ .statement_probe = (try r.take(32)).* },
+                .statement_capability => .{ .statement_capability = try r.int(u16) },
                 .successor_plan_probe => .{ .successor_plan_probe = (try r.take(32)).* },
                 .capability_read_probe => blk: {
                     const nonce = (try r.take(32)).*;
@@ -692,6 +696,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .fetch => |v| response.message == .missing or (response.message == .content and response.message.content.value == v),
                 .read_probe, .capability_read_probe => response.message == .read_bound,
                 .decoder_probe, .maintenance_probe => response.message == .decoder_version,
+                .statement_probe => response.message == .statement_capability,
                 .successor_plan_probe => response.message == .ack,
                 .handoff_info => response.message == .history_bound,
                 .sealed_history_prefix => response.message == .history_bound and response.message.history_bound.index == req.slot.index,
@@ -824,6 +829,40 @@ test "read quorum replies are bound to the fresh challenge" {
     const fresh = try W.encode(std.testing.allocator, &key, 512, req);
     defer std.testing.allocator.free(fresh);
     try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(req, try W.tag(fresh), decoded));
+}
+
+test "statement probes preserve the tenant capability wire tag" {
+    const W = Protocol(3);
+    try std.testing.expectEqual(44, @backingInt(W.Kind.capability_read_probe));
+    try std.testing.expectEqual(45, @backingInt(W.Kind.statement_probe));
+    try std.testing.expectEqual(46, @backingInt(W.Kind.statement_capability));
+}
+
+test "statement version replies require their own fresh probe" {
+    const W = Protocol(3);
+    const key: [32]u8 = @splat(41);
+    const a = std.testing.allocator;
+    var probe: W.Frame = .{
+        .from = 18,
+        .to = 21,
+        .slot = .{ .group = 7, .configuration = 3, .index = 1 },
+        .message = .{ .statement_probe = @splat(11) },
+    };
+    const request = try W.encode(a, &key, 512, probe);
+    defer a.free(request);
+    try std.testing.expectEqualDeep(probe, try W.decode(&key, 512, request));
+    var ack: W.Frame = .{ .from = 21, .to = 18, .slot = probe.slot, .correlation = try W.tag(request), .message = .{ .statement_capability = 83 } };
+    const bytes = try W.encode(a, &key, 512, ack);
+    defer a.free(bytes);
+    const decoded = try W.decode(&key, 512, bytes);
+    try std.testing.expectEqualDeep(ack, decoded);
+    try W.verifyResponse(probe, try W.tag(request), decoded);
+    ack.message = .{ .decoder_version = 83 };
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(probe, try W.tag(request), ack));
+    probe.message.statement_probe[0] += 1;
+    const next = try W.encode(a, &key, 512, probe);
+    defer a.free(next);
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(probe, try W.tag(next), decoded));
 }
 
 test "handoff history bounds preserve legacy layouts and authenticate compaction" {

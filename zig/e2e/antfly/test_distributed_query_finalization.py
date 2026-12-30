@@ -15,9 +15,8 @@
 
 """Coordinator-side result transforms on distributed tables.
 
-A one-shard table on a metadata + data cluster takes a single-group fast path.
-Reranking and pruning must still apply there, exactly as they do when the
-coordinator merges two shards.
+One and two shard tables use the same statement owner. Capture one proof per
+shard and finish scoring before applying the caller's field mask and offset.
 """
 
 from __future__ import annotations
@@ -26,7 +25,9 @@ import time
 
 import pytest
 import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD
 from helpers import wait_until
+from test_hourly_statement import statement_read_time
 from test_backup_restore import (
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
@@ -40,9 +41,32 @@ shared_snapshot_backends = _replication_backends(shared_document_artifacts=True)
 QUERY = {"full_text_search": {"query": "text:Lovelace"}, "limit": 2, "fields": ["text"]}
 
 
-def _query(api_url: str, table: str, body: dict) -> dict:
-    response = requests.post(f"{api_url}/tables/{table}/query", json=body, timeout=30)
-    response.raise_for_status()
+def _query(
+    api_url: str,
+    table: str,
+    body: dict,
+    *,
+    retain: bool = False,
+    allow_rebuilding: bool = False,
+    auth: tuple[str, str] | None = None,
+) -> dict:
+    response = requests.post(
+        f"{api_url}/tables/{table}/query",
+        json=body,
+        auth=auth,
+        headers={"Prefer": "retained-snapshot"} if retain else {},
+        timeout=30,
+    )
+    if allow_rebuilding and response.status_code == 503:
+        pending = response.json()
+        if (
+            isinstance(pending, dict)
+            and pending.get("code") == "index_rebuilding"
+            and pending.get("retryable") is True
+        ):
+            # Only the two readiness probes use wait_until's HTTP retry policy.
+            response.raise_for_status()
+    assert response.status_code == 200, response.text[:512]
     return response.json()["responses"][0]
 
 
@@ -65,8 +89,8 @@ def _table_with_two_hits(cluster, num_shards: int) -> str:
             session,
             table,
             inserts={
-                "doc-alpha": {"text": "alpha Ada Lovelace"},
-                "doc-beta": {"text": "beta Ada Lovelace"},
+                "doc-alpha": {"text": "alpha Ada Lovelace", "amount": 2},
+                "doc-beta": {"text": "beta Ada Lovelace", "amount": 5},
             },
         )
     assert wait_until(
@@ -107,9 +131,12 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         alias: {"title": "triangularkey"},
     }
     with requests.Session() as session:
-        _batch_cluster_docs_when_writable(
+        receipt = _batch_cluster_docs_when_writable(
             cluster, session, table, inserts=docs, sync_level="full_index", timeout_s=60
         )
+    if receipt is not None:
+        assert receipt["status"] in ("committed", "committed_pending"), receipt
+        assert receipt["inserted"] == len(docs) and not receipt.get("failure"), receipt
     query = {
         "full_text_index": "full_text_index_v0",
         "full_text_search": {"field": "_all", "match": "triangularkey"},
@@ -117,7 +144,16 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         "fields": ["body", "title"],
         "limit": 3,
     }
-    assert wait_until(lambda: len(_hits(api, table, query)) == 3, timeout_s=30)
+    if receipt is not None and receipt["status"] == "committed":
+        assert len(_hits(api, table, query)) == 3
+    else:
+        # A 202 or an uncertain commit reconciled by primary reads has no
+        # full_index visibility receipt. Observe publication without rewriting.
+        def members_ready():
+            page = _query(api, table, query, allow_rebuilding=True)
+            return len(page["hits"]["hits"]) == 3
+
+        assert wait_until(members_ready, timeout_s=30), cluster.debug_logs()
     # An owner can reject the grouping locally or across the group RPC.
     # Either route must preserve the typed capability error.
     unsupported = {
@@ -173,12 +209,43 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         assert parent["_id"] == "doc"
         assert parent["_source"] == {"tags": visible}
 
+    # A source-only match can have the same external ID as another
+    # document's generated passage. Nested evidence keeps its typed key.
+    source_only = {
+        **query,
+        "full_text_search": {"field": "title", "match": "triangularkey"},
+        "fields": ["title"],
+        "hierarchy": {
+            "group_by": {
+                "level": "source",
+                "matches": {"limit": 1, "fields": ["title"]},
+            }
+        },
+    }
+    literal = _query(api, table, source_only)
+    (parent,) = literal["hits"]["hits"]
+    assert parent["_id"] == alias
+    (child,) = parent["hierarchy"]["matches"]
+    assert child["_id"] == alias
+    assert child["_source"] == docs[alias]
+    assert not child.get("hierarchy", {}).get("parent_doc_key")
+
     ordered = {**query, "order_by": [{"field": "_id"}]}
+    live = _query(api, table, {**ordered, "profile": True})
+    statement_read_time(live, 3, "published")
+    assert live["live_read"] and not live.get("remote_snapshot")
     # Snapshot capture can report a retryable index_rebuilding while the
     # last replica catches up. Replay every page on the first ready snapshot.
-    response = wait_until(lambda: _query(api, table, ordered), timeout_s=30)
-    assert response is not None
+    response = wait_until(
+        lambda: _query(api, table, ordered, retain=True, allow_rebuilding=True),
+        timeout_s=30,
+    )
+    assert response is not None, cluster.debug_logs()
     expected = response["hits"]["hits"]
+    assert [h["_sort"] for h in live["hits"]["hits"]] == [h["_sort"] for h in expected]
+    assert [h["_source"] for h in live["hits"]["hits"]] == [
+        h["_source"] for h in expected
+    ]
     assert [h["_id"] for h in expected] == [alias, alias, "doc"]
     assert expected[0]["_source"] == docs[alias]
     assert expected[1]["hierarchy"]["parent_doc_key"] == "doc"
@@ -224,23 +291,35 @@ def test_distributed_query_applies_reranker(
     cluster = three_by_three_backup_cluster
     distributed_api_url = cluster.data_api_urls[0]
     table = _table_with_two_hits(cluster, num_shards)
-    hits = _hits(
-        distributed_api_url,
-        table,
-        {
-            **QUERY,
-            "limit": 2,
-            "reranker": {
-                "provider": "antfly",
-                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
-                "url": inference_reranker,
-                "field": "text",
-            },
+    request = {
+        **QUERY,
+        "profile": True,
+        "limit": 2,
+        "reranker": {
+            "provider": "antfly",
+            "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            "url": inference_reranker,
+            "field": "text",
         },
-    )
+    }
+    page = _query(distributed_api_url, table, request)
+    statement_read_time(page, num_shards, "published")
+    hits = page["hits"]["hits"]
     assert [hit["_id"] for hit in hits] == ["doc-beta", "doc-alpha"]
     assert hits[0]["_score"] == pytest.approx(0.95)
     assert hits[1]["_score"] == pytest.approx(0.6)
+
+    # Scoring still needs text. The caller only receives identity and score.
+    hidden = _query(
+        distributed_api_url,
+        table,
+        {**request, "fields": [], "offset": 1, "limit": 1},
+    )
+    statement_read_time(hidden, num_shards, "published")
+    (hit,) = hidden["hits"]["hits"]
+    assert hit["_id"] == "doc-alpha"
+    assert hit["_score"] == pytest.approx(0.6)
+    assert not hit.get("_source")
 
 
 @shared_snapshot_backends
@@ -249,10 +328,13 @@ def test_distributed_query_applies_pruner(three_by_three_backup_cluster, num_sha
     cluster = three_by_three_backup_cluster
     distributed_api_url = cluster.data_api_urls[0]
     table = _table_with_two_hits(cluster, num_shards)
-    hits = _hits(
-        distributed_api_url, table, {**QUERY, "pruner": {"min_absolute_score": 1.0}}
+    page = _query(
+        distributed_api_url,
+        table,
+        {**QUERY, "profile": True, "pruner": {"min_absolute_score": 1.0}},
     )
-    assert hits == []
+    statement_read_time(page, num_shards, "published")
+    assert page["hits"]["hits"] == []
 
 
 @shared_snapshot_backends
@@ -265,7 +347,36 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
     table = _table_with_two_hits(cluster, num_shards)
     # Stable retrieval order makes the cursor independent of provider scores.
     body = {**QUERY, "order_by": [{"field": "_id"}], "profile": True}
-    initial = _query(distributed_api_url, table, body)
+    live = _query(distributed_api_url, table, body)
+    statement_read_time(live, num_shards, "published")
+    assert live["live_read"] and not live.get("remote_snapshot")
+    assert [hit["_sort"] for hit in live["hits"]["hits"]] == [
+        ["doc-alpha"],
+        ["doc-beta"],
+    ]
+    for cursor in ("search_after", "search_before"):
+        rejected = requests.post(
+            f"{distributed_api_url}/tables/{table}/query",
+            json={**body, cursor: ["doc-alpha"]},
+            timeout=30,
+        )
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["error"] == "retained_query_snapshot_unavailable"
+
+    initial = _query(
+        distributed_api_url,
+        table,
+        {
+            **body,
+            "aggregations": {
+                "page": {"type": "sum", "field": "amount", "from": "$hits"}
+            },
+        },
+        retain=True,
+    )
+    assert initial["aggregations"]["page"]["value"] == 7
+    assert all("amount" not in hit["_source"] for hit in initial["hits"]["hits"])
+    assert not initial.get("live_read")
     assert initial["profile"]["shards"]["total"] == num_shards
     token = initial["remote_snapshot"]
     assert token.startswith("native2:")
@@ -275,6 +386,41 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
         "url": inference_reranker,
         "field": "text",
     }
+    # Full-match statistics and the returned page are different domains.
+    # A reranker's explicit candidate bound applies only to the latter.
+    metrics = {
+        "total": {"type": "sum", "field": "amount"},
+        "page": {"type": "sum", "field": "amount", "from": "$hits"},
+    }
+    narrow_request = {
+        **body,
+        "limit": 1,
+        "fields": [],
+        "reranker": {**reranker, "candidate_count": 1},
+        "aggregations": metrics,
+    }
+    for retain, snapshot in (
+        (False, {}),
+        (True, {}),
+        (False, {"remote_snapshot": token}),
+    ):
+        narrow = _query(
+            distributed_api_url,
+            table,
+            {**narrow_request, **snapshot},
+            retain=retain,
+        )
+        if retain or snapshot:
+            assert narrow["remote_snapshot"].startswith("native2:")
+            if snapshot:
+                assert narrow["remote_snapshot"] == token
+        else:
+            statement_read_time(narrow, num_shards, "published")
+            assert narrow["live_read"] and not narrow.get("remote_snapshot")
+        assert narrow["aggregations"]["total"]["value"] == 7
+        assert narrow["aggregations"]["page"]["value"] == 2
+        assert [hit["_id"] for hit in narrow["hits"]["hits"]] == ["doc-alpha"]
+        assert not narrow["hits"]["hits"][0].get("_source")
     for snapshot in ({}, {"remote_snapshot": token}):
         result = _query(
             distributed_api_url,
@@ -282,6 +428,9 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
             {**body, **snapshot, "limit": 2, "reranker": reranker},
         )
         assert result["profile"]["shards"]["total"] == num_shards
+        if not snapshot:
+            statement_read_time(result, num_shards, "published")
+            assert result["live_read"] and not result.get("remote_snapshot")
         reranked = result["hits"]["hits"]
         assert [hit["_id"] for hit in reranked] == ["doc-beta", "doc-alpha"]
         assert [hit["_score"] for hit in reranked] == pytest.approx([0.95, 0.6])
@@ -329,3 +478,458 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
             )
             == []
         )
+
+    # A finalized result must hydrate from the same cut that supplied its
+    # candidates. Make both an old and a new version match the text query.
+    def rows(hits):
+        return [(hit["_id"], hit["_source"]["text"]) for hit in hits]
+
+    original = [
+        ("doc-alpha", "alpha Ada Lovelace"),
+        ("doc-beta", "beta Ada Lovelace"),
+    ]
+    updated = [
+        ("doc-alpha", "changed Ada Lovelace"),
+        ("doc-gamma", "new Ada Lovelace"),
+    ]
+    assert rows(live["hits"]["hits"]) == rows(initial["hits"]["hits"]) == original
+    response = requests.post(
+        f"{distributed_api_url}/tables/{table}/batch",
+        json={
+            "inserts": {key: {"text": value} for key, value in updated},
+            "deletes": ["doc-beta"],
+        },
+        timeout=30,
+    )
+    assert response.status_code == 201, response.text
+
+    # wait_until retries some 503s. After first publication only a whole
+    # older version is allowed while we wait for the new batch to appear.
+    deadline = time.monotonic() + 30
+    while True:
+        fresh = _query(distributed_api_url, table, body)
+        instant = statement_read_time(fresh, num_shards, "published")
+        assert fresh["live_read"] and not fresh.get("remote_snapshot")
+        current = rows(fresh["hits"]["hits"])
+        if current == updated:
+            break
+        assert current == original, current
+        assert time.monotonic() < deadline, "Committed batch never became visible"
+        time.sleep(0.05)
+
+    floor = {
+        "mode": "at_least",
+        "minimum_revision_token": fresh["revision_token"],
+    }
+    bounded = _query(distributed_api_url, table, {**body, "consistency": floor})
+    statement_read_time(bounded, num_shards, "at_least", minimum=instant)
+    assert bounded["live_read"] and not bounded.get("remote_snapshot")
+    assert rows(bounded["hits"]["hits"]) == updated
+
+    snapshot = {**body, "remote_snapshot": token}
+    restored = _query(
+        distributed_api_url, table, {**snapshot, "consistency": {"mode": "snapshot"}}
+    )
+    assert restored["remote_snapshot"] == token and not restored.get("live_read")
+    assert rows(restored["hits"]["hits"]) == original
+    assert (
+        rows(
+            _hits(
+                distributed_api_url, table, {**snapshot, "search_before": ["doc-beta"]}
+            )
+        )
+        == original[:1]
+    )
+    replay = {**snapshot, "reranker": reranker}
+    assert rows(_hits(distributed_api_url, table, replay)) == original[::-1]
+    # A remote carrier must keep text for coordinator reranking without
+    # including the hidden field in the final public projection.
+    for endpoint in cluster.data_api_urls:
+        # The original sum spans both documents. The current population
+        # no longer has amounts and the single returned row contributes 5.
+        page = _query(
+            endpoint,
+            table,
+            {
+                **snapshot,
+                "reranker": {**reranker, "candidate_count": 2},
+                "fields": [],
+                "limit": 1,
+                "aggregations": {
+                    "total": {"type": "sum", "field": "amount"},
+                    "page": {"type": "sum", "field": "amount", "from": "$hits"},
+                    "window": {"type": "sum", "field": "amount", "from": "$candidates"},
+                    "fused": {"type": "sum", "field": "amount", "from": "$fused"},
+                },
+            },
+        )
+        assert page["remote_snapshot"] == token
+        assert len(page["hits"]["hits"]) == 1
+        assert not page["hits"]["hits"][0].get("_source")
+        assert page["hits"]["hits"][0]["_id"] == "doc-beta"
+        assert page["aggregations"]["total"]["value"] == 7
+        assert page["aggregations"]["page"]["value"] == 5
+        assert page["aggregations"]["window"]["value"] == 7
+        assert page["aggregations"]["fused"]["value"] == 7
+        first = _query(
+            endpoint,
+            table,
+            {**snapshot, "limit": 1, "fields": [], "aggregations": metrics},
+        )
+        assert first["remote_snapshot"] == token
+        assert first["aggregations"]["total"]["value"] == 7
+        assert first["aggregations"]["page"]["value"] == 2
+        assert not first["hits"]["hits"][0].get("_source")
+        # A page-only metric also needs the private source without a model.
+        tail = _query(
+            endpoint,
+            table,
+            {
+                **snapshot,
+                "fields": [],
+                "search_after": ["doc-alpha"],
+                "aggregations": {
+                    "page": {"type": "sum", "field": "amount", "from": "$hits"}
+                },
+            },
+        )
+        assert tail["remote_snapshot"] == token
+        assert tail["aggregations"]["page"]["value"] == 5
+        assert not tail["hits"]["hits"][0].get("_source")
+        # The page itself is a complete population here. Private aggregate
+        # inputs are needed even when no reranker asks for the documents.
+        plain = _query(
+            endpoint,
+            table,
+            {
+                **snapshot,
+                "fields": [],
+                "limit": 2,
+                "aggregations": {"total": {"type": "sum", "field": "amount"}},
+            },
+        )
+        assert plain["remote_snapshot"] == token
+        assert plain["aggregations"]["total"]["value"] == 7
+        assert len(plain["hits"]["hits"]) == 2
+        assert all(not hit.get("_source") for hit in plain["hits"]["hits"])
+        hidden = _hits(endpoint, table, {**replay, "fields": []})
+        assert [hit["_id"] for hit in hidden] == ["doc-beta", "doc-alpha"]
+        assert [hit["_score"] for hit in hidden] == pytest.approx([0.95, 0.6])
+        assert all(not hit.get("_source") for hit in hidden)
+        masked = _hits(endpoint, table, {**replay, "fields": ["nonexistent"]})
+        assert [hit["_score"] for hit in masked] == pytest.approx([0.95, 0.6])
+        assert all(not hit.get("_source") for hit in masked)
+    assert (
+        rows(
+            _hits(distributed_api_url, table, {**replay, "search_after": ["doc-alpha"]})
+        )
+        == original[1:]
+    )
+
+
+@shared_snapshot_backends
+def test_distributed_sorted_first_page_uses_typed_statement_window(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = f"ordered_{time.time_ns()}"
+    api = cluster.data_api_urls[0]
+    schema = {
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "x-antfly-field": {"type": "text"}},
+                        "rank": {
+                            "type": "number",
+                            "x-antfly-field": {"type": "number", "sortable": True},
+                        },
+                    },
+                }
+            }
+        },
+    }
+    # The two ranges tie on rank. Each must contribute its offset + limit
+    # prefix, including the implicit ID tiebreaker, before applying the offset.
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 2, "schema": schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={
+                "a": {"text": "alpha Lovelace", "rank": 10},
+                "b": {"text": "beta Lovelace", "rank": 2},
+                "Ö": {"text": "omega Lovelace", "rank": 2},
+                "愛": {"text": "delta Lovelace", "rank": 20},
+            },
+            sync_level="full_index",
+        )
+
+    window = {
+        "order_by": [{"field": "rank"}],
+        "fields": ["text"],
+        "offset": 1,
+        "limit": 2,
+        "profile": True,
+    }
+
+    def rows(result):
+        return [
+            (hit["_id"], hit["_sort"], hit["_source"]) for hit in result["hits"]["hits"]
+        ]
+
+    original = [
+        ("b", [2, "b"], {"text": "beta Lovelace"}),
+        ("Ö", [2, "Ö"], {"text": "omega Lovelace"}),
+        ("a", [10, "a"], {"text": "alpha Lovelace"}),
+        ("愛", [20, "愛"], {"text": "delta Lovelace"}),
+    ]
+    for predicate in ({"query": {"match_all": {}}}, QUERY):
+        page = _query(api, table, {**predicate, **window})
+        statement_read_time(page, 2, "published")
+        assert page["live_read"] and not page.get("remote_snapshot")
+        assert rows(page) == original[1:3]
+
+    # Both complete-domain and page metrics must see private rank values.
+    # A hidden field must not force a second read or a retained cursor.
+    for predicate, field, prefix, subtotal in (
+        ({"query": {"match_all": {}}}, "_id", ["a", "b"], 12),
+        (QUERY, "rank", ["b", "Ö"], 4),
+    ):
+        reduced = _query(
+            api,
+            table,
+            {
+                **predicate,
+                "order_by": [{"field": field}],
+                "profile": True,
+                "limit": 2,
+                "fields": [],
+                "aggregations": {
+                    "total": {"type": "sum", "field": "rank"},
+                    "page": {"type": "sum", "field": "rank", "from": "$hits"},
+                },
+            },
+        )
+        statement_read_time(reduced, 2, "published")
+        assert reduced["live_read"] and not reduced.get("remote_snapshot")
+        hits = reduced["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == prefix
+        assert all(not hit.get("_source") for hit in hits)
+        assert reduced["aggregations"]["total"]["value"] == 34
+        assert reduced["aggregations"]["page"]["value"] == subtotal
+
+    by_id = {"query": {"doc_id": {"ids": ["a", "b", "missing"]}}}
+    page = _query(api, table, {**window, **by_id, "offset": 0})
+    statement_read_time(page, 2, "published")
+    assert rows(page) == [original[0], original[2]]
+
+    # Split the tie across shards. A default first page must work even when
+    # the shared object store cannot publish a new retained snapshot.
+    first_page = {**QUERY, **window, "offset": 0, "limit": 1}
+    artifacts = cluster.document_artifacts
+    artifacts.reject_artifact_uploads.set()
+    try:
+        live = _query(api, table, first_page)
+    finally:
+        artifacts.reject_artifact_uploads.clear()
+    statement_read_time(live, 2, "published")
+    assert live["live_read"] and not live.get("remote_snapshot")
+    assert rows(live) == original[:1]
+
+    first = _query(
+        api, table, {**first_page, "consistency": {"mode": "published"}}, retain=True
+    )
+    token = first["remote_snapshot"]
+    assert token.startswith("native2:") and not first.get("live_read")
+    assert rows(first) == original[:1]
+    cursor = first["hits"]["hits"][0]["_sort"]
+
+    # Move both tied rows, delete the next one and add a new match between
+    # the old boundaries. Verify the other coordinator sees the new data.
+    with requests.Session() as session:
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={
+                "Ö": {"text": "replacement Lovelace", "rank": 1},
+                "b": {"text": "moved Lovelace", "rank": 4},
+                "c": {"text": "new Lovelace", "rank": 3},
+            },
+            deletes=("a",),
+            sync_level="full_index",
+        )
+    peer = cluster.data_api_urls[1]
+    updated = [
+        ("Ö", [1, "Ö"], {"text": "replacement Lovelace"}),
+        ("c", [3, "c"], {"text": "new Lovelace"}),
+        ("b", [4, "b"], {"text": "moved Lovelace"}),
+        original[-1],
+    ]
+    deadline = time.monotonic() + 30
+    while True:
+        fresh = _query(peer, table, {**first_page, "limit": 4})
+        statement_read_time(fresh, 2, "published")
+        assert fresh["live_read"] and not fresh.get("remote_snapshot")
+        if rows(fresh) == updated:
+            break
+        assert rows(fresh) == original
+        assert time.monotonic() < deadline, "Committed batch never became visible"
+        time.sleep(0.05)
+
+    pinned = {
+        **first_page,
+        "remote_snapshot": token,
+        "consistency": {"mode": "snapshot"},
+    }
+
+    # Hide only this descriptor in the fixture. A missing snapshot must
+    # fail closed even though the coordinator has a valid live page.
+    digest = token.split(":", 3)[2]
+    with artifacts.lock:
+        (key,) = [k for k in artifacts.objects if k.endswith(f"/{digest}")]
+        descriptor = artifacts.objects.pop(key)
+    try:
+        lost = requests.post(
+            f"{peer}/tables/{table}/query",
+            json={**pinned, "search_after": cursor, "limit": 2},
+            timeout=30,
+        )
+        assert lost.status_code == 409, lost.text
+        assert lost.json()["error"] == "retained_query_snapshot_unavailable"
+    finally:
+        with artifacts.lock:
+            artifacts.objects[key] = descriptor
+
+    def replay(**window_options):
+        result = _query(peer, table, {**pinned, **window_options})
+        assert result["remote_snapshot"] == token and not result.get("live_read")
+        assert result["hits"]["total"]["value"] == len(original)
+        return result
+
+    middle = replay(search_after=cursor, limit=2)
+    assert rows(middle) == original[1:3]
+    hits = middle["hits"]["hits"]
+    assert rows(replay(search_before=hits[0]["_sort"])) == original[:1]
+    tail = replay(search_after=hits[-1]["_sort"], limit=2)
+    assert rows(tail) == original[3:]
+    assert rows(replay(search_after=tail["hits"]["hits"][0]["_sort"])) == []
+    assert rows(replay(limit=4)) == original
+
+
+@_replication_backends(auth_enabled=True, shared_document_artifacts=True)
+def test_distributed_sorted_snapshot_rechecks_reader_grant(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    api, peer = cluster.data_api_urls[:2]
+    table = f"sorted_scope_{time.time_ns()}"
+    reader = ("sorted_reader", "reader")
+    # The test cluster uses process-local Basic accounts. Provision the
+    # same principal at both entry points before moving the request.
+    users = [f"{base}/auth/v1/users/{reader[0]}" for base in cluster.data_urls[:2]]
+    query = {**QUERY, "order_by": [{"field": "_id"}], "profile": True}
+
+    def ids(page):
+        return [hit["_id"] for hit in page["hits"]["hits"]]
+
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, admin, table, {"num_shards": 2})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _batch_cluster_docs_when_writable(
+            cluster,
+            admin,
+            table,
+            inserts={
+                "a": {"text": "first Lovelace", "tier": "gold"},
+                "b": {"text": "hidden Lovelace", "tier": "silver"},
+                "Ö": {"text": "old Lovelace", "tier": "gold"},
+            },
+            sync_level="full_index",
+        )
+        permission = {"resource": table, "resource_type": "table", "type": "read"}
+        for user in users:
+            admin.post(
+                user,
+                json={"password": reader[1], "initial_policies": [permission]},
+                timeout=30,
+            ).raise_for_status()
+            admin.put(
+                f"{user}/row-filters/{table}",
+                json={"term": {"tier": "gold"}},
+                timeout=30,
+            ).raise_for_status()
+
+        live = _query(api, table, query, auth=reader)
+        statement_read_time(live, 2, "published")
+        assert live["live_read"] and not live.get("remote_snapshot")
+        assert ids(live) == ["a", "Ö"]
+        first = _query(api, table, {**query, "limit": 1}, retain=True, auth=reader)
+        token = first["remote_snapshot"]
+        assert token.startswith("native2:") and not first.get("live_read")
+        assert ids(first) == ["a"] and first["hits"]["total"]["value"] == 2
+        replay = {
+            **query,
+            "remote_snapshot": token,
+            "consistency": {"mode": "snapshot"},
+            "search_after": first["hits"]["hits"][0]["_sort"],
+        }
+
+        # A newly visible row sorts between the captured rows. The peer
+        # must use the old values and apply the same reader's current grant.
+        _batch_cluster_docs_when_writable(
+            cluster,
+            admin,
+            table,
+            inserts={"b": {"text": "new Lovelace", "tier": "gold"}},
+            deletes=("Ö",),
+            sync_level="full_index",
+        )
+
+        def current():
+            page = _query(peer, table, query, auth=reader)
+            statement_read_time(page, 2, "published")
+            assert page["live_read"] and not page.get("remote_snapshot")
+            assert page["hits"]["total"]["value"] == 2
+            if ids(page) == ["a", "Ö"]:
+                return False
+            assert ids(page) == ["a", "b"]
+            assert page["hits"]["hits"][1]["_source"] == {"text": "new Lovelace"}
+            return True
+
+        assert wait_until(current, timeout_s=30), cluster.debug_logs()
+        pinned = _query(peer, table, replay, auth=reader)
+        assert pinned["remote_snapshot"] == token and not pinned.get("live_read")
+        assert ids(pinned) == ["Ö"] and pinned["hits"]["total"]["value"] == 2
+        assert pinned["hits"]["hits"][0]["_source"] == {"text": "old Lovelace"}
+
+        for user, endpoint in zip(users, (api, peer), strict=True):
+            removed = admin.delete(
+                f"{user}/permissions",
+                params={"resource": table, "resourceType": "table"},
+                timeout=30,
+            )
+            assert removed.status_code == 204, removed.status_code
+            for body in (query, replay):
+                denied = requests.post(
+                    f"{endpoint}/tables/{table}/query",
+                    json=body,
+                    auth=reader,
+                    timeout=30,
+                )
+                assert denied.status_code == 403, denied.status_code
+                assert "Lovelace" not in denied.text and token not in denied.text

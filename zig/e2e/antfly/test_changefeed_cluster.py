@@ -32,6 +32,7 @@ from test_cdc import (
     _changefeed_call,
     _exercise_changefeed_pressure,
     _exercise_partitioned_changefeed,
+    _published_feed_roster,
     _reconcile_pressure_write,
 )
 from test_graph import _add_taxonomy_to_hosted_table
@@ -90,7 +91,7 @@ def _restart_data_voters(cluster):
         cluster.restart_crashed_node(metadata=False, index=index)
 
 
-@backups.both_replication_backends
+@backups._replication_backends()
 def test_changefeed_starts_on_published_restore(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -101,6 +102,7 @@ def test_changefeed_starts_on_published_restore(
         table, table_id = backups._three_by_three_cluster_backup_restore(
             cluster, session=client
         )
+        groups = _published_feed_roster(client, base, table)
         admitted = _changefeed_call(
             client,
             "POST",
@@ -128,9 +130,10 @@ def test_changefeed_starts_on_published_restore(
             json={"cursor": page.headers["Antfly-Changefeed-Cursor"]},
         )
         _changefeed_call(client, "DELETE", feed)
+        assert _published_feed_roster(client, base, table) == groups
 
 
-@backups.both_replication_backends
+@backups._replication_backends()
 def test_distributed_changefeed_replays_snapshot_after_cold_voters(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -778,8 +781,6 @@ def test_initial_fk_child_changefeed_streams_cascade(
     distributed_feed_principal, three_by_three_backup_cluster, include_parent
 ):
     cluster = three_by_three_backup_cluster
-    if cluster.backend == "quepaxa":
-        cluster._enroll_store_roots()
     parent, child = "feed_parent", "feed_initial_child"
     schema = _schema(parent)
     schema["foreign_keys"][0]["not_valid"] = True
@@ -848,7 +849,7 @@ def test_initial_fk_child_changefeed_streams_cascade(
         _changefeed_call(reader, "DELETE", url)
 
 
-@backups._replication_backends(enroll_store_roots=True)
+@backups._replication_backends()
 def test_changefeed_continues_after_manual_shard_split(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -906,6 +907,7 @@ def test_changefeed_continues_after_manual_shard_split(
             timeout_s=90,
         ), cluster.debug_logs()
 
+        groups = _published_feed_roster(client, base, table, 2)
         after = {"doc:b": {"rank": 2}, "doc:y": {"rank": 3}}
         for key, value in after.items():
             backups._batch_cluster_docs_when_writable(
@@ -925,6 +927,7 @@ def test_changefeed_continues_after_manual_shard_split(
         assert observed == after
         assert _feed_page(client, feed, cursor).json()["events"] == []
         _changefeed_call(client, "DELETE", feed)
+        assert _published_feed_roster(client, base, table, 2) == groups
 
 
 @backups.both_replication_backends

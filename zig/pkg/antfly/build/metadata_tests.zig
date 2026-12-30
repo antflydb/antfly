@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const support = @import("../../../build_support/antfly/test_support.zig");
 const chainLabeledFilteredTests = @import("../../../build_support/antfly/test_support.zig").chainLabeledFilteredTests;
 const selectTestFilters = @import("../../../build_support/antfly/test_support.zig").selectTestFilters;
 const addFilteredTestRunArtifact = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifact;
@@ -22,6 +23,7 @@ pub const AddTestsOptions = struct {
     stripped_native_arm64_linux_debug: bool,
     target: std.Build.ResolvedTarget,
     antfly_test_mod: *std.Build.Module,
+    public_document_vopr_tests: *std.Build.Step.Compile,
     metadata_storage_test_mod: *std.Build.Module,
 };
 pub const AddTestsResult = struct {
@@ -34,12 +36,31 @@ pub const AddTestsResult = struct {
     lib_metadata_vopr_transition_chaos_filters: []const []const u8,
     lib_metadata_vopr_public_chaos_filters: []const []const u8,
     lib_metadata_vopr_placement_chaos_filters: []const []const u8,
-    run_lib_metadata_vopr_public_integration_tests: *std.Build.Step.Run,
+    lib_metadata_vopr_public_integration_test_step: *std.Build.Step,
 };
+
+// All public document scenarios share the production DataServer artifact.
+// Keep the per-fault process isolation and progress labels used by both soak steps.
+pub fn chainPublicChaosTests(
+    b: *std.Build,
+    artifact: *std.Build.Step.Compile,
+    filters: []const []const u8,
+    previous: ?*std.Build.Step,
+) *std.Build.Step {
+    var tail = previous;
+    for (filters) |filter| {
+        const run = b.addRunArtifact(artifact);
+        run.addArgs(&.{ "--suite-filter", filter });
+        const label = b.fmt("lib-metadata-vopr-public-chaos-test: {s}", .{filter});
+        tail = support.chainLabeledRunStep(b, run, label, tail);
+    }
+    return tail.?;
+}
 
 pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const target = options.target;
     const antfly_test_mod = options.antfly_test_mod;
+    const public_document_vopr_tests = options.public_document_vopr_tests;
     const lib_metadata_runtime_filters = selectTestFilters(b, &.{"metadata."});
     const lib_metadata_test_step = b.step("antfly-metadata-test", "Run root-module metadata tests only");
     const extension_store_filters: []const []const u8 = &.{
@@ -122,7 +143,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-metadata-graph-committed-test", "Verify native graph admission outcomes and reader floors across mixed stores and cold Raft replay").dependOn(&graph_committed_run.step);
     const storage_query_binding_tests = b.addTest(.{
         .root_module = options.metadata_storage_test_mod,
-        .filters = &.{ "SQL authorization catalog table creation captures defaults atomically and drop retires ACL references", "SQL table trigger source physical query bindings retain incomplete and corrupt coverage refusal", "SQL logical relation native reverse lookup survives cold publication and rejects missing orphan substituted indexes", "SQL table trigger source no sequence table publication persists typed and document attributes through cold snapshot", "SQL table trigger source generation handoff captures retained state without sequence ownership", "SQL TRUNCATE preparation", "SQL relation OID", "trigger catalog stages routine edges atomically and previews without writes", "SQL relation lifetime native restore authority reads bind exact hidden plan and owner without Raft placement", "staged trigger handoff validates actual source attributes and recomputes fresh physical state" },
+        .filters = &.{ "metadata raft apply store query definition validates the physical record and releases failed projections", "metadata raft apply store catalog projection uses storage snapshot independently from apply mutex", "system catalog native memory ownership survives raft replay and reopen", "system catalog SQL ownership preserves physical schema visibility", "SQL authorization catalog table creation captures defaults atomically and drop retires ACL references", "SQL table trigger source physical query bindings retain incomplete and corrupt coverage refusal", "SQL logical relation native reverse lookup survives cold publication and rejects missing orphan substituted indexes", "SQL table trigger source no sequence table publication persists typed and document attributes through cold snapshot", "SQL table trigger source generation handoff captures retained state without sequence ownership", "SQL TRUNCATE preparation", "SQL relation OID", "trigger catalog stages routine edges atomically and previews without writes", "SQL relation lifetime native restore authority reads bind exact hidden plan and owner without Raft placement", "staged trigger handoff validates actual source attributes and recomputes fresh physical state" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const storage_query_binding_run = addFilteredTestRunArtifact(b, storage_query_binding_tests);
@@ -268,7 +289,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-metadata-restore-staging-test", "Run atomic hidden restore target publication contracts").dependOn(&restore_staging_run.step);
     const relational_topology_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "relational integrity metadata topology", "relational topology admission", "metadata raft apply store transition codec", "initializes one durable snapshotted cluster incarnation", "metadata incarnation rejects unsupported", "fences transition identity and active removal", "metadata reconciler publishes table contracts", "atomically fences table replacement during a range transition", "metadata.table storage extension", "standalone metadata", "metadata table topology protocol", "store-root enrollment status is an admin-bound read", "metadata lifecycle reconciles hidden generation", "metadata module compiles", "metadata storage module compiles" },
+        .filters = &.{ "metadata http service catalog cache is independent", "relational integrity metadata topology", "relational topology admission", "metadata raft apply store transition codec", "initializes one durable snapshotted cluster incarnation", "metadata incarnation rejects unsupported", "fences transition identity and active removal", "metadata reconciler publishes table contracts", "atomically fences table replacement during a range transition", "metadata.table storage extension", "standalone metadata", "metadata table topology protocol", "store-root enrollment status is an admin-bound read", "metadata lifecycle reconciles hidden generation", "metadata module compiles", "metadata storage module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-metadata-relational-topology-test", "Run distributed integrity topology capability and admission contracts").dependOn(&addFilteredTestRunArtifact(b, relational_topology_tests).step);
@@ -312,41 +333,48 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_metadata_vopr_http_integration_default_filters = [_][]const u8{"metadata VOPR http cluster"};
     const lib_metadata_vopr_http_integration_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = selectTestFilters(b, &lib_metadata_vopr_http_integration_default_filters),
+        .filters = &lib_metadata_vopr_http_integration_default_filters,
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
         },
     });
-    const run_lib_metadata_vopr_http_integration_tests = addFilteredTestRunArtifact(b, lib_metadata_vopr_http_integration_tests);
     const lib_metadata_vopr_http_integration_test_step = b.step("lib-metadata-vopr-http-integration-test", "Run metadata VOPR HTTP cluster fixtures, including native HTTP integration");
-    lib_metadata_vopr_http_integration_test_step.dependOn(&run_lib_metadata_vopr_http_integration_tests.step);
+    // The broad HTTP inventory includes tests compiled by both roots. Run each
+    // document case on the linked owner, and all other controls on the physical root.
+    support.addOwnerTestRuns(b, lib_metadata_vopr_http_integration_test_step, &.{
+        .{ .artifact = lib_metadata_vopr_http_integration_tests, .filters = lib_metadata_vopr_http_integration_tests.filters, .skip_filters = public_document_vopr_tests.filters },
+        .{ .artifact = public_document_vopr_tests, .filters = public_document_vopr_tests.filters },
+    }, &.{});
 
     const lib_metadata_vopr_virtual_transport_default_filters = [_][]const u8{
         "metadata VOPR http cluster drives table placement convergence",
         "metadata VOPR http cluster converges placement after candidate churn",
         "metadata VOPR http cluster drives split intent through the control loop",
-        "metadata VOPR http cluster drives merge intent through the control loop",
+        "metadata VOPR http cluster drives merge intent through the control loop (relational control)",
         "metadata VOPR http cluster drives automatic split through the control loop",
-        "metadata VOPR http cluster drives automatic merge through the control loop",
-        "metadata VOPR http cluster uses live median key for automatic split planning",
-        "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica",
+        "metadata VOPR http cluster drives automatic merge through the control loop (relational control)",
         "metadata VOPR http cluster publishes split topology after finalize",
-        "metadata VOPR http cluster publishes merge topology after finalize",
+        "metadata VOPR http cluster publishes merge topology after finalize (relational control)",
         "metadata VOPR http cluster provisions split destination replicas across nodes",
-        "metadata VOPR http cluster retires merge donor replicas across nodes",
+        "metadata VOPR http cluster retires merge donor replicas across nodes (relational control)",
     };
     const lib_metadata_vopr_virtual_transport_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = selectTestFilters(b, &lib_metadata_vopr_virtual_transport_default_filters),
+        .filters = &lib_metadata_vopr_virtual_transport_default_filters,
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
         },
     });
-    const run_lib_metadata_vopr_virtual_transport_tests = addFilteredTestRunArtifact(b, lib_metadata_vopr_virtual_transport_tests);
     const lib_metadata_vopr_virtual_transport_test_step = b.step("lib-metadata-vopr-virtual-transport-test", "Run metadata virtual-Raft-transport convergence tests; median-key fixtures also use native HTTP");
-    lib_metadata_vopr_virtual_transport_test_step.dependOn(&run_lib_metadata_vopr_virtual_transport_tests.step);
+    support.addOwnerTestRuns(b, lib_metadata_vopr_virtual_transport_test_step, &.{
+        .{ .artifact = lib_metadata_vopr_virtual_transport_tests, .filters = lib_metadata_vopr_virtual_transport_tests.filters },
+        .{ .artifact = public_document_vopr_tests, .filters = &.{
+            "metadata VOPR http cluster uses live median key for automatic split planning",
+            "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica",
+        } },
+    }, &.{});
 
     const lib_metadata_vopr_virtual_smoke_default_filters = [_][]const u8{
         "metadata VOPR candidate status marks explicitly supplied disk sizes known",
@@ -443,13 +471,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata VOPR http cluster completes automatic split after source group leader restart",
         "metadata VOPR http cluster completes automatic split after destination group leader restart",
         "metadata VOPR http cluster completes automatic split after leader partition under delayed raft transport",
-        "metadata VOPR http cluster completes automatic merge after metadata leader restart",
-        "metadata VOPR http cluster completes automatic merge after donor group leader restart",
-        "metadata VOPR http cluster completes automatic merge after receiver group leader restart",
-        "metadata VOPR http cluster completes automatic merge after metadata leader partition",
-        "metadata VOPR http cluster completes automatic merge under delayed raft transport",
-        "metadata VOPR http cluster completes automatic merge after leader restart under delayed raft transport",
-        "metadata VOPR http cluster completes automatic merge after leader partition under delayed raft transport",
+        "metadata VOPR http cluster completes automatic merge after metadata leader restart (relational control)",
+        "metadata VOPR http cluster completes automatic merge after donor group leader restart (relational control)",
+        "metadata VOPR http cluster completes automatic merge after receiver group leader restart (relational control)",
+        "metadata VOPR http cluster completes automatic merge after metadata leader partition (relational control)",
+        "metadata VOPR http cluster completes automatic merge under delayed raft transport (relational control)",
+        "metadata VOPR http cluster completes automatic merge after leader restart under delayed raft transport (relational control)",
+        "metadata VOPR http cluster completes automatic merge after leader partition under delayed raft transport (relational control)",
         "metadata VOPR http cluster survives leader restart before forced automatic split reconcile",
     };
     const lib_metadata_vopr_public_chaos_default_filters = [_][]const u8{
@@ -463,6 +491,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata VOPR http cluster serves public traffic across automatic merge after donor leader restart under delayed raft transport",
         "metadata VOPR http cluster serves public traffic across automatic merge after leader partition under delayed raft transport",
         "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader partition",
+        "metadata VOPR http cluster serves public traffic across automatic merge without an injected fault",
+        "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader restart",
+        "metadata VOPR http cluster serves public traffic across automatic merge after donor group leader restart",
+        "metadata VOPR http cluster serves public traffic across automatic merge after receiver group leader restart",
+        "metadata VOPR http cluster recovers automatic merge after a lost receipt and two leader transfers",
     };
     const lib_metadata_vopr_placement_chaos_default_filters = [_][]const u8{
         "metadata VOPR http cluster survives metadata leader restart during placement reconcile",
@@ -479,7 +512,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const lib_metadata_vopr_public_chaos_test_step = b.step("lib-metadata-vopr-public-chaos-test", "Run metadata VOPR public traffic split/merge chaos tests");
     var metadata_public_chaos_progress_tail: ?*std.Build.Step = null;
-    metadata_public_chaos_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-public-chaos-test", lib_metadata_vopr_public_chaos_filters, metadata_public_chaos_progress_tail);
+    metadata_public_chaos_progress_tail = chainPublicChaosTests(b, public_document_vopr_tests, lib_metadata_vopr_public_chaos_filters, metadata_public_chaos_progress_tail);
     lib_metadata_vopr_public_chaos_test_step.dependOn(metadata_public_chaos_progress_tail.?);
 
     const lib_metadata_vopr_placement_chaos_test_step = b.step("lib-metadata-vopr-placement-chaos-test", "Run metadata VOPR placement restart chaos tests");
@@ -490,7 +523,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_metadata_vopr_chaos_soak_test_step = b.step("lib-metadata-vopr-chaos-soak-test", "Run metadata VOPR delayed/restart/partition chaos tests");
     var metadata_chaos_progress_tail: ?*std.Build.Step = null;
     metadata_chaos_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-transition-chaos-test", lib_metadata_vopr_transition_chaos_filters, metadata_chaos_progress_tail);
-    metadata_chaos_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-public-chaos-test", lib_metadata_vopr_public_chaos_filters, metadata_chaos_progress_tail);
+    metadata_chaos_progress_tail = chainPublicChaosTests(b, public_document_vopr_tests, lib_metadata_vopr_public_chaos_filters, metadata_chaos_progress_tail);
     metadata_chaos_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-placement-chaos-test", lib_metadata_vopr_placement_chaos_filters, metadata_chaos_progress_tail);
     lib_metadata_vopr_chaos_soak_test_step.dependOn(metadata_chaos_progress_tail.?);
 
@@ -498,10 +531,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "public api linearizable read driver ignores a delayed earlier generation",
-            "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
             "metadata VOPR http cluster seeds default admin for auth-enabled public api",
-            "metadata VOPR http cluster forwards public split flow from a non-host node after public create",
-            "metadata VOPR http cluster forwards public merge flow from a non-host node after public create",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
@@ -511,9 +541,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // 12 GiB. Reserve its observed class without serializing the suite.
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 14 else 7) * 1024 * 1024 * 1024,
     });
-    const run_lib_metadata_vopr_public_integration_tests = addFilteredTestRunArtifact(b, lib_metadata_vopr_public_integration_tests);
     const lib_metadata_vopr_public_integration_test_step = b.step("lib-metadata-vopr-public-integration-test", "Run metadata public lifecycle/split/merge integration tests");
-    lib_metadata_vopr_public_integration_test_step.dependOn(&run_lib_metadata_vopr_public_integration_tests.step);
+    support.addOwnerTestRuns(b, lib_metadata_vopr_public_integration_test_step, &.{
+        .{ .artifact = lib_metadata_vopr_public_integration_tests, .filters = lib_metadata_vopr_public_integration_tests.filters },
+        .{ .artifact = public_document_vopr_tests, .filters = &.{
+            "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
+            "metadata VOPR http cluster forwards public split flow from a non-host node after public create",
+            "metadata VOPR http cluster forwards public merge flow from a non-host node after public create",
+        } },
+    }, &.{});
 
     return .{
         .run_lib_metadata_vopr_data_tests = run_lib_metadata_vopr_data_tests,
@@ -525,6 +561,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .lib_metadata_vopr_transition_chaos_filters = lib_metadata_vopr_transition_chaos_filters,
         .lib_metadata_vopr_public_chaos_filters = lib_metadata_vopr_public_chaos_filters,
         .lib_metadata_vopr_placement_chaos_filters = lib_metadata_vopr_placement_chaos_filters,
-        .run_lib_metadata_vopr_public_integration_tests = run_lib_metadata_vopr_public_integration_tests,
+        .lib_metadata_vopr_public_integration_test_step = lib_metadata_vopr_public_integration_test_step,
     };
 }

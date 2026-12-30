@@ -110,6 +110,9 @@ pub const Scheduler = struct {
             .deinit = Job.deinitJob,
         }) catch |err| {
             Job.deinitJob(job);
+            // No round started. Leave the previous deadline due so the next
+            // metadata tick can retry without terminating standalone.
+            if (err == error.ConcurrencyUnavailable) return;
             return err;
         };
         self.next_round_at_ms = now_ms + round_interval_ms;

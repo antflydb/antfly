@@ -247,6 +247,7 @@ pub const Registry = struct {
         if (!charged_by_reader) if (claimant) |state| {
             state.retired_claim = bytes;
             _ = self.retired_bytes.fetchAdd(bytes, .acq_rel);
+            if (state.resource_manager) |manager| manager.chargeRetiredFile(bytes);
         };
     }
 
@@ -259,6 +260,7 @@ pub const Registry = struct {
             if (state.generation != generation or state.retired_size == 0 or state.resources_closed.load(.acquire)) continue;
             state.retired_claim = state.retired_size;
             _ = self.retired_bytes.fetchAdd(state.retired_claim, .acq_rel);
+            if (state.resource_manager) |manager| manager.chargeRetiredFile(state.retired_claim);
             return;
         }
     }
@@ -280,6 +282,7 @@ pub const Registry = struct {
             return;
         }
         _ = self.retired_bytes.fetchSub(state.retired_claim, .acq_rel);
+        if (state.resource_manager) |manager| manager.dischargeRetiredFile(state.retired_claim);
         state.retired_claim = 0;
     }
 
@@ -618,17 +621,8 @@ const State = struct {
         var link = &registry.first;
         while (link.* != self) link = &link.*.?.next;
         link.* = self.next;
-        if (self.retired_claim != 0) {
-            var it = registry.first;
-            var transferred = false;
-            while (it) |other| : (it = other.next) {
-                if (other.generation != self.generation or other.resources_closed.load(.acquire)) continue;
-                other.retired_claim = self.retired_claim;
-                transferred = true;
-                break;
-            }
-            if (!transferred) _ = registry.retired_bytes.fetchSub(self.retired_claim, .acq_rel);
-        }
+        // Expiry and final close transfer the same single inode charge.
+        registry.releaseClosedClaimAssumeLocked(self);
         registry.mutex.unlock(runtime);
         self.value.deinit(registry.allocator);
         registry.allocator.free(self.lease_key);

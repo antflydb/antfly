@@ -91,7 +91,7 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
             self.setting_authority_issuer orelse return ctx.status(403).text("setting authority unavailable"),
             if (admin_grant) .admin else .read,
             body,
-            @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)),
+            @intCast(@divFloor(std.Io.Clock.real.now(ctx.io).nanoseconds, std.time.ns_per_s)),
             ctx.header(authority.header_name) orelse return ctx.status(403).text("setting authority grant required"),
         ) catch return ctx.status(403).text("invalid setting authority grant");
     }
@@ -210,12 +210,12 @@ pub fn requestContext(ctx: *httpx.Context) operation.RequestContext {
         } else .none,
         .request_id = ctx.header("x-request-id") orelse "",
         .deadline_ns = ctx.application_deadline_ns,
+        .deadline_io = if (ctx.application_deadline_io) |io| @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null,
     };
 }
 
 pub fn systemCatalogRequestContext(ctx: *httpx.Context, remaining_ms: u32) operation.RequestContext {
     var context = requestContext(ctx);
-    context.deadline_io = if (ctx.application_deadline_io) |io| @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null;
     const clock = api_table_catalog.RoutingBudget.initIo(null, ctx.io);
     const forwarded_deadline = clock.nowNs() +| @as(u64, remaining_ms) * std.time.ns_per_ms;
     const admitted = clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });

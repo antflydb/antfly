@@ -14014,7 +14014,10 @@ pub const NativeFile = struct {
         if (self.reader_coordinator) |coordinator| {
             self.reader_fence = try coordinator.registerEpoch(self.file, try self.regionForInode(), self.dataIdentity() orelse return error.InvalidTransactionState, sequence, owner.headerFingerprint(), false);
         }
-        errdefer if (self.reader_fence) |fence| self.reader_coordinator.?.unregister(fence);
+        errdefer if (self.reader_fence) |fence| {
+            self.reader_coordinator.?.unregister(fence);
+            self.reader_fence = null;
+        };
         // Only a fence that actually got a live region slot (`Fence
         // .hasEpoch()`, private to reader_coordinator.zig -- inlined here
         // as the `slot` check) is covered by that separate mechanism
@@ -14050,6 +14053,10 @@ pub const NativeFile = struct {
         const fence = try coordinator.registerEpoch(self.file, try self.regionForInode(), self.dataIdentity() orelse return error.InvalidTransactionState, sequence, owner.headerFingerprint(), false);
         if (self.reader_fence) |stale| coordinator.unregister(stale);
         self.reader_fence = fence;
+    }
+
+    pub fn advanceReaderFence(self: *NativeFile, sequence: u64) void {
+        if (self.reader_fence) |fence| self.reader_coordinator.?.advanceGeneration(fence, sequence);
     }
 
     pub fn releaseReaderFence(self: *NativeFile) void {
@@ -37159,6 +37166,29 @@ test "lite value cursor initialization errors release borrowed pages" {
     try std.testing.expectEqual(@as(usize, 1), file.page_cache.pages.get(root).?.raw_view.?.references.load(.monotonic));
     file.page_cache.clear(a);
     try std.testing.expectEqual(@as(usize, 0), file.page_cache.total_bytes);
+}
+
+test "lite raw value leases gate statement retention until the last retired pin closes" {
+    const a = std.testing.allocator;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lite_native_page_cache)] = .{ .soft_limit_bytes = 8, .hard_limit_bytes = 8 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(a);
+    var cache = PageCache{};
+    defer cache.deinit(a);
+    cache.attachResourceManager(&manager);
+    cache.put(a, 1, "original");
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+    {
+        // Promoting the resident page adds the lease header. Eviction cannot
+        // reclaim the bytes until the caller drops its reference.
+        const view = cache.acquireRaw(a, 1, 8).?;
+        defer cache.releaseRaw(a, view);
+        cache.clear(a);
+        try std.testing.expectEqual(view.size(), manager.sliceStats(.lite_native_page_cache).used_bytes);
+        try std.testing.expect(manager.statementRetentionPressureIsHard());
+    }
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
 }
 
 test "lite raw value leases retire under shared hard pressure" {

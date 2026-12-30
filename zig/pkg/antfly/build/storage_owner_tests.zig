@@ -40,7 +40,7 @@ pub fn add(
     artifacts: runtime.RuntimeArtifacts,
 ) Result {
     const owner_filter = b.option([]const u8, "storage-owner-test-filter", "Compile and run one matching storage owner test subset");
-    const source_filter = b.option([]const u8, "storage-owner-source-test-filter", "Compile and run matching provisioned storage owner tests");
+    const source_filter = b.option([]const []const u8, "storage-owner-source-test-filter", "Compile and run matching provisioned storage owner tests");
     const test_metadata = @import("../../../lib/build_info/build_support.zig").create(b, .{
         .root = b.path("lib/build_info"),
         .target = target,
@@ -75,7 +75,7 @@ pub fn add(
                 .filters = if (index == 0 and owner_filter != null)
                     &.{owner_filter.?}
                 else if (index == 1 and source_filter != null)
-                    &.{source_filter.?}
+                    source_filter.?
                 else if (index == 1)
                     &.{
                         b.fmt("storage.{s}.", .{std.fs.path.stem(test_sources[index])}),

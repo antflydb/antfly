@@ -163,6 +163,168 @@ pub fn remove(txn: anytype, index_name: []const u8) !void {
     txn.delete(&key(index_name)) catch |err| if (err != error.NotFound) return err;
 }
 
+/// The projection's physical row and the producer's accepted output must
+/// agree. Keep only fixed-size references across the primary writer handoff.
+const SparsePublication = struct {
+    const provenance = @import("artifact_producer_provenance.zig");
+    artifact: provenance.ArtifactCertificate,
+    source: @TypeOf(provenance.referenceKey(undefined, undefined)),
+    slot: publication.ReceiptKey,
+    receipt: publication.Receipt,
+
+    fn capture(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, document: []const u8, node: *const @import("artifact_completion_plan.zig").Node, artifact: []const u8, value: []const u8) !SparsePublication {
+        var accepted = (try provenance.readCurrentForArtifact(alloc, txn, artifact, value)) orelse return error.ArtifactPublicationPending;
+        defer accepted.deinit();
+        const proof = accepted.proof;
+        if (proof.producer_kind != .index or proof.producer_scope_key.len != 0 or proof.producer_generation != node.generation or
+            !std.mem.eql(u8, proof.producer_name, node.name) or !std.mem.eql(u8, proof.producer_artifact_name, node.name) or
+            proof.sources.len != 1 or proof.artifact_sources.len != 0 or proof.effects.len != 1 or
+            proof.effects[0].family != .base_vector or proof.effects[0].source_index != 0)
+            return error.ArtifactPublicationPending;
+        const input = proof.sources[0];
+        if (!input.exists or input.input_position == null or !std.mem.eql(u8, input.document_key, document)) return error.ArtifactPublicationPending;
+        const command = proof.inputCommand();
+        const receipt = (try publication.readReceipt(txn, command, input)) orelse return error.ArtifactPublicationPending;
+        if (!std.meta.eql(receipt.publication_digest, proof.publication_digest)) return error.ArtifactPublicationPending;
+        return .{
+            .artifact = try provenance.captureCurrentArtifactCertificate(txn, authority, artifact, proof),
+            .source = provenance.referenceKey(command, input),
+            .slot = publication.receiptKey(command, input),
+            .receipt = receipt,
+        };
+    }
+
+    fn requireCurrent(self: *const SparsePublication, txn: anytype) !void {
+        try self.artifact.requireCurrent(txn);
+        const digest = txn.get(&self.source) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+        if (!std.mem.eql(u8, digest, &self.receipt.publication_digest)) return error.EnrichmentSourceChanged;
+        const receipt = (try publication.receiptAt(txn, self.slot)) orelse return error.EnrichmentSourceChanged;
+        if (!std.meta.eql(receipt, self.receipt)) return error.EnrichmentSourceChanged;
+    }
+};
+
+/// Sparse evidence belongs to one document. Never reuse a row match to
+/// certify the whole index, even when the replay watermark is current.
+pub const SparseClosure = struct {
+    arena: std.heap.ArenaAllocator,
+    document: []const u8,
+    index_name: []const u8,
+    admission_key: []const u8,
+    artifact_key: []const u8,
+    artifact_revision: ?publication.Position,
+    disposition: union(enum) {
+        absent,
+        authored: publication.Digest,
+        generated: SparsePublication,
+    } = .absent,
+    observation: @import("artifact_stream_observation.zig").Observation,
+    root: u128,
+    lifecycle: u64,
+    generation: u64,
+    config_hash: u64,
+    sequence: u64,
+
+    pub fn deinit(self: *@This()) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    // The physical reader is already gone. Only durable point checks run
+    // under the primary writer, including the sparse replay boundary.
+    pub fn requireCurrent(self: SparseClosure, txn: anytype, root: u128) !void {
+        if (root != self.root) return error.EnrichmentSourceChanged;
+        try self.observation.requireCurrent(txn, self.document);
+        try epoch.requireCurrent(txn, self.lifecycle);
+        const ns = self.observation.authority.namespace;
+        const source = (try publication.materializationState(txn, ns, self.document)) orelse return error.EnrichmentSourceChanged;
+        if (source.replay_sequence != self.sequence or
+            !std.meta.eql(self.artifact_revision, try publication.artifactRevision(txn, ns, self.artifact_key)))
+            return error.EnrichmentSourceChanged;
+        switch (self.disposition) {
+            .absent => {},
+            .generated => |*generated| try generated.requireCurrent(txn),
+            .authored => |digest| {
+                const accepted = (try @import("artifact_authored_acceptance.zig").readCurrent(txn, root, self.document, self.artifact_key)) orelse return error.EnrichmentSourceChanged;
+                if (!std.mem.eql(u8, &digest, &accepted.record_digest)) return error.EnrichmentSourceChanged;
+            },
+        }
+        const progress = (try @import("derived/apply_state.zig").loadProgressTxn(txn, self.index_name)) orelse return error.ArtifactPublicationPending;
+        // Generic replay can omit the generation. The retained catalog
+        // checked it independently before comparing the physical bytes.
+        if (progress.status != .clean or progress.applied_sequence < self.sequence or progress.config_hash != self.config_hash or
+            (progress.generation != 0 and progress.generation != self.generation)) return error.ArtifactPublicationPending;
+        _ = txn.get(self.admission_key) catch |err| switch (err) {
+            error.NotFound => return,
+            else => return err,
+        };
+        return error.ArtifactPublicationPending;
+    }
+};
+
+pub fn prepareSparse(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []const u8, node: *const @import("artifact_completion_plan.zig").Node, manager: *@import("catalog/index_manager.zig").IndexManager) !SparseClosure {
+    const keys = @import("../internal_keys.zig");
+    const codec = @import("enrichment/artifact_codec.zig");
+    if (node.kind != .index_projection or node.index_kind != .sparse_vector) return error.ArtifactCatalogDrift;
+    try node.requireValidIdentity();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const observation = try @import("artifact_stream_observation.zig").Observation.capture(txn, document);
+    const ns = observation.authority.namespace;
+    const source = (try publication.materializationState(txn, ns, document)) orelse return error.ArtifactPublicationPending;
+    const sequence = source.replay_sequence orelse return error.ArtifactPublicationPending;
+    const artifact = try keys.embeddingArtifactKeyForDocumentAlloc(a, document, node.name);
+    const progress = (try @import("derived/apply_state.zig").loadProgressTxn(txn, node.name)) orelse return error.ArtifactPublicationPending;
+    const index_name = try a.dupe(u8, node.name);
+    const name = try a.dupe(u8, document);
+    const admission = try keys.managedIndexAdmissionKeyAlloc(a, node.name);
+    var result: SparseClosure = .{
+        .arena = arena,
+        .document = name,
+        .index_name = index_name,
+        .admission_key = admission,
+        .artifact_key = artifact,
+        .artifact_revision = try publication.artifactRevision(txn, ns, artifact),
+        .observation = observation,
+        .root = root,
+        .lifecycle = try epoch.load(txn),
+        .generation = node.generation,
+        .config_hash = progress.config_hash,
+        .sequence = sequence,
+    };
+    try result.requireCurrent(txn, root);
+    const raw: ?[]const u8 = txn.get(artifact) catch |err| if (err == error.NotFound) null else return err;
+    const expected: ?[]const u8 = if (raw) |value| blk: {
+        const header = try codec.decodeHeader(value);
+        if (header.kind != .sparse_embedding) return error.ArtifactPublicationPending;
+        @import("online_vector_artifacts.zig").validatePayload(value) catch return error.ArtifactPublicationPending;
+        if (header.flags.authored) {
+            // A restored flag alone cannot stand in for receiver-owned acceptance.
+            var digest: publication.Digest = undefined;
+            std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
+            const accepted = (try @import("artifact_authored_acceptance.zig").readCurrent(txn, root, document, artifact)) orelse return error.ArtifactPublicationPending;
+            if (!std.mem.eql(u8, &digest, &accepted.output_digest)) return error.ArtifactPublicationPending;
+            result.disposition = .{ .authored = accepted.record_digest };
+        } else {
+            if (!header.flags.has_source_hash) return error.ArtifactPublicationPending;
+            const proof = try SparsePublication.capture(alloc, txn, observation.authority, document, node, artifact, value);
+            try proof.requireCurrent(txn);
+            result.disposition = .{ .generated = proof };
+        }
+        break :blk value[codec.header_len..];
+    } else absent: {
+        // A missing posting cannot close a live, accepted output whose
+        // body disappeared. A superseded source no longer owns the slot.
+        if (try @import("artifact_producer_provenance.zig").currentArtifactProduced(alloc, txn, artifact) or
+            try @import("artifact_authored_acceptance.zig").readCurrent(txn, root, document, artifact) != null)
+            return error.ArtifactPublicationPending;
+        break :absent null;
+    };
+    if (!try manager.tryVerifySparseProjection(alloc, root, node.name, node.generation, progress.config_hash, document, expected, result.disposition == .generated))
+        return error.ArtifactPublicationPending;
+    return result;
+}
+
 pub const Closure = struct {
     alloc: std.mem.Allocator,
     document: []u8,

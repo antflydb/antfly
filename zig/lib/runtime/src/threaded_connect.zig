@@ -44,15 +44,41 @@ pub fn netConnectIp(
     if (native_os == .windows or native_os == .wasi) {
         return original_io.vtable.netConnectIp(original_io.userdata, address, options);
     }
-    return netConnectIpPosix(original_io, address, options);
+    return connectWithLocalBackoff(original_io, address, options, netConnectIpPosix);
+}
+
+// Match HTTPX's bounded local port backoff for the std.http transport.
+// Only retry opening a socket. No request bytes have been sent, and the
+// failed descriptor has been closed before sleeping. Share one deadline.
+pub fn connectWithLocalBackoff(
+    io_impl: std.Io,
+    address: *const std.Io.net.IpAddress,
+    options: std.Io.net.IpAddress.ConnectOptions,
+    comptime dial: anytype,
+) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+    const deadline = options.timeout.toTimestamp(io_impl);
+    const delays_ms = [_]u32{ 2, 8, 32, 128 };
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        try io_impl.checkCancel();
+        if (attempt != 0) _ = try boundedPollTimeout(io_impl, deadline);
+        return dial(io_impl, address, options, deadline) catch |err| {
+            if (err != error.AddressUnavailable or attempt == delays_ms.len) return err;
+            if (deadline) |end| {
+                if (end.durationFromNow(io_impl).raw.toMilliseconds() <= delays_ms[attempt]) return err;
+            }
+            try io_impl.sleep(.fromMilliseconds(delays_ms[attempt]), .awake);
+            continue;
+        };
+    }
 }
 
 fn netConnectIpPosix(
     original_io: std.Io,
     address: *const std.Io.net.IpAddress,
     options: std.Io.net.IpAddress.ConnectOptions,
+    deadline: ?std.Io.Clock.Timestamp,
 ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
-    const deadline = options.timeout.toTimestamp(original_io);
     const family = std.Io.Threaded.posixAddressFamily(address);
     const mode, const protocol = std.Io.Threaded.posixSocketModeProtocol(
         family,

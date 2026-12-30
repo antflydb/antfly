@@ -133,8 +133,9 @@ pub fn stableRandomSeed(group_id: u64, local_node_id: u64) u64 {
 
 pub const HostDeps = struct {
     managed_bootstrap_authority: ?@import("transport/managed_snapshot_peer.zig").Authority = null,
-    /// Installed on each data group, including groups restored from catalog.
+    /// Each role uses its own admission policy, including on catalog restore.
     /// Runs under the same owner serialization as all Raft append paths.
+    metadata_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
     data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
     /// Borrowed synchronization and monotonic clock authority; must outlive the host. The default
     /// supports blocking mutex waits without allocating a worker pool.
@@ -606,7 +607,7 @@ pub const Host = struct {
 
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
+        try self.configureProposalAdmission(record.group_id, &descriptor.group.raft_config);
         // A descriptor factory may attach a scenario-local trace sink (for
         // example, VOPR's in-memory TLA export). Host configuration overrides
         // that sink explicitly; the build-wide stderr logger is only the
@@ -695,8 +696,14 @@ pub const Host = struct {
         return self.admission_conflicts.get(group_id);
     }
 
-    fn configureDataProposalAdmission(self: *Host, group_id: u64, cfg: *raft_engine.core.Config) !void {
-        if (self.cfg.metadata_group_id == group_id) return;
+    fn configureProposalAdmission(self: *Host, group_id: u64, cfg: *raft_engine.core.Config) !void {
+        if (self.cfg.metadata_group_id == group_id) {
+            if (self.deps.metadata_proposal_admission) |guard| {
+                if (cfg.proposal_admission != null) return error.ConflictingMetadataAdmission;
+                cfg.proposal_admission = guard;
+            }
+            return;
+        }
         const admission = self.deps.data_proposal_admission orelse return;
         if (returned.Guard.fromAdmission(cfg.proposal_admission)) |guard| {
             if (!std.meta.eql(guard.downstream, @as(?raft_engine.core.ProposalAdmission, admission)))
@@ -714,7 +721,7 @@ pub const Host = struct {
         try @import("transport/managed_snapshot_peer.zig").requireBootstrapStorage(record, factory.encrypted_wal);
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
-        try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
+        try self.configureProposalAdmission(record.group_id, &descriptor.group.raft_config);
         if (self.cfg.trace_logger) |trace_logger| {
             descriptor.group.raft_config.trace_logger = trace_logger;
         } else if (descriptor.group.raft_config.trace_logger == null and comptime build_options.with_tla) {
@@ -945,6 +952,7 @@ pub const Host = struct {
     }
 
     pub fn removeReplica(self: *Host, group_id: u64) !void {
+        if (self.runtime_host.applyBusy(group_id)) return error.ApplyInFlight;
         if (self.runtime_host.group(group_id) == null) return error.UnknownGroup;
         // Persist removal intent before tearing down the live owner. A catalog
         // failure therefore remains retryable through normal reconciliation.
@@ -1368,14 +1376,29 @@ pub const Host = struct {
         return .{ .accepted = try self.acceptLocalProposal(group_id, command.bytes, command.request_id) };
     }
 
-    /// Call under the Raft owner lock after authenticating the request.
-    /// Canonical client bytes can recover a receipt but cannot enter the log.
-    pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {
-        if (!self.isLocalLeader(group_id)) return error.NotLeader;
-        const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
-        const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return null;
-        return guard.lookup(request_id, .{ .canonical = canonical });
-    }
+    pub const ReturnedRequest = returned.ReturnedRequest;
+
+    /// Borrowed while the mounted replica and the proposal route are
+    /// fenced. The sealed prefix already includes application results.
+    pub const ReturnedHistory = struct {
+        host: *Host,
+        group: u64,
+        id: u128,
+
+        pub fn lookup(self: @This()) !?ReturnedRequest {
+            if (!self.host.isLocalLeader(self.group)) return error.NotLeader;
+            const group = self.host.runtime_host.group(self.group) orelse return error.UnknownGroup;
+            // An unavailable history is never evidence of request absence.
+            const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return error.IncompleteHandoff;
+            return guard.lookup(self.id, .history);
+        }
+        pub fn position(_: @This(), row: ReturnedRequest) u64 {
+            return row.outcome.applied_index;
+        }
+        pub fn authorizedResult(_: @This(), row: ReturnedRequest) !writes.CommandResult {
+            return row.outcome;
+        }
+    };
 
     fn acceptLocalProposal(self: *Host, group_id: u64, data: []const u8, request_id: ?u128) !writes.AcceptedProposal {
         var index: ?u64 = null;

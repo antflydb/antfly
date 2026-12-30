@@ -35,7 +35,6 @@ const table_create_contract = @import("table_create_contract.zig");
 const backup_contract = @import("backup_contract.zig");
 const distributed_txn = @import("distributed_txn_contract.zig");
 const operation = @import("operation.zig");
-const ShardWriteIdentity = operation.ShardWriteIdentity;
 const table_drop_contract = @import("table_drop_contract.zig");
 const metadata_api = @import("../metadata/catalog_mutation_stamp.zig");
 const runtime_status = @import("runtime_status.zig");
@@ -96,6 +95,9 @@ pub const TableWriteSource = struct {
     /// preparation/commit boundary. Ingress must not evaluate volatile defaults
     /// in a disposable validation copy before invoking that owner.
     prepares_rows_atomically: bool = false,
+    /// The routed owner checks the current primary schema on a proven
+    /// request miss, including before a durable constraint reservation.
+    validates_identified_at_owner: bool = false,
     /// Understood on supported transaction shapes; unsupported shapes fail
     /// explicitly rather than dropping an origin in a legacy fallback.
     supports_transaction_producers: bool = false,
@@ -729,14 +731,15 @@ pub const TableWriteSource = struct {
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?void = null,
 
-        commit_identified_batch: ?*const fn (
-            ptr: *anyopaque,
-            alloc: std.mem.Allocator,
-            tables: []const distributed_txn.TableCommitRequest,
-            sync_level: db_mod.types.SyncLevel,
-            cancellation: db_mod.types.CancellationToken,
-            identity: ShardWriteIdentity,
-        ) anyerror!distributed_txn.CommitOutcome = null,
+        /// An exact shard can order the rows or reserve their identity for
+        /// a coordinator. Neither outcome may be inferred from HTTP success.
+        order_identified: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            []const distributed_txn.TableCommitRequest,
+            operation.RequestContext,
+            db_mod.types.mutation_admission.Intent,
+        ) anyerror!IdentifiedOutcome = null,
         commit_batch_with_context: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -1173,34 +1176,55 @@ pub const TableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         context: operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
+        if (context.batch_identity != null) {
+            if (sync_level != .write) return error.IdentifiedBatchUnsupported;
+            return try (try self.orderIdentified(alloc, tables, context, .rows)).rows();
+        }
         if (self.vtable.commit_batch_with_context) |callback| {
             const producer = try self.transactionProducer(tables);
-            if (context.batch_identity != null and producer != .ordinary and producer != .unlabelled)
-                return error.IdentifiedBatchUnsupported;
             const outcome = try BoundaryAbi.call("commit_batch_with_context", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, sync_level, context });
-            if (context.batch_identity != null and outcome == null) return error.IdentifiedBatchUnsupported;
             return producerOutcome(producer, outcome);
         }
-        const cancellation = context.deadlineCancellation();
-        if (context.batch_identity) |identity|
-            return try self.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
-        return self.commitBatchWithCancellation(alloc, tables, sync_level, cancellation);
+        return self.commitBatchWithCancellation(alloc, tables, sync_level, context.deadlineCancellation());
     }
 
-    pub fn commitIdentifiedBatch(
+    /// The applied result is authoritative even if the schema has changed
+    /// since the first attempt. Only the registry can resolve a reservation.
+    pub const IdentifiedOutcome = union(enum) {
+        complete: distributed_txn.CommitOutcome,
+        reserved: u64,
+
+        pub fn rows(self: @This()) !distributed_txn.CommitOutcome {
+            return switch (self) {
+                .complete => |outcome| outcome,
+                .reserved => error.TopologyChanged,
+            };
+        }
+
+        pub fn committed() @This() {
+            return .{ .complete = .{ .committed = .{ .participant_count = 1 } } };
+        }
+    };
+
+    pub fn orderIdentified(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-        identity: ShardWriteIdentity,
-    ) !distributed_txn.CommitOutcome {
+        context: operation.RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !IdentifiedOutcome {
+        try context.ensureActive();
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        if (identity.id == 0 or tables.len != 1 or
+            (intent != .rows and (identity.windowed_incarnation != null or identity.receipt_only)))
+            return error.IdentifiedBatchUnsupported;
+        const callback = self.vtable.order_identified orelse return error.IdentifiedBatchUnsupported;
         const producer = try self.transactionProducer(tables);
         if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
-        const fn_ptr = self.vtable.commit_identified_batch orelse return error.IdentifiedBatchUnsupported;
-        return BoundaryAbi.call("commit_identified_batch", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, tables, sync_level, cancellation, identity,
-        });
+        return BoundaryAbi.call("order_identified", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, context, intent }) catch |err| switch (err) {
+            error.IntentConflict, error.VersionConflict => .{ .complete = .{ .conflict = distributed_txn.boundConflict(tables[0], err) } },
+            else => err,
+        };
     }
 
     pub fn commitTransactionWithId(
@@ -1313,7 +1337,10 @@ pub const TableWriteSource = struct {
     }
 
     pub fn batchGroupLocalRouted(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence) !?void {
-        if (self.vtable.batch_group_local_routed) |apply| return apply(self.ptr, alloc, group_id, table_name, req, route);
+        try route.admission_cancellation.check();
+        try (operation.RequestContext{ .deadline_ns = route.admission_deadline_ns, .deadline_io = route.admission_deadline_io }).ensureDeadlineActive();
+        if (self.vtable.batch_group_local_routed) |apply|
+            return BoundaryAbi.call("batch_group_local_routed", self.boundary_dispatch, apply, .{ self.ptr, alloc, group_id, table_name, req, route });
         if (route.route.execution == .native_local) return error.StorageKernelOwnerUnavailable;
         return self.batchGroupLocal(alloc, group_id, table_name, req);
     }
@@ -1406,6 +1433,7 @@ pub const TableWriteSource = struct {
 
     pub fn txnResolveGroupLocalWithRequest(self: TableWriteSource, alloc: std.mem.Allocator, group: u64, table: []const u8, req: distributed_txn.TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !?void {
         try cancellation.check();
+        try (operation.RequestContext{ .deadline_ns = req.admission_deadline_ns }).ensureDeadlineActive();
         if (self.vtable.txn_resolve_group_local_with_request) |callback|
             return try BoundaryAbi.call("txn_resolve_group_local_with_request", self.boundary_dispatch, callback, .{ self.ptr, alloc, group, table, req, cancellation });
         if (req.external_decision_owner != null) return error.ExternalTransactionDecisionRequired;

@@ -208,7 +208,7 @@ pub const QueryRecoveryFactory = struct {
 };
 
 pub const AsyncContext = struct {
-    apply_exclusive_held: bool = false,
+    publication_root_generation: ?u64 = null,
     replay_publication: ?ReplayPublication = null,
     alloc: Allocator,
     io: ?std.Io = null,
@@ -228,6 +228,8 @@ pub const AsyncContext = struct {
     primary_replication_outbox_pending: std.atomic.Value(bool) = .init(false),
     primary_replication_append_pending: std.atomic.Value(bool) = .init(false),
     snapshot_replay_admission: ?*snapshot_admission_mod.SnapshotAdmission = null,
+    // Only the concurrent executor publishes independently sampled progress.
+    versioned_projection_replay: bool = false,
     repair_replay_mutex: ?*std.Io.Mutex = null,
     repair_sequence: u64 = 0,
     repair_issue_counter: ?*AtomicU64 = null,
@@ -250,11 +252,11 @@ pub const AsyncContext = struct {
     index_repair_scheduler: IndexRepairSchedulerDirectory = .{},
     text_merge_deferred: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     applied_sequence_mutex: std.atomic.Mutex = .unlocked,
-    /// Serializes the drain-then-commit applied-sequence flush as a whole
+    /// Serializes the capture, commit and acknowledgement of the applied-sequence flush as a whole
     /// (flushPendingAppliedSequencesLocked / flushFinishedDenseAppliedSequenceLocked),
     /// including the durable commit they run, which can yield through Io for
     /// a WAL group-commit wait. applied_sequence_mutex above protects only
-    /// the coalescer's pending map itself (note/drain), a brief critical
+    /// the coalescer's pending map itself (note, capture and acknowledgement), a brief critical
     /// section that never yields -- it must not be held across that commit.
     /// std.Io.Mutex is safe to hold across a cooperative yield: a contending
     /// caller parks through the DB's Io instead of busy-waiting the OS
@@ -691,7 +693,6 @@ pub const ProfiledLock = struct {
 };
 
 pub const BatchExecutionContext = struct {
-    apply_exclusive_held: bool = false,
     alloc: Allocator,
     ordered_artifact_publication_required: bool = false,
     io: ?std.Io = null,
@@ -735,6 +736,9 @@ pub const TtlCleanupContext = struct {
 };
 
 pub const ManagedSyncTargets = struct {
+    /// Hidden pages can install primary artifacts before projection rows.
+    /// The restore seal certifies all ANN indexes after the last page.
+    restore_staging: bool = false,
     full_text_indexes: []const []const u8 = &.{},
     all_indexes: []const []const u8 = &.{},
     // Visibility targets are broader than synchronous wait targets: a record
@@ -1151,9 +1155,9 @@ pub const ReplacementShape = struct {
     replication: bool = false,
     /// A visibility completion the caller waits on itself.
     caller_visibility_completion: bool = false,
-    /// A derived replay with no workers: the wait applies the materialized
-    /// batch, which only the write's own runtime holds.
-    materialized_apply: bool = false,
+    /// A caller-driven visibility barrier owns the runtime's replay lane.
+    /// A replacement runtime cannot join that in-process queue.
+    caller_replay: bool = false,
     /// Replicated LEANN coverage. Its write positions are in-memory counters
     /// that a reopened graph renumbers, and the write's own LEANN work is
     /// numbered only during derived replay, so no position this write could
@@ -1308,6 +1312,14 @@ pub const SeedPlanCapture = struct {
     json: ?[]u8 = null,
 };
 
+pub const DagPublicationResolution = struct {
+    upload: @import("artifact_publication_transport.zig").DagCustody,
+    request: types.ExternalTransactionResolution,
+    replication_payload: ?[]const u8 = null,
+};
+
+pub const IntegrityAuthority = enum { none, local_decision };
+
 pub const BatchExecutionOptions = struct {
     // Process-local checked plan, never serialized or derived from JSON.
     checked_native_atomic: ?*const CheckedNativeAtomic = null,
@@ -1343,11 +1355,7 @@ pub const BatchExecutionOptions = struct {
     require_inherited_publication: bool = false,
     journaled_finalize_outcome: ?@import("replicated_mutation.zig").JournaledFinalizeOutcome = null,
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
-    dag_publication_resolution: ?struct {
-        upload: @import("artifact_publication_transport.zig").DagCustody,
-        request: types.ExternalTransactionResolution,
-        replication_payload: ?[]const u8 = null,
-    } = null,
+    dag_publication_resolution: ?DagPublicationResolution = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
     snapshot_mutation: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
@@ -1376,7 +1384,18 @@ pub const BatchExecutionOptions = struct {
     bypass_replication_write_gate: bool = false,
     replication_applied_lsn_marker: ?u64 = null,
     online_source_applied_index: ?u64 = null,
+    /// Captured from the authorized original request before transformations.
+    client_receipt: ?types.ClientReceipt = null,
+    receipt_only: bool = false,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
+    /// Local scheduling context, never supplied by a client or the log.
+    ordered_worker: bool = false,
+    // Internal ordered row commands only. Never inferred from physical time.
+    timeline_clock: ?@import("../statement_range.zig").RowClock = null,
+    // Caller-local output for the successfully applied row command.
+    // Never stored on the request or passed into asynchronous replay.
+    row_commit_out: ?*?[16]u8 = null,
+    timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,
     ordered_history_commit_time_ns: i64 = 0,
     /// Use the ordered position as the optimistic version of a relational
     /// row. Its stored write time and TTL instant still use the source clock.
@@ -1419,7 +1438,7 @@ pub const BatchExecutionOptions = struct {
     /// `validatePreparedEffects` sequence, inside the same apply-exclusive
     /// section as the commit, so two concurrent `.local_decision` writers
     /// racing the same UNIQUE value can never both win.
-    integrity_authority: enum { none, local_decision } = .none,
+    integrity_authority: IntegrityAuthority = .none,
     /// lite-single-commit-write-path.md §7.6: only meaningful alongside
     /// `.local_decision`. Lets `prepareLocalIntegrityDecision`'s own
     /// RESTRICT check (`relational_integrity.requireEmpty`) tell a
@@ -1439,6 +1458,7 @@ pub const BatchExecutionOptions = struct {
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
 pub const DagSourcePreview = struct {
+    lineage: ?[16]u8 = null,
     owner: ?transactions_mod.ExternalDecisionOwner,
     ordered_receipt: ?OrderedApplyReceipt = null,
     already_applied: *bool,
@@ -1448,6 +1468,7 @@ pub const DagSourcePreview = struct {
 };
 
 pub const TransactionResolution = struct {
+    timeline_decision: ?transactions_mod.TimelineDecision = null,
     dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
     document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},
@@ -1566,21 +1587,33 @@ pub const LocalExecutionState = struct {
     optional_runtime_workers_enabled: bool = false,
 };
 
+pub const StoreLookupKind = enum { raw, primary, group_source, relational };
+
+/// Point hydration and streaming scans must agree on which physical
+/// representation owns a logical document under the pinned schema.
+pub fn storeLookupKindWithPinnedSchema(self: anytype, key: []const u8, schema_view: ?schema_registry_mod.SchemaView) !StoreLookupKind {
+    if (self.core.store.portableImportPublicationInProgress())
+        return error.PortableImportPublicationInProgress;
+    if (internal_keys.isInternalUserKey(key) or std.mem.startsWith(u8, key, "\x00\x00__metadata__:") or isSplitMetadataKey(key))
+        return .raw;
+    if (@import("group_source_identity.zig").isAnchor(key)) return .group_source;
+    if (schema_view) |view| {
+        if (view.storageMode() == .relational) return .relational;
+    }
+    return .primary;
+}
+
 pub fn encodeStoreLookupKeyWithPinnedSchemaAlloc(
     self: anytype,
     alloc: Allocator,
     key: []const u8,
     schema_view: ?schema_registry_mod.SchemaView,
 ) ![]u8 {
-    if (self.core.store.portableImportPublicationInProgress())
-        return error.PortableImportPublicationInProgress;
-    if (internal_keys.isInternalUserKey(key) or std.mem.startsWith(u8, key, "\x00\x00__metadata__:") or isSplitMetadataKey(key))
-        return try alloc.dupe(u8, key);
-    if (@import("group_source_identity.zig").isAnchor(key)) return try internal_keys.documentKeyAlloc(alloc, key);
-    if (schema_view) |view| {
-        if (view.storageMode() == .relational) return try relational_store.keyAlloc(alloc, key);
-    }
-    return try internal_keys.documentKeyAlloc(alloc, key);
+    return switch (try storeLookupKindWithPinnedSchema(self, key, schema_view)) {
+        .raw => try alloc.dupe(u8, key),
+        .primary, .group_source => try internal_keys.documentKeyAlloc(alloc, key),
+        .relational => try relational_store.keyAlloc(alloc, key),
+    };
 }
 
 pub const NeighborContextReplayHints = struct {
@@ -3214,9 +3247,7 @@ pub const GeneratedEnrichmentNameLookup = struct {
     }
 };
 
-pub fn isSplitMetadataKey(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, "splitstate:") or std.mem.startsWith(u8, key, "splitdelta:");
-}
+pub const isSplitMetadataKey = internal_keys.isSplitMetadataKey;
 
 pub fn stopNativeProjectionMaintenance(ctx: *AsyncContext) void {
     ctx.background_closing.store(true, .release);
