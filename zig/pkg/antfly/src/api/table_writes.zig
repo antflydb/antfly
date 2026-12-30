@@ -35261,6 +35261,7 @@ const StructuralReconcileTestCatalog = struct {
     const Mode = enum { vanish, fail_once, transient_then_stable, stable, expand_after_capture, empty_ranges };
 
     mode: Mode,
+    placements: []raft_reconciler.PlacementIntent = &.{},
     calls: std.atomic.Value(u32) = .init(0),
     validation_calls: std.atomic.Value(u32) = .init(0),
     expand_now: std.atomic.Value(bool) = .init(false),
@@ -35324,6 +35325,7 @@ const StructuralReconcileTestCatalog = struct {
             .empty_ranges => emptyRangesSnapshot(),
         };
         if (snapshot.tables.len != 0) snapshot.tables = self.tables[0..];
+        snapshot.placement_intents = self.placements;
         return snapshot;
     }
 
@@ -36126,11 +36128,17 @@ fn consumerTests() type {
             var fake = Fake{};
             var cache = runtime_status.TableRuntimeSnapshotCache.init(alloc);
             defer cache.deinit();
-            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            var placements = [_]raft_reconciler.PlacementIntent{
+                .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 4 } },
+                .{ .record = .{ .group_id = 7002, .replica_id = 2, .local_node_id = 8 } },
+            };
+            var catalog = StructuralReconcileTestCatalog{ .mode = .expand_after_capture, .placements = &placements };
+            catalog.expand_now.store(true, .release);
             catalog.tables[0].indexes_json = Fake.indexes_json;
             var source = ProvisionedTableWriteSource.init("/tmp/unused-owner-structural-observation", catalog.fencedIface());
             defer source.deinit();
             source.runtime_status_cache = &cache;
+            source.structural_reconcile_node_id = 4;
             source.local_write_source = .{ .ptr = &fake, .vtable = &.{
                 .batch = Fake.batch,
                 .reconcile_table_group_local = Fake.reconcile,
@@ -36170,17 +36178,36 @@ fn consumerTests() type {
                 .index_name = try alloc.dupe(u8, "vec"),
             };
             defer request.deinit(alloc);
+            // The first publication above bound just one group explicitly.
+            // The scheduler must derive that same local scope on its own.
+            try source.renewTargetedStructuralFence("docs", "vec");
+            const transition = source.targetedStructuralTransitionToken("docs", "vec").?;
             const calls_before = fake.calls;
             try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
             try std.testing.expectEqual(calls_before + 1, fake.calls);
             try std.testing.expectEqual(@as(usize, 1), request.plan.?.pending_group_indexes.items.len);
+            try std.testing.expectEqual(2, request.plan.?.topology.range_count);
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", transition));
             var pending = (try cache.snapshot(alloc, "docs")).?;
             defer pending.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), pending.items[0].stats.indexes.len);
             try std.testing.expect(pending.items[0].stats.indexes[0].backfill_active);
             try std.testing.expect(pending.items[0].stats.indexes[0].replay_catch_up_required);
+            try std.testing.expect(!pending.items[0].stats.indexes[0].runtime_observation_stale);
+
+            // Ownership can move without changing the range digest. An ACK
+            // for the previous placement must not carry over into the new plan.
+            std.mem.swap(u64, &placements[0].record.local_node_id, &placements[1].record.local_node_id);
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expect(request.plan == null);
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", transition));
+            const replacement = source.targetedStructuralTransitionToken("docs", "vec").?;
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expectEqual(7002, request.plan.?.groups[0].range.group_id);
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
             fake.busy = false;
-            try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7001, "docs", metadata, &observations));
+            try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7002, "docs", metadata, &observations));
         }
 
         test "graph metric group action envelope is typed and versioned" {
