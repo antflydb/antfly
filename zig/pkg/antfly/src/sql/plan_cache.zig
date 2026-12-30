@@ -39,6 +39,8 @@ pub const Key = struct {
 pub const Stats = struct {
     hits: u64 = 0,
     misses: u64 = 0,
+    /// Private compilations are charged like a miss but never published.
+    bypasses: u64 = 0,
     evictions: u64 = 0,
     race_hits: u64 = 0,
     busy: u64 = 0,
@@ -51,6 +53,7 @@ pub const Stats = struct {
 const Entry = struct {
     digest: Digest,
     budget: Budget,
+    reusable: bool,
     compiled: compiler.Compiled = undefined,
     refs: usize = 0,
     bucket_next: ?*Entry = null,
@@ -64,12 +67,35 @@ pub const Lease = struct {
     pub fn compiled(self: *const Lease) *const compiler.Compiled {
         return &self.entry.compiled;
     }
+
+    /// Also governs resources that would persist a copy of the input SQL.
+    pub fn reusable(self: *const Lease) bool {
+        return self.entry.reusable;
+    }
+
+    pub fn requireDurable(self: *const Lease) !void {
+        if (!self.reusable()) return error.UnsupportedSqlExecution;
+    }
+
     /// Move-only lease; release exactly once, even on cancellation/error.
     pub fn release(self: *Lease, io: std.Io) void {
         const cache = self.cache;
         cache.mutex.lockUncancelable(io);
         defer cache.mutex.unlock(io);
         std.debug.assert(self.entry.refs != 0);
+        if (!self.entry.reusable) {
+            std.debug.assert(self.entry.refs == 1);
+            const cost = @sizeOf(Entry) + self.entry.budget.live;
+            // Hold the lease and its admission until erasure completes.
+            cache.mutex.unlock(io);
+            cache.destroy(self.entry);
+            cache.mutex.lockUncancelable(io);
+            cache.counters.bytes -= cost;
+            cache.counters.entries -= 1;
+            cache.counters.leases -= 1;
+            self.* = undefined;
+            return;
+        }
         self.entry.refs -= 1;
         cache.counters.leases -= 1;
         if (self.entry.refs == 0) cache.appendIdle(self.entry);
@@ -129,7 +155,8 @@ pub const Cache = struct {
         }
         if (key.principal.len > 4096 or key.database.len > 4096 or key.namespace.len > 4096)
             return error.SqlLimitExceeded;
-        const digest = try hash(key, control);
+        var digest = try hash(key, control);
+        defer std.crypto.secureZero(u8, &digest);
         if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         var locked = true;
@@ -175,9 +202,14 @@ pub const Cache = struct {
             self.counters.bytes -= reservation;
             self.mutex.unlock(io);
         };
+        const retain = !try hasInlineSecret(key.statement, control);
         const entry = try self.allocator.create(Entry);
-        errdefer self.allocator.destroy(entry);
-        entry.* = .{ .digest = digest, .budget = .{ .backing = self.allocator, .limit = self.config.max_compile_bytes } };
+        errdefer self.freeEntry(entry);
+        entry.* = .{
+            .digest = if (retain) digest else @splat(0),
+            .reusable = retain,
+            .budget = .{ .backing = self.allocator, .limit = self.config.max_compile_bytes, .erase_on_free = !retain },
+        };
         entry.compiled = compiler.compileDiagnosticControlled(entry.budget.allocator(), key.statement, self.config.compiler_limits, diagnostic, control) catch |err| {
             if (err == error.OutOfMemory and entry.budget.exhausted) {
                 diagnostic.message = "SQL compilation memory budget exceeded";
@@ -203,9 +235,13 @@ pub const Cache = struct {
         self.counters.entries += 1;
         self.counters.bytes -= reservation - (@sizeOf(Entry) + entry.budget.live);
         reserved = false;
-        const bucket_index = self.bucket(digest);
-        entry.bucket_next = self.buckets[bucket_index];
-        self.buckets[bucket_index] = entry;
+        if (retain) {
+            const bucket_index = self.bucket(digest);
+            entry.bucket_next = self.buckets[bucket_index];
+            self.buckets[bucket_index] = entry;
+        } else {
+            self.counters.bypasses +%= 1;
+        }
         // New entries are not on the idle list until their first release.
         entry.refs = 1;
         self.counters.leases += 1;
@@ -266,13 +302,53 @@ pub const Cache = struct {
     }
     fn destroy(self: *Cache, entry: *Entry) void {
         entry.compiled.deinit();
+        self.freeEntry(entry);
+    }
+    fn freeEntry(self: *Cache, entry: *Entry) void {
         std.debug.assert(entry.budget.live == 0);
+        if (!entry.reusable) std.crypto.secureZero(u8, std.mem.asBytes(entry));
         self.allocator.destroy(entry);
     }
 };
 
+// Conservatively classify the whole source, including nested routine bodies,
+// quoted or qualified function names and literals supplied by subqueries.
+// A name in a comment can only disable retention. Parsing and binding remain
+// the compiler's job. This pass is allocation free and runs only on misses.
+fn hasInlineSecret(sql: []const u8, control: ?compiler.WorkControl) !bool {
+    var sensitive = false;
+    var literal = false;
+    var start: usize = 0;
+    for (sql, 0..) |byte, i| {
+        if (i != 0 and i % 16384 == 0) if (control) |c| try c.checkpoint(c.ptr);
+        if (std.ascii.isAlphanumeric(byte) or byte == '_') {
+            // A number in an identifier or a positional parameter isn't an
+            // inline value. A standalone number may be cast to a passphrase.
+            if (i == start and std.ascii.isDigit(byte) and (i == 0 or sql[i - 1] != '$')) literal = true;
+        } else {
+            if (!sensitive and i > start) sensitive = sensitiveWord(sql[start..i]);
+            // Covers standard, escaped, bytea, $$ and tagged dollar strings.
+            if (byte == '\'' or (byte == '$' and (i + 1 == sql.len or !std.ascii.isDigit(sql[i + 1])))) literal = true;
+            start = i + 1;
+        }
+        if (sensitive and literal) return true;
+    }
+    return literal and sensitiveWord(sql[start..]);
+}
+
+fn sensitiveWord(word: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(word, "pgp_")) return true;
+    for ([_][]const u8{
+        "encrypt", "decrypt", "encrypt_iv", "decrypt_iv", "crypt",  "gen_salt",
+        "hmac",    "digest",  "md5",        "sha224",     "sha256", "sha384",
+        "sha512",  "armor",   "dearmor",    "password",
+    }) |name| if (std.ascii.eqlIgnoreCase(word, name)) return true;
+    return false;
+}
+
 fn hash(key: Key, control: ?compiler.WorkControl) !Digest {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&hasher));
     for ([_][]const u8{ "antfly.sql.compiled-plan.v1", key.principal, key.database, key.namespace, key.statement }) |field| {
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, field.len, .little);
@@ -286,6 +362,113 @@ fn hash(key: Key, control: ?compiler.WorkControl) !Digest {
         hasher.update(rest);
     }
     return hasher.finalResult();
+}
+
+test "SQL plan cache keeps inline crypto inputs private while reusing parameterized plans" {
+    const io = std.testing.io;
+    var cache = Cache.init(std.testing.allocator, .{ .max_entries = 3 });
+    defer cache.deinit(io);
+    var diagnostic: compiler.Diagnostic = .{};
+    const parameterized: Key = .{ .statement = "SELECT pgp_sym_encrypt($1::text,$2::text)", .principal = "reader", .database = "books" };
+    var pinned = try cache.acquire(io, parameterized, &diagnostic);
+    defer pinned.release(io);
+    try std.testing.expect(pinned.reusable());
+    try pinned.requireDurable();
+    const baseline = cache.stats(io);
+    const cases = [_][]const u8{
+        "SELECT pgp_sym_encrypt($1::text, 'inline-passphrase')",
+        "SELECT PGP_SYM_DECRYPT($1::bytea, $tag$inline-passphrase$tag$)",
+        "SELECT hmac('inline-data', $1::text, 'sha256')",
+        "SELECT crypt($1, 'inline-salt')",
+    };
+    for (cases) |statement| {
+        const key: Key = .{ .statement = statement };
+        {
+            var first = try cache.acquire(io, key, &diagnostic);
+            defer first.release(io);
+            var second = try cache.acquire(io, key, &diagnostic);
+            defer second.release(io);
+            try std.testing.expect(!first.reusable() and !second.reusable());
+            try std.testing.expectError(error.UnsupportedSqlExecution, first.requireDurable());
+            try std.testing.expect(first.compiled() != second.compiled());
+            try std.testing.expect(cache.find(try hash(key, null)) == null);
+            try std.testing.expectEqual(@as(usize, 3), cache.stats(io).leases);
+            try std.testing.expectError(error.SqlPlanCacheBusy, cache.acquire(io, key, &diagnostic));
+        }
+        const after = cache.stats(io);
+        try std.testing.expectEqual(baseline.bytes, after.bytes);
+        try std.testing.expectEqual(baseline.entries, after.entries);
+        try std.testing.expectEqual(baseline.leases, after.leases);
+    }
+    var hit = try cache.acquire(io, parameterized, &diagnostic);
+    defer hit.release(io);
+    try std.testing.expect(hit.compiled() == pinned.compiled());
+    try std.testing.expectEqual(@as(u64, 2 * cases.len), cache.stats(io).bypasses);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats(io).hits);
+    for ([_][]const u8{
+        "SELECT public.\"encrypt_iv\" /* gap */ (payload, E'inline-key', iv, mode)",
+        "SELECT pgp_sym_encrypt(body, 1234::text) FROM t",
+        "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$SELECT crypt('p', 's')$$",
+        "WITH k AS (SELECT 'key') SELECT hmac(body, k, algorithm) FROM t",
+    }) |sql| try std.testing.expect(try hasInlineSecret(sql, null));
+    for ([_][]const u8{
+        "SELECT hmac($1, $2, $3)",
+        "SELECT sha256(data) FROM encrypted_records",
+        "SELECT 'ordinary' FROM encrypted_records",
+    }) |sql| try std.testing.expect(!try hasInlineSecret(sql, null));
+}
+
+test "SQL plan cache erases private compiler storage on success and failed parsing" {
+    const Audit = struct {
+        released: usize = 0,
+        erased: bool = true,
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn free(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Exclude the single entry header and two hash buckets. Both
+            // compiler arenas (token scratch and AST) must release wiped.
+            if (bytes.len != @sizeOf(Entry) and bytes.len != 2 * @sizeOf(?*Entry)) {
+                self.erased = self.erased and std.mem.allEqual(u8, bytes, 0);
+                self.released += 1;
+            }
+            std.testing.allocator.rawFree(bytes, alignment, ra);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+        }
+    };
+    const io = std.testing.io;
+    var audit: Audit = .{};
+    var cache = Cache.init(audit.allocator(), .{ .max_entries = 1 });
+    defer cache.deinit(io);
+    var diagnostic: compiler.Diagnostic = .{};
+    var plan = try cache.acquire(io, .{ .statement = "SELECT pgp_sym_encrypt('message','inline-key')" }, &diagnostic);
+    plan.release(io);
+    const released = audit.released;
+    try std.testing.expect(released > 0);
+    if (cache.acquire(io, .{ .statement = "SELECT pgp_sym_encrypt('message','unterminated" }, &diagnostic)) |unexpected| {
+        var item = unexpected;
+        item.release(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expect(audit.released > released);
+    try std.testing.expect(audit.erased);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats(io).entries);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats(io).compiling);
+}
+
+test "SQL plan cache private compiler allocation faults refund every reservation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(a: std.mem.Allocator) !void {
+            var cache = Cache.init(a, .{});
+            defer cache.deinit(std.testing.io);
+            var diagnostic: compiler.Diagnostic = .{};
+            var lease = try cache.acquire(std.testing.io, .{ .statement = "SELECT pgp_sym_decrypt($1::bytea, 'inline-key')" }, &diagnostic);
+            lease.release(std.testing.io);
+        }
+    }.check, .{});
 }
 
 test "SQL plan cache leases survive churn, scope partitions and idle LRU is bounded" {
@@ -457,7 +640,6 @@ test "SQL plan cache cancellation before publication releases the compiled plan"
             if (checks == 2) return error.Canceled;
         }
     };
-    Cancellation.checks = 0;
     var vtable = std.testing.io.vtable.*;
     vtable.checkCancel = Cancellation.check;
     var io = std.testing.io;
@@ -465,11 +647,14 @@ test "SQL plan cache cancellation before publication releases the compiled plan"
     var cache = Cache.init(std.testing.allocator, .{});
     defer cache.deinit(io);
     var diagnostic: compiler.Diagnostic = .{};
-    try std.testing.expectError(error.Canceled, cache.acquire(io, .{ .statement = "SELECT name FROM t" }, &diagnostic));
-    const observed = cache.stats(io);
-    try std.testing.expectEqual(@as(usize, 0), observed.compiling);
-    try std.testing.expectEqual(@as(usize, 0), observed.entries);
-    try std.testing.expectEqual(cache.buckets.len * @sizeOf(?*Entry), observed.bytes);
+    for ([_][]const u8{ "SELECT name FROM t", "SELECT pgp_sym_encrypt('value', 'inline-key')" }) |statement| {
+        Cancellation.checks = 0;
+        try std.testing.expectError(error.Canceled, cache.acquire(io, .{ .statement = statement }, &diagnostic));
+        const observed = cache.stats(io);
+        try std.testing.expectEqual(@as(usize, 0), observed.compiling);
+        try std.testing.expectEqual(@as(usize, 0), observed.entries);
+        try std.testing.expectEqual(cache.buckets.len * @sizeOf(?*Entry), observed.bytes);
+    }
 }
 
 test "SQL plan cache racing misses publish one owned plan and return both reservations" {

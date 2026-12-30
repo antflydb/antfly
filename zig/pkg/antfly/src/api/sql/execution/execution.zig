@@ -3533,7 +3533,7 @@ pub const Adapter = struct {
         statement: catalog.StatementRead,
         fn asCursor(self: *@This()) catalog.Cursor {
             const child = self.statement.cursors[0];
-            return .{
+            return child.wrappedBy(.{
                 .ptr = self,
                 .next = next,
                 .close = close,
@@ -3548,13 +3548,7 @@ pub const Adapter = struct {
                 // The statement therefore pins their shared source until close.
                 .split_scan = if (child.split_scan != null) splitScan else null,
                 .split_ordered = if (child.split_ordered != null) splitOrdered else null,
-                .order_satisfied = child.order_satisfied,
-                .column_statistics = child.column_statistics,
-                .estimated_filtered_rows = child.estimated_filtered_rows,
-                .estimated_rows = child.estimated_rows,
-                .estimated_bytes = child.estimated_bytes,
-                .ordered_split_bytes = child.ordered_split_bytes,
-            };
+            });
         }
         fn countRows(raw: *anyopaque) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -7830,11 +7824,13 @@ test "SQL lake statement wrapper preserves ordering counts estimates and split s
         }
     };
     var fixture: Fixture = .{};
-    const physical: catalog.Cursor = .{ .ptr = &fixture, .next = Fixture.next, .close = Fixture.close, .order_satisfied = true, .estimated_rows = 12345, .estimated_bytes = 98765, .ordered_split_bytes = 64, .count_rows = Fixture.count, .split_scan = Fixture.split, .split_ordered = Fixture.split };
+    const physical: catalog.Cursor = .{ .ptr = &fixture, .next = Fixture.next, .close = Fixture.close, .order_satisfied = true, .row_upper_bound = 20000, .managed_access = .{ .path = .sparse, .public_conditions = 2, .private_cells_per_row = 1 }, .estimated_rows = 12345, .estimated_bytes = 98765, .ordered_split_bytes = 64, .count_rows = Fixture.count, .split_scan = Fixture.split, .split_ordered = Fixture.split };
     const owner = try a.create(Adapter.SingleStatementCursor);
     owner.* = .{ .alloc = a, .statement = .{ .ptr = &fixture, .cursors = &.{physical}, .close = Fixture.close } };
     const wrapped = owner.asCursor();
     try std.testing.expect(wrapped.order_satisfied);
+    try std.testing.expectEqual(physical.managed_access, wrapped.managed_access);
+    try std.testing.expectEqual(physical.row_upper_bound, wrapped.row_upper_bound);
     try std.testing.expectEqual(physical.estimated_rows, wrapped.estimated_rows);
     try std.testing.expectEqual(physical.estimated_bytes, wrapped.estimated_bytes);
     try std.testing.expectEqual(physical.ordered_split_bytes, wrapped.ordered_split_bytes);

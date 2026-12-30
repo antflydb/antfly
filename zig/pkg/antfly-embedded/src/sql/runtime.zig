@@ -723,6 +723,7 @@ pub const Context = struct {
                 if (context.limits.profile) |profile| self.profile_id = try profile.registerScan(table);
                 if (context.backend.vtable.open_scan) |capture|
                     self.cursor = try capture(context.backend.ptr, context.alloc, table, request);
+                if (context.limits.profile) |profile| if (self.cursor) |cursor| profile.captureAccess(self.profile_id, cursor);
             }
         }
         pub fn page(self: *ScanState, context: Context, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
@@ -1097,6 +1098,9 @@ pub const Context = struct {
         const Bounds = catalog.Scan.ManagedPrimaryBounds;
         const none: KeyInterval = .{ .empty = true };
         bounds: Bounds = .{},
+        // Owned only by this invocation. Merge a skewed OR into its
+        // larger child and sort once, after all conjuncts have bound.
+        union_keys: std.ArrayList([]const u8) = .empty,
         empty: bool = false,
 
         fn outer(a: ?Bounds.Bound, b: ?Bounds.Bound, lower: bool) ?Bounds.Bound {
@@ -1118,6 +1122,7 @@ pub const Context = struct {
 
         fn apply(self: KeyInterval, output: *BoundPredicates) void {
             if (self.empty) output.empty = true;
+            output.managed_primary_bounds.restrict(self.bounds.alternatives);
             if (self.bounds.lower) |lo| output.managed_primary_bounds.narrow(if (lo.inclusive) .gte else .gt, lo.key);
             if (self.bounds.upper) |hi| output.managed_primary_bounds.narrow(if (hi.inclusive) .lte else .lt, hi.key);
         }
@@ -1129,12 +1134,48 @@ pub const Context = struct {
                 var result: BoundPredicates = .{ .managed_primary_bounds = a.bounds };
                 b.apply(&result);
                 const bounds = result.managed_primary_bounds;
-                return .{ .bounds = bounds, .empty = contradictory(bounds) };
+                return .{
+                    .bounds = bounds,
+                    .empty = contradictory(bounds),
+                    .union_keys = if (a.union_keys.items.len != 0 and bounds.alternatives.ptr == a.bounds.alternatives.ptr) a.union_keys else b.union_keys,
+                };
             }
             return .{ .bounds = .{
                 .lower = outer(a.bounds.lower, b.bounds.lower, true),
                 .upper = outer(a.bounds.upper, b.bounds.upper, false),
             } };
+        }
+
+        // Never infer a finite key set from an open bound or a prefix.
+        // A residual can narrow a singleton but cannot enlarge it.
+        fn points(self: KeyInterval, one: *[1][]const u8) ?[]const []const u8 {
+            if (self.bounds.alternatives.len != 0) return self.bounds.alternatives;
+            const lower = self.bounds.lower orelse return null;
+            const upper = self.bounds.upper orelse return null;
+            if (!lower.inclusive or !upper.inclusive or !std.mem.eql(u8, lower.key, upper.key)) return null;
+            one[0] = lower.key;
+            return one;
+        }
+
+        fn merge(ctx: Context, a: KeyInterval, b: KeyInterval, intersect: bool) !KeyInterval {
+            var result = combine(a, b, intersect);
+            if (intersect or a.empty or b.empty) return result;
+            var lhs: [1][]const u8 = undefined;
+            var rhs: [1][]const u8 = undefined;
+            const left = a.points(&lhs) orelse return result;
+            const right = b.points(&rhs) orelse return result;
+            const n = left.len + right.len;
+            if (n > catalog.Scan.max_managed_primary_keys) return result;
+            const available = MemoryBudget.headroom(ctx.alloc) orelse std.math.maxInt(usize);
+            if (n > available / 4 / @sizeOf([]const u8)) return result;
+            const reuse_left = a.union_keys.items.len >= b.union_keys.items.len;
+            var keys = if (reuse_left) a.union_keys else b.union_keys;
+            try keys.ensureTotalCapacity(ctx.arena, n);
+            if (keys.items.len == 0) keys.appendSliceAssumeCapacity(if (reuse_left) left else right);
+            keys.appendSliceAssumeCapacity(if (reuse_left) right else left);
+            result.union_keys = keys;
+            result.bounds.alternatives = keys.items;
+            return result;
         }
 
         fn comparison(ctx: Context, op: ast.Comparison, input: ast.Value) !KeyInterval {
@@ -1177,7 +1218,7 @@ pub const Context = struct {
         fn collect(ctx: Context, node: *const ast.Predicate, negative: bool) anyerror!KeyInterval {
             return switch (node.*) {
                 .comparison => |term| if (std.mem.eql(u8, term.field, "_id")) try comparison(ctx, polarity(term.op, negative), term.value) else .{},
-                .disjunction, .conjunction => |pair| combine(try collect(ctx, pair.left, negative), try collect(ctx, pair.right, negative), (node.* == .conjunction) != negative),
+                .disjunction, .conjunction => |pair| try merge(ctx, try collect(ctx, pair.left, negative), try collect(ctx, pair.right, negative), (node.* == .conjunction) != negative),
                 .negation => |child| collect(ctx, child, !negative),
                 .scalar => |expr| collectScalar(ctx, expr, negative),
                 else => .{},
@@ -1291,8 +1332,13 @@ pub const Context = struct {
                     if (list.negated != negative) return .{};
                     const direct = list.operand.* == .column and std.mem.eql(u8, list.operand.column, "_id");
                     if (!direct and list.operand.* != .call) return .{};
-                    // Each alternative must imply its own bound. Union their
-                    // hulls and leave gaps and component boundaries to SQL.
+                    // Only a direct positive _id IN test supplies exact
+                    // alternatives. Prefix functions still contribute a hull.
+                    const available = MemoryBudget.headroom(ctx.alloc) orelse std.math.maxInt(usize);
+                    const keep = direct and list.values.len <= catalog.Scan.max_managed_primary_keys and
+                        list.values.len <= available / 4 / @sizeOf([]const u8);
+                    const alternatives = try ctx.arena.alloc([]const u8, if (keep) list.values.len else 0);
+                    var alternative_count: usize = 0;
                     var keys = none;
                     for (list.values) |item| {
                         if (item.* != .literal) return .{};
@@ -1301,13 +1347,18 @@ pub const Context = struct {
                         else
                             try prefixCall(ctx, list.operand, item.literal, .eq);
                         if (!candidate.empty and candidate.bounds.lower == null and candidate.bounds.upper == null) return .{};
+                        if (keep and !candidate.empty) {
+                            alternatives[alternative_count] = candidate.bounds.lower.?.key;
+                            alternative_count += 1;
+                        }
                         keys = combine(keys, candidate, false);
                     }
+                    if (alternative_count > 1) keys.bounds.alternatives = Bounds.sortedAlternatives(alternatives[0..alternative_count]);
                     return keys;
                 },
                 .binary => |pair| {
                     if (pair.op == .@"or" or pair.op == .@"and")
-                        return combine(try collectScalar(ctx, pair.left, negative), try collectScalar(ctx, pair.right, negative), (pair.op == .@"and") != negative);
+                        return merge(ctx, try collectScalar(ctx, pair.left, negative), try collectScalar(ctx, pair.right, negative), (pair.op == .@"and") != negative);
                     const reversed = pair.left.* == .literal;
                     const column = if (reversed) pair.right else pair.left;
                     const literal = if (reversed) pair.left else pair.right;
@@ -1343,6 +1394,11 @@ pub const Context = struct {
         var conditions_out: BoundPredicates = .{};
         try self.bindConditions(table_def, predicate, &conditions_out);
         if (table_def.managed_relational != null) {
+            // Scalar lowering can fold a direct public conjunct into the
+            // residual (for instance, status = $1 AND _id IN (...)). Serve
+            // it through the same typed access path as a joined scan.
+            if (!conditions_out.complete and !conditions_out.empty and predicate != null)
+                try self.bindManagedConjuncts(table_def, &conditions_out);
             // Intersect point and range restrictions before requesting a
             // shard grant. Binding and column authorization already ran.
             var check = conditions_out;
@@ -1373,6 +1429,33 @@ pub const Context = struct {
             try self.bindNumericConditions(table_def, program, program.root, &conditions_out, 0);
         };
         return conditions_out;
+    }
+
+    fn bindManagedConjuncts(self: Context, table: catalog.Table, output: *BoundPredicates) !void {
+        const program = if (self.binding.scalars.predicate) |*predicate| predicate else return;
+        const facts = try @import("index_access.zig").prepareAccess(self.arena, self.alloc, table, program, self.binding.scalars.columns, self.parameters, .{
+            .include_conditions = true,
+            .public_operands_only = true,
+            .ptr = @constCast(&self),
+            .checkpoint = expressionAccessCheckpoint,
+            .clock_values = self.backend.clock_values,
+        });
+        // Never upgrade completeness or a LIMIT goal. The complete bound
+        // program still runs, including every private operand. Direct AST
+        // terms already emitted for this operator are sufficient hints.
+        const existing = output.terms.items.len;
+        additional: for (facts.conditions) |condition| {
+            if (output.terms.items.len >= 256) break;
+            const column = try table.column(condition.column);
+            if (table.isManagedPrivateColumn(column)) return error.InvalidSqlProgram;
+            if (column.read_type_guard) continue;
+            for (output.terms.items[0..existing]) |bound| {
+                if (bound.op == condition.op and std.mem.eql(u8, bound.column, column.path)) continue :additional;
+            }
+            var mapped = condition;
+            mapped.column = column.path;
+            try output.terms.append(self.arena, mapped);
+        }
     }
 
     fn constantOperand(program: *const @import("scalar.zig").Program, index: u32, depth: usize) bool {
@@ -1559,7 +1642,10 @@ pub const Context = struct {
             .disjunction, .negation, .scalar => {
                 output.complete = false;
                 if (table_def.managed_relational != null) {
-                    (try KeyInterval.collect(self, node, false)).apply(output);
+                    var necessary = try KeyInterval.collect(self, node, false);
+                    if (necessary.union_keys.items.len != 0)
+                        necessary.bounds.alternatives = KeyInterval.Bounds.sortedAlternatives(necessary.union_keys.items);
+                    necessary.apply(output);
                 }
             },
         }
@@ -7736,6 +7822,28 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
             try std.testing.expect(bounds.lower.?.inclusive and !bounds.upper.?.inclusive);
             return TestBackend.scan(ptr, a, table, request);
         }
+        fn filtered(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            try std.testing.expectEqual(1, request.conditions.len);
+            const term = request.conditions[0];
+            try std.testing.expectEqualStrings("id", term.column);
+            try std.testing.expectEqual(.gte, term.op);
+            try std.testing.expectEqual(@as(i64, 3), term.value.integer);
+            return sparse(ptr, a, table, request);
+        }
+
+        fn sparse(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const keys = request.managed_primary_bounds.alternatives;
+            try std.testing.expectEqual(2, keys.len);
+            try std.testing.expectEqualStrings("2", keys[0]);
+            try std.testing.expectEqualStrings("5", keys[1]);
+            return alternatives(ptr, a, table, request);
+        }
+
+        fn spanOnly(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            try std.testing.expectEqual(0, request.managed_primary_bounds.alternatives.len);
+            return alternatives(ptr, a, table, request);
+        }
+
         fn alternatives(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
             const bounds = request.managed_primary_bounds;
             try std.testing.expect(request.row_goal == null);
@@ -7759,8 +7867,21 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         }
     };
     const a = std.testing.allocator;
-    var fixture: TestBackend = .{ .row_count = 7 };
+    var fixture: TestBackend = .{ .row_count = 7, .group_every = 1 };
     var backend = fixture.iface();
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.filtered, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    for ([_][]const u8{
+        "SELECT _id FROM things WHERE id >= $1 AND _id IN ('5', '2', '5')",
+        "SELECT _id FROM things WHERE (_id='2' OR _id='5') AND $1 <= id",
+    }) |sql| {
+        var prepared = try compiler.compile(a, sql, .{});
+        defer prepared.deinit();
+        var narrowed = try execute(a, backend, &prepared, &.{.{ .integer = 3 }}, .{});
+        defer narrowed.deinit();
+        try std.testing.expectEqual(1, narrowed.output.rows.len);
+        try std.testing.expectEqualStrings("5", narrowed.output.rows[0][0].string);
+    }
+    fixture.group_every = null;
     backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     var compiled = try compiler.compile(a, "SELECT _id FROM things WHERE _id >= '1' AND _id > '2' AND _id >= '2' AND _id <= '5' AND _id < '5'", .{});
     defer compiled.deinit();
@@ -7900,7 +8021,6 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         defer full.deinit();
         try std.testing.expectEqual(@as(usize, 1), full.output.rows.len);
     }
-    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{
         "SELECT _id FROM things WHERE _id IN ('5', '2', NULL, '5') LIMIT 2",
         "SELECT _id FROM things WHERE _id = '2' OR _id = '5' LIMIT 2",
@@ -7910,7 +8030,14 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         "SELECT _id FROM things WHERE (_id >= '2' AND _id < '3') OR (_id > '4' AND _id <= '5') LIMIT 2",
         "SELECT _id FROM things WHERE (_id IN ('1','2') AND _id >= '2') OR (_id IN ('5','6') AND _id <= '5') LIMIT 2",
         "SELECT _id FROM things WHERE (_id > '2' AND _id < '2') OR _id IN ('2','5') LIMIT 2",
+        "SELECT _id FROM things WHERE _id = '5' OR (_id = '2' OR (_id = '5' OR _id = '2')) LIMIT 2",
+        "SELECT _id FROM things WHERE (_id = '2' OR _id = '5') OR (_id = '2' OR _id = '5') LIMIT 2",
     }, 0..) |sql, index| {
+        backend.vtable = switch (index) {
+            3, 5 => &.{ .resolve = Provider.resolve, .scan = Provider.spanOnly, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint },
+            6 => &.{ .resolve = Provider.resolve, .scan = Provider.alternatives, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint },
+            else => &.{ .resolve = Provider.resolve, .scan = Provider.sparse, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint },
+        };
         var prepared = try compiler.compile(a, sql, .{});
         defer prepared.deinit();
         const args: []const Json = if (index == 2) &.{ .{ .string = "5" }, .{ .string = "2" } } else &.{};

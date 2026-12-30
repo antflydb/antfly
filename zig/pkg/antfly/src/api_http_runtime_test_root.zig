@@ -18,6 +18,10 @@
 //! changes from forcing code generation for every storage and search test.
 
 const http_server = @import("api/http_server.zig");
+comptime {
+    _ = @import("api/sql/execution/execution.zig");
+    _ = @import("api/sql/transport/pgwire.zig");
+}
 test {
     _ = @import("storage/auth_directory.zig");
     _ = @import("system_catalog/sql_notifications.zig");
@@ -74,7 +78,6 @@ test {
     _ = @import("api/sql/execution/managed_relation.zig");
     _ = @import("api/lake_row_payloads.zig");
     _ = @import("api/lake_expiring_objects.zig");
-    _ = @import("api/sql/transport/pgwire.zig");
     _ = @import("api/sql/testing/catalog_campaign_test.zig");
     _ = @import("api/sql/testing/conflict_scope_test.zig");
     _ = @import("api/table_catalog.zig");

@@ -24,6 +24,10 @@ pub const Node = struct {
     node_type: []const u8,
     relation: ?[]const u8 = null,
     metadata_rows: ?u64 = null,
+    managed_access: ?catalog.ManagedAccess = null,
+    row_upper_bound: ?u64 = null,
+    hash_build: ?enum { left, right } = null,
+    hash_budget_bytes: ?u64 = null,
     calls: u64 = 0,
     rows: u64 = 0,
     exhausted: bool = false,
@@ -68,6 +72,13 @@ pub const Profile = struct {
         try self.nodes.append(self.allocator, .{ .id = id, .node_type = kind, .relation = relation_name, .elapsed_ns = if (self.io != null and self.timing) 0 else null });
         return id;
     }
+    pub fn captureAccess(self: *Profile, index: ?usize, cursor: catalog.Cursor) void {
+        const id = index orelse return;
+        const access = cursor.managed_access orelse return;
+        self.nodes.items[id].managed_access = access;
+        self.nodes.items[id].row_upper_bound = cursor.row_upper_bound;
+    }
+
     pub fn registerScan(self: *Profile, table: catalog.Table) !?usize {
         if (self.nodes.items.len == 8192) {
             self.nodes_omitted = true;

@@ -2211,7 +2211,10 @@ const Builder = struct {
                         const r = self.scans.items[right.operation.scan.index].table.id;
                         if (peer_id != (if (scan.table.id == l) r else l)) return error.CatalogGenerationChanged;
                     };
-                    break :blk try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
+                    const keyed = try self.keyJoin(left, right, join.kind, join.keys, join.using_alias, apply_id);
+                    if (!self.shape_only and keyed.operation != .query and self.requiresJoinEquality(first_scan))
+                        return error.UnsupportedSqlExecution;
+                    break :blk keyed;
                 }
                 const columns = try self.joinColumns(left, right, join.kind);
                 const expression_ = if (join.condition) |condition| try self.expression(columns, condition, &.{}) else null;
@@ -2228,6 +2231,8 @@ const Builder = struct {
                     }
                 }
                 const result = try self.joinNode(left, right, join.kind, expression_, apply_id);
+                if (!self.shape_only and self.requiresJoinEquality(first_scan) and !pairedEquality(expression_, left.columns, right.columns))
+                    return error.UnsupportedSqlExecution;
                 if (join.single_row) {
                     if (!lateral or join.kind != .left or apply_id == null or join.condition != null or join.membership != null) return error.InvalidSqlBackendResponse;
                     if (!self.shape_only) @constCast(result).operation.apply.single_row = true;
@@ -2414,6 +2419,25 @@ const Builder = struct {
             else => {},
         }
     }
+    fn requiresJoinEquality(self: *const Builder, first_scan: usize) bool {
+        for (self.scans.items[first_scan..]) |scan| if (scan.table.requires_join_equality) return true;
+        return false;
+    }
+
+    /// Validate after name resolution. A comparison can have two genuine
+    /// owners even when its coercion domain prevents hash acceleration.
+    /// Neither a constant nor a same-side residual can supply the pair.
+    fn pairedEquality(condition: ?*const ast.Scalar, left: []const Column, right: []const Column) bool {
+        const input = condition orelse return false;
+        if (input.* != .binary) return false;
+        const term = input.binary;
+        if (term.op == .@"and")
+            return pairedEquality(term.left, left, right) or pairedEquality(term.right, left, right);
+        if (term.op != .eq or sideLocal(&.{}, term.left) or sideLocal(&.{}, term.right)) return false;
+        return (sideLocal(left, term.left) and sideLocal(right, term.right)) or
+            (sideLocal(left, term.right) and sideLocal(right, term.left));
+    }
+
     fn joinKeys(self: *Builder, input: *const ast.Scalar, left: *const Node, right: *const Node, left_keys: *std.ArrayList(scalar.Program), right_keys: *std.ArrayList(scalar.Program)) anyerror!void {
         if (input.* != .binary) return;
         const binary = input.binary;
@@ -3148,6 +3172,7 @@ pub const JoinPlanning = struct {
         bytes: ?*const fn (*anyopaque, *const Node) ?u64 = null,
         indexed: ?*const fn (*anyopaque, *const Node, usize) bool = null,
         memory_bytes: u64 = 64 * 1024 * 1024,
+        protected_spill: ?@import("cost_model.zig").ProtectedSpill = null,
     };
     const Edge = struct {
         left: []const u8,
@@ -3379,8 +3404,16 @@ pub const JoinPlanning = struct {
         var cost = lb + rb + @as(f64, @floatFromInt(output)) * self.width(lmask | rmask);
         // Account for hash metadata and serialized state; crossing the memory
         // grant adds write/read traffic instead of treating spill as free.
-        const build_bytes = @min(lb + @as(f64, @floatFromInt(lrows)) * 32, rb + @as(f64, @floatFromInt(rrows)) * 32);
-        if (build_bytes > @as(f64, @floatFromInt(self.estimate.memory_bytes))) cost += build_bytes * 2;
+        const left_build = lb + @as(f64, @floatFromInt(lrows)) * 32;
+        const right_build = rb + @as(f64, @floatFromInt(rrows)) * 32;
+        const build_bytes = @min(left_build, right_build);
+        if (build_bytes > @as(f64, @floatFromInt(self.estimate.memory_bytes))) {
+            cost += build_bytes * 2;
+            if (self.estimate.protected_spill) |scratch| {
+                const count = if (left_build < right_build) lrows else rrows;
+                cost += 2 * @as(f64, @floatFromInt(scratch.overhead(count, number(build_bytes))));
+            }
+        }
         for (self.edges[0..self.edge_count]) |edge| {
             const l = self.leaf(edge.left);
             const r = self.leaf(edge.right);

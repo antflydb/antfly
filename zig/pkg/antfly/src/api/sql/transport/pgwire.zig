@@ -1712,14 +1712,15 @@ pub const Adapter = struct {
         try validateRequest(request);
         if (self.server.cfg.user_manager != credential.manager) return error.Unauthorized;
         const stamp = description.stamp orelse return false;
-        if (stamp.authority != try credential.descriptionRevision()) return false;
+        if (!stamp.reusable or stamp.authority == 0 or stamp.authority != try credential.descriptionRevision()) return false;
         const previous = stamp.catalog orelse return true;
         var admission = self.server.sql_preparation_admission.tryAcquireLease() orelse return error.SqlWriteCapacityUnavailable;
         defer admission.release();
         var job: Job = .{ .adapter = self, .alloc = alloc, .credential = credential, .request = request, .kind = .probe };
         try self.dispatch(&job);
         const current = job.catalog_stamp orelse return false;
-        return std.meta.eql(previous, current);
+        // The catalog RPC can span a grant change or credential expiry.
+        return std.meta.eql(previous, current) and stamp.authority == try credential.descriptionRevision();
     }
 
     fn loadSettings(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !@import("antfly_local_sources").sql_setting_catalog.RawSnapshot {
@@ -1952,7 +1953,14 @@ pub const Adapter = struct {
 
     fn describe(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !wire.Description {
         const self: *Adapter = @ptrCast(@alignCast(raw));
-        var job = Job{ .adapter = self, .alloc = alloc, .credential = @ptrCast(@alignCast(identity.context)), .request = request, .kind = .describe };
+        // A caller's allocator may live for an entire prepared session. Keep
+        // the binder, authorization grants and statement scratch in a shorter
+        // region and publish only the explicitly owned wire description.
+        var scratch = @import("../../managed_point_operations.zig").sensitiveScratch(request.scratch_allocator orelse alloc);
+        var region = std.heap.ArenaAllocator.init(scratch.allocator());
+        defer region.deinit();
+        var job = Job{ .adapter = self, .alloc = region.allocator(), .description_output = alloc, .credential = @ptrCast(@alignCast(identity.context)), .request = request, .kind = .describe };
+        job.request.scratch_allocator = scratch.allocator();
         try self.dispatch(&job);
         return job.description.?;
     }
@@ -2547,6 +2555,7 @@ fn equalProjectionNames(left: []const []const u8, right: []const []const u8) boo
 const OwnedRead = struct {
     alloc: std.mem.Allocator,
     adapter: *Adapter,
+    request_memory: @import("antfly_local_sources").sql_memory_budget,
     arena: std.heap.ArenaAllocator,
     identity: ?http.AuthenticatedIdentity,
     authority: Authority,
@@ -2626,7 +2635,11 @@ const OwnedRead = struct {
         self.range_guards = .{};
         self.detached = false;
         self.adapter = adapter;
-        self.arena = std.heap.ArenaAllocator.init(alloc);
+        // A live stream needs its own request after Bind returns. Erase the
+        // statement, normalized operands and policy snapshots on every exit,
+        // including a declined stream that falls back to materialization.
+        self.request_memory = @import("../../managed_point_operations.zig").sensitiveScratch(alloc);
+        self.arena = std.heap.ArenaAllocator.init(self.request_memory.allocator());
         errdefer self.arena.deinit();
         errdefer self.staged.deinit(alloc);
         errdefer self.range_guards.deinit(server.alloc);
@@ -4163,6 +4176,7 @@ const Job = struct {
     notification_control: @import("antfly_local_sources").sql_ast.notifications.DeliveryControl = .{ .poll = 128 },
     notification_page: @import("antfly_local_sources").sql_ast.notifications.Page = .{},
     catalog_stamp: ?wire.CatalogStamp = null,
+    description_output: ?std.mem.Allocator = null,
     description: ?wire.Description = null,
     result: ?wire.Result = null,
     failure: ?anyerror = null,
@@ -4518,6 +4532,7 @@ const Job = struct {
         // command, so capture the inner read even without a SELECT cursor.
         const explain_read = managed_relation.explainsSelect(compiled.statement);
         const cursor_revision = if (explain_read or (self.request.capture_cursor_authority != .none and compiled.statement == .select)) self.credential.readRevision() else null;
+        const describe_revision = if (self.kind == .describe) self.credential.readRevision() else null;
         const authority_revision = if (self.kind == .describe) try self.credential.descriptionRevision() else 0;
         var identity: ?http.AuthenticatedIdentity = try self.credential.identity(server.alloc);
         defer identity.?.deinit(server.alloc);
@@ -4722,17 +4737,18 @@ const Job = struct {
                 try probe.sample(self.alloc);
                 const bound = try ddl_catalog.describeGuard(server, identity, native_adapter.context, native_adapter.database, native_adapter.namespace, self.alloc, compiled.statement, native_adapter.ddl_search_path);
                 break :blk bound.bytes;
-            } else if (hasViewBindings(captured_bindings.items)) try encodeViewBindings(self.alloc, captured_bindings.items) else try statementBindingGuard(self.alloc, native_adapter.revision orelse copy_revision, description.binding);
+            } else if (needsBindingManifest(captured_bindings.items)) try encodeViewBindings(self.alloc, captured_bindings.items) else try statementBindingGuard(self.alloc, native_adapter.revision orelse copy_revision, description.binding);
+            const output = self.description_output orelse self.alloc;
+            defer enum_views.deinit(output);
+            defer domain_views.deinit(output);
             const bound_guard = if (guard) |bytes| blk: {
-                if (probe.catalog) |stamp| {
-                    defer self.alloc.free(bytes);
-                    break :blk try std.mem.concat(self.alloc, u8, &.{ incarnation_prefix, &stamp.relation_epoch.incarnation, bytes });
-                }
-                break :blk bytes;
+                defer self.alloc.free(bytes);
+                if (probe.catalog) |stamp| break :blk try std.mem.concat(output, u8, &.{ incarnation_prefix, &stamp.relation_epoch.incarnation, bytes });
+                break :blk try output.dupe(u8, bytes);
             } else null;
-            const columns = try self.alloc.alloc(wire.Column, description.binding.columns.len);
-            for (columns, description.binding.columns) |*out, column| out.* = .{ .name = try self.alloc.dupe(u8, column.name), .type = try wireType(column.type), .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = try @import("antfly_local_sources").sql_scalar.ownEnumView(self.alloc, &enum_views, column.enum_view), .domain_view = try @import("antfly_local_sources").sql_scalar.ownDomainView(self.alloc, &domain_views, column.domain_view), .temporal_kind = column.temporal_kind };
-            const parameter_types = try self.alloc.alloc(wire.Type, description.binding.parameter_types.len);
+            const columns = try output.alloc(wire.Column, description.binding.columns.len);
+            for (columns, description.binding.columns) |*out, column| out.* = .{ .name = try output.dupe(u8, column.name), .type = try wireType(column.type), .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = try @import("antfly_local_sources").sql_scalar.ownEnumView(output, &enum_views, column.enum_view), .domain_view = try @import("antfly_local_sources").sql_scalar.ownDomainView(output, &domain_views, column.domain_view), .temporal_kind = column.temporal_kind };
+            const parameter_types = try output.alloc(wire.Type, description.binding.parameter_types.len);
             for (parameter_types, description.binding.parameter_types) |*out, kind| out.* = if (kind) |value| try wireType(value) else .unknown;
             const copy_columns = if (copy_input) |input| blk: {
                 const target = description.binding.table orelse return error.InvalidSqlBackendResponse;
@@ -4740,25 +4756,17 @@ const Job = struct {
                     const txn_id = native_adapter.active_transaction orelse return error.SqlCopyFreezeGenerationRequired;
                     _ = try @import("../execution/private_relation.zig").freezeOrigin(&native_adapter, self.alloc, target, txn_id);
                 }
-                const selected = try self.alloc.alloc(wire.Column, input.compiled.statement.insert.columns.len);
+                const selected = try output.alloc(wire.Column, input.compiled.statement.insert.columns.len);
                 for (selected, input.compiled.statement.insert.columns) |*out, name| {
                     const column = try target.column(name);
                     if (column.generated) return error.SqlGeneratedColumnWrite;
-                    out.* = .{ .defaulted = column.defaulted, .name = try self.alloc.dupe(u8, name), .type = try wireType(column.type), .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = try @import("antfly_local_sources").sql_scalar.ownEnumView(self.alloc, &enum_views, column.enum_view), .domain_view = try @import("antfly_local_sources").sql_scalar.ownDomainView(self.alloc, &domain_views, column.domain_view), .temporal_kind = column.temporal_kind };
+                    out.* = .{ .defaulted = column.defaulted, .name = try output.dupe(u8, name), .type = try wireType(column.type), .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = try @import("antfly_local_sources").sql_scalar.ownEnumView(output, &enum_views, column.enum_view), .domain_view = try @import("antfly_local_sources").sql_scalar.ownDomainView(output, &domain_views, column.domain_view), .temporal_kind = column.temporal_kind };
                 }
                 break :blk selected;
             } else null;
-            const owned_descriptors = try self.alloc.dupe(wire.Parameter, description.binding.parameter_descriptors);
-            for (owned_descriptors) |*descriptor| {
-                descriptor.enum_view = try @import("antfly_local_sources").sql_scalar.ownEnumView(self.alloc, &enum_views, descriptor.enum_view);
-                if (try @import("antfly_local_sources").sql_scalar.ownDomainView(self.alloc, &domain_views, descriptor.domainView())) |view| descriptor.domain_binding = &view.type_binding;
-            }
-            const filter_descriptors: []const wire.Parameter = if (description.binding.copy_filter) |filter| try self.alloc.dupe(wire.Parameter, filter.parameter_descriptors) else &.{};
-            for (@constCast(filter_descriptors)) |*descriptor| {
-                descriptor.enum_view = try @import("antfly_local_sources").sql_scalar.ownEnumView(self.alloc, &enum_views, descriptor.enum_view);
-                if (try @import("antfly_local_sources").sql_scalar.ownDomainView(self.alloc, &domain_views, descriptor.domainView())) |view| descriptor.domain_binding = &view.type_binding;
-            }
-            const filter_types = try self.alloc.alloc(wire.Type, filter_descriptors.len);
+            const owned_descriptors = try wire.cloneParametersLeaky(output, description.binding.parameter_descriptors);
+            const filter_descriptors: []const wire.Parameter = if (description.binding.copy_filter) |filter| try wire.cloneParametersLeaky(output, filter.parameter_descriptors) else &.{};
+            const filter_types = try output.alloc(wire.Type, filter_descriptors.len);
             for (filter_descriptors, filter_types) |descriptor, *out| out.* = if (descriptor.kind) |kind| try wireType(kind) else .unknown;
             if (grant) |before| {
                 if (cluster_slot) |slot| {
@@ -4768,12 +4776,20 @@ const Job = struct {
                 try tenant_policies.validate(&native_adapter);
                 try before.recheck(try tenant_grants.capture(self.alloc, server, identity.?, context));
             }
+            try self.credential.confirmReadRevision(describe_revision.?);
+            // Managed serving policies can change independently of a table's
+            // schema revision. Reauthorize these descriptions at Bind and
+            // Execute. The immutable compiled syntax remains reusable.
+            const reusable = lease.reusable() and (source_lease == null or source_lease.?.reusable()) and
+                !compiled.uses_current_setting and !describe_freeze and
+                grant == null and !hasManagedBindings(captured_bindings.items) and
+                !(self.credential.trusted_identity != null and self.credential.manager != null);
             self.description = .{
                 .is_select = compiled.statement == .select,
-                .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = !compiled.uses_current_setting and !describe_freeze },
+                .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = reusable },
                 .cursor_readable = compiled.statement == .select and !description.binding.projectsManagedPlaintext() and (profile == null or profile.?.pgwire_sessions),
-                .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
-                .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
+                .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(output) else null,
+                .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try output.dupe(u8, self.request.statement) else null, .table = try cloneName(output, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(output) } else null,
                 .columns = if (managed_write != null and managed_write.?.returnsReceipt())
                     &managed_write_columns
                 else if (@import("../copy/server.zig").target(compiled.statement) != null)
@@ -5720,11 +5736,7 @@ const GuardedCatalog = struct {
             return cursors;
         }
         fn cursor(self: *@This(), release: *const fn (*anyopaque) void) catalog.Cursor {
-            return .{
-                .column_statistics = self.inner.column_statistics,
-                .estimated_filtered_rows = self.inner.estimated_filtered_rows,
-                .estimated_rows = self.inner.estimated_rows,
-                .estimated_bytes = self.inner.estimated_bytes,
+            return self.inner.wrappedBy(.{
                 .ptr = self,
                 .next = next,
                 .close = release,
@@ -5737,7 +5749,7 @@ const GuardedCatalog = struct {
                 .wants_exact_filter = if (self.inner.wants_exact_filter != null) wantsExactFilter else null,
                 .split_scan = if (self.inner.split_scan != null) splitScan else null,
                 .split_ordered = if (self.inner.split_ordered != null) splitOrdered else null,
-            };
+            });
         }
         fn close(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -6488,6 +6500,54 @@ test "SQL pgwire view manifests retain durable identities and reject malformed g
     try std.testing.expect((try viewBindings(arena.allocator(), "legacy-table-guard")) == null);
 }
 
+test "SQL pgwire mixed prepared statements bind the serving policy and schema of managed tables" {
+    const a = std.testing.allocator;
+    const Binding = @import("../session/prepared.zig").Binding;
+    const table: catalog.Table = .{
+        .id = 7,
+        .physical_name = "table:7",
+        .schema_version = 1,
+        .columns = &.{},
+        .scope = .{ .database = "default", .namespace = "public", .name = "records", .revision = 10 },
+        .managed_relational = .{ .policy_id = @splat(7), .generation = 1, .catalog_epoch = 1 },
+    };
+    const protected = try Binding.from(table);
+    var ordinary = protected;
+    ordinary.id = 8;
+    ordinary.name = "labels";
+    ordinary.physical_name = "table:8";
+    ordinary.managed_relational = null;
+    const mixed = [_]Binding{ ordinary, protected };
+    try std.testing.expect(!needsBindingManifest(&.{ordinary}));
+    try std.testing.expect(needsBindingManifest(&mixed) and hasManagedBindings(&mixed));
+    const guard = try encodeViewBindings(a, &mixed);
+    defer a.free(guard);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const retained = (try viewBindings(arena.allocator(), guard)).?;
+    try Binding.verify(retained, table);
+    for (0..5) |change| {
+        var changed = table;
+        switch (change) {
+            0 => changed.managed_relational.?.policy_id[0] ^= 1,
+            1 => changed.managed_relational.?.generation += 1,
+            2 => changed.managed_relational.?.catalog_epoch += 1,
+            3 => changed.schema_version += 1,
+            else => changed.managed_relational = null,
+        }
+        try std.testing.expectError(error.CatalogGenerationChanged, Binding.verify(retained, changed));
+        const current = try Binding.from(changed);
+        if (changed.managed_relational == null) {
+            try std.testing.expect(!needsBindingManifest(&.{ ordinary, current }));
+            try std.testing.expect(!sameBindingTargets(guard, "compact-table-guard"));
+        } else {
+            const replacement = try encodeViewBindings(a, &.{ ordinary, current });
+            defer a.free(replacement);
+            try std.testing.expect(!sameBindingTargets(guard, replacement));
+        }
+    }
+}
+
 test "SQL pgwire native prepared streams resolve pg_temp only for the exact connection" {
     const Fixture = struct {
         namespace: []const u8,
@@ -6615,14 +6675,22 @@ test "SQL pgwire view resolver preserves search path and stops on authority erro
     }
 }
 
-fn hasViewBindings(bindings: []const @import("../session/prepared.zig").Binding) bool {
-    for (bindings) |binding| if (binding.kind != .table) return true;
+fn hasManagedBindings(bindings: []const @import("../session/prepared.zig").Binding) bool {
+    for (bindings) |binding| if (binding.managed_relational != null) return true;
+    return false;
+}
+
+// The compact table guard does not include the policy ID, policy generation
+// or enrollment epoch. Use the complete manifest for mixed plans as well.
+fn needsBindingManifest(bindings: []const @import("../session/prepared.zig").Binding) bool {
+    for (bindings) |binding| if (binding.kind != .table or binding.managed_relational != null) return true;
     return false;
 }
 fn encodeViewBindings(a: std.mem.Allocator, bindings: []const @import("../session/prepared.zig").Binding) ![]const u8 {
-    if (bindings.len == 0 or bindings.len > 64 or !hasViewBindings(bindings)) return error.InvalidSqlBackendResponse;
+    if (bindings.len == 0 or bindings.len > 64 or !needsBindingManifest(bindings)) return error.InvalidSqlBackendResponse;
     const bytes = try std.json.Stringify.valueAlloc(a, bindings, .{});
     defer a.free(bytes);
+    if (bytes.len > 256 * 1024 - view_binding_magic.len) return error.SqlProgramLimitExceeded;
     return std.mem.concat(a, u8, &.{ view_binding_magic, bytes });
 }
 fn viewBindings(a: std.mem.Allocator, guard: ?[]const u8) !?[]const @import("../session/prepared.zig").Binding {
@@ -6633,7 +6701,7 @@ fn viewBindings(a: std.mem.Allocator, guard: ?[]const u8) !?[]const @import("../
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };
-    if (bindings.len == 0 or bindings.len > 64 or !hasViewBindings(bindings)) return error.CatalogGenerationChanged;
+    if (bindings.len == 0 or bindings.len > 64 or !needsBindingManifest(bindings)) return error.CatalogGenerationChanged;
     for (bindings) |binding| {
         if ((binding.id == 0 and binding.kind != .cast) or binding.database.len == 0 or (binding.namespace.len == 0 and binding.kind != .cast) or binding.name.len == 0) return error.CatalogGenerationChanged;
         if (binding.kind == .cast) try @import("../session/prepared.zig").Binding.verifyCast(&.{binding}, binding);
@@ -7022,6 +7090,9 @@ test "SQL pgwire warm catalog probes share preparation admission and constants b
     try std.testing.expect(try Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7 } }));
     const catalog_stamp: wire.CatalogStamp = .{ .catalog_revision = 1, .relation_epoch = .{ .incarnation = @splat(1), .revision = 1 } };
     try std.testing.expectError(error.SqlWriteCapacityUnavailable, Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7, .catalog = catalog_stamp } }));
+    try std.testing.expect(!try Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7, .catalog = catalog_stamp, .reusable = false } }));
+    manager.authorization_revision.store(8, .release);
+    try std.testing.expect(!try Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7, .catalog = catalog_stamp } }));
 }
 
 test "SQL pgwire enrollment requires a confirmed FINISH before rekeying a colliding PID" {
@@ -7174,7 +7245,7 @@ test "SQL pgwire credential snapshot observes policy revocation and password rot
             return cursor(ptr);
         }
         fn cursor(ptr: *anyopaque) catalog.Cursor {
-            return .{ .estimated_filtered_rows = 7, .estimated_rows = 99, .estimated_bytes = 1024, .ptr = ptr, .next = next, .next_columns = nextColumns, .count_rows = countRows, .set_dynamic_filter = setFilter, .split_scan = split, .split_ordered = split, .close = close };
+            return .{ .managed_access = .{ .path = .range, .public_conditions = 1, .private_cells_per_row = 2 }, .row_upper_bound = 104, .estimated_filtered_rows = 7, .estimated_rows = 99, .estimated_bytes = 1024, .ptr = ptr, .next = next, .next_columns = nextColumns, .count_rows = countRows, .set_dynamic_filter = setFilter, .split_scan = split, .split_ordered = split, .close = close };
         }
         fn next(ptr: *anyopaque, _: std.mem.Allocator, _: u32) !catalog.Page {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -7267,6 +7338,8 @@ test "SQL pgwire credential snapshot observes policy revocation and password rot
     const page = try cursor.next(cursor.ptr, alloc, 1);
     page.deinit();
     try std.testing.expectEqual(@as(usize, 1), native_cursor.pages);
+    try std.testing.expectEqual(NativeCursor.cursor(&native_cursor).managed_access, cursor.managed_access);
+    try std.testing.expectEqual(@as(?u64, 104), cursor.row_upper_bound);
     try std.testing.expectEqual(@as(?u64, 7), cursor.estimated_filtered_rows);
     try std.testing.expectEqual(@as(?u64, 99), cursor.estimated_rows);
     try std.testing.expectEqual(@as(?u64, 1024), cursor.estimated_bytes);
@@ -7312,6 +7385,7 @@ test "SQL pgwire credential snapshot observes policy revocation and password rot
     server.cfg.user_manager = &manager;
     // SQL roles can change while the same ordinary table grant remains valid.
     try manager.addRoleToUser("alice", "reader");
+    try std.testing.expect(!try Adapter.descriptionCurrent(&adapter, alloc, wire_identity, authority.request, cached));
     var retained: RetainedRead = .{ .adapter = &adapter, .validated = credential.readRevision(), .bindings = &.{}, .policies = &.{}, .cut = .{ .policies = .{ .digest = @splat(0), .protected = true }, .stamp = null, .revision = null } };
     retained.role_digest = try usermgr.UserManager.roleDigest(alloc, &.{"reader"});
     try manager.removeRoleFromUser("alice", "reader");
@@ -7750,6 +7824,7 @@ test "SQL pgwire native COPY originals stream PostgreSQL byte contracts over dur
         try std.testing.expect(!first.exhausted);
     }
     const owner: *OwnedRead = @ptrCast(@alignCast(retained.context));
+    try std.testing.expect(owner.request_memory.erase_on_free and owner.request_memory.live != 0);
     const revision = credential.readRevision();
     const policy_page = try owner.stream.nextBatch(1);
     source.records[0].table_id += 1;

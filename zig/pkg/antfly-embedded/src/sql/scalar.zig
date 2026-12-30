@@ -1510,7 +1510,7 @@ pub fn validateTypedInstructions(instructions: []const Instruction, root: u32, o
                     .@"$array_subscript" => {
                         const array_type = instructions[op.args[0]].type;
                         const element = array_type.element_type orelse return error.InvalidSqlProgram;
-                        if (array_type.kind != .array or instruction.type.kind != arrayScalarType(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
+                        if (array_type.kind != .array or instruction.type.kind != ast.scalarTypeOf(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
                         for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .integer);
                     },
                     .convert => {
@@ -2468,7 +2468,7 @@ pub fn validateParameterType(descriptor: Type) !void {
     if (descriptor.kind == .array) {
         if (descriptor.element_type == null) return error.InvalidSqlParameters;
     } else if (descriptor.element_type) |element| {
-        if (arrayScalarType(element) != descriptor.kind.?) return error.InvalidSqlParameters;
+        if (ast.scalarTypeOf(element) != descriptor.kind.?) return error.InvalidSqlParameters;
     }
 }
 
@@ -3670,16 +3670,6 @@ fn arrayElementType(kind: ast.ColumnType) !arrays.ElementType {
         .json => .jsonb,
         .void => error.SqlArrayTypeNotFound,
         .datetime, .array, .numrange, .daterange, .tsrange, .tstzrange, .enumeration, .bytea => error.UnsupportedSqlShape,
-    };
-}
-fn arrayScalarType(kind: arrays.ElementType) ast.ColumnType {
-    return switch (kind) {
-        .text => .string,
-        .uuid => .uuid,
-        .int16, .int32, .int64 => .integer,
-        .float32, .float64, .numeric => .number,
-        .boolean => .boolean,
-        .jsonb => .json,
     };
 }
 
@@ -5049,7 +5039,7 @@ const Binder = struct {
                         const actual = try self.infer(index, depth + 1);
                         if (actual.kind != null and !numeric(actual.kind)) return error.SqlTypeMismatch;
                     }
-                    break :blk .{ .kind = arrayScalarType(input.element_type.?), .element_type = input.element_type, .numeric_modifier = input.numeric_modifier, .nullable = true };
+                    break :blk .{ .kind = ast.scalarTypeOf(input.element_type.?), .element_type = input.element_type, .numeric_modifier = input.numeric_modifier, .nullable = true };
                 }
                 if (function == .@"$array_quantified" or function == .cardinality or function == .array_ndims or function == .array_length or function == .array_lower or function == .array_upper) {
                     const array_index: usize = if (function == .@"$array_quantified") 1 else 0;
@@ -5058,7 +5048,7 @@ const Binder = struct {
                     for (call.args, 0..) |arg, i| {
                         if (i == array_index) continue;
                         const actual = try self.infer(arg, depth + 1);
-                        const desired: ast.ColumnType = if (function == .@"$array_quantified") (if (i == 0) arrayScalarType(input.element_type.?) else if (i == 2) .integer else .boolean) else .integer;
+                        const desired: ast.ColumnType = if (function == .@"$array_quantified") (if (i == 0) ast.scalarTypeOf(input.element_type.?) else if (i == 2) .integer else .boolean) else .integer;
                         if (actual.kind != null and actual.kind != desired and !(numeric(actual.kind) and numeric(desired))) return error.SqlTypeMismatch;
                     }
                     // PostgreSQL array dimensions, bounds and cardinality are
@@ -5653,7 +5643,7 @@ const Binder = struct {
                 for (call.args, args, 0..) |arg, *out, i| {
                     const start = function == .array_position and i == 2;
                     const target: arrays.ElementType = if (start) .int32 else element;
-                    const desired: ast.ColumnType = if (arrayArgument(function, i)) .array else arrayScalarType(target);
+                    const desired: ast.ColumnType = if (arrayArgument(function, i)) .array else ast.scalarTypeOf(target);
                     const coercion = try self.alloc.create(ast.Scalar);
                     coercion.* = .{ .cast = .{ .operand = arg, .type = desired, .element_type = target } };
                     out.* = try self.compileArrayContext(coercion, desired, target, depth + 1);
@@ -5713,8 +5703,8 @@ const Binder = struct {
                     .@"$document_patch" => .json,
                     .@"$contains", .@"$overlaps" => (try common(try self.infer(call.args[0], depth + 1), try self.infer(call.args[1], depth + 1))).kind,
                     .array_to_string => if (i == 0) .array else .string,
-                    .@"$array" => if (nested_constructor) .array else arrayScalarType(kind.element_type orelse return error.InvalidSqlProgram),
-                    .@"$array_quantified" => if (i == 0) (if ((try self.infer(arg, depth + 1)).kind == .number) .number else arrayScalarType((try self.infer(call.args[1], depth + 1)).element_type.?)) else if (i == 1) .array else if (i == 2) .integer else .boolean,
+                    .@"$array" => if (nested_constructor) .array else ast.scalarTypeOf(kind.element_type orelse return error.InvalidSqlProgram),
+                    .@"$array_quantified" => if (i == 0) (if ((try self.infer(arg, depth + 1)).kind == .number) .number else ast.scalarTypeOf((try self.infer(call.args[1], depth + 1)).element_type.?)) else if (i == 1) .array else if (i == 2) .integer else .boolean,
                     .@"$array_subscript", .cardinality, .array_ndims, .array_length, .array_lower, .array_upper => if (i == 0) .array else .integer,
                     .ai_decide, .ai_choice, .ai_score, .ai_probability => if ((try self.infer(arg, depth + 1)).kind == .json) .json else .string,
                     .@"$single" => if (i == 0) kind.kind else .integer,
@@ -5784,7 +5774,7 @@ const Binder = struct {
                 if (function == .@"$array" and self.explicit_arrays.contains(expression) and actual.kind != null) {
                     const target = kind.element_type orelse return error.InvalidSqlProgram;
                     const coercion = try self.alloc.create(ast.Scalar);
-                    coercion.* = .{ .cast = .{ .operand = arg, .type = if (nested_constructor) .array else arrayScalarType(target), .element_type = target } };
+                    coercion.* = .{ .cast = .{ .operand = arg, .type = if (nested_constructor) .array else ast.scalarTypeOf(target), .element_type = target } };
                     out.* = try self.compileArrayContext(coercion, desired, target, depth + 1);
                     continue;
                 }
@@ -7514,7 +7504,7 @@ const Evaluator = struct {
                         const array = input.array orelse return error.SqlTypeMismatch;
                         if (probe.array != null or op != .integer or every != .bool) return error.SqlTypeMismatch;
                         const compare_op = std.enums.fromInt(arrays.Comparison, op.integer) orelse return error.InvalidSqlProgram;
-                        const mixed_number = probe.value == .float and arrayScalarType(array.element_type) == .integer;
+                        const mixed_number = probe.value == .float and ast.scalarTypeOf(array.element_type) == .integer;
                         const exact_number = probe.numeric != null or array.element_type == .numeric;
                         const element: arrays.Element = if (exact_number) probe else if (probe.sql_null) .{} else if (mixed_number or builtin_cast.floating(array.element_type))
                             try self.castDatumBuiltin(probe, self.program.instructions[call.args[0]].type.element_type, .float64)
@@ -7523,7 +7513,7 @@ const Evaluator = struct {
                             // particular, a string is not serialized JSON text.
                             probe
                         else
-                            arrays.Element.json(try self.convert(probe.value, arrayScalarType(array.element_type)));
+                            arrays.Element.json(try self.convert(probe.value, ast.scalarTypeOf(array.element_type)));
                         const accepted = if (exact_number) try self.numericQuantified(probe, array.*, compare_op, every.bool) else ordinary: {
                             var work = self.workBudget();
                             if (!mixed_number and ((compare_op == .eq and !every.bool) or (compare_op == .ne and every.bool))) {
@@ -11225,7 +11215,7 @@ test "SQL fused scalar leaves preserve native prepared NULL text floats and wide
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const region = arena.allocator();
-        const scalar_kind = arrayScalarType(kind);
+        const scalar_kind = ast.scalarTypeOf(kind);
         var numeric_work: arrays.Budget = .{};
         const x = if (kind == .numeric) try numericTextLeaky(region, "12.340", &numeric_work) else Datum.json(switch (kind) {
             .boolean => .{ .bool = true },
@@ -11371,7 +11361,7 @@ test "SQL fused append widening writes packed scalar and array leaves directly" 
         const sql = if (kind == .float32) "array_prepend(x,array_append(a,x))::float8[]" else if (kind == .int16) "array_prepend(x,array_append(a,x))::int4[]::int8[]" else "array_prepend(x,array_append(a,x))::int8[]";
         var compiled = try @import("compiler.zig").compileScalar(a, sql, .{});
         defer compiled.deinit();
-        var program = try bind(a, compiled.expression, &.{ .{ .name = "a", .type = .array, .element_type = kind }, .{ .name = "x", .type = arrayScalarType(kind), .element_type = kind } }, &.{}, .{});
+        var program = try bind(a, compiled.expression, &.{ .{ .name = "a", .type = .array, .element_type = kind }, .{ .name = "x", .type = ast.scalarTypeOf(kind), .element_type = kind } }, &.{}, .{});
         defer program.deinit();
         const actual = (try program.evaluate(region, &.{ Datum.typedArray(&source), probe }, &.{}, .{})).array.?;
         var work: arrays.Budget = .{};

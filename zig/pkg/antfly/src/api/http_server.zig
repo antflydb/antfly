@@ -10246,12 +10246,13 @@ pub const ApiHttpServer = struct {
             return prefix;
         }
 
-        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
+        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, public_keys: []const []const u8, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
             const a = self.alloc;
             var request = try self.shardRequest(a, shard_index, context);
             defer a.free(request.lookup.key_hex);
             request.retained = .open;
             request.conditions = conditions;
+            request.public_primary_keys = public_keys;
             return self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.Prefix.complete_wire_len, null, null, context);
         }
 

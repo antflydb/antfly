@@ -49,6 +49,9 @@ pub const Request = struct {
     upper: ?birth.RangePlanRequest.Bound = null,
     private_columns: []const []const u8 = &.{},
     conditions: []const Condition = &.{},
+    /// Only the retained open can choose public keys. Pages use the
+    /// immutable selection copied by the owner at that snapshot.
+    public_primary_keys: []const []const u8 = &.{},
 
     pub const Retained = union(enum) {
         open,
@@ -78,6 +81,8 @@ pub const Request = struct {
         _ = try self.lookup.key(&key);
         if (self.lower) |bound| _ = try bound.key(&key);
         if (self.upper) |bound| _ = try bound.key(&key);
+        if (self.public_primary_keys.len != 0 and (self.retained == null or self.retained.? != .open or
+            !ColumnTable.RangeOptions.validPublicKeys(self.public_primary_keys))) return error.InvalidCatalogMutation;
         if (self.snapshot_only and (self.conditions.len != 0 or self.retained != null)) return error.InvalidCatalogMutation;
         if (self.retained) |operation| switch (operation) {
             .open => {},
@@ -118,6 +123,7 @@ pub const Request = struct {
             .upper = if (self.upper) |bound| .{ .key = try bound.key(upper), .inclusive = bound.inclusive } else null,
             .conditions = conditions,
             .private_columns = self.private_columns,
+            .public_primary_keys = self.public_primary_keys,
         };
     }
 };

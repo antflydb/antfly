@@ -10824,6 +10824,10 @@ pub const AntflyApiHandler = struct {
                 self.adapter.managed_point_write = @import("sql/execution/managed_relation.zig").pointWrite(compiled.statement);
             if (self.prepared_mode == .prepare) {
                 if (self.statement.len > prepared.max_statement_bytes) return error.SqlProgramLimitExceeded;
+                // This resource journals its SQL across connections. Keep
+                // inline cryptographic inputs out of durable prepared state.
+                // Clients can prepare the same shape with bind parameters.
+                try lease.requireDurable();
                 switch (compiled.statement) {
                     .effect_block, .select, .insert, .update, .delete, .merge => {},
                     else => return error.UnsupportedSqlExecution,
@@ -10831,7 +10835,7 @@ pub const AntflyApiHandler = struct {
                 var bindings: std.ArrayListUnmanaged(prepared.Binding) = .empty;
                 self.adapter.collect_prepared_bindings = &bindings;
                 defer self.adapter.collect_prepared_bindings = null;
-                var binding_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 32 << 20 };
+                var binding_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 32 << 20, .erase_on_free = true };
                 var describe_backend = self.adapter.backend();
                 if (compiled.uses_current_setting) describe_backend.setting_capture = self.adapter.settingCapture();
                 var description = @import("antfly_local_sources").sql_describe.describe(binding_budget.allocator(), describe_backend, compiled, &.{}) catch |err| return if (binding_budget.exhausted) error.SqlProgramLimitExceeded else err;
@@ -11693,7 +11697,7 @@ pub const AntflyApiHandler = struct {
         if (body.len > @import("http_routes.zig").sql_max_request_body_bytes) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL request body exceeds 4 MiB" });
         var preparation = self.api_server.sql_preparation_admission.tryAcquireLease() orelse return sqlOverloadedResponse(ctx);
         defer preparation.release();
-        var preparation_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 8 << 20 };
+        var preparation_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 8 << 20, .erase_on_free = true };
         const preparation_alloc = preparation_budget.allocator();
         const Input = struct {
             read_requirements: ?@import("antfly_local_sources").sql_read_requirements.Requirements = null,
@@ -22505,6 +22509,15 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         try std.testing.expectEqualStrings(if (terminal_abort) "ROLLBACK" else "COMMIT", decision.value.command_tag);
     }
 
+    {
+        const body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = "SELECT pgp_sym_encrypt($1::text, 'never-journal-this')", .connection_id = connection_id }, .{});
+        defer alloc.free(body);
+        var rejected = try Route.call(alloc, &handler, alice_auth, .prepare, null, body);
+        defer rejected.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 501), rejected.status);
+        try std.testing.expect(std.mem.indexOf(u8, rejected.body, "never-journal-this") == null);
+        try std.testing.expect(std.mem.indexOf(u8, rejected.body, "prepared_id") == null);
+    }
     const prepare_body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = "SELECT current_setting('app.limit')", .connection_id = connection_id }, .{});
     defer alloc.free(prepare_body);
     var prepared_reply = try Route.call(alloc, &handler, alice_auth, .prepare, null, prepare_body);

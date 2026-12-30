@@ -3160,14 +3160,7 @@ const Parser = struct {
         }
         const numeric_modifier = if (element == .numeric) try self.numericModifier() else null;
         if (!self.take(.lbracket)) {
-            if (element) |resolved| return .{ .type = switch (resolved) {
-                .text => .string,
-                .uuid => .uuid,
-                .int16, .int32, .int64 => .integer,
-                .float32, .float64, .numeric => .number,
-                .boolean => .boolean,
-                .jsonb => .json,
-            }, .element_type = resolved, .numeric_modifier = numeric_modifier };
+            if (element) |resolved| return .{ .type = ast.scalarTypeOf(resolved), .element_type = resolved, .numeric_modifier = numeric_modifier };
             self.pos = start;
             return .{ .type = try self.columnType() };
         }

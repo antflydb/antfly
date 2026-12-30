@@ -9241,6 +9241,41 @@ def test_clustered_managed_relational_range_reads(
                 ).fetchall()
             )
 
+        def protected_cast_group(minimum=3):
+            return reads.execute(
+                "SELECT encode(r.notes, 'hex')::text, count(*) "
+                "FROM range_native n JOIN range_records r ON n.id::text = r._id::text "
+                "WHERE r.visits >= %s AND r._id IN (%s, %s, %s) "
+                "GROUP BY encode(r.notes, 'hex')::text "
+                "ORDER BY encode(r.notes, 'hex')::text",
+                (minimum, rows[-1][0], rows[0][0], rows[-1][0]),
+                prepare=True,
+            ).fetchall()
+
+        def explain_sparse(minimum=5):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) "
+                "SELECT notes FROM range_records "
+                "WHERE visits >= %s AND _id IN (%s, %s, %s)",
+                (minimum, rows[-1][0], rows[0][0], rows[-1][0]),
+                prepare=True,
+            ).fetchone()
+            plan = json.loads(raw)
+            assert "policy_id" not in raw and rows[-1][2].hex() not in raw
+            assert plan["runtime"]["result_rows"] == 1
+            scans = [n for n in plan["runtime"]["nodes"] if n.get("managed_access")]
+            assert len(scans) == 1, [
+                (n["node_type"], n["rows"], n.get("row_upper_bound"))
+                for n in plan["runtime"]["nodes"]
+            ]
+            assert scans[0]["row_upper_bound"] == 2
+            assert scans[0]["managed_access"] == {
+                "path": "sparse",
+                "public_conditions": 1,
+                "private_cells_per_row": 1,
+            }
+            return True
+
         def check_private_keys():
             for query in (private_in, private_or, private_guarded_or):
                 assert query(rows[0][0], rows[-1][0]) == [
@@ -9290,6 +9325,8 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 private_point(split_key, 6)
             for query in (
+                lambda: protected_cast_group(100),
+                lambda: explain_sparse(100),
                 lambda: private_in(rows[0][0], rows[-1][0]),
                 lambda: private_or("0-absent", "z-absent"),
                 lambda: mixed_point(split_key, 6),
@@ -9326,6 +9363,10 @@ def test_clustered_managed_relational_range_reads(
             assert private_point(key, visits + 1) == []
         assert private_rows() == rows
         check_private_keys()
+        grouped = sorted((row[2].hex(), 1) for row in (rows[0], rows[-1]))
+        assert protected_cast_group() == grouped
+        assert protected_cast_group(5) == [(rows[-1][2].hex(), 1)]
+        assert explain_sparse()
 
         assert bare_projection() == [("three", rows[0][2])]
         assert bare_residual(rows[0][2]) == [("three", "0-lower")]
@@ -12096,6 +12137,8 @@ def test_clustered_managed_relational_range_reads(
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
+        assert read_after_election(protected_cast_group) == grouped
+        assert read_after_election(explain_sparse)
         change_grant(4, grant=True)
         check_links(read_after_election)
         assert read_after_election(native_slice) == [(9, 13)]
@@ -12221,6 +12264,9 @@ def test_clustered_managed_relational_range_reads(
             joined_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
+        for query in (protected_cast_group, explain_sparse):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                query()
         _managed_sql_check(record_property, "decrypt-revoked")
         assert public_rows() == [("z-upper", 5)]
         _managed_sql_check(record_property, "public-retained")

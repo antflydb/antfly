@@ -182,16 +182,23 @@ const Allocator = std.mem.Allocator;
 const Worklist = @import("recursive_worklist.zig").Worklist;
 const Replay = @import("replay_rows.zig").Replay;
 
-// The grant covers all aliases. Cost only the values retained by this scan,
-// including hidden join keys and predicates. Never narrow the grant itself.
-fn scanCarriesPrivateValues(node: *const binding.Node, scans: []const catalog.StatementScan) bool {
+const costs = @import("cost_model.zig");
+
+/// Compute demand per alias. Opening fewer columns never narrows the
+/// authorization revision or makes a derived dynamic filter public.
+pub fn scanProtection(node: *const binding.Node, scans: []const catalog.StatementScan) costs.Protection {
     const scan = node.operation.scan;
-    if (scans[scan.index].table.managed_private_projections.len == 0) return false;
-    const demanded = scan.demanded orelse return true;
+    var physical = costs.Protection.fromTable(scans[scan.index].table);
+    const demanded = scan.demanded orelse return physical;
+    physical.private_cells = 0;
     for (node.columns, demanded) |column, required| {
-        if (required and column.managed_private) return true;
+        if (required and column.managed_private) physical.private_cells += 1;
     }
-    return false;
+    return physical;
+}
+
+fn scanCarriesPrivateValues(node: *const binding.Node, scans: []const catalog.StatementScan) bool {
+    return scanProtection(node, scans).private_cells != 0;
 }
 
 fn dependsOn(node: *const binding.Node, id: usize) bool {
@@ -1193,6 +1200,9 @@ fn Engine(comptime Context: type) type {
         // Only managed inputs require the smaller decoded-page budget and
         // streaming probe strategy. Ordinary encrypted runs can partition.
         managed_plaintext: bool = false,
+        // Runtime filters disclose build-side membership to the target
+        // provider. This is distinct from pushing explicit public literals.
+        allow_runtime_filters: bool = true,
         cursors: []const catalog.Cursor,
         ordered_scan: ?usize = null,
         visited: usize = 0,
@@ -1395,7 +1405,13 @@ fn Engine(comptime Context: type) type {
 
         fn estimate(self: *Self, node: *const binding.Node) ?u64 {
             return switch (node.operation) {
-                .scan => |scan| self.cursors[scan.index].estimated_filtered_rows orelse self.cursors[scan.index].estimated_rows orelse if (self.cursors[scan.index].estimated_bytes) |bytes| bytes / @max(@as(u64, 16), @as(u64, @intCast(node.columns.len)) * 8) else null,
+                .scan => |scan| blk: {
+                    const cursor = self.cursors[scan.index];
+                    const estimate_rows = cursor.estimated_filtered_rows orelse cursor.estimated_rows orelse
+                        if (cursor.estimated_bytes) |bytes| bytes / @max(@as(u64, 16), @as(u64, @intCast(node.columns.len)) * 8) else null;
+                    if (cursor.row_upper_bound) |cap| break :blk @min(cap, estimate_rows orelse cap);
+                    break :blk estimate_rows;
+                },
                 .singleton => 1,
                 .literal_rows => |rows| rows.len,
                 .values => |arms| total: {
@@ -1418,6 +1434,7 @@ fn Engine(comptime Context: type) type {
             };
         }
         fn columnStatistics(self: *Self, node: *const binding.Node, position: usize) ?catalog.ColumnStatistics {
+            if (node.columns[position].managed_private) return null;
             const lineage = binding.scanColumn(node, position) orelse return null;
             for (self.cursors[lineage.scan_index].column_statistics) |statistics| if (std.mem.eql(u8, statistics.name, lineage.name)) return statistics;
             if (std.mem.eql(u8, lineage.name, "_id")) return .{ .name = lineage.name, .unique = true };
@@ -1425,21 +1442,56 @@ fn Engine(comptime Context: type) type {
         }
         fn estimateBytes(self: *Self, node: *const binding.Node) ?u64 {
             const row_count = self.estimate(node) orelse return null;
+            const protection = self.protectionFor(node);
             var width: u64 = 0;
+            var private_bytes: u64 = 0;
             for (node.columns, 0..) |column, i| {
+                if (node.operation == .scan) {
+                    if (node.operation.scan.demanded) |required| if (!required[i]) continue;
+                }
                 const statistics = self.columnStatistics(node, i);
-                width +|= if (statistics != null and statistics.?.average_bytes != null) statistics.?.average_bytes.? else switch (column.type) {
+                const bytes: u64 = if (statistics != null and statistics.?.average_bytes != null) statistics.?.average_bytes.? else switch (column.type) {
                     .boolean => @as(u64, 1),
                     .integer, .datetime => 8,
                     .number => if (column.element_type == .numeric) @as(u64, 16) else 8,
                     .string => 32,
                     else => 64,
                 };
+                width +|= bytes;
+                if (column.managed_private) private_bytes +|= bytes;
             }
+            // Cost the private value and authenticated transport, using only
+            // types and demand. The allocator enforces actual live bytes.
+            width +|= protection.transientBytes(private_bytes);
             return row_count *| @max(8, width);
         }
-        fn probeColumns(_: *Self, node: *const binding.Node, programs: []const scalar.Program, columns: []@import("dynamic_filter.zig").Column) ?usize {
-            if (programs.len == 0 or columns.len != programs.len) return null;
+        fn protectionFor(self: *Self, node: *const binding.Node) costs.Protection {
+            if (node.operation != .scan) return .{};
+            const relation = self.context.binding.relation orelse return .{};
+            return scanProtection(node, relation.scans);
+        }
+        fn hashBudget(self: *Self, shared: bool) usize {
+            const retained = self.context.limits.retained_bytes;
+            if (self.managed_plaintext) {
+                const available = @import("memory_budget.zig").headroom(self.context.alloc) orelse retained;
+                return @min(available / 4, retained / 4, 4 * 1024 * 1024);
+            }
+            if (!shared and self.context.spill != null) return retained - retained / 4;
+            return retained;
+        }
+        fn scratchCost(self: *Self) ?costs.ProtectedSpill {
+            return if (self.context.spill != null) @import("spill.zig").protected_cost else null;
+        }
+        fn buildInput(self: *Self, node: *const binding.Node) costs.BuildInput {
+            return .{
+                .rows = self.estimate(node),
+                .upper = self.cursors[node.operation.scan.index].row_upper_bound,
+                .payload = self.estimateBytes(node),
+                .protection = self.protectionFor(node),
+            };
+        }
+        fn probeColumns(self: *Self, node: *const binding.Node, programs: []const scalar.Program, columns: []@import("dynamic_filter.zig").Column) ?usize {
+            if (!self.allow_runtime_filters or programs.len == 0 or columns.len != programs.len) return null;
             var scan_index: ?usize = null;
             for (programs, columns) |program, *column| {
                 if (program.instructions.len != 1 or program.root != 0 or program.instructions[0].operation != .column) return null;
@@ -1478,22 +1530,18 @@ fn Engine(comptime Context: type) type {
             const left_ordered = try self.hasOrderedEffects(left);
             const right_ordered = try self.hasOrderedEffects(right);
             if (left_ordered != right_ordered) return right_ordered;
-            // A managed projection can contain a full private frame per row.
-            // Probe with that input so unmatched plaintext is discarded with
-            // its batch instead of being retained in the hash table.
-            if (left.operation == .scan and right.operation == .scan) {
-                if (self.context.binding.relation) |relation| {
-                    const left_private = scanCarriesPrivateValues(left, relation.scans);
-                    const right_private = scanCarriesPrivateValues(right, relation.scans);
-                    if (left_private != right_private) return right_private;
-                }
-            }
             // A native exact probe avoids opening source pages altogether.
             // Preserve that access path before comparing scan/build sizes;
             // scan-only estimates do not price index seeks or covering payloads.
             const left_probe = join.kind != .left and join.kind != .full and try self.exactProbe(left, join.left_keys);
             const right_probe = join.kind != .right and join.kind != .full and try self.exactProbe(right, join.right_keys);
             if (left_probe != right_probe) return right_probe;
+            if (left.operation == .scan and right.operation == .scan and
+                (self.protectionFor(left).managed or self.protectionFor(right).managed))
+            {
+                if (self.buildInput(left).preferLeft(self.buildInput(right), self.hashBudget(false), self.scratchCost())) |choice|
+                    return choice;
+            }
             if (self.estimate(left)) |l| {
                 if (self.estimate(right)) |r| {
                     const left_bytes = (self.estimateBytes(left) orelse l *| @as(u64, @intCast(@max(16, left.columns.len * 16)))) +| l *| 32;
@@ -1609,7 +1657,10 @@ fn Engine(comptime Context: type) type {
                 const self = try alloc.create(Iterator);
                 self.* = .{ .engine = engine, .node = node, .arena = .init(alloc), .scratch = .init(alloc), .filter_arena = .init(alloc), .projection_arena = .init(alloc), .probe_arena = .init(alloc), .recursive_id = recursive_id, .apply_mode = apply_mode };
                 errdefer self.deinit();
-                if (engine.context.limits.profile) |profile| self.profile_id = try profile.register(node, engine.context.binding.relation.?.scans);
+                if (engine.context.limits.profile) |profile| {
+                    self.profile_id = try profile.register(node, engine.context.binding.relation.?.scans);
+                    if (node.operation == .scan) profile.captureAccess(self.profile_id, engine.cursors[node.operation.scan.index]);
+                }
                 if (recursive_id) |id| if (node.replay_policy != .streaming and !dependsOn(node, id)) {
                     self.cached_reader = try (try engine.prefixRows(node)).openReader();
                     return self;
@@ -1633,7 +1684,7 @@ fn Engine(comptime Context: type) type {
                         // for direct streaming concatenation; ordinary recursive
                         // joins still probe the delta and build invariant data.
                         const outer_attachment = (join.kind == .inner or join.kind == .cross) and join.membership == null and join.condition == null and join.left_keys.len == 0 and join.right_keys.len == 0 and (join.left.operation == .outer_ref or join.right.operation == .outer_ref);
-                        if (!outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null) {
+                        if (engine.allow_runtime_filters and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null) {
                             if (engine.context.backend.distributed_join) |remote| {
                                 self.remote_join = try remote.open(remote.ptr, alloc, node, engine.context.binding.relation.?.scans, engine.cursors, engine.context.parameters, engine.context.backend.distributed_context);
                                 if (self.remote_join != null) return self;
@@ -3207,18 +3258,15 @@ fn Engine(comptime Context: type) type {
                     // encoded spill buffers and the borrowed input batch coexist
                     // until its last retained row has been transferred. Reserve
                     // that lane before admitting build payloads, not after OOM.
-                    const retained = self.engine.context.limits.retained_bytes;
                     // Protected joins also retain decoded private pages and ciphertext
                     // during transfer. Leave room for both scans under the live
                     // transport budget, which can be below the statement limit.
                     const protected = self.engine.managed_plaintext;
-                    const available = if (protected) @import("memory_budget.zig").headroom(self.engine.context.alloc) orelse retained else retained;
-                    const build_bytes = if (protected)
-                        @min(available / 4, retained / 4, 4 * 1024 * 1024)
-                    else if (!shared and self.engine.context.spill != null)
-                        retained - retained / 4
-                    else
-                        retained;
+                    const build_bytes = self.engine.hashBudget(shared);
+                    if (self.engine.context.limits.profile) |profile| if (self.profile_id) |index| {
+                        profile.nodes.items[index].hash_build = if (self.flipped_join) .left else .right;
+                        profile.nodes.items[index].hash_budget_bytes = build_bytes;
+                    };
                     self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                     if (!shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
                     var scratch = std.heap.ArenaAllocator.init(self.engine.context.alloc);
@@ -4149,7 +4197,7 @@ fn Source(comptime Context: type) type {
         fn createProjected(context: Context, complete_query: bool, force_prefix: bool) !*Self {
             const relation = context.binding.relation orelse return error.InvalidSqlBackendResponse;
             const self = try context.alloc.create(Self);
-            self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .managed_plaintext = context.spill != null and context.binding.projectsManagedPlaintext(), .cursors = &.{}, .cache_arena = .init(context.alloc) } };
+            self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .managed_plaintext = context.spill != null and context.binding.projectsManagedPlaintext(), .allow_runtime_filters = !context.binding.projectsManagedPlaintext(), .cursors = &.{}, .cache_arena = .init(context.alloc) } };
             errdefer self.close();
             if (self.engine.context.backend.regex_execution == null) self.engine.context.backend.regex_execution = &self.regex_execution;
             var search_arena = std.heap.ArenaAllocator.init(context.alloc);
@@ -4260,6 +4308,7 @@ fn Source(comptime Context: type) type {
                 }
                 fn indexed(raw: *anyopaque, node: *const binding.Node, position: usize) bool {
                     const engine: *Engine(Context) = @ptrCast(@alignCast(raw));
+                    if (!engine.allow_runtime_filters or node.columns[position].managed_private) return false;
                     const lineage = binding.scanColumn(node, position) orelse return false;
                     const cursor = engine.cursors[lineage.scan_index];
                     const wants = cursor.wants_exact_filter orelse return false;
@@ -4270,7 +4319,7 @@ fn Source(comptime Context: type) type {
             };
             self.engine.planning_budget = .{ .backing = context.alloc, .limit = @min(512 * 1024, context.limits.retained_bytes / 16) };
             self.engine.planning_arena = .init(self.engine.planning_budget.allocator());
-            const root = binding.JoinPlanning.optimize(self.engine.planning_arena.?.allocator(), relation.root, .{ .ptr = &self.engine, .rows = Estimate.rows, .column = Estimate.column, .bytes = Estimate.bytes, .indexed = Estimate.indexed, .memory_bytes = context.limits.retained_bytes / 4 }) catch |err| fallback: {
+            const root = binding.JoinPlanning.optimize(self.engine.planning_arena.?.allocator(), relation.root, .{ .ptr = &self.engine, .rows = Estimate.rows, .column = Estimate.column, .bytes = Estimate.bytes, .indexed = Estimate.indexed, .memory_bytes = self.engine.hashBudget(false), .protected_spill = self.engine.scratchCost() }) catch |err| fallback: {
                 if (err != error.OutOfMemory or !self.engine.planning_budget.isExhausted()) return err;
                 _ = self.engine.planning_arena.?.reset(.free_all);
                 break :fallback relation.root;

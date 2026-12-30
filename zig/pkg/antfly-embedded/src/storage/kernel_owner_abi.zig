@@ -118,7 +118,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // checkpoint receipt verifier and explicit snapshot history reclamation.
 // It also binds pending standby acknowledgements to their exact publisher
 // and exposes the managed WAL directory ID independently of wrapping keys.
-pub const abi_version: u32 = 172;
+// Version 173 carries bounded public key alternatives on retained managed reads.
+pub const abi_version: u32 = 173;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -638,6 +639,8 @@ pub const ManagedFileRangeRequest = extern struct {
     private_count: u32 = 0,
     conditions: ?[*]const ManagedFileRangeCondition = null,
     condition_count: u32 = 0,
+    public_primary_keys: ?[*]const BorrowedBytes = null,
+    public_primary_key_count: u32 = 0,
 };
 
 pub const ManagedFileRangePosition = extern struct {

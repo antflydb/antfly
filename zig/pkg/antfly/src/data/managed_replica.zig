@@ -1671,12 +1671,15 @@ pub const ManagedFileOwnerRef = struct {
         if (!linked) return .{ .native = try self.native.openRange(token, options) };
         const abi = @import("kernel_owner_abi");
         if (options.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or
-            options.conditions.len > 256) return error.InvalidArgument;
+            options.conditions.len > 256 or !RangeOptions.validPublicKeys(options.public_primary_keys)) return error.InvalidArgument;
         if (options.lower) |bound| if (bound.key.len == 0) return error.InvalidArgument;
         if (options.upper) |bound| if (bound.key.len == 0) return error.InvalidArgument;
         const names = try a.alloc(abi.BorrowedBytes, options.private_columns.len);
         defer a.free(names);
         for (options.private_columns, names) |name, *out| out.* = .fromSlice(name);
+        const public_keys = try a.alloc(abi.BorrowedBytes, options.public_primary_keys.len);
+        defer a.free(public_keys);
+        for (options.public_primary_keys, public_keys) |key, *out| out.* = .fromSlice(key);
         const conditions = try a.alloc(abi.ManagedFileRangeCondition, options.conditions.len);
         defer a.free(conditions);
         for (options.conditions, conditions) |condition, *out| {
@@ -1710,6 +1713,8 @@ pub const ManagedFileOwnerRef = struct {
             .private_count = @intCast(names.len),
             .conditions = if (conditions.len != 0) conditions.ptr else null,
             .condition_count = @intCast(conditions.len),
+            .public_primary_keys = if (public_keys.len != 0) public_keys.ptr else null,
+            .public_primary_key_count = @intCast(public_keys.len),
         }, &cursor));
         return .{ .native = cursor orelse return error.BackendRuntimeUnavailable };
     }

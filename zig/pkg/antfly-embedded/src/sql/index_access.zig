@@ -24,9 +24,18 @@ const Allocator = std.mem.Allocator;
 const Comparison = @import("ast.zig").Comparison;
 /// A statement-local comparison on a public text column. Its operand came
 /// directly from the query or its parameter frame, never from a stored row.
-pub const JoinTerm = struct { column: []const u8, op: Comparison, key: []const u8 };
+pub const JoinTerm = struct {
+    column: []const u8,
+    op: Comparison,
+    key: []const u8,
+    /// An additional necessary restriction, carried with the lower endpoint
+    /// so it follows exactly the same public equality edges as the span.
+    alternatives: []const []const u8 = &.{},
+};
 pub const Control = struct {
     include_conditions: bool = false,
+    /// Applies to every owner in a managed statement, including native ones.
+    public_operands_only: bool = false,
     /// Optional planner scratch owned by the same region as the access facts.
     join_terms: ?*std.ArrayList(JoinTerm) = null,
     null_extended_columns: []const bool = &.{},
@@ -210,13 +219,14 @@ const Preparation = struct {
         const direct = if (self.state.control.include_conditions and self.conditions.items.len < 256) self.directColumn(key_root) else null;
         if (direct == null and (self.schema == null or op != .eq or self.hints.items.len == 256)) return;
         // Never export a computed result (e.g. a decryption function) as
-        // an operand to a managed owner. The coordinator keeps the residual.
+        // an operand to any owner in a managed join. Check before evaluating
+        // the value, including for expression-index and primary-key hints.
         const explicit = self.explicitOperand(value_root);
+        if (!explicit and (self.table.managed_relational != null or self.state.control.public_operands_only)) return;
         if (direct) |column| if (std.mem.eql(u8, column.name, "_id")) {
             if (self.primary_key != null or op == .neq) return;
             if (op != .eq and (!explicit or self.state.control.join_terms == null)) return;
         };
-        if (self.table.managed_relational != null and !explicit) return;
         try State.poll(&self.state);
         var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
@@ -299,7 +309,15 @@ const Preparation = struct {
             std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
     }
 
-    const max_join_alternatives = 256;
+    const max_join_alternatives = catalog.Scan.max_managed_primary_keys;
+
+    fn sortedAlternatives(self: *@This(), keys: [][]const u8) ![]const []const u8 {
+        // SQL terms outlive this evaluation's temporary parameter storage.
+        const distinct = catalog.Scan.ManagedPrimaryBounds.sortedAlternatives(keys);
+        const result = try self.output.alloc([]const u8, distinct.len);
+        for (result, distinct) |*slot, item| slot.* = try self.output.dupe(u8, item);
+        return result;
+    }
 
     const JoinEquality = struct { operand: u32, value: u32 };
 
@@ -456,12 +474,18 @@ const Preparation = struct {
         var scratch = std.heap.ArenaAllocator.init(budget.allocator());
         defer scratch.deinit();
         var span: ?struct { low: []const u8, high: []const u8 } = null;
+        var alternatives: [max_join_alternatives][]const u8 = undefined;
+        var count: usize = 0;
         for (values) |item| {
             const value = (try self.joinArgument(root, item, scratch.allocator(), &budget, .string)) orelse return;
             if (value.sql_null) continue;
             if (!validJoinKey(value.value.string)) return;
             // Plain text comparison in the scalar executor is bytewise.
             const key_ = value.value.string;
+            if (match == .alternatives) {
+                alternatives[count] = key_;
+                count += 1;
+            }
             if (span) |*keys| {
                 if (std.mem.order(u8, key_, keys.low) == .lt) keys.low = key_;
                 if (std.mem.order(u8, key_, keys.high) == .gt) keys.high = key_;
@@ -533,8 +557,9 @@ const Preparation = struct {
             try terms.append(self.output, .{ .column = column.name, .op = .eq, .key = low });
         } else {
             const high = try self.output.dupe(u8, keys.high);
+            const sparse = if (count > 1) try self.sortedAlternatives(alternatives[0..count]) else &.{};
             try terms.appendSlice(self.output, &.{
-                .{ .column = column.name, .op = .gte, .key = low },
+                .{ .column = column.name, .op = .gte, .key = low, .alternatives = sparse },
                 .{ .column = column.name, .op = if (inclusive) .lte else .lt, .key = high },
             });
         }

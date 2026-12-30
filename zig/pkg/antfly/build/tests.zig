@@ -1486,7 +1486,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&sql_command_producer_run.step);
     const managed_relation_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
-        .filters = &.{"api.sql.execution.managed_relation."},
+        .filters = &.{
+            "api.sql.execution.managed_relation.",
+            "SQL lake statement wrapper preserves",
+            "SQL pgwire mixed prepared statements",
+            "SQL pgwire warm catalog probe",
+            "SQL pgwire credential snapshot",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const managed_relation_run = addCuratedTestRunArtifact(b, managed_relation_tests, managed_relation_tests.filters);

@@ -5302,6 +5302,8 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     if (request.token.ptr == null or request.token.len == 0 or request.lower_inclusive > 1 or request.upper_inclusive > 1 or
         !validRangeBytes(request.lower, 1024) or !validRangeBytes(request.upper, 1024) or
         request.private_count > max_fields or (request.private_count != 0 and request.private_columns == null) or
+        request.public_primary_key_count > ManagedRangeTable.RangeOptions.max_public_keys or
+        (request.public_primary_key_count != 0 and request.public_primary_keys == null) or
         request.condition_count > 256 or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
     const parent: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     var columns: [max_fields][]const u8 = undefined;
@@ -5310,6 +5312,13 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
         if (name.len == 0 or !validRangeBytes(name, 1024)) return .invalid_argument;
         out.* = name.slice();
     };
+    var keys: [ManagedRangeTable.RangeOptions.max_public_keys][]const u8 = undefined;
+    const public_keys = keys[0..request.public_primary_key_count];
+    if (request.public_primary_keys) |input| for (input[0..public_keys.len], public_keys) |key, *out| {
+        if (key.len == 0 or !validRangeBytes(key, 1024)) return .invalid_argument;
+        out.* = key.slice();
+    };
+    if (!ManagedRangeTable.RangeOptions.validPublicKeys(public_keys)) return .invalid_argument;
     const Condition = ManagedRangeTable.RangeOptions.Condition;
     var conditions: [256]Condition = undefined;
     const filters = conditions[0..request.condition_count];
@@ -5339,6 +5348,7 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
         .upper = if (request.upper.len != 0) .{ .key = request.upper.slice(), .inclusive = request.upper_inclusive != 0 } else null,
         .private_columns = requested,
         .conditions = filters,
+        .public_primary_keys = public_keys,
     }) catch |err| return storageOwnerStatusFromError(err);
     const handle = a.create(ManagedRangeHandle) catch {
         cursor.close();
