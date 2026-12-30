@@ -514,7 +514,8 @@ def handoff():
 def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     handoff, tmp_path, monkeypatch, cut, loss
 ):
-    from recovery import lifecycle
+    from functools import partial
+
     from test_managed_lifecycle import mock_history_fleet
 
     recovery, observed, _, verify, _ = handoff
@@ -522,36 +523,26 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     pin = recovery["rolling"]["primary"]
     for stage in (pin, *pin["membership_transitions"]):
         stage["groups"]["catalog"] = dict(voters=list("acd"), quorum=2)
-    fleet, _, state, files, removals, left, right = mock_history_fleet(
+    offline, _, state, files, removals, left, right = mock_history_fleet(
         tmp_path, monkeypatch, fault="reappear" if cut == "lost_reply" else None
     )
+    stop = cut == "before_unlink"
+    approved = False
+
+    def approve():
+        nonlocal approved
+        decision = verify()
+        assert decision["next_check"] == "verify_retirement"
+        if stop:
+            raise InterruptedError("operator cancelled")
+        approved = True
+        return True
+
+    fleet = partial(offline, before_reclaim=approve)
     assert fleet()["cursor"] == 1
     assert fleet()["phase"] == "verifying"
     assert fleet()["phase"] == "verified"
 
-    # Exercise the operator hook alongside the real coordinator/member
-    # checks. A durable intent alone never authorizes a later retry.
-    advance_offline = lifecycle.advance_offline
-    stop = cut == "before_unlink"
-    approved = False
-
-    def guarded(*args, **kwargs):
-        confirm_intent = kwargs.get("before_reclaim")
-        if confirm_intent is not None:
-
-            def approve():
-                nonlocal approved
-                confirm_intent()
-                decision = verify()
-                assert decision["next_check"] == "verify_retirement"
-                if stop:
-                    raise InterruptedError("operator cancelled")
-                approved = True
-
-            kwargs["before_reclaim"] = approve
-        return advance_offline(*args, **kwargs)
-
-    monkeypatch.setattr(lifecycle, "advance_offline", guarded)
     if stop:
         failure = pytest.raises(InterruptedError, match="operator cancelled")
     else:
@@ -563,6 +554,9 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     intents = [path.read_bytes() for path in paths]
     assert all(json.loads(intent)["phase"] == "reclaiming" for intent in intents)
     assert files[0].exists() == (cut == "before_unlink")
+    # A retry cannot silently downgrade the verified plan to offline-only.
+    with pytest.raises(ValueError, match="lifecycle plan changed"):
+        offline("--reclaim")
     calls = int(cut == "lost_reply")
     assert left.reclaim_retired_file.call_count == calls
     with pytest.raises(ValueError, match="before any reclaim intent"):

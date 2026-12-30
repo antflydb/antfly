@@ -29,13 +29,16 @@ Cancelled receipts retain and reauthenticate the predecessor. Reclaim only
 removes that local file. Fleet and archive key retirement are separate.
 """
 
+import argparse
 import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import stat
+import time
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -51,6 +54,7 @@ from .evidence import (
     file_generation,
     unique_fields,
     publish_checkpoint_bytes,
+    remaining_seconds,
 )
 
 _FIELDS = {
@@ -78,6 +82,34 @@ _FIELDS = {
 def _require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def add_timeout_argument(parser):
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=argparse.SUPPRESS,
+        help=(
+            "optional time budget for this invocation, including preflight and "
+            "cold verification. Checked at safe boundaries. An in-flight SDK "
+            "call may finish after expiry. Resume from the same checkpoint"
+        ),
+    )
+
+
+def operation_deadline(args):
+    """A retry gets a fresh clock, never a new plan or a new checkpoint."""
+    timeout = getattr(args, "timeout_seconds", None)
+    if timeout is None:
+        return None
+    _require(math.isfinite(timeout) and timeout > 0, "invalid lifecycle timeout")
+    return time.monotonic() + timeout
+
+
+def check_deadline(deadline):
+    if deadline is not None:
+        _require(math.isfinite(deadline), "invalid lifecycle deadline")
+        remaining_seconds(deadline)
 
 
 def _hex(value, size):
@@ -998,8 +1030,8 @@ def _migrate(db, plan, state, secret, check, pin_active, pin_stage):
             "invalid migration receipt",
         )
         file_id = _hex(receipt["file_id"], 32)
+        check()
         if stage:
-            check()
             return dict(
                 state,
                 phase="staged",
@@ -1421,10 +1453,13 @@ def _require_rotation_file(
         return state["file_id"], rows
 
 
-def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
+def _rotate(
+    table, plan, state, secret, cancel, pin_active, pin_predecessor, *, deadline=None
+):
     result = table.rekey_field(
         **{k: plan[k] for k in _FIELDS["rotate"]}, operator_secret=secret, cancel=cancel
     )
+    check_deadline(deadline)
     _require(result["cancelled"] is cancel, "unexpected rotation cancellation")
     if cancel:
         # The native cancellation result never publishes or copies a page.
@@ -1650,6 +1685,8 @@ def _historical(
     before_reclaim=None,
     pin_predecessor=None,
     pin_active=None,
+    *,
+    deadline=None,
 ):
     version = plan["version"]
     # A fleet may spend minutes opening other stores before the next
@@ -1663,7 +1700,9 @@ def _historical(
         _require(presence == "missing", "retired file reappeared")
         return state
     if presence == "file":
+        check_deadline(deadline)
         table.verify_retired_file(version, operator_secret=secret)
+        check_deadline(deadline)
         # A large predecessor may take much longer to authenticate than the
         # inventory read. Never certify a different generation on return.
         _require(
@@ -1679,11 +1718,13 @@ def _historical(
         if before_reclaim is not None:
             before_reclaim(observation)
         # The SDK checks the exact envelope digest, even for retry.
+        check_deadline(deadline)
         removed = table.reclaim_retired_file(
             version,
             envelope_sha256=bytes.fromhex(plan["envelope_sha256"]),
             operator_secret=secret,
         )
+        check_deadline(deadline)
         _require(
             _predecessor_observation(
                 table, plan, secret, pin_predecessor, removed=removed is True
@@ -1966,8 +2007,10 @@ def advance_offline(
     before_reclaim=None,
     store_pin=None,
     require_cutover_source=False,
+    deadline=None,
 ):
     """Keep the same authority and receipt around each blocking SDK boundary."""
+    check_deadline(deadline)
     plan = deepcopy(plan)
     kind = _require_action(
         plan, cancel, reclaim, copy_file_id, verify_phase=verify_phase
@@ -1997,11 +2040,13 @@ def advance_offline(
     )
 
     def admit():
+        check_deadline(deadline)
         checkpoint_pin.check(before_resume=True)
         check_current()
         # The authority scan can block on other mounts. Recheck the
         # receipt before crossing the SDK boundary or returning after close.
         checkpoint_pin.check(before_resume=True)
+        check_deadline(deadline)
 
     with open_offline(
         directory, mount, options, operator_secret, admit, store_pin=store_pin
@@ -2029,6 +2074,7 @@ def advance_offline(
             else None,
             pin_stage=store_pin.pin_stage if store_pin is not None else None,
             require_cutover_source=require_cutover_source,
+            deadline=deadline,
         )
 
 
@@ -2053,13 +2099,19 @@ def advance(
     pin_reservation=None,
     pin_stage=None,
     require_cutover_source=False,
+    deadline=None,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication.
 
     before_reclaim is a repeatable approval check. When provided, recheck the
     gate on both sides of the final intent and live inventory reads, including
     when retrying an unlink whose response was lost.
+
+    deadline is an optional absolute monotonic cutoff. An outstanding native
+    call cannot be interrupted here. If it commits after expiry, leave the last
+    authenticated intent in place for the normal lost-reply resume path.
     """
+    check_deadline(deadline)
     # The caller may retain and edit the plan while opening a table or
     # checking the fleet. Execute exactly the nested schema and key IDs pinned
     # by the durable intent, including across blocking native calls.
@@ -2078,6 +2130,7 @@ def advance(
         require_copy_intent(None, copy_file_id)
         _require_resume_action(initial, cancel, reclaim)
         pin.check()
+        check_deadline(deadline)
         return action_preview(initial, cancel=cancel, reclaim=reclaim)
     _require(
         isinstance(operator_secret, bytes) and len(operator_secret) == 32,
@@ -2118,9 +2171,11 @@ def advance(
             )
 
         def check():
+            check_deadline(deadline)
             if check_current is not None:
                 check_current()
             cursor.check()
+            check_deadline(deadline)
 
         require_copy_intent(state if resuming else None, copy_file_id)
         _require_resume_action(state, cancel, reclaim, checkpoint_pin)
@@ -2132,7 +2187,12 @@ def advance(
 
         def save(progress):
             check()
-            saved = cursor.save(progress, before_publish=check_current)
+            # The private staging file is synced before this callback. A
+            # timeout during that sync must not replace the prior receipt.
+            saved = cursor.save(
+                progress,
+                before_publish=check if deadline is not None else check_current,
+            )
             if checkpoint_pin is not None:
                 # Only the authenticated, locked publisher can move the pin.
                 checkpoint_pin.generation = cursor.generation
@@ -2252,6 +2312,7 @@ def advance(
                 save,
                 pin_predecessor=pin_predecessor,
                 pin_active=pin_active,
+                deadline=deadline,
             )
             if state["phase"] == "cancelled":
                 return confirm_terminal()
@@ -2301,6 +2362,7 @@ def advance(
                     save,
                     pin_predecessor=pin_predecessor,
                     pin_active=pin_active,
+                    deadline=deadline,
                 )
             return confirm_terminal()
         if cancel:
@@ -2375,6 +2437,7 @@ def advance(
                     cancel,
                     pin_active,
                     pin_predecessor,
+                    deadline=deadline,
                 )
                 if reserved is not None:
                     _require(
@@ -2392,6 +2455,7 @@ def advance(
                 confirm_intent,
                 pin_predecessor,
                 pin_active,
+                deadline=deadline,
             )
         return save(result)
     finally:

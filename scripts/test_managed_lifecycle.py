@@ -26,7 +26,7 @@ from unittest.mock import Mock, call as mock_call
 
 import pytest
 
-from recovery.evidence import canonical_json_sha256
+from recovery.evidence import VerificationError, canonical_json_sha256
 from recovery.lifecycle import advance
 
 
@@ -3530,7 +3530,7 @@ def mock_fleet(tmp_path):
         for name in ("left", "right")
     ]
 
-    def call(*flags):
+    def call(*flags, before_reclaim=None):
         plan.write_text(json.dumps(dict(version=1, members=rows)))
         return managed_fleet.run(
             [
@@ -3541,7 +3541,8 @@ def mock_fleet(tmp_path):
                 "--state-dir",
                 str(state),
                 *flags,
-            ]
+            ],
+            before_reclaim=before_reclaim,
         )
 
     return call, rows, state
@@ -8687,3 +8688,295 @@ def test_fleet_member_admission_binds_approved_page(tmp_path, monkeypatch, chang
     af.open.assert_not_called()
     assert not (state / "members/0.json").exists()
     assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+
+
+@pytest.fixture
+def lifecycle_clock(monkeypatch):
+    from recovery import evidence, lifecycle
+
+    # Advance only lifecycle and verifier clocks, never pytest's process clock.
+    clock = Mock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(lifecycle, "time", clock)
+    monkeypatch.setattr(evidence, "time", clock)
+    return clock.monotonic
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf"])
+def test_fleet_invalid_timeout_never_admits_an_intent(tmp_path, seconds):
+    call, _, state = mock_fleet(tmp_path)
+    with pytest.raises(ValueError, match="invalid lifecycle timeout"):
+        call("--timeout-seconds", seconds)
+    assert not list(state.iterdir())
+
+
+def test_migration_deadline_covers_source_hash_before_intent(
+    tmp_path, monkeypatch, lifecycle_clock
+):
+    from recovery import authority
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    payload = b"x" * (512 * 1024)
+    source.write_bytes(payload)
+    plan = tmp_path / "rotate"
+    plan.write_text(
+        json.dumps(
+            dict(
+                json.loads(plan.read_text()),
+                source_sha256=hashlib.sha256(payload).hexdigest(),
+            )
+        )
+    )
+    original = authority.hash_generation
+    read = []
+
+    def hash_input(stream, size, *, deadline):
+        if size != len(payload):
+            return original(stream, size, deadline=deadline)
+        assert deadline == 101.0
+        wrapped = Mock(wraps=stream)
+
+        def expire(buffer):
+            read.append(stream.readinto1(buffer))
+            lifecycle_clock.return_value = deadline
+            return read[-1]
+
+        wrapped.readinto1.side_effect = expire
+        return original(wrapped, size, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, "hash_generation", hash_input)
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            call("--timeout-seconds", "1")
+    assert len(read) == 1 and 0 < read[0] < len(payload)
+    assert not list(state.iterdir())
+    assert call("--timeout-seconds", "1", "--dry-run")["phase"] == "planned"
+
+
+@pytest.mark.parametrize("boundary", ["open", "after_page", "staging_sync"])
+def test_managed_rotation_deadline_restarts_from_durable_intent(
+    tmp_path, monkeypatch, lifecycle_clock, boundary
+):
+    import managed_lifecycle
+
+    mock_fleet(tmp_path)
+    directory = tmp_path / "left"
+    (directory / "embedded/tables").mkdir()
+    checkpoint = tmp_path / "checkpoint"
+    db, af = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    table = db.protected_table.return_value
+    pending_rotation(table, directory)
+    args = [
+        "--directory",
+        str(directory),
+        "--operator-secret-file",
+        str(tmp_path / "secret"),
+        "--options",
+        str(tmp_path / "options"),
+        "advance",
+        "--plan",
+        str(tmp_path / "rotate"),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+
+    def page(**kwargs):
+        if boundary == "after_page":
+            lifecycle_clock.return_value = 101.0
+        return dict(
+            rows_copied=2 * table.rekey_field.call_count,
+            complete=False,
+            cancelled=False,
+            file_id=rotation()["expected_file_id"],
+        )
+
+    def open_table(name):
+        if boundary == "open":
+            lifecycle_clock.return_value = 101.0
+        return table
+
+    sync = os.fsync
+
+    def synced(fd):
+        sync(fd)
+        if boundary == "staging_sync" and table.rekey_field.called:
+            lifecycle_clock.return_value = 101.0
+
+    table.rekey_field.side_effect = page
+    db.protected_table.side_effect = open_table
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", synced)
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            managed_lifecycle.run([*args, "--timeout-seconds", "1"])
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    assert not list(tmp_path.glob(".lifecycle-*"))
+    assert table.rekey_field.call_count == int(boundary != "open")
+    # A later budget changes neither the authenticated plan nor the successor.
+    progress = managed_lifecycle.run(["--timeout-seconds", "2", *args])
+    assert progress["phase"] == "copying" and progress["file_id"] == "ab" * 16
+    assert progress["rows"] == (2 if boundary == "open" else 4)
+
+
+def test_rewrap_deadline_after_publication_settles_without_repeating(
+    tmp_path, rewrap_table, lifecycle_clock
+):
+    db = Mock()
+    db.protected_table.return_value = rewrap_table
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "intent"
+    plan = rewrap_plan(rewrap_table, secret, "file", "new")
+
+    def publish(*args, **kwargs):
+        publish_rewrap(rewrap_table)
+        lifecycle_clock.return_value = 101.0
+        return True
+
+    rewrap_table.rewrap_key.side_effect = publish
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        advance(db, plan, checkpoint, operator_secret=secret, deadline=101.0)
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    result = advance(db, plan, checkpoint, operator_secret=secret, deadline=102.0)
+    assert result["phase"] == "complete"
+    rewrap_table.rewrap_key.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", ["retire", "recover"])
+def test_fleet_deadline_is_shared_across_cold_verification(
+    tmp_path, monkeypatch, lifecycle_clock, kind
+):
+    call, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, kind
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    last = (state / "fleet.json").read_bytes()
+
+    def left_read(*args, **kwargs):
+        lifecycle_clock.return_value = 100.75
+
+    def right_read(*args, **kwargs):
+        lifecycle_clock.return_value = 101.0
+
+    left.verify_retired_file.side_effect = left_read
+    right.verify_retired_file.side_effect = right_read
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        call("--timeout-seconds", "1")
+    assert (state / "fleet.json").read_bytes() == last
+    assert not removals and all(path.is_file() for path in files)
+    left.verify_retired_file.side_effect = None
+    right.verify_retired_file.side_effect = None
+    expected = "verified" if kind == "retire" else "complete"
+    assert call("--timeout-seconds", "1")["phase"] == expected
+
+
+@pytest.mark.parametrize("boundary", ["intent", "removed"])
+def test_fleet_retirement_deadline_keeps_reclaim_intent(
+    tmp_path, monkeypatch, lifecycle_clock, boundary
+):
+    from recovery import lifecycle
+
+    call, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch
+    )
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    assert call()["phase"] == "verified"
+    save = lifecycle._save
+    remove = left.reclaim_retired_file.side_effect
+
+    def saved(path, directory, progress, *args):
+        value = save(path, directory, progress, *args)
+        if (
+            boundary == "intent"
+            and progress["operation"] == "retire"
+            and progress["phase"] == "reclaiming"
+        ):
+            lifecycle_clock.return_value = 101.0
+        return value
+
+    def removed(*args, **kwargs):
+        value = remove(*args, **kwargs)
+        if boundary == "removed":
+            lifecycle_clock.return_value = 101.0
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", saved)
+        patch.setattr(left.reclaim_retired_file, "side_effect", removed)
+        with pytest.raises(VerificationError, match="deadline exceeded"):
+            call("--timeout-seconds", "1", "--reclaim")
+    for path in (state / "fleet.json", state / "members/0.json"):
+        assert json.loads(path.read_bytes())["phase"] == "reclaiming"
+    assert removals == files[: int(boundary == "removed")]
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        call("--cancel")
+    assert call("--timeout-seconds", "1", "--reclaim")["cursor"] == 1
+    assert removals == files[:1]
+    right.reclaim_retired_file.assert_not_called()
+
+
+def test_migration_deadline_keeps_exact_cancellation_after_cleanup(
+    interrupted_migration, lifecycle_clock
+):
+    step, path, job, db = interrupted_migration
+    action = dict(cancel=True, copy_file_id=job["file_id"])
+
+    def cleanup(*args, **kwargs):
+        db.pending_plaintext_migrations.return_value = []
+        lifecycle_clock.return_value = 101.0
+
+    db.cancel_plaintext_copy.side_effect = cleanup
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        step(**action, deadline=101.0)
+    intent = json.loads(path.read_bytes())
+    assert intent["phase"] == "cancelling" and intent["stage_id"] == job["stage_id"]
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        step()
+    assert step(**action, deadline=102.0)["phase"] == "cancelled"
+    db.cancel_plaintext_copy.assert_called_once()
+    db.migrate_plaintext_table.assert_called_once()
+
+
+@pytest.mark.parametrize("approval", [False, None, 1, "expired"])
+def test_fleet_reclaim_requires_fresh_positive_approval_before_unlink(
+    tmp_path, monkeypatch, lifecycle_clock, approval
+):
+    from functools import partial
+
+    offline, _, _, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch
+    )
+    gate = Mock()
+    fleet = partial(offline, before_reclaim=gate)
+    assert fleet()["cursor"] == 1
+    assert fleet()["phase"] == "verifying"
+    assert fleet()["phase"] == "verified"
+    gate.assert_not_called()
+
+    def approve():
+        if gate.call_count == 1:
+            return True
+        if approval == "expired":
+            lifecycle_clock.return_value = 101.0
+            return True
+        return approval
+
+    gate.side_effect = approve
+    failure = (
+        pytest.raises(VerificationError, match="deadline exceeded")
+        if approval == "expired"
+        else pytest.raises(ValueError, match="approval denied")
+    )
+    with failure:
+        fleet("--timeout-seconds", "1", "--reclaim")
+    assert gate.call_count == 2
+    assert not removals and all(path.is_file() for path in files)
+    left.reclaim_retired_file.assert_not_called()
+    right.reclaim_retired_file.assert_not_called()
+    gate.side_effect = None
+    gate.return_value = True
+    assert fleet("--timeout-seconds", "1", "--reclaim")["cursor"] == 1
+    assert gate.call_count == 4
+    assert removals == files[:1]

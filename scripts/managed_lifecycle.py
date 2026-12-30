@@ -52,7 +52,7 @@ def run(argv=None):
     parser.add_argument("--directory-owner")
     parser.add_argument("--directory-keyring", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser(
+    pending = commands.add_parser(
         "pending-migrations",
         help="list authenticated import reservations with file_id and stage_id without opening the sources",
     )
@@ -111,7 +111,10 @@ def run(argv=None):
         "--copy-file-id",
         help="use file_id from pending-migrations with --cancel for an interrupted unverified migration",
     )
+    for command in (parser, pending, inspect, step, verify):
+        lifecycle.add_timeout_argument(command)
     args = parser.parse_args(argv)
+    deadline = lifecycle.operation_deadline(args)
     mount = {}
     if args.directory_owner is not None or args.directory_keyring is not None:
         if (
@@ -157,6 +160,7 @@ def run(argv=None):
                         plan,
                         args.checkpoint,
                         operator_secret=None,
+                        deadline=deadline,
                         dry_run=True,
                         **flags,
                     )
@@ -165,6 +169,7 @@ def run(argv=None):
                     store_pin.check(preview=True)
                     check_checkpoint_location()
                     pin.check()
+                    lifecycle.check_deadline(deadline)
                     return preview
     options, operator, observed = managed_inputs(
         dict(options=args.options, operator_secret=args.operator_secret_file)
@@ -176,6 +181,7 @@ def run(argv=None):
     secret = read_secret(operator)
 
     def check():
+        lifecycle.check_deadline(deadline)
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
         store_pin.check()
@@ -183,6 +189,7 @@ def run(argv=None):
             # A previous location check may predate a blocking approval read
             # or the pinning of the checkpoint's actual lock directory.
             check_checkpoint_location()
+        lifecycle.check_deadline(deadline)
 
     def checked(result):
         check()
@@ -203,6 +210,7 @@ def run(argv=None):
                 reclaimed=args.reclaimed,
                 ordinary_tables=args.ordinary_table,
                 check_current=check,
+                deadline=deadline,
             )
         )
     if args.command == "advance" and args.dry_run:
@@ -212,6 +220,7 @@ def run(argv=None):
             args.checkpoint,
             operator_secret=secret,
             dry_run=True,
+            deadline=deadline,
             checkpoint_pin=pin,
             check_current=check,
             **flags,
@@ -239,6 +248,7 @@ def run(argv=None):
         operator_secret=secret,
         check_current=check,
         store_pin=store_pin,
+        deadline=deadline,
         **flags,
     )
 
