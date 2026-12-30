@@ -650,22 +650,16 @@ fn bind(comptime lang: Lang, comptime i: u32) []const u8 {
     return if (lang == .metal) fmt(" [[buffer({d})]]", .{i}) else "";
 }
 
-/// Whether the CUDA image carries the biased walk yet.
-const cuda_biased = false;
-
-fn structs(comptime lang: Lang) []const u8 {
+fn structs() []const u8 {
     return fmt(
         \\struct AntflyTransducerJointParams {{ unsigned int window; unsigned int width; unsigned int batch; unsigned int frame_stride; }};
         \\struct AntflyTransducerAdvanceParams {{ unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[{d}]; }};
         \\struct AntflyLstmStepParams {{ unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; }};
         \\struct AntflyTransducerHeadParams {{ unsigned int rows; unsigned int width; unsigned int outputs; }};
+        \\struct AntflyTransducerBiasedAdvanceParams {{ AntflyTransducerAdvanceParams advance; unsigned int phrase_capacity; }};
+        \\struct AntflyTransducerCheckpointParams {{ unsigned int width; unsigned int batch; }};
         \\
-    , .{max_durations}) ++ if (lang == .metal or cuda_biased)
-        \\struct AntflyTransducerBiasedAdvanceParams { AntflyTransducerAdvanceParams advance; unsigned int phrase_capacity; };
-        \\struct AntflyTransducerCheckpointParams { unsigned int width; unsigned int batch; };
-        \\
-    else
-        "";
+    , .{max_durations});
 }
 
 fn jointSource(comptime lang: Lang) []const u8 {
@@ -1292,9 +1286,9 @@ pub fn render(comptime lang: Lang) []const u8 {
             \\
         else
             "";
-        return prelude ++ structs(lang) ++ stepSource(lang) ++ jointSource(lang) ++ advanceSource(lang, false) ++
+        return prelude ++ structs() ++ stepSource(lang) ++ jointSource(lang) ++ advanceSource(lang, false) ++
             halfHelpers(lang) ++ stepSourceHalf(lang) ++ jointSourceHalf(lang) ++ advanceSource(lang, true) ++ headSource(lang) ++
-            if (lang == .metal or cuda_biased) biasedSource(lang, false) ++ biasedSource(lang, true) ++ checkpointSource(lang) else "";
+            biasedSource(lang, false) ++ biasedSource(lang, true) ++ checkpointSource(lang);
     }
 }
 
@@ -1325,7 +1319,7 @@ test "transducer step renders both dialects" {
     const cuda = comptime render(.cuda);
     inline for (.{ joint_kernel, advance_kernel, step_kernel, joint_kernel_f16, advance_kernel_f16, step_kernel_f16, head_kernel_f16, biased_kernel, biased_kernel_f16, checkpoint_kernel }) |name| {
         try std.testing.expect(std.mem.indexOf(u8, metal, "kernel void " ++ name ++ "(") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cuda, name ++ "(") != null or !cuda_biased);
+        try std.testing.expect(std.mem.indexOf(u8, cuda, name ++ "(") != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, cuda, "__shared__ float vals[256]") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "threadgroup float vals[256]") != null);
