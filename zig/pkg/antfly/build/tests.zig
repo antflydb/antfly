@@ -2094,6 +2094,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "failed destination authorization refresh reuses the idempotent restore job",
             "delayed replicated restore refresh cannot regress a running job",
             "restore job store is idempotent and fenced",
+            "pinned table restore jobs retain exact input",
             "native encrypted restore jobs retain immutable archive",
             "restore admission recovers generated identity",
             "restore admission fences queued controls",
@@ -3801,7 +3802,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement recovery", "metadata state leaves terminal rows", "metadata service can apply reconciliation plan proposals", "metadata split admission", "metadata reconciler plans an automatic split from fresh group status", "metadata reconciler keeps primary placement while a requested split", "QuePaxa split planning", "metadata merge admission", "metadata reconciler nominates a statement merge", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
+        .filters = &.{ "statement recovery", "metadata state leaves terminal rows", "metadata service can apply reconciliation plan proposals", "metadata split admission", "metadata reconciler retires only completed serving restore fetches", "metadata reconciler plans an automatic split from fresh group status", "metadata reconciler keeps primary placement while a requested split", "QuePaxa split planning", "metadata merge admission", "metadata reconciler nominates a statement merge", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const statement_worker_run = addFilteredTestRunArtifact(b, statement_worker_tests);

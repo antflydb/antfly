@@ -2304,28 +2304,48 @@ pub fn writeManifestToLocationWithIoAndCancellation(
     manifest: *const TableBackupManifest,
     cancellation: CancellationToken,
 ) !void {
+    try writeTableManifest(alloc, io, location, manifest, cancellation, .{});
+}
+
+pub const TableManifestPublication = struct {
+    digest: ?*TableManifestDigest = null,
+    // Only a private, pinned staging operation may opt in. All ordinary
+    // backups continue to reject a duplicate ID, even for identical bytes.
+    replay_local: bool = false,
+};
+
+/// Pin the exact bytes given to the create-only publisher, without
+/// reconstructing the JSON or racing a second read from the repository.
+pub fn writeTableManifest(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: *BackupLocation,
+    manifest: *const TableBackupManifest,
+    cancellation: CancellationToken,
+    publication: TableManifestPublication,
+) !void {
     try cancellation.check();
+    try validatePublishedTableManifest(alloc, manifest, manifest.backup_id);
+    const encoded = try stringifyJsonAlloc(alloc, manifest.*);
+    defer alloc.free(encoded);
+    try ensureManifestSize(encoded, max_backup_manifest_bytes);
+    var digest: TableManifestDigest = undefined;
+    if (publication.digest != null or publication.replay_local)
+        std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
     switch (location.*) {
         .file => |backup_root| {
-            try validatePublishedTableManifest(alloc, manifest, manifest.backup_id);
             const path = try metadataPath(alloc, backup_root, manifest.backup_id);
             defer alloc.free(path);
-            const encoded = try stringifyJsonAlloc(alloc, manifest.*);
-            defer alloc.free(encoded);
-            try ensureManifestSize(encoded, max_backup_manifest_bytes);
-            try writeFileAbsoluteIfAbsentWithIoAndCancellation(
+            try publishFileIfAbsent(
                 alloc,
                 io,
                 path,
                 encoded,
                 cancellation,
+                if (publication.replay_local) digest else null,
             );
         },
         .remote => |*store| {
-            try validatePublishedTableManifest(alloc, manifest, manifest.backup_id);
-            const encoded = try stringifyJsonAlloc(alloc, manifest.*);
-            defer alloc.free(encoded);
-            try ensureManifestSize(encoded, max_backup_manifest_bytes);
             const suffix = try metadataPath(alloc, "", manifest.backup_id);
             defer alloc.free(suffix);
             try store.writeBytesIfAbsentWithCancellation(
@@ -2337,6 +2357,7 @@ pub fn writeManifestToLocationWithIoAndCancellation(
             );
         },
     }
+    if (publication.digest) |out| out.* = digest;
 }
 
 pub fn readManifestFromLocation(
@@ -4165,6 +4186,17 @@ pub fn writeFileAbsoluteIfAbsentWithIoAndCancellation(
     data: []const u8,
     cancellation: CancellationToken,
 ) !void {
+    return publishFileIfAbsent(alloc, io, path, data, cancellation, null);
+}
+
+fn publishFileIfAbsent(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    data: []const u8,
+    cancellation: CancellationToken,
+    replay_digest: ?TableManifestDigest,
+) !void {
     try cancellation.check();
     if (std.fs.path.dirname(path)) |dir_name| try ensureDirPathWithIo(io, dir_name);
 
@@ -4182,7 +4214,21 @@ pub fn writeFileAbsoluteIfAbsentWithIoAndCancellation(
     try lockFileExclusiveWithCancellation(io, lock_file, cancellation);
     defer lock_file.unlock(io);
     const basename = std.fs.path.basename(path);
-    if (parent.statFile(io, basename, .{})) |_| return error.BackupAlreadyExists else |err| switch (err) {
+    if (parent.statFile(io, basename, .{ .follow_symlinks = false })) |initial| {
+        const expected = replay_digest orelse return error.BackupAlreadyExists;
+        if (initial.kind != .file or initial.size != data.len) return error.BackupAlreadyExists;
+        // A crash may have persisted the manifest without returning its
+        // receipt. Reconcile under the publisher lock, with bounded memory.
+        const existing = try parent.openFile(io, basename, .{ .follow_symlinks = false, .allow_directory = false });
+        defer existing.close(io);
+        if (!localArtifactStatsEqual(initial, try existing.stat(io))) return error.SourceFileChanged;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        try hashFileContentsCancellable(io, existing, initial, &hash, cancellation);
+        if (!std.mem.eql(u8, &hash.finalResult(), &expected)) return error.BackupAlreadyExists;
+        if (!localArtifactStatsEqual(initial, try parent.statFile(io, basename, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+        try syncPathAncestorsWithIo(io, directory);
+        return;
+    } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }

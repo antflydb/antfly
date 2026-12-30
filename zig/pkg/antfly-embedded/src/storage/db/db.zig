@@ -53414,9 +53414,31 @@ pub const DB = struct {
             var result = try rebuildDenseIndexSlice(self.async_context, name, 2048, null, .restore, null);
             defer result.deinit(self.async_context.alloc);
             if (!result.complete()) return error.RestoreDenseCoverageProofIncomplete;
+            try self.publishRestoredNamespaceDenseCut(alloc, name, result);
             rebuilt += result.rebuilt;
         }
         return rebuilt;
+    }
+
+    /// A private namespace rebuild installs postings without replaying the
+    /// source journal. Its reader needs a matching physical checkpoint even
+    /// when the executor already observes a clean primary. Only the complete
+    /// unresumed restore above owns this proof. Native posting WAL and LEANN
+    /// installations retain their own durability and activation contracts.
+    fn publishRestoredNamespaceDenseCut(self: *DB, alloc: Allocator, name: []const u8, rebuilt_cut: DenseRebuildSliceResult) !void {
+        const manager = self.core.index_manager;
+        const entry = manager.denseIndex(name) orelse return error.IndexNotFound;
+        if (entry.index.leann != null or !entry.index.supportsNamespaceRead()) return;
+        const covered = rebuilt_cut.source_sequence orelse return error.RestoreDenseCoverageProofIncomplete;
+        const checkpoint = manager.denseProjectionCheckpointMetadata(name) orelse return error.RestoreDenseCoverageProofIncomplete;
+        const applied = try apply_state.loadAppliedSequence(alloc, self.core.store, name);
+        if (checkpoint.status != .clean or checkpoint.applied_sequence > covered or applied > covered or
+            !denseCoverageMatchesTarget(try denseReplaySourceCount(entry), rebuilt_cut.rebuilt))
+            return error.RestoreDenseCoverageProofIncomplete;
+        // Drain posting effects before advancing the embedded checkpoint and
+        // its primary progress mirror. Never infer coverage from the live tip.
+        if (checkpoint.applied_sequence != covered or applied != covered)
+            try self.core.advanceAppliedSequence(name, covered);
     }
 
     pub fn rebuildSparseIndexesForTargetCoverage(self: *DB, alloc: Allocator) !usize {
@@ -93496,6 +93518,9 @@ fn flushDensePrimaryVectorRebuildChunkContext(
 
 const DenseRebuildSliceResult = struct {
     rebuilt: usize = 0,
+    /// Exact source of this dense scan. A partial or resumed slice alone
+    /// never authorizes a checkpoint publication.
+    source_sequence: ?u64 = null,
     /// Owned source-store key. A non-null value means the candidate was
     /// durably closed at a cooperative yield boundary and the next pass must
     /// resume strictly after this key.
@@ -93784,7 +93809,7 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     };
     const owned_resume_key = state.resume_key;
     state.resume_key = null;
-    return .{ .rebuilt = state.rebuilt, .resume_key = owned_resume_key };
+    return .{ .rebuilt = state.rebuilt, .source_sequence = source_sequence, .resume_key = owned_resume_key };
 }
 
 /// Live rows of a direct-field index at the pinned cut, by the same rule the
@@ -94046,7 +94071,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
     };
     const owned_resume_key = state.resume_key;
     state.resume_key = null;
-    return .{ .rebuilt = state.rebuilt, .resume_key = owned_resume_key };
+    return .{ .rebuilt = state.rebuilt, .source_sequence = source_sequence, .resume_key = owned_resume_key };
 }
 
 fn rebuildDenseIndexForTargetCoverageContext(

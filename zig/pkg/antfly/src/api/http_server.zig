@@ -16420,6 +16420,7 @@ pub const ApiHttpServer = struct {
         backup_location: *backups_api.BackupLocation,
         source_location: []const u8,
         backup_id: []const u8,
+        expected: ?*const backups_api.TableManifestDigest,
         destination_authorization_fingerprint: []const u8,
         destination_authorization_principal: []const u8,
         cancellation: api_operation.CancellationToken,
@@ -16432,7 +16433,7 @@ pub const ApiHttpServer = struct {
             backup_id,
             false,
             false,
-            null,
+            expected,
             null,
             destination_authorization_fingerprint,
             destination_authorization_principal,
@@ -21220,11 +21221,24 @@ pub const ApiHttpServer = struct {
         location: *backups_api.BackupLocation,
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteRestoreError!void {
+        return executeBoundTableRestore(ptr, table_name, backup_id, location_uri, connection, location, request, null);
+    }
+
+    fn executeBoundTableRestore(
+        ptr: *anyopaque,
+        table_name: []const u8,
+        backup_id: []const u8,
+        location_uri: []const u8,
+        connection: []const u8,
+        location: *backups_api.BackupLocation,
+        request: api_operation.RequestContext,
+        expected: ?*const backups_api.TableManifestDigest,
+    ) public_table_http.TableApi.ExecuteRestoreError!void {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
         const cancellation = request.deadlineCancellation();
         if (!self.cfg.deployment_mode.isStandalone()) {
-            var manifest = backups_api.readManifestFromLocationWithDigestAndCancellation(self.alloc, location, backup_id, backup_id, null, cancellation) catch |err| switch (err) {
+            var manifest = readLegacyRestoreChild(expected, self.alloc, location, backup_id, backup_id, cancellation) catch |err| switch (err) {
                 error.Canceled, error.DeadlineExceeded => return restoreAdmissionInterruption(request, err),
                 error.BackupManifestTooLarge => return error.BackupManifestTooLarge,
                 else => if (backups_api.isArtifactIntegrityError(err))
@@ -21338,6 +21352,7 @@ pub const ApiHttpServer = struct {
             location,
             location_uri,
             backup_id,
+            expected,
             request.destination_authorization_fingerprint,
             request.destination_authorization_principal,
             cancellation,
@@ -28775,7 +28790,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(existing);
             return self.driveStagedRestore(restore, staging_attempt, existing);
         }
-        const source_read = RestoreRepairCancellation{ .server = self, .restore = restore };
+        const source_read = RestoreRepairCancellation{ .server = self, .restore = restore, .expected_table = try state.value.expectedTableManifest() };
         const sources = try a.alloc(driver.SourceTable, names.len);
         const logical_state = if (self.source.vtable.system_catalog != null)
             try std.json.parseFromSliceLeaky(system_catalog.State, a, try self.source.systemCatalog(a, context, .snapshot), .{})
@@ -29062,6 +29077,7 @@ pub const ApiHttpServer = struct {
     }
 
     const RestoreRepairCancellation = struct {
+        expected_table: ?backups_api.TableManifestDigest = null,
         server: *ApiHttpServer,
         restore: RestoreCancellation,
 
@@ -29103,7 +29119,7 @@ pub const ApiHttpServer = struct {
             input.cancellation = self.token();
             const request = self.server.boundedBackupRequest(input) catch |err|
                 return self.admissionError(if (err == error.DeadlineExceeded) error.RestoreValidationPending else err);
-            return readLegacyRestoreChild(null, alloc, location, backup_id, artifact_id, request.deadlineCancellation()) catch |err|
+            return readLegacyRestoreChild(if (self.expected_table) |*pin| pin else null, alloc, location, backup_id, artifact_id, request.deadlineCancellation()) catch |err|
                 return self.admissionError(if (err == error.DeadlineExceeded) error.RestoreValidationPending else err);
         }
     };
@@ -33336,6 +33352,14 @@ pub const ApiHttpServer = struct {
     ) !contextual_operations.OwnedResponse {
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted())
             return try contextualJsonErrorResponse(self.alloc, 503, "hot-standby restore authority is not ready");
+        var requested_manifest: ?backups_api.TableManifestDigest = null;
+        if (restore_request.table_manifest_sha256) |hex| {
+            if (hex.len != 64 or std.mem.indexOfNone(u8, hex, "0123456789abcdef") != null or
+                restore_request.destination_primary_key_policy_id != null) return try contextualJsonErrorResponse(self.alloc, 400, "invalid table manifest binding");
+            var sha: backups_api.TableManifestDigest = undefined;
+            _ = std.fmt.hexToBytes(&sha, hex) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid table manifest digest");
+            requested_manifest = sha;
+        }
         if (restore_request.destination_primary_key_policy_id != null)
             return self.handlePublicNativeBackupRestore(table_name, restore_request, idempotency_key, authenticated_identity, context);
         backups_api.validateBackupId(restore_request.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
@@ -33357,7 +33381,9 @@ pub const ApiHttpServer = struct {
         var admitted_digest: ?[64]u8 = null;
         var admitted_ordinal: [1]u16 = undefined;
         var manifest = manifest: {
-            var independent = backups_api.readManifestFromLocationWithArtifactBackupId(self.alloc, &location, restore_request.backup_id, restore_request.backup_id) catch |err| switch (err) {
+            var independent = readLegacyRestoreChild(if (requested_manifest) |*pin| pin else null, self.alloc, &location, restore_request.backup_id, restore_request.backup_id, context.deadlineCancellation()) catch |err| switch (err) {
+                error.BackupArtifactIntegrityMismatch => return try contextualJsonErrorResponse(self.alloc, 409, "table manifest changed"),
+                error.Canceled, error.DeadlineExceeded => return try restoreJobStartErrorResponse(self.alloc, err),
                 error.FileNotFound => null,
                 else => return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup manifest"),
             };
@@ -33398,6 +33424,8 @@ pub const ApiHttpServer = struct {
             break :manifest selected_manifest;
         };
         defer manifest.deinit(self.alloc);
+        if (requested_manifest != null and source_kind != .table_snapshot)
+            return try contextualJsonErrorResponse(self.alloc, 409, "table manifest pin requires an independent snapshot");
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and source_kind != .cluster_cohort)
             return try contextualJsonErrorResponse(self.alloc, 409, "historical independent snapshots are not certified for hot-standby restore; select a dependency-complete cohort");
         if (source_kind == .cluster_cohort) {
@@ -33479,6 +33507,7 @@ pub const ApiHttpServer = struct {
         const admission = self.restore_job_store.startControlled(self.alloc, .{
             .scope = .table,
             .source_kind = source_kind,
+            .table_manifest_sha256 = restore_request.table_manifest_sha256,
             .cluster_binding = if (admitted_digest) |*digest| .{ .manifest_sha256 = digest, .selected_ordinals = &admitted_ordinal, .recovery_manifests_json = admitted_children } else null,
             .restore_mode = if (source_kind == .cluster_cohort) "overwrite" else "fail_if_exists",
             .table_name = table_name,
@@ -34322,6 +34351,7 @@ pub const ApiHttpServer = struct {
             return self.finishRestoreJobResult(state, completed_result, false);
         }
         var repair_cancellation = RestoreRepairCancellation{
+            .expected_table = try state.expectedTableManifest(),
             .server = self,
             .restore = restore,
         };
@@ -34420,9 +34450,8 @@ pub const ApiHttpServer = struct {
                         };
                     }
                     restored_via_metadata = true;
-                    executePublicTableRestore(
+                    executeBoundTableRestore(
                         self,
-                        self.alloc,
                         table_name,
                         state.backup_id,
                         state.location,
@@ -34434,6 +34463,7 @@ pub const ApiHttpServer = struct {
                             .destination_authorization_fingerprint = state.destination_authorization_fingerprint,
                             .destination_authorization_principal = state.destination_authorization_principal,
                         },
+                        if (repair_cancellation.expected_table) |*pin| pin else null,
                     ) catch |err| switch (err) {
                         // The local owned-table path reports durable completion as
                         // a sentinel because the public callback otherwise has no
@@ -34848,6 +34878,7 @@ pub const ApiHttpServer = struct {
         created_at_ms: u64,
         updated_at_ms: u64,
         expires_at_ms: ?u64,
+        table_manifest_sha256: ?[]const u8,
         native_manifest_sha256: ?[]const u8,
         destination_primary_key_policy_id: ?[]const u8,
         manifest_policy_generation: ?u64,
@@ -34887,6 +34918,7 @@ pub const ApiHttpServer = struct {
             .scope = state.scope,
             .table_name = if (state.table_name) |table_name| try (try system_catalog.Target.parse(try names.resolve(table_name))).displayNameAlloc(arena) else null,
             .backup_id = try arena.dupe(u8, state.backup_id),
+            .table_manifest_sha256 = if (state.table_manifest_sha256) |pin| try arena.dupe(u8, pin) else null,
             .native_manifest_sha256 = if (state.native_backup) |pin| try arena.dupe(u8, &std.fmt.bytesToHex(pin.source.manifest_sha256, .lower)) else null,
             .destination_primary_key_policy_id = if (state.native_backup) |pin| try arena.dupe(u8, &std.fmt.bytesToHex(pin.destination_policy_id, .lower)) else null,
             .manifest_policy_generation = if (admitted) |policy| policy.generation else null,

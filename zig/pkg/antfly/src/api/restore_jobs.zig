@@ -191,6 +191,7 @@ pub const JobState = struct {
     routine_actor: ?routine_mapping.Actor = null,
     cluster_binding: ?ClusterRestoreBinding = null,
     cluster_binding_sha256: ?[]const u8 = null,
+    table_manifest_sha256: ?[]const u8 = null,
     native_backup: ?NativeBackupBinding = null,
     active_table_index: ?u16 = null,
     durability_pending_table_ranges: ?[]const TableIndexRange = null,
@@ -213,6 +214,18 @@ pub const JobState = struct {
     created_at_ms: u64,
     updated_at_ms: u64,
     expires_at_ms: u64,
+
+    pub fn expectedTableManifest(self: JobState) !?[32]u8 {
+        const pin = self.table_manifest_sha256 orelse {
+            if (self.format_version == immutable_inputs.table_manifest_job_version) return error.CorruptRestoreJobStore;
+            return null;
+        };
+        if (self.format_version != immutable_inputs.table_manifest_job_version or !validTableSnapshotPin(self))
+            return error.CorruptRestoreJobStore;
+        var sha: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&sha, pin) catch return error.CorruptRestoreJobStore;
+        return sha;
+    }
 
     pub fn terminalNativeBackupLease(self: JobState) ?NativeBackupBinding {
         if (!isTerminal(self.phase)) return null;
@@ -248,6 +261,7 @@ pub const StartRequest = struct {
     routine_mappings: ?[]const RoutineMapping = null,
     routine_actor: ?routine_mapping.Actor = null,
     cluster_binding: ?ClusterRestoreBinding = null,
+    table_manifest_sha256: ?[]const u8 = null,
     native_backup: ?NativeBackupBinding = null,
     idempotency_namespace: []const u8,
     idempotency_key: ?[]const u8 = null,
@@ -799,6 +813,7 @@ pub const Store = struct {
                         .routine_actor = parsed.value.routine_actor,
                         .cluster_binding = parsed.value.cluster_binding,
                         .cluster_binding_sha256 = parsed.value.cluster_binding_sha256,
+                        .table_manifest_sha256 = parsed.value.table_manifest_sha256,
                         .native_backup = parsed.value.native_backup,
                         .active_table_index = parsed.value.active_table_index,
                         .durability_pending_table_ranges = parsed.value.durability_pending_table_ranges,
@@ -1116,6 +1131,7 @@ pub const Store = struct {
                 .staging_owner_cursor = parsed.value.staging_owner_cursor,
                 .staging_failure = parsed.value.staging_failure,
                 .scope = parsed.value.scope,
+                .source_kind = parsed.value.source_kind,
                 .table_name = parsed.value.table_name,
                 .backup_id = parsed.value.backup_id,
                 .location = parsed.value.location,
@@ -1126,6 +1142,7 @@ pub const Store = struct {
                 .routine_actor = parsed.value.routine_actor,
                 .cluster_binding = parsed.value.cluster_binding,
                 .cluster_binding_sha256 = parsed.value.cluster_binding_sha256,
+                .table_manifest_sha256 = parsed.value.table_manifest_sha256,
                 .native_backup = parsed.value.native_backup,
                 .active_table_index = parsed.value.active_table_index,
                 .durability_pending_table_ranges = parsed.value.durability_pending_table_ranges,
@@ -1368,6 +1385,7 @@ pub const Store = struct {
                         .routine_actor = parsed.value.routine_actor,
                         .cluster_binding = parsed.value.cluster_binding,
                         .cluster_binding_sha256 = parsed.value.cluster_binding_sha256,
+                        .table_manifest_sha256 = parsed.value.table_manifest_sha256,
                         .native_backup = parsed.value.native_backup,
                         .active_table_index = parsed.value.active_table_index,
                         .durability_pending_table_ranges = parsed.value.durability_pending_table_ranges,
@@ -1419,6 +1437,8 @@ pub const Store = struct {
         var encoded = try encode(alloc, .{
             .format_version = if (req.native_backup != null)
                 native_backup_restore_job_format_version
+            else if (req.table_manifest_sha256 != null)
+                immutable_inputs.table_manifest_job_version
             else if (req.cluster_binding != null)
                 pinned_restore_job_format_version
             else
@@ -1440,6 +1460,7 @@ pub const Store = struct {
             .routine_mappings = req.routine_mappings,
             .routine_actor = req.routine_actor,
             .cluster_binding_sha256 = if (prepared) |value| &value.hash else null,
+            .table_manifest_sha256 = req.table_manifest_sha256,
             .native_backup = req.native_backup,
             .idempotency_namespace = req.idempotency_namespace,
             .idempotency_key = idempotency_key,
@@ -2574,6 +2595,7 @@ pub const Store = struct {
             .routine_actor = current.routine_actor,
             .cluster_binding = current.cluster_binding,
             .cluster_binding_sha256 = current.cluster_binding_sha256,
+            .table_manifest_sha256 = current.table_manifest_sha256,
             .native_backup = current.native_backup,
             .active_table_index = if (update.clear_active_table_index) null else update.active_table_index orelse current.active_table_index,
             .durability_pending_table_ranges = update.durability_pending_table_ranges orelse current.durability_pending_table_ranges,
@@ -3116,7 +3138,15 @@ pub const Store = struct {
     }
 };
 
+fn validTableSnapshotPin(value: anytype) bool {
+    const digest = value.table_manifest_sha256 orelse return true;
+    return validRestoreDigest(digest) and value.scope == .table and
+        value.source_kind == .table_snapshot and value.native_backup == null and
+        value.cluster_binding == null and std.mem.eql(u8, value.restore_mode, "fail_if_exists");
+}
+
 fn validateStartRequest(alloc: std.mem.Allocator, req: StartRequest) !void {
+    if (!validTableSnapshotPin(req)) return error.InvalidRestoreJobScope;
     if ((req.source_kind == .native_encrypted_table) != (req.native_backup != null)) return error.InvalidRestoreJobScope;
     if (req.native_backup) |native| {
         if (!native.valid() or req.scope != .table or req.cluster_binding != null or req.routine_actor != null or
@@ -3620,7 +3650,10 @@ fn stagingNeedsExecution(state: JobState) bool {
 }
 
 fn validateProgressState(state: JobState) !void {
+    if ((state.format_version == immutable_inputs.table_manifest_job_version) != (state.table_manifest_sha256 != null) or
+        !validTableSnapshotPin(state)) return error.CorruptRestoreJobStore;
     switch (state.format_version) {
+        immutable_inputs.table_manifest_job_version => if (state.cluster_binding_sha256 != null) return error.CorruptRestoreJobStore,
         restore_job_format_version => if (state.cluster_binding != null) return error.UnsupportedRestoreJobFormat,
         5 => if (state.cluster_binding == null) return error.CorruptRestoreJobStore,
         pinned_restore_job_format_version => if (state.cluster_binding == null and state.cluster_binding_sha256 == null) return error.CorruptRestoreJobStore,
@@ -3829,6 +3862,10 @@ pub fn requestFingerprintAlloc(alloc: std.mem.Allocator, req: StartRequest) ![]u
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     // Preserve existing independent-snapshot idempotency keys while separating
     // the new shared-cohort admission from an otherwise identical request.
+    if (req.table_manifest_sha256) |manifest| {
+        hash.update("antfly:restore:table-manifest:v1\x00");
+        hash.update(manifest);
+    }
     if (req.source_kind == .cluster_cohort) hash.update("antfly:restore:cluster-cohort:v1\x00");
     if (req.source_kind == .schema_rewrite) hash.update("antfly:restore:schema-rewrite:v1\x00");
     if (req.source_kind == .empty_generation) hash.update("antfly:restore:empty-generation:v1\x00");
@@ -3870,6 +3907,7 @@ pub fn requestFingerprintAlloc(alloc: std.mem.Allocator, req: StartRequest) ![]u
 }
 
 fn matchesFingerprint(alloc: std.mem.Allocator, state: JobState, req: StartRequest, current: []const u8) !bool {
+    if (!optionalBytesEqual(state.table_manifest_sha256, req.table_manifest_sha256)) return false;
     if (std.mem.eql(u8, state.request_fingerprint, current)) return true;
     if (state.routine_actor != null or req.routine_actor == null) return false;
     var legacy = req;
@@ -3894,6 +3932,7 @@ fn optionalStringListEqual(lhs: ?[]const []const u8, rhs: ?[]const []const u8) b
 
 fn destinationReauthorizationMatches(current: JobState, req: StartRequest) bool {
     if (current.native_backup != null or req.native_backup != null) return false;
+    if (!optionalBytesEqual(current.table_manifest_sha256, req.table_manifest_sha256)) return false;
     const authorization_failure = current.last_error != null and
         (std.mem.eql(u8, current.last_error.?, "RestoreDestinationReauthorizationRequired") or
             std.mem.eql(u8, current.last_error.?, "StoredDestinationAuthorizationRevoked"));
@@ -6293,6 +6332,59 @@ test "restore routine mappings survive retries takeover and bind idempotency" {
     const altered = try requestFingerprintAlloc(a, request);
     defer a.free(altered);
     try std.testing.expect(!std.mem.eql(u8, original, altered));
+}
+
+test "pinned table restore jobs retain exact input across retries" {
+    const a = std.testing.allocator;
+    var persistence = TestReplicatedPersistence.init(a);
+    defer persistence.deinit();
+    var store = Store.initWithIo(a, std.testing.io);
+    defer store.deinit();
+    try store.attachReplicated(persistence.persistence());
+    var request: StartRequest = .{
+        .scope = .table,
+        .table_name = "docs",
+        .backup_id = "daily",
+        .location = "file:///archive",
+        .connection = "archive-reader",
+        .idempotency_namespace = "admin",
+        .idempotency_key = "retry-daily",
+        .table_manifest_sha256 = &@as([64]u8, @splat('a')),
+    };
+    const accepted = try store.start(a, request);
+    defer a.free(accepted);
+    try immutable_inputs.validateReference(a, accepted, null);
+    var queued = try std.json.parseFromSlice(JobState, a, accepted, .{});
+    defer queued.deinit();
+    const running = (try store.begin(a, queued.value.job_id)).?;
+    defer a.free(running);
+    try immutable_inputs.validateReference(a, running, accepted);
+    var started = try std.json.parseFromSlice(JobState, a, running, .{});
+    defer started.deinit();
+    const retry = try store.retryRunning(a, started.value, "NotLeader", 0);
+    defer a.free(retry);
+    try immutable_inputs.validateReference(a, retry, running);
+    var reopened = Store.initWithIo(a, std.testing.io);
+    defer reopened.deinit();
+    try reopened.attachReplicated(persistence.persistence());
+    const recovered = try reopened.start(a, request);
+    defer a.free(recovered);
+    var state = try std.json.parseFromSlice(JobState, a, recovered, .{});
+    defer state.deinit();
+    try std.testing.expectEqual(started.value.job_id, state.value.job_id);
+    try std.testing.expectEqual(@as([32]u8, @splat(0xaa)), (try state.value.expectedTableManifest()).?);
+    for ([_]?[]const u8{ null, &@as([64]u8, @splat('b')) }) |replacement| {
+        var altered = state.value;
+        altered.table_manifest_sha256 = replacement;
+        if (replacement == null) altered.format_version = restore_job_format_version;
+        const raw = try std.json.Stringify.valueAlloc(a, altered, .{});
+        defer a.free(raw);
+        try std.testing.expectError(error.CorruptRestoreJobStore, immutable_inputs.validateReference(a, raw, recovered));
+        request.table_manifest_sha256 = replacement;
+        try std.testing.expectError(error.IdempotencyConflict, reopened.start(a, request));
+    }
+    request.table_manifest_sha256 = &@as([64]u8, @splat('A'));
+    try std.testing.expectError(error.InvalidRestoreJobScope, reopened.start(a, request));
 }
 
 test "native encrypted restore jobs retain immutable archive and target policy across takeover" {

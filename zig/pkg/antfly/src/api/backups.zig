@@ -2316,6 +2316,10 @@ pub fn parseBackupRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.
 pub fn parseRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(RestoreRequest) {
     var parsed = try std.json.parseFromSlice(RestoreRequest, alloc, body, .{});
     errdefer parsed.deinit();
+    if (parsed.value.table_manifest_sha256) |pin| {
+        if (parsed.value.destination_primary_key_policy_id != null or pin.len != 64 or
+            std.mem.indexOfNone(u8, pin, "0123456789abcdef") != null) return error.InvalidBackupRequest;
+    }
     try @import("restore_routine_mapping.zig").validate(parsed.value.routine_mappings orelse &.{});
     return parsed;
 }

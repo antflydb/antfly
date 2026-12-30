@@ -353,6 +353,8 @@ fn validateInspectArgs(opts: InspectArgs) !void {
 }
 
 const RestoreArgs = struct {
+    stage_only: bool = false,
+    table_manifest_sha256: ?[]const u8 = null,
     source_sha256: ?[32]u8 = null,
     job_id: ?[]const u8 = null,
     help: bool = false,
@@ -666,6 +668,8 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     }
     if (opts.job_id == null and opts.connection == null) cli.argumentError("--connection is required", .{});
     validateRestoreArgs(opts) catch |err| switch (err) {
+        error.InvalidRestoreStage => cli.argumentError("--stage-only requires --input and cannot submit or wait for a restore job", .{}),
+        error.InvalidTableManifestDigest => cli.argumentError("--table-manifest-sha256 requires a single independent --backup-id and 64 lowercase hexadecimal characters", .{}),
         error.ArchiveInputRequired => cli.argumentError("--source-sha256 requires an AFB or AFE archive with --input", .{}),
         error.RestoreJobLookupConflict => cli.argumentError("--job-id cannot be combined with restore submission options", .{}),
         error.InvalidRestoreJobId => cli.argumentError("--job-id must be an opaque restore job ID of 1 to 19 digits with no leading zero", .{}),
@@ -692,8 +696,24 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         const tbl = opts.table_name orelse cli.argumentError("--table is required with --input", .{});
         const location = try restoreInputLocationAlloc(allocator, input, opts);
         defer allocator.free(location);
-        var plan = try prepareInputRestorePlanWithKey(allocator, input, tbl, opts.backup_id, location, connection, opts.staging_dir, opts.keyring, opts.source_sha256);
+        var plan = try prepareInputRestorePlanWithOptions(allocator, input, tbl, opts.backup_id, location, connection, .{
+            .staging_dir = opts.staging_dir,
+            .archive_keyring = opts.keyring,
+            .source_sha256 = opts.source_sha256,
+            .replay_manifest = opts.stage_only and opts.source_sha256 != null,
+        });
         defer plan.deinit(allocator);
+        const pin = std.fmt.bytesToHex(plan.staged.table_manifest_sha256, .lower);
+        if (opts.stage_only) {
+            const receipt = try std.json.Stringify.valueAlloc(allocator, .{
+                .table_name = plan.tableName(),
+                .backup_id = plan.request.backup_id,
+                .table_manifest_sha256 = pin[0..],
+            }, .{});
+            defer allocator.free(receipt);
+            return cli.output.writeJsonArtifact(allocator, io, receipt);
+        }
+        plan.request.table_manifest_sha256 = &pin;
         var resp = try client.restoreTableWithOptions(plan.tableName(), plan.request, .{ .idempotency_key = opts.idempotency_key });
         defer resp.deinit();
         try writeRestoreResponse(allocator, io, client, &resp, if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null);
@@ -707,6 +727,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
             .backup_id = bid,
             .location = opts.location,
             .connection = connection,
+            .table_manifest_sha256 = opts.table_manifest_sha256,
             .destination_primary_key_policy_id = opts.destination_primary_key_policy_id,
         }, .{ .idempotency_key = opts.idempotency_key }) catch |err| {
             if (opts.destination_primary_key_policy_id != null) switch (err) {
@@ -750,11 +771,11 @@ pub fn prepareInputRestorePlan(
     connection: []const u8,
     staging_dir: ?[]const u8,
 ) !InputRestorePlan {
-    return prepareInputRestorePlanWithKey(allocator, input_path, table_name, backup_id, location, connection, staging_dir, null, null);
+    return prepareInputRestorePlanWithOptions(allocator, input_path, table_name, backup_id, location, connection, .{ .staging_dir = staging_dir });
 }
 
-fn prepareInputRestorePlanWithKey(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: ?[]const u8, location: []const u8, connection: []const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8, source_sha256: ?[32]u8) !InputRestorePlan {
-    const staged = lite_restore_staging.stageInputRestoreBackupWithKey(allocator, input_path, table_name, backup_id orelse "", location, staging_dir, archive_keyring, source_sha256) catch |err| {
+fn prepareInputRestorePlanWithOptions(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: ?[]const u8, location: []const u8, connection: []const u8, options: lite_restore_staging.StageOptions) !InputRestorePlan {
+    const staged = lite_restore_staging.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id orelse "", location, options) catch |err| {
         if (err == error.UnsupportedBackupMigrationState) {
             std.log.err("the backup contains an active schema migration; finish the migration on the source server and take a new backup", .{});
         } else if (err == error.UnsupportedEmbeddedLiteIndex) {
@@ -854,6 +875,12 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
         } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
             if (out.input_path != null) return error.DuplicateArgument;
             out.input_path = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--stage-only")) {
+            if (out.stage_only) return error.DuplicateArgument;
+            out.stage_only = true;
+        } else if (std.mem.eql(u8, arg, "--table-manifest-sha256")) {
+            if (out.table_manifest_sha256 != null) return error.DuplicateArgument;
+            out.table_manifest_sha256 = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--source-sha256")) {
             if (out.source_sha256 != null) return error.DuplicateArgument;
             out.source_sha256 = try encrypted.parseSourceSha256(try nextRequired(args));
@@ -913,6 +940,15 @@ fn validateBackupCursor(cursor: []const u8) !void {
 }
 
 fn validateRestoreArgs(opts: RestoreArgs) !void {
+    if (opts.stage_only and (opts.input_path == null or opts.job_id != null or opts.wait or
+        opts.idempotency_key != null or opts.destination_primary_key_policy_id != null))
+        return error.InvalidRestoreStage;
+    if (opts.table_manifest_sha256) |digest| {
+        if (opts.table_name == null or opts.backup_id == null or opts.input_path != null or
+            opts.destination_primary_key_policy_id != null or opts.restore_mode != null or
+            digest.len != 64 or std.mem.indexOfNone(u8, digest, "0123456789abcdef") != null)
+            return error.InvalidTableManifestDigest;
+    }
     if (opts.source_sha256 != null) {
         const input = opts.input_path orelse return error.ArchiveInputRequired;
         if (std.mem.endsWith(u8, input, ".aflite")) return error.ArchiveInputRequired;
@@ -1011,6 +1047,8 @@ pub const restore_usage =
     \\  antfly restore --job-id <id> [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --table <name> --backup-id <id> --connection <id> --location <uri> [--destination-primary-key-policy-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--mode <mode>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
+    \\  antfly restore --input FILE --table NAME --connection ID --location URI --stage-only [--keyring FILE] [--source-sha256 HEX]
+    \\  antfly restore --backup-id ID --table NAME --connection ID --location URI --table-manifest-sha256 HEX [--idempotency-key KEY]
     \\  antfly restore --input <db.aflite|backup.afb|backup.afb2|backup.afe> [--source-sha256 HEX] [--keyring FILE] [--staging-dir DIR] --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\
     \\notes:
