@@ -1861,11 +1861,7 @@ test "external lake warm tie pagination reuses scoped file order with bounded pa
         try other_sort.add(.{ .keys = &.{local.sql_scalar.Datum.fromJson(.{ .string = &key })}, .values = &.{}, .ordinal = position });
         expected[position] = try local.storage_rowsource_identity.allocId(ca, ref);
     };
-    std.mem.sort([]const u8, expected, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(expected);
     const artifact = try publish(a, ca, &store, &sort, "ordered", @splat(3), inventory, &.{}, .none);
     const root = try loadRoot(ca, store, artifact, .none, null);
     var cache = local.serverless_query_lake_serving_cache.Cache.init(a);
@@ -2424,11 +2420,7 @@ test "external lake sparse wide public ties spill participants without archive p
     tail_key[1..17].* = coordinate(0, tail_ref.external);
     try sort.add(.{ .keys = &.{local.sql_scalar.Datum.fromJson(.{ .string = &tail_key })}, .values = &.{}, .ordinal = participants });
     const tail_id = try local.storage_rowsource_identity.allocId(ca, tail_ref);
-    std.mem.sort([]const u8, expected, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(expected);
     const artifact = try publish(ba, ca, &store, &sort, "ordered", @splat(3), inventory, &.{}, .none);
     const root = try loadRootLazy(ca, store, artifact, .none, null);
     var cache = local.serverless_query_lake_serving_cache.Cache.init(ba);

@@ -4637,11 +4637,7 @@ fn appendCanonicalSchemaJson(
             var key_index: usize = 0;
             var it = object.iterator();
             while (it.next()) |entry| : (key_index += 1) keys[key_index] = entry.key_ptr.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.lessThan);
+            @import("sort_strings.zig").sort(keys);
 
             try out.append(alloc, '{');
             for (keys, 0..) |key, index| {

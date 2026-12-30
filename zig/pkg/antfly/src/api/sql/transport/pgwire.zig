@@ -4059,11 +4059,7 @@ fn resolvePublicationMembers(
             const columns = constraint.columns orelse return error.ChangefeedCapabilityUnsupported;
             const ordered = try a.alloc([]const u8, columns.len);
             for (columns, ordered) |column, *slot| slot.* = try a.dupe(u8, column);
-            std.mem.sort([]const u8, ordered, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(ordered);
             keys = ordered;
             break;
         };

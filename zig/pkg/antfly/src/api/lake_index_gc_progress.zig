@@ -412,11 +412,7 @@ pub fn run(collector: *gc.Collector, state: lifecycle.State) !gc.Result {
         paused = true;
     };
     const sorted = try a.dupe([]const u8, visitor.ids.items);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(sorted);
     const found = try a.alloc(bool, sorted.len);
     try tree.containsMany(progress.work_a, page_cache.store(), progress.value.marks, sorted, found);
     for (sorted, found, 0..) |id, live, index| {

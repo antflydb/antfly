@@ -91,11 +91,7 @@ pub const Row = struct {
             out.* = try a.dupe(u8, name);
             initialized += 1;
         }
-        std.mem.sort([]const u8, names, {}, struct {
-            fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.mem.order(u8, lhs, rhs) == .lt;
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(names);
         for (names, 0..) |name, i| if (i != 0 and std.mem.eql(u8, names[i - 1], name)) return error.InvalidTransactionSessionRecord;
         return .{ .key = key, .document = document, .json_null_fields = names, .superseded = self.superseded };
     }

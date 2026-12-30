@@ -1131,11 +1131,7 @@ test "external lake public tie row cursors seek both directions and release fail
     const out = arena.allocator();
     var expected: [64][]const u8 = undefined;
     for (&expected, 0..) |*id, i| id.* = try local.storage_rowsource_identity.allocId(out, .{ .external = .{ .identity_version = 2, .source_id = "source", .snapshot_id = "snapshot", .file_id = files[i / 32], .row_group_ordinal = @intCast(i / 32), .row_ordinal = i % 32 } });
-    std.mem.sort([]const u8, &expected, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(&expected);
     for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |seek| {
         const cursor = (try PublicRows.open(&binding, a, reverse, if (seek) expected[32] else null)).?;
         defer cursor.close(cursor.ptr);

@@ -52,12 +52,32 @@ pub fn logFn(
     @disableInstrumentation();
     if (!isEnabled(message_level)) return;
 
-    const scope_name = @tagName(scope);
+    emit(scope == .execution, message_level, @tagName(scope), Message.init(format, &args));
+}
+
+// The callback borrows the argument tuple only during the synchronous write.
+// Keep the lock, timestamp and both output formats shared across log sites.
+const Message = struct {
+    args: *const anyopaque,
+    print: *const fn (*std.Io.Writer, *const anyopaque) std.Io.Writer.Error!void,
+
+    fn init(comptime format: []const u8, args: anytype) Message {
+        return .{ .args = args, .print = struct {
+            fn print(writer: *std.Io.Writer, ptr: *const anyopaque) std.Io.Writer.Error!void {
+                const typed: @TypeOf(args) = @ptrCast(@alignCast(ptr));
+                try writer.print(format, typed.*);
+            }
+        }.print };
+    }
+};
+
+noinline fn emit(comptime execution: bool, message_level: std.log.Level, scope_name: []const u8, message: Message) void {
+    @disableInstrumentation();
 
     // Use stderr via std.debug
     // Include JSON escaping of the bounded execution payload. Separately
     // linked modules can write to the same stderr through different locks.
-    var buffer: [if (scope == .execution) 8192 + 128 else 64]u8 = undefined;
+    var buffer: [if (execution) 8192 + 128 else 64]u8 = undefined;
     const locked = std.debug.lockStderr(&buffer);
     defer std.debug.unlockStderr();
 
@@ -65,7 +85,7 @@ pub fn logFn(
 
     // Format the message into the log line directly
     switch (global_formatter) {
-        .json => writeJsonLog(writer, message_level, scope_name, format, args) catch return,
+        .json => writeJsonLog(writer, message_level, scope_name, message) catch return,
         .text => {
             writeTimestamp(writer) catch return;
             writer.writeByte(' ') catch return;
@@ -78,13 +98,13 @@ pub fn logFn(
             writer.writeAll(" [") catch return;
             writer.writeAll(scope_name) catch return;
             writer.writeAll("] ") catch return;
-            writer.print(format, args) catch return;
+            message.print(writer, message.args) catch return;
             writer.writeByte('\n') catch return;
         },
     }
 }
 
-fn writeJsonLog(writer: *std.Io.Writer, level: std.log.Level, scope: []const u8, comptime pattern: []const u8, args: anytype) !void {
+fn writeJsonLog(writer: *std.Io.Writer, level: std.log.Level, scope: []const u8, message: Message) !void {
     try writer.writeAll("{\"ts\":\"");
     try writeTimestamp(writer);
     try writer.writeAll("\",\"level\":\"");
@@ -92,7 +112,8 @@ fn writeJsonLog(writer: *std.Io.Writer, level: std.log.Level, scope: []const u8,
     try writer.writeAll("\",\"scope\":\"");
     try json_formatter.writeJsonEscaped(writer, scope);
     try writer.writeAll("\",\"msg\":\"");
-    try json_formatter.printEscaped(writer, pattern, args);
+    var escaped: json_formatter.EscapingWriter = .{ .target = writer };
+    try message.print(&escaped.writer, message.args);
     try writer.writeAll("\"}\n");
 }
 
@@ -101,7 +122,7 @@ test "JSON log compatibility keeps structured diagnostic messages on one valid l
     defer buffer.deinit();
     const scope = "diagnostics\"scope";
     const payload = "{\"decoded\":\"turn\\end\"}\n\x01";
-    try writeJsonLog(&buffer.writer, .info, scope, "execution_diagnostics {s} {d:0>4}", .{ payload, 3 });
+    try writeJsonLog(&buffer.writer, .info, scope, Message.init("execution_diagnostics {s} {d:0>4}", &.{ payload, 3 }));
     const line = buffer.written();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
@@ -332,6 +353,17 @@ test "scoped logger with struct fields" {
     const logger = scoped(.test_scope);
     logger.info("hello", .{ .count = 42, .name = "test" });
     logger.debug("debug msg", .{});
+}
+
+test "message callbacks handle empty and runtime arguments" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const empty = Message.init("count=", &.{});
+    try empty.print(&out.writer, empty.args);
+    const args = .{out.written().len};
+    const count = Message.init("{d}", &args);
+    try count.print(&out.writer, count.args);
+    try std.testing.expectEqualStrings("count=6", out.written());
 }
 
 test "logFn compatibility" {

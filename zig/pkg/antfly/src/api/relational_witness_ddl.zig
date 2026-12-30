@@ -218,11 +218,7 @@ pub fn cleanup(alloc: Allocator, tables: []const records.TableRecord, parent: re
                 var iterator = covers.keyIterator();
                 var i: usize = 0;
                 while (iterator.next()) |covered| : (i += 1) columns[i] = covered.*;
-                std.mem.sort([]const u8, columns, {}, struct {
-                    fn less(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.less);
+                @import("sort_strings.zig").sort(columns);
                 var next = index.value;
                 next.include_columns = columns;
                 const encoded = try std.json.Stringify.valueAlloc(owned, next, .{ .emit_null_optional_fields = false });

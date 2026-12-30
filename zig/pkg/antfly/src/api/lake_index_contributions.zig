@@ -202,11 +202,7 @@ pub const Index = struct {
             keep[next] = try a.dupe(u8, entry.key_ptr);
             next += 1;
         }
-        std.mem.sort([]const u8, keep, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.order(u8, l, r) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sort(keep);
         std.mem.sort(tree.Mutation, changes.items, {}, struct {
             fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
                 return std.mem.order(u8, l.key, r.key) == .lt;

@@ -15,6 +15,7 @@
 
 //! Exact indexed metadata predicates in a pinned native text snapshot.
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const rows = @import("lake_index_sql_rows.zig");
 const corpus = @import("lake_index_native_text.zig");
@@ -1001,7 +1002,7 @@ fn PredicateResolver(comptime Set: type) type {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
                 const ca = arena.allocator();
-                const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ca, self.json, .{});
+                const parsed = try ant_json.parseFromSliceLeaky(std.json.Value, ca, self.json, .{});
                 const compiled = try Graph.compilePatternFilter(ca, parsed);
                 var conditions: std.ArrayList(Condition) = .empty;
                 if (!try collectConditionsTyped(ca, compiled, &conditions, 0, self.resolver.table)) return null;
@@ -1154,7 +1155,7 @@ fn PredicateResolver(comptime Set: type) type {
             errdefer result.deinit();
             const ca = result.arena.allocator();
             result.json = try ca.dupe(u8, json);
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ca, json, .{});
+            const parsed = try ant_json.parseFromSliceLeaky(std.json.Value, ca, json, .{});
             const compiled = try Graph.compilePatternFilter(ca, parsed);
             var conditions: std.ArrayList(Condition) = .empty;
             if (try collectConditionsTyped(ca, compiled, &conditions, 0, self.table)) {
@@ -1217,7 +1218,7 @@ fn PredicateResolver(comptime Set: type) type {
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             const sa = scratch.allocator();
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, sa, json, .{});
+            const parsed = try ant_json.parseFromSliceLeaky(std.json.Value, sa, json, .{});
             const compiled = try Graph.compilePatternFilter(sa, parsed);
             var conditions: std.ArrayList(Condition) = .empty;
             try requiredConditionsForTable(sa, compiled, &conditions, 0, self.table);
@@ -1280,7 +1281,7 @@ fn PredicateResolver(comptime Set: type) type {
         pub fn resolve(self: Self, a: A, json: []const u8) !?if (Set == Bitmap) Result else PredicateResult {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), json, .{});
+            const parsed = try ant_json.parseFromSlice(std.json.Value, arena.allocator(), json, .{});
             const compiled = try Graph.compilePatternFilter(arena.allocator(), parsed.value);
             if (Set == Bitmap) if (try self.openProducer(a, arena.allocator(), compiled)) |producer| return producer;
             var result = try self.value(a, arena.allocator(), compiled, 0, true);

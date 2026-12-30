@@ -1568,11 +1568,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
             selectors_used += 1;
             const fields = try scratch.dupe([]const u8, selector.fields);
             const predicates = try scratch.dupe(control.Predicate, selector.predicates);
-            std.mem.sort([]const u8, fields, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("sort_strings.zig").sort(fields);
             std.mem.sort(control.Predicate, predicates, {}, struct {
                 fn less(_: void, left: control.Predicate, right: control.Predicate) bool {
                     return std.mem.lessThan(u8, left.field, right.field);

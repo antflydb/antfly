@@ -13184,11 +13184,7 @@ fn collectPinnedBackground(
             const terms = try a.alloc([]const u8, seen.count());
             var keys = seen.keyIterator();
             for (terms) |*term| term.* = try a.dupe(u8, keys.next().?.*);
-            std.mem.sort([]const u8, terms, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.order(u8, l, r) == .lt;
-                }
-            }.less);
+            @import("sort_strings.zig").sort(terms);
             const request = aggregation_contract.BackgroundCandidates{
                 .field = shape.field,
                 .query = shape.background_query orelse .{ .match_all = {} },
@@ -15854,11 +15850,7 @@ fn canonicalGroupedMatchExpansionPlanAlloc(
         units[initialized] = try internal_keys.documentUnitArtifactKeyAlloc(alloc, ref.document_id, ref.name, unit);
         initialized += 1;
     }
-    std.mem.sort([]const u8, units, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(units);
     const snapshot_req = requestWithResultIdentityGeneration(req, result);
     var request = db_mod.types.canonicalGroupedMatchExpansionRequest(snapshot_req, parent_ids);
     request.hierarchy_unit_keys = units;

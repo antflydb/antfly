@@ -684,11 +684,7 @@ fn buildSegments(a: A, out: A, table: local.common_topology_records.TableRecord,
     const ids = try out.alloc([]const u8, overlay.rows.count());
     var iterator = overlay.rows.keyIterator();
     for (ids) |*id| id.* = iterator.next().?.*;
-    std.mem.sort([]const u8, ids, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(ids);
     var result: std.ArrayList(Declared) = .empty;
     for (declarations) |declaration| {
         if (declaration.artifact.kind != .vector_segment and declaration.artifact.kind != .sparse_segment) continue;

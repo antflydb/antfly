@@ -95,11 +95,7 @@ pub const Stream = struct {
         }.less);
         for (sorted) |*write| if (write.json_null_fields.len > 1) {
             const names = try a.dupe([]const u8, write.json_null_fields);
-            std.mem.sort([]const u8, names, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(names);
             write.json_null_fields = names;
         };
         const parts = try a.alloc(contract.RowManifest, prepared.child_ranges.len);

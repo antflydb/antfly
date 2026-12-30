@@ -4797,11 +4797,7 @@ pub const AntflyApiHandler = struct {
         if (lookup_options.opts.include_json_null_fields) {
             const fields = try ctx.allocator.dupe([]const u8, result.json_null_fields);
             defer ctx.allocator.free(fields);
-            std.mem.sort([]const u8, fields, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.less);
+            @import("sort_strings.zig").sort(fields);
             try http_client.TypedLookup.requireCanonical(result.json, fields);
             try ctx.setHeader("X-Antfly-Typed-Nulls", "1");
             var encoded = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .json = result.json, .json_null_fields = fields }, .{});

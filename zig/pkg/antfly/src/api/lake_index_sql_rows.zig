@@ -1741,11 +1741,7 @@ fn dynamicPrefixes(a: A, tuple: local.storage_db_relational_index_keys.TuplePlan
             else => return err,
         }) orelse return null;
     }
-    std.mem.sort([]const u8, prefixes, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.order(u8, l, r) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(prefixes);
     var count: usize = 0;
     for (prefixes) |prefix| {
         if (count != 0 and std.mem.eql(u8, prefixes[count - 1], prefix)) continue;

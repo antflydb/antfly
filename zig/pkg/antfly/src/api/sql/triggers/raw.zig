@@ -272,11 +272,7 @@ pub const Owner = struct {
         const names = try a.alloc([]const u8, indexes.count());
         var iterator = indexes.keyIterator();
         for (names) |*name| name.* = iterator.next().?.*;
-        std.mem.sort([]const u8, names, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(names);
         return names;
     }
 
@@ -386,11 +382,7 @@ pub const Owner = struct {
             const statement_columns = try a.alloc([]const u8, updated.count());
             var updated_iterator = updated.keyIterator();
             for (statement_columns) |*name| name.* = updated_iterator.next().?.*;
-            std.mem.sort([]const u8, statement_columns, {}, struct {
-                fn less(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(statement_columns);
             if (insert_event) try self.broker.?.begin(record, .insert, &.{});
             if (update_event) try self.broker.?.begin(record, .update, statement_columns);
             if (delete_event) try self.broker.?.begin(record, .delete, &.{});
