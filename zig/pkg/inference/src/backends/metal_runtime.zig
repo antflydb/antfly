@@ -23165,6 +23165,20 @@ pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_slots_devi
     output_b_handle: ?*anyopaque,
     output_b_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_activation_slots_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    format: u32,
+    slot_a: usize,
+    slot_b: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    activation_kind: u32,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_linear_pair_slots(
     runtime: ?*RawMetalDecodeRuntime,
     slot_a: usize,
@@ -29225,6 +29239,49 @@ pub fn runPrefillPagedGatedFrameLayerDevice(
     return device_output;
 }
 
+/// `act(x A) * (x B)` for several rows of a Q4_0 pair in one tiled kernel,
+/// or null where the runtime's pair-activation kernel does not take the
+/// shape (the caller runs the pair, then the activation multiply).
+pub fn tryApplyQuantizedRuntimeLinearPairActivation(
+    self: anytype,
+    slot_a: usize,
+    slot_b: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    activation: u8,
+) !?MetalTensor {
+    if (slot_a >= decoder_runtime_linear_slot_capacity or slot_b >= decoder_runtime_linear_slot_capacity) return null;
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or rows < 2) return null;
+    const kind_a = ensureQuantizedRuntimeLinearSlotPrepared(self, slot_a, in_dim, out_dim);
+    const kind_b = ensureQuantizedRuntimeLinearSlotPrepared(self, slot_b, in_dim, out_dim);
+    if (kind_a != .q4_0 or kind_b != .q4_0) return null;
+    const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
+    var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_pair_activation_slots_device(
+        runtime,
+        @backingInt(metalQuantFormatForKind(kind_a)),
+        slot_a,
+        slot_b,
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        rows,
+        in_dim,
+        out_dim,
+        activation,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
+    if (rc == 0) return output;
+    output.deinit();
+    // Declines precede any encoding; a failed encode does not.
+    if (rc >= -9 or rc == -20) return null;
+    return error.MetalDispatchFailed;
+}
+
 pub fn tryApplyQuantizedRuntimeLinearPair(
     self: anytype,
     slot_a: usize,
@@ -29273,6 +29330,20 @@ fn tryApplyQuantizedRuntimeLinearPairWithOutputs(
             .first = first,
             .second = second,
         };
+    }
+
+    // A prompt chunk's Q4_0 pair runs as two projections, each taking the
+    // tiled kernel where it serves the shape: the pair kernel reads each
+    // weight row once per four input rows (Gemma 4 E4B gate/up at 1,536
+    // rows: about 1.5 times the device time of the two).
+    if (assigned == null and rows >= 128 and kind_a == .q4_0 and input.isDevice() and quantizedRuntimeLinearKindHasSingleStageDeviceKernel(kind_a)) {
+        var first = (try tryApplyQuantizedRuntimeLinear(self, slot_a, input, rows, in_dim, out_dim)) orelse return null;
+        errdefer first.deinit();
+        const second = (try tryApplyQuantizedRuntimeLinear(self, slot_b, input, rows, in_dim, out_dim)) orelse {
+            first.deinit();
+            return null;
+        };
+        return .{ .first = first, .second = second };
     }
 
     if (input.isDevice() and has_direct_pair) {

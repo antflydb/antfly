@@ -44289,8 +44289,11 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         const bool e2b_pair_activation_mm_requested =
             antfly_metal_apple_simdgroup_feature_enabled("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM") &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
+        // E4B's shape (2560 -> 10240) too: on planned prefill chunks it is
+        // 0.6% faster than the two projections and the activation multiply
+        // (three interleaved 18k pairs, same token ids).
         runtime->q4_0_pair_activation_mm_e4b_enabled =
-            antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM")) &&
+            antfly_metal_apple_simdgroup_feature_enabled("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
         runtime->q4_0_pair_activation_mm_enabled =
             runtime->q4_0_pair_activation_mm_e4b_enabled ||
@@ -61693,6 +61696,70 @@ int antfly_metal_decode_runtime_apply_quantized_linear_pair_slots_device(
             .bytes_per_block = view_a.bytes_per_block,
             .failure_code = -12,
         };
+        if (antfly_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &descriptor) != 0) return -12;
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -13);
+    }
+}
+
+// act(x W_a) * (x W_b) for a prompt chunk of Q4_0 rows in one tiled kernel
+// (`antfly_q4_0_pair_activation_mm_*`), where the runtime's pair-activation
+// policy takes the shape; -20 declines every other request before encoding.
+int antfly_metal_decode_runtime_apply_quantized_linear_pair_activation_slots_device(
+    antfly_metal_decode_runtime *runtime,
+    uint32_t format,
+    size_t slot_a,
+    size_t slot_b,
+    void *input_handle,
+    size_t input_offset,
+    size_t rows,
+    size_t in_dim,
+    size_t out_dim,
+    uint32_t activation_kind,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || input_handle == NULL || output_handle == NULL) return -1;
+    if (slot_a >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || slot_b >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || slot_a == slot_b) return -3;
+    if (format != ANTFLY_METAL_QUANT_FORMAT_Q4_0) return -20;
+    antfly_metal_quant_linear_slot_view view_a;
+    antfly_metal_quant_linear_slot_view view_b;
+    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, format, slot_a, in_dim, out_dim, &view_a) != 0) return -4;
+    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, format, slot_b, in_dim, out_dim, &view_b) != 0) return -5;
+    if (view_a.values_per_block != view_b.values_per_block || view_a.bytes_per_block != view_b.bytes_per_block) return -6;
+    if (rows == 0 || rows > UINT32_MAX || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -7;
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        if (input_offset + rows * in_dim * sizeof(float) > input_buffer.length) return -8;
+        if (output_offset + rows * out_dim * sizeof(float) > output_buffer.length) return -9;
+        antfly_metal_quant_matmul_descriptor descriptor = {
+            .slot = slot_a,
+            .format = format,
+            .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .input_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .output_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_PAIR_ACTIVATION_MUL,
+            .fallback_pipeline = nil,
+            .input_buffer = input_buffer,
+            .input_offset = input_offset,
+            .weight_buffer = view_a.weight_buffer,
+            .weight_offset = view_a.weight_offset,
+            .second_weight_buffer = view_b.weight_buffer,
+            .second_weight_offset = view_b.weight_offset,
+            .output_buffer = output_buffer,
+            .output_offset = output_offset,
+            .rows = rows,
+            .in_dim = in_dim,
+            .out_dim = out_dim,
+            .values_per_block = view_a.values_per_block,
+            .bytes_per_block = view_a.bytes_per_block,
+            .activation_kind = activation_kind,
+            .failure_code = -12,
+        };
+        if (antfly_metal_select_q4_0_pair_activation_mm(runtime, &descriptor).pipeline == nil) return -20;
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -11;
         if (antfly_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &descriptor) != 0) return -12;
         return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -13);
     }

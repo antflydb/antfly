@@ -7323,7 +7323,7 @@ pub const Node = struct {
             .prompt_cache_key = if (prompt_cache_requested) prompt_cache_key else null,
         };
         const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-            if (use_metal_whole_model) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else .standard,
+            if (use_metal_whole_model) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else generation.generationPagedKvRoute(backend_kind),
             gpt_config,
             generation_config,
             kv_dtype,
@@ -19704,14 +19704,19 @@ pub const Node = struct {
                 return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "invalid cache_dtype value" })
         else
             session_factory.recommendedKvDTypeForSession(model.session, backend_kind);
+        const request_media = generateMessagesHaveMedia(effective_messages);
+        const prepared_media = @import("../execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype);
         const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
             model.session.backend(),
-            graph_mod.metal_executor.liveExecutorServes(model.session),
+            // Gemma 4 E2B and E4B text takes the pipeline's planned prefill
+            // and decode; their media keeps the prepared runtime.
+            graph_mod.metal_executor.liveExecutorServes(model.session) or
+                (request_media and prepared_media and graph_mod.metal_executor.supportsSession(model.session)),
             generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),
             config.prompt_cache_enabled,
             config.speculation_requested,
-            generateMessagesHaveMedia(effective_messages),
-            @import("../execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype),
+            request_media,
+            prepared_media,
             backend_selection,
         );
         const effective_compiled_partition_backend: ?ops.BackendKind = if (auto_metal_whole_model)
@@ -19736,6 +19741,8 @@ pub const Node = struct {
                 .metal_whole_model
             else if (model.session.backend() == .cuda)
                 .cuda_device
+            else if (model.session.backend() == .metal)
+                .metal_device
             else
                 .standard,
             gpt_config,

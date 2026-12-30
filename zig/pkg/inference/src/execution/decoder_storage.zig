@@ -73,7 +73,17 @@ pub fn checkpointPool(dtype: pool.KvDType, config: Config) pool.KvPoolConfig {
     return result;
 }
 
-pub const Route = enum { standard, metal_whole_model, cuda_device };
+/// `metal_device`: a Metal request outside the whole-model route (planned
+/// and eager steps). Its paged storage keeps a sliding layer's window ring
+/// whenever the request is ring eligible (`prepareChunkWindow`), as the
+/// whole-model route's does, so both budget the same split ring.
+pub const Route = enum { standard, metal_whole_model, metal_device, cuda_device };
+
+/// The storage route of a request that is not on the compiled whole-model
+/// route or CUDA's device route.
+pub fn pagedRoute(backend: pool.BackendKind) Route {
+    return if (backend == .metal) .metal_device else .standard;
+}
 
 /// CUDA keeps only the window's rows of a sliding layer for a request that
 /// owns its KV alone and never reads or shares its history: no prompt cache,
@@ -126,7 +136,7 @@ pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType)
 
 /// Task policy supplies request eligibility; execution owns the physical choice.
 pub fn capacityPolicy(route: Route, split_ring_eligible: bool) CapacityPolicy {
-    return if (route == .metal_whole_model and split_ring_eligible) .split_swa_ring else .full_history;
+    return if ((route == .metal_whole_model or route == .metal_device) and split_ring_eligible) .split_swa_ring else .full_history;
 }
 
 pub fn lazyDeviceReservation(config: Config) bool {
@@ -162,6 +172,10 @@ test "decoder storage preserves physical geometry and metadata-only CUDA owners"
     try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.standard, true));
     try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.metal_whole_model, false));
     try std.testing.expectEqual(CapacityPolicy.split_swa_ring, capacityPolicy(.metal_whole_model, true));
+    try std.testing.expectEqual(CapacityPolicy.split_swa_ring, capacityPolicy(.metal_device, true));
+    try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.metal_device, false));
+    try std.testing.expectEqual(Route.metal_device, pagedRoute(.metal));
+    try std.testing.expectEqual(Route.standard, pagedRoute(.native));
 }
 
 /// Task semantics supplied before choosing a physical cache layout. This

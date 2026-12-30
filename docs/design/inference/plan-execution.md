@@ -18756,29 +18756,113 @@ against F64, the fused Q/K/V head norms, the three PLE residual tests,
 the four greedy Q6_K head tests, the two EmbeddingGemma 2 slot-storage
 tests, GPT plain KV steps through a plan, and the plan rewrite tests.
 
-### Prefill is not planned
+### Planned prefill, round three
 
-`generation.zig` runs PlanCompute only for decode steps.
-- `--mode eager` prefill for E2B is the decoder runtime's shared-KV
-  prefill (`decoder_gated_runtime`, gated by `isGemma4E2bDenseLayout`) on
-  both routes, so its prefill times match.
-- For E4B it is the eager ops forward: 10.5 s against the whole-model
-  route's 9.3 s at 18k, and 138 s against 120 s at 124k. Its dispatch mix
-  matches the whole-model route's to within 8% (r83 profiles), so the gap
-  is per-kernel time or chunking.
-- Both prefill routes are non-plan code. Retiring them needs the prefill
-  forward under PlanCompute, generic across decoders, at least as fast as
-  both routes at 4k, 18k and 124k.
+Prompt chunks now run under the sequence's PlanCompute over its paged KV
+views (`gpt.plainKvPrefill`, `generation.plannedPrefillChunk`). Chunks are
+keyed on (rows, output intent), so equal chunks after the first replay
+guided. This is the default on Metal wherever decode is planned, and the
+measurement switch `ANTFLY_GPT_PLANNED_PREFILL` is gone. Gemma 4 E2B and E4B
+text requests now take this route by default on the CLI and the server
+(`metal_executor.servesConfig`, `GenerationRoute.select`). Their media
+requests keep the prepared runtime. `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1`
+still selects the executor for comparison.
+
+**What failed: attention at depth.** At bin6, planned prefill was 7–12%
+behind the whole-model route, and the gap grew with depth: per-chunk time on
+E2B rose from 71 ms at depth 0 to 485 ms at 124k, about 1.4 times the
+whole-model route's slope. Kernel routes and counts matched, including
+`prefill_direct_kv` 54 and `prefill_paged_kv` 216 at 18k, so the difference
+was in how much work each dispatch did.
+
+**Verified cause.** The dispatch profiles' grid sizes showed it:
+`prefill_attention_dsplit_hd512` ran 3 × 1024 query tiles a chunk on the
+plan and 2 × 1024 + 64 on the whole-model route. The whole-model frame
+(`prefill_output_skip_rows`) runs the last donor layer's attention, output
+projection, FFN and per-layer input for only the last 64 rows. The plan ran
+that layer for every row of every chunk, although the shared-KV layers after
+it read just the last row. With three global layers among E2B's donors,
+that is a third of the depth-dependent attention.
+
+**Fix (f63d234791).** The last donor layer of a planned chunk writes every
+row's keys and values (`PlainKvCache.write`, through `kvCacheWrite`, which
+Metal now implements for paged views). It then attends and goes on through
+the block for the whole-model route's rows: the last row's 32-row tile and
+at least 64 rows before it, so the last row takes the kernels a full chunk
+does. A chunk whose output is the KV only writes, which is less than the
+whole-model route does. After the fix the 18k profile has two full
+hd512 dispatches a chunk, and the last chunk's donor layer has 80 rows.
+
+**Before → after** (wolfspider M4 Max, ReleaseFast, 256 tokens, prefill ms
+and peak MiB; token ids identical in every row; "plan" is planned prefill
+plus planned decode, "whole-model" is the non-plan compiled route):
+
+| | bin6 plan | bin6 whole-model | bin7 plan | bin7 whole-model |
+|---|---|---|---|---|
+| E2B 4k | 590 / 831 | 546 / 1129 | 583, 569 / 830 | 582, 582 / 1132 |
+| E2B 18k | 3307 / 921 | 2950 / 1249 | 3163, 2989 / 922 | 3064, 3056 / 1250 |
+| E2B 124k | 67260 / 1371 | 52342 / 1415 | 51413 / 1376 | 55164 / 1415 |
+| E4B 4k | 1875 / 1230 | 1797 / 1737 | 1860, 1884 / 1194 | 1862, 1844 / 1738 |
+| E4B 18k | 9841 / 1443 | 9197 / 2086 | 9385, 9401 / 1458–1473 | 9367, 9350 / 2087 |
+| E4B 124k | 131830 / 2804 | 115823 / 2838 | 115801 / 2754 | 119785 / 2839 |
+
+bin6 ran on stinkbug, bin7 on wolfspider: two interleaved rounds at 4k and
+18k, one at 124k.
+Five more interleaved rounds on bin7 (medians, ms; ids identical): E2B 18k
+2966 against 3036; E4B 4k 1825 against 1810; E4B 18k 9322 against 9295.
+E4B was 0.3–0.8% behind. Three interleaved 18k pairs with the Q4_0
+pair-activation mm kernel on E4B's gated FFN shape (2560 → 10240) gave
+9261/9255/9265 against 9539/9313/9307 without it, with the same ids, so
+0e78580016 makes it E4B's default as it is E2B's.
+
+**The default route** (bin9 = a8dde95cc6, wolfspider, no environment
+switches, three interleaved rounds, medians; plan = the new default,
+executor = `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1`, the old default;
+prefill ms, decode tok/s at 256 tokens, peak MiB; ids identical):
+
+| | plan | executor |
+|---|---|---|
+| E2B 4k | 556, 136.3, 830 | 562, 134.9, 1129 |
+| E2B 18k | 2970, 129.0, 921 | 3039, 126.4, 1249 |
+| E4B 4k | 1809, 82.4, 1185 | 1807, 82.4, 1673 |
+| E4B 18k | 9265, 80.0, 1443 | 9286, 77.4, 2022 |
+
+Gemma 4 E2B and E4B take planned steps on Metal without
+`ANTFLY_GPT_PLAIN_KV=1`; other Gemma models still ask with it. In the same
+session Qwen3-0.6B (2382d64a) and SmolLM2-135M (f4df9fae) kept their token
+ids, and LightOnOCR-3's output kept its md5 (76f030eb).
+
+Decode is unchanged by this work: E2B 4k 139.0/144.3 against
+144.1/143.6 tok/s, E4B 18k 81.2/81.3 against 80.9/77.8.
+
+**What is left on the plan side.** E4B 4k plan stats show where the host
+time of a planned prefill goes. The first 1536-row chunk records with 11
+segments and 18 eager asks (267 ms of record time, 270 ms of host
+execution). The last chunk (666 rows) is a new row count, so it records
+again: 13 more segments, 21 more asks and 13 more compiled schedules,
+about 348 ms of record time. Agent a29a898dec5f61c05's 5172b6cddc
+(Guides.entry_outcomes) would remove the asks once these plans share
+guides across sequences; they do not yet. The compile would remain.
+
+Tests (Debug, wolfspider, f63d234791, `-Dtest-architectures=gpt`, filters
+`GPT plain KV`, `GPT planned prefill`, `GPT greedy planned`, `shared KV`,
+`shared-kv`, `paged KV view`): 24 selected, 19 passed, 5 skipped (CUDA and
+native-skip cases). The other sub-binaries exit 1 because no test matched.
 
 ### Not done
 
 - Decode: E2B planned decode matches or beats the whole-model route at
   4k, 18k and 124k. E4B is within 0–2%, and the gap is first-step warm-up
   (58–66 ms against 19 ms at 18k). In steady state the plan is ahead.
-- Prefill: plan it (above), then delete the whole-model route, the live
-  executor and the decoder runtime's prefill.
-- The planned Metal route's KV admission estimate (full history) refuses
-  E4B at 124k under memory pressure where the whole-model route runs.
+- Deletion: E2B and E4B text no longer take the whole-model route, the live
+  executor or the decoder runtime's shared-KV prefill by default. All three
+  stay: the prepared runtime serves E2B/E4B media, A4B, Qwen3-VL and
+  DeepSeek V4, and the E2B shared-KV prefill serves eager requests that
+  are not planned (prompt cache, drafts, shared server requests without
+  turn-taking). Removing them needs planned media prefill and those
+  requests on plans.
+- A planned prefill's last chunk (a new row count) records again, and its
+  first chunk's optional entries are asked eagerly (above).
 - The first planned step still costs 25–58 ms more than the whole-model
   route's (recording and slot preparation). A server pays it on every
   request, because a sequence's plan has no shared guides.

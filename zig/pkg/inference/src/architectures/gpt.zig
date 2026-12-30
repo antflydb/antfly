@@ -910,10 +910,36 @@ pub const PlainKvCache = struct {
     /// Write this forward's rows of `layer` at `positions`, then attend over
     /// everything cached so far, or its last `window` positions. With
     /// `skip_write`, `layer` is the layer whose rows are read.
-    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool, window: usize) !CT {
-        if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
-        if (!skip_write) return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
-        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true, window);
+    /// `length`: the rows the queries attend over, the last `q_rows` of
+    /// them the queries' own. A layer that writes appends its rows at
+    /// `positions`, so its length is `positions + q_rows`; a layer reading a
+    /// donor's rows can query fewer rows than the step wrote (a planned
+    /// prefill's shared layers take only the last row).
+    /// With `output_rows` below `q_rows`, a writing layer writes all its
+    /// rows and only the last `output_rows` queries attend.
+    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, length: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool, window: usize, output_rows: ?usize) !CT {
+        if (layer >= self.k.len or self.positions + q_rows > self.capacity or length > self.capacity or length < q_rows) return error.SequenceTooLong;
+        if (!skip_write) {
+            if (length != self.positions + q_rows) return error.InvalidPlainKvLength;
+            // Zero rows (no attention wanted) that still reach here attend
+            // the last one.
+            if (output_rows) |wanted| if (@max(wanted, 1) < q_rows) {
+                const rows = @max(wanted, 1);
+                try self.write(cb, layer, k, v, q_rows, kv_heads * head_dim);
+                const last = try cb.sliceRows2D(self.allocator, q, q_rows - rows, rows, heads * head_dim);
+                defer cb.free(last);
+                return cb.cacheAttention(self.allocator, last, self.k[layer], self.v[layer], length, rows, heads, kv_heads, head_dim, true, window);
+            };
+            return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
+        }
+        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], length, q_rows, heads, kv_heads, head_dim, true, window);
+    }
+
+    /// Write this forward's `rows` key and value rows of `layer` at
+    /// `positions`, with no attention.
+    fn write(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, k: CT, v: CT, rows: usize, kv_width: usize) !void {
+        if (layer >= self.k.len or self.positions + rows > self.capacity) return error.SequenceTooLong;
+        try cb.kvCacheWrite(self.k[layer], self.v[layer], k, v, self.positions, rows, kv_width);
     }
 };
 
@@ -1091,6 +1117,11 @@ pub const DecodeContext = struct {
     /// retained in a model, graph cache, KV cache or prepared numerical program.
     /// Plain per-layer KV for batch-1 cached decode (`PlainKvCache`).
     plain_kv: ?*const PlainKvCache = null,
+    /// A prompt chunk's last donor layer over `plain_kv`: every row's keys
+    /// and values are written, and only the last this many rows attend and
+    /// go on through the block (the rows after it read just those). Zero
+    /// writes the keys and values and stops there.
+    plain_kv_output_rows: ?usize = null,
     /// One plain cache per sequence of a batched step: item b of the batch
     /// is one query row of sequence b, at that cache's `positions`.
     plain_kv_batch: ?[]const *const PlainKvCache = null,
@@ -1218,6 +1249,56 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
             std.debug.print("gpt plain kv plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls\n", .{ p.stats.forwards, p.stats.guided_forwards, p.stats.segments, p.stats.nodes, p.stats.eager_calls });
         }
     }
+}
+
+test "GPT planned prefill chunks over a plain cache match full recomputation, guided after the first" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvPrefill);
+}
+
+fn checkPlainKvPrefill(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0, 1, 1, 0, 0, 1 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    var cache = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+    defer cache.deinit(&cb);
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward_cb = plan.backend();
+    // Equal chunks of four rows, KV only, then the last three rows' logits
+    // and, separately, their greedy token.
+    var position: usize = 0;
+    while (position < ids.len) {
+        const rows = @min(4, ids.len - position);
+        const end = position + rows;
+        const intent: PrefillOutputIntent = if (end < ids.len) .kv_only else .last_logits;
+        const ctx = DecodeContext{ .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .plain_kv = &cache };
+        plan.beginStep(plan_mod.key("gpt-plain-prefill", &.{ rows, @backingInt(intent) }), position, end);
+        const out = try plainKvPrefill(&forward_cb, a, cfg, ids[position..end], &ctx, intent);
+        try plan.end();
+        if (intent == .last_logits) {
+            const got = out.last_logits.?;
+            defer a.free(got);
+            const want = try fixture.eager(cb, cfg, &ids);
+            defer a.free(want);
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+            // The same last chunk again, for its greedy token.
+            plan.beginStep(plan_mod.key("gpt-plain-prefill", &.{ rows, @backingInt(PrefillOutputIntent.greedy_token) }), position, end);
+            const greedy = try plainKvPrefill(&forward_cb, a, cfg, ids[position..end], &ctx, .greedy_token);
+            try plan.end();
+            try std.testing.expectEqual(activations.argmaxSuppressedInPlace(want, cfg.suppressTokenIds()), greedy.greedy_token.?);
+        } else try std.testing.expect(out.last_logits == null and out.greedy_token == null);
+        cache.positions = end;
+        position = end;
+    }
+    // The second four-row chunk replays the first's recording.
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
 }
 
 test "GPT greedy planned steps choose the eager argmax with and without the fused head" {
@@ -3927,7 +4008,9 @@ pub fn nativeSharedKvPrefillEnabled(config: Config) bool {
 pub fn sharedKvPrefillBoundaryForBackend(cb: *const ComputeBackend, config: Config, dc: DecodeContext) ?usize {
     // Functional prefill owns its donor values and has no paged backend state.
     // Its traced and ordinary calls must select the same structural boundary.
-    const supports_functional = hasFunctionalPrefillKv(dc) or cb.kind() == .native or (build_options.enable_cuda and cb.kind() == .cuda and
+    // A plain cache's shared layers read their donor's view, as a
+    // functional prefill reads its donor's values.
+    const supports_functional = hasFunctionalPrefillKv(dc) or dc.plain_kv != null or cb.kind() == .native or (build_options.enable_cuda and cb.kind() == .cuda and
         @import("../ops/cuda/cuda_compute.zig").CudaCompute.nativePrefillPolicySelected(cb));
     return sharedKvBoundary(if (supports_functional) config.sharedKvFunctionalDonorLayers() else config.sharedKvPrefillDonorLayers(), dc);
 }
@@ -3954,7 +4037,7 @@ pub fn metalSharedKvTextPrefillContextEligible(dc: DecodeContext) bool {
 }
 
 fn sharedKvPrefillContextEligible(dc: DecodeContext) bool {
-    if ((!hasFunctionalPrefillKv(dc) and (dc.attention_mode != .paged_prefill or dc.kv_cache == null)) or dc.query_sequence_len <= 1 or
+    if ((!hasFunctionalPrefillKv(dc) and dc.plain_kv == null and (dc.attention_mode != .paged_prefill or dc.kv_cache == null)) or dc.query_sequence_len <= 1 or
         dc.query_sequence_len > dc.total_sequence_len or
         dc.kv_batch != null or dc.selection_query_capture != null or
         dc.mrope_positions != null or dc.qwen3vl_visual_mask != null or
@@ -4220,6 +4303,35 @@ pub fn projectPrefillHead(cb: *const ComputeBackend, allocator: std.mem.Allocato
             break :blk .{ .greedy_token = result.token_id };
         },
     };
+}
+
+/// A prompt chunk over a plain cache (`dc.plain_kv`), as a planned prefill
+/// runs it: the chunk's rows through every layer that writes KV, and a
+/// model's shared layers (which read a donor's rows) for the last row only,
+/// or not at all when the chunk's output is the KV. Generic over decoders;
+/// the plan the caller runs it under chooses the backend's fused entries.
+pub fn plainKvPrefill(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    dc: *const DecodeContext,
+    intent: PrefillOutputIntent,
+) !PrefillHeadResult {
+    if (dc.plain_kv == null or intent.capturesHidden() or input_ids.len == 0 or input_ids.len != dc.query_sequence_len) return error.UnsupportedShape;
+    const embed_w = try getEmbeddingWeight(cb, config);
+    defer cb.free(embed_w);
+    const hidden = try lookupScaledTokenEmbeddings(cb, allocator, config, embed_w, input_ids, input_ids.len, config.hidden_size);
+    var owns_hidden = true;
+    errdefer if (owns_hidden) cb.free(hidden);
+    const ple = try computePleVectors(cb, allocator, config, input_ids, hidden, input_ids.len);
+    defer if (ple) |tensor| cb.free(tensor);
+    const pruned = !disableSharedKvDebug() and sharedKvPrefillBoundaryForBackend(cb, config, dc.*) != null;
+    const output: SharedKvPrefillOutput = if (!pruned) .all else if (intent == .kv_only) .kv_only else .last;
+    owns_hidden = false;
+    const result = try forwardFinalHiddenWithSharedKvOutput(cb, allocator, config, hidden, .{}, 1, dc.total_sequence_len, dc, ple, null, null, output);
+    defer cb.free(result.hidden);
+    return projectPrefillHead(cb, allocator, config, result, intent);
 }
 
 /// A shared suffix produces no KV. KV-only chunks can omit it, and a
@@ -4669,6 +4781,23 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     const eval_stride = decoderLayerEvalStride(config, decode_context);
     prefetchGemmaCudaLayerWindow(cb, config, 0);
     if (trace_cpu) metalPrefillTimestamp("first_layer_begin", trace_rows);
+    // A planned chunk's last donor layer writes every row's keys and values
+    // but only the rows the shared layers read go on: none for a chunk whose
+    // output is the KV, else the last row's 32-row tile and at least 64 rows
+    // before it, so the last row takes the kernels a full chunk does.
+    const full_rows = total;
+    var donor_tail_context: DecodeContext = undefined;
+    const donor_tail_rows: ?usize = if (shared_boundary) |boundary| rows: {
+        const dc = decode_context orelse break :rows null;
+        if (dc.plain_kv == null or boundary == 0 or batch != 1) break :rows null;
+        if (output == .kv_only) break :rows 0;
+        if (total < 128) break :rows null;
+        break :rows total - @min(total - 1, (total - 64) / 32 * 32);
+    } else null;
+    if (donor_tail_rows) |rows| {
+        donor_tail_context = decode_context.?.*;
+        donor_tail_context.plain_kv_output_rows = rows;
+    }
     for (0..config.num_hidden_layers) |layer| {
         if (shared_boundary != null and layer == shared_boundary.?) {
             if (output == .kv_only) break;
@@ -4677,7 +4806,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             hidden = last_hidden;
             if (ple_vectors) |ple| {
                 const width = try std.math.mul(usize, config.ple_hidden_size, config.num_hidden_layers);
-                selected_ple = try cb.sliceRows2D(allocator, ple, total - 1, 1, width);
+                selected_ple = try cb.sliceRows2D(allocator, ple, full_rows - 1, 1, width);
                 layer_ple = selected_ple;
             }
             shared_context = sharedKvLastRowContext(decode_context.?.*);
@@ -4691,6 +4820,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         }
         const num_kv_heads = config.effectiveKVHeadsForLayer(layer);
         const head_dim = config.effectiveHeadDimForLayer(layer);
+        const donor_tail = donor_tail_rows != null and layer + 1 == shared_boundary.?;
         const block_hidden = try decoderBlock(
             cb,
             allocator,
@@ -4701,7 +4831,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             num_kv_heads,
             head_dim,
             layer,
-            layer_context,
+            if (donor_tail) &donor_tail_context else layer_context,
             layer_ple,
             &effective_overrides,
             layer0_attn_norm_pending,
@@ -4745,6 +4875,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             new_hidden = injected;
             owns_new_hidden = new_hidden != hidden;
         }
+        if (donor_tail) total = @min(total, @max(donor_tail_rows.?, 1));
         if (layer == 0) layer0_attn_norm_pending = null;
         if (layer == 0) layer0_fused_qkv_pending = null;
         if (layer == 0) layer0_q_pending = null;
@@ -4759,6 +4890,9 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             if (new_hidden != hidden) {
                 if (a4b_frame.owns)
                     deferred_a4b_hidden_frees.appendAssumeCapacity(hidden)
+                else if (donor_tail and donor_tail_rows.? == 0 and selected_hidden_owner == null)
+                    // A donor layer that only wrote returns a row of its input.
+                    selected_hidden_owner = hidden
                 else
                     cb.free(hidden);
             }
@@ -8826,6 +8960,14 @@ fn decoderBlockImpl(
             }
         }
 
+        // A planned chunk's last donor layer whose rows no later layer reads
+        // (a chunk whose output is the KV) only writes its keys and values.
+        const plain_output_rows: ?usize = if (decode_context) |dc| if (dc.plain_kv != null and !shares_kv and batch == 1 and config.family == .gemma) dc.plain_kv_output_rows else null else null;
+        if (plain_output_rows) |rows| if (rows == 0 and qk_already_roped) {
+            try decode_context.?.plain_kv.?.write(cb, kv_layer_index, K_attn, V_normed, total, @as(usize, num_kv_heads) * head_dim);
+            return cb.sliceRows2D(allocator, hidden, total - 1, 1, hidden_size);
+        };
+
         // Attention (with optional RoPE)
         const attn_core_started_at = monotonicNowNs();
         const attn_out = paged_heads orelse if (qk_already_roped)
@@ -8865,6 +9007,14 @@ fn decoderBlockImpl(
         else
             .{ .tensor = hidden, .owned = false };
         defer if (residual.owned) freeTensorWithCleanup(cb, residual.tensor, raw_overrides.cleanup);
+        // The last donor layer's attention gave its last rows only; the
+        // block's residual and per-layer inputs follow them.
+        const output_rows: ?usize = if (plain_output_rows) |rows| if (@max(rows, 1) < total) @max(rows, 1) else null else null;
+        const block_hidden = if (output_rows) |rows| try cb.sliceRows2D(allocator, hidden, total - rows, rows, hidden_size) else hidden;
+        defer if (block_hidden != hidden) freeTensorWithCleanup(cb, block_hidden, raw_overrides.cleanup);
+        const block_ple = if (output_rows) |rows| if (ple_vectors) |ple| try cb.sliceRows2D(allocator, ple, total - rows, rows, try std.math.mul(usize, config.ple_hidden_size, config.num_hidden_layers)) else null else ple_vectors;
+        defer if (block_ple != ple_vectors) if (block_ple) |tensor| freeTensorWithCleanup(cb, tensor, raw_overrides.cleanup);
+        if (output_rows) |rows| total = rows;
         const gated_attn_out = if (q_gate) |full_gate| blk_gate: {
             const selected_gate: Selected = if (terminal) |demand|
                 try Selected.select(cb, allocator, full_gate, input_rows, num_heads * head_dim, demand.indices)
@@ -8934,7 +9084,7 @@ fn decoderBlockImpl(
         if (config.family == .gemma) {
             const sa_out = blk_sa_out: {
                 if (allowGemmaRmsNormAddResidualFusion(trace_sink)) {
-                    if (try applyGemmaPostAttentionNormResidual(cb, allocator, config, proj, hidden, layer, &name_buf)) |fused| {
+                    if (try applyGemmaPostAttentionNormResidual(cb, allocator, config, proj, block_hidden, layer, &name_buf)) |fused| {
                         break :blk_sa_out fused;
                     }
                 }
@@ -8943,7 +9093,7 @@ fn decoderBlockImpl(
                 defer if (attn_post != proj) freeTensorWithCleanup(cb, attn_post, raw_overrides.cleanup);
                 try maybeDumpGatedLayerStageStats(cb, allocator, layer, "attn-post", attn_post, hidden_size);
                 try maybeCaptureActivationTrace(trace_sink, cb, allocator, "attn_post", layer, attn_post, hidden_size);
-                break :blk_sa_out try cb.residualAdd(attn_post, hidden);
+                break :blk_sa_out try cb.residualAdd(attn_post, block_hidden);
             };
             try maybeDumpGatedLayerStageStats(cb, allocator, layer, "attn-residual", sa_out, hidden_size);
             try maybeCaptureActivationTrace(trace_sink, cb, allocator, "attn_residual", layer, sa_out, hidden_size);
@@ -9051,7 +9201,7 @@ fn decoderBlockImpl(
                 freeTensorWithCleanup(cb, sa_out, raw_overrides.cleanup);
 
                 if (config.hasPle()) {
-                    if (ple_vectors) |ple| {
+                    if (block_ple) |ple| {
                         const output_scale = try getLayerOutputScaleWeight(cb, config, layer);
                         defer if (output_scale) |scale| freeTensorWithCleanup(cb, scale, raw_overrides.cleanup);
                         const ple_result = try applyPle(cb, allocator, config, layer_result, ple, total, layer, output_scale, &name_buf);
@@ -9103,7 +9253,7 @@ fn decoderBlockImpl(
                 try maybeCaptureActivationTrace(trace_sink, cb, allocator, "ffn_raw", layer, ffn_out_raw, hidden_size);
                 debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - ffn_started_at);
 
-                if (ple_vectors == null) {
+                if (block_ple == null) {
                     if (allowGemmaRmsNormAddResidualFusion(trace_sink) and (config.hasPle() or !branchGemma4LayerOutputScaleDebug())) {
                         if (try applyGemmaFfnPostNormResidual(cb, allocator, config, ffn_out_raw, sa_out, layer, &name_buf)) |fused| {
                             break :residual_blk fused;
@@ -9137,7 +9287,7 @@ fn decoderBlockImpl(
 
             var layer_result = ffn_residual;
             if (config.hasPle()) {
-                if (ple_vectors) |ple| {
+                if (block_ple) |ple| {
                     const output_scale = try getLayerOutputScaleWeight(cb, config, layer);
                     defer if (output_scale) |scale| freeTensorWithCleanup(cb, scale, raw_overrides.cleanup);
                     const ple_result = try applyPle(cb, allocator, config, ffn_residual, ple, total, layer, output_scale, &name_buf);
@@ -9932,6 +10082,9 @@ fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext)
         }
         return getenvUsize("ANTFLY_DENSE_DECODE_EVAL_STRIDE") orelse 0;
     }
+    // A planned prefill chunk over a plain cache runs as the plan's frames;
+    // an evaluation every other layer would end a segment there and wait.
+    if (decode_context) |dc| if (dc.plain_kv != null and !config.usesMoe()) return 0;
     if (config.usesMoe() or decode_context != null) return 2;
     return 1;
 }
@@ -12277,7 +12430,7 @@ pub fn applyPreparedAttention(
     if (decode_context) |dc| if (dc.plain_kv) |plain| {
         // Heads already normalized and rotated (Gemma's fused head norm).
         if (batch == 1 and attention.attn_or_mask == null)
-            return plain.attend(cb, kv_layer_index, Q, K, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window);
+            return plain.attend(cb, kv_layer_index, Q, K, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows);
         return error.UnsupportedPlainKvAttention;
     };
     if (config.hasQwen35VisionArchitectureContract() and attention.sliding_window == 0) {
@@ -12771,7 +12924,7 @@ fn applyAttentionWithSinkWithCleanup(
             try captureSelectionQueries(cb, decode_context, Q_rope, kv_layer_index, layer, num_heads, head_dim);
         if (decode_context) |dc| if (dc.plain_kv) |plain| {
             if (batch == 1 and !sink_metadata.hasMetadata() and attention.attn_or_mask == null)
-                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window);
+                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows);
             return error.UnsupportedPlainKvAttention;
         };
         if (attention.forward_kv_reuse == null and !sink_metadata.hasMetadata() and attention.mode == .dense_causal and attention.sliding_window == 0 and attention.attn_or_mask == null) {
@@ -13568,17 +13721,18 @@ fn feedForwardWithCleanup(
                     .activation = decoderRuntimeActivationKind(config.activation),
                 })) |fused| return fused;
             }
-            // One row: a backend with a fused gated FFN for the weights'
-            // format (Metal's Q4_0 gate/up + activation kernel into the down
-            // projection) runs the block; it declines every other format.
-            // CUDA's single-row FFN keeps its qualified pair route.
-            if (total == 1 and cb.kind() != .cuda) {
+            // One row, or a prompt chunk on Metal: a backend with a fused
+            // gated FFN for the weights' format (Metal's Q4_0 gate/up +
+            // activation kernels into the down projection) runs the block; it
+            // declines every other format and shape. CUDA's single-row FFN
+            // keeps its qualified pair route.
+            if ((total == 1 and cb.kind() != .cuda) or (total > 1 and cb.kind() == .metal)) {
                 if (try cb.gatedFfnNoBias(&.{
                     .input = input,
                     .gate_weight = gate_w,
                     .up_weight = up_w,
                     .down_weight = down_w,
-                    .rows = 1,
+                    .rows = total,
                     .hidden_size = hidden_size,
                     .intermediate_size = inter_size,
                     .activation = decoderRuntimeActivationKind(config.activation),
