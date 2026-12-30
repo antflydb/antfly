@@ -9420,42 +9420,14 @@ fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConfl
         .reason = reason,
         .retryable = reason == null,
     };
-    // A predicate can share a read intent with another transaction even
-    // when its version matches. Only a failed version check should trigger
-    // version enrichment and a non-retryable stale read response.
-    if (cause == error.IntentConflict) return .{
-        .table_name = participant.table_name,
-        .key = if (participant.writes.items.len != 0)
-            participant.writes.items[0].key
-        else if (participant.deletes.items.len != 0)
-            participant.deletes.items[0]
-        else if (participant.predicates.items.len != 0)
-            participant.predicates.items[0].key
-        else
-            "",
-        .message = "intent conflict",
-        .group_id = participant.group_id,
-        .phase = .prepare,
-        .retryable = true,
-    };
-    if (participant.predicates.items.len > 0) {
-        return .{
-            .table_name = participant.table_name,
-            // The durable rejection identifies the participant. It
-            // carries no ordinal for a particular predicate in its set.
-            .key = if (participant.predicates.items.len == 1) participant.predicates.items[0].key else "",
-            .message = "version conflict",
-            .group_id = participant.group_id,
-            .phase = .prepare,
-        };
-    }
-    return .{
-        .table_name = participant.table_name,
-        .key = "",
-        .message = "transaction conflict",
-        .group_id = participant.group_id,
-        .phase = .prepare,
-    };
+    return contract.rowConflict(
+        participant.table_name,
+        participant.group_id,
+        participant.writes.items,
+        participant.deletes.items,
+        participant.predicates.items,
+        cause,
+    );
 }
 
 fn participantUnavailableConflict(participant: ParticipantTxn, phase: ParticipantPhase) CommitConflict {
@@ -16485,6 +16457,18 @@ test "distributed txn physical table discovery sees all and only mutating aliase
         try std.testing.expectEqualStrings("", conflict.key);
         try std.testing.expectEqual(guarded.group_id, conflict.group_id.?);
         try std.testing.expect(conflict.phase == .prepare);
+        const bound: TableCommitRequest = .{ .table_name = fragment.table_name, .predicates = fragment.predicates };
+        for ([_]anyerror{ error.VersionConflict, error.IntentConflict }) |cause| {
+            var observed = participantConflict(guarded, cause);
+            observed.group_id = null;
+            const local_conflict = contract.boundConflict(bound, cause);
+            try std.testing.expectEqualDeep(observed, local_conflict);
+            try std.testing.expectEqualStrings("", local_conflict.key);
+            try std.testing.expectEqual(cause == error.IntentConflict, local_conflict.retryable);
+        }
+        const decided = contract.boundConflict(fragment, error.DecisionConflict);
+        try std.testing.expectEqualStrings("transaction conflict", decided.message);
+        try std.testing.expect(!decided.retryable);
     }
     var catalog = table_catalog.emptyCatalogSource();
     var callbacks = catalog.vtable.*;

@@ -3470,14 +3470,14 @@ test "SQL prepared graph request retains exact committed and aborted outcomes af
             .database_id = 1,
             .operation = .{ .admit = .{ .identity = identity, .participants = &participants, .admitted_at_ns = 20 } },
         };
+        var rejection = admission;
+        rejection.operation = .{ .reject_unadmitted_graph = .{ .graph_request = request, .table_id = 3, .decision_version = 30 } };
         {
             var store = try local.storage_docstore.DocStore.open(std.testing.allocator, path, .{});
             defer store.close();
             var txn = try store.beginWriteTxn();
             errdefer txn.abort();
             try (try plan(a, &txn, group, 1, admission)).apply(&txn);
-            var rejection = admission;
-            rejection.operation = .{ .reject_unadmitted_graph = .{ .graph_request = request, .table_id = 3, .decision_version = 30 } };
             try std.testing.expectError(error.ExternalTransactionDecisionChanged, plan(a, &txn, group, 1, rejection));
             const steps: []const Action = if (committed)
                 &.{ .prepare, .{ .commit = .{ .version = 30 } }, .{ .activate = 1 }, .{ .resolve = 1 } }
@@ -3524,9 +3524,19 @@ test "SQL prepared graph request retains exact committed and aborted outcomes af
         try std.testing.expectEqual(!committed, receipt.decision.graph_cycle);
         try std.testing.expectEqual(@as(u64, 30), receipt.decision.version);
         try std.testing.expectEqual(@as(u8, 1), receipt.participant_count);
+        // A concurrent removal that lost to either terminal outcome
+        // becomes a no-op, even after the catalog closes and reopens.
+        const lost = try plan(a, &txn, group, 1, rejection);
+        try std.testing.expect(lost.result.no_op);
+        try std.testing.expectEqual(0, lost.writes.len);
+        try std.testing.expectEqual(0, lost.deletes.len);
+        try lost.apply(&txn);
+        try std.testing.expectEqualDeep(receipt, (try readGraphReceipt(a, &txn, group, id)).?);
         var changed = request;
         changed.fingerprint[0] ^= 1;
         try std.testing.expectEqual(id, changed.operationId());
+        rejection.operation.reject_unadmitted_graph.graph_request = changed;
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, plan(a, &txn, group, 1, rejection));
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, receipt.requireRequest(changed, identity.principal, identity.database_id));
         try std.testing.expectError(error.Forbidden, receipt.requireRequest(request, identity.principal, 2));
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, plan(a, &txn, group, 1, admission));

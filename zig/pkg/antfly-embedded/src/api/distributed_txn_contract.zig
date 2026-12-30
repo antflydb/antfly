@@ -243,23 +243,37 @@ pub const CommitOutcome = union(enum) {
 };
 
 pub fn boundConflict(table: TableCommitRequest, err: anyerror) CommitConflict {
-    if (table.predicates.len > 0) {
-        return .{
-            .table_name = table.table_name,
-            .key = table.predicates[0].key,
-            .message = "version conflict",
-            .phase = .prepare,
-        };
-    }
-    const message = switch (err) {
-        error.IntentConflict => "intent conflict",
-        else => "transaction conflict",
+    return rowConflict(table.table_name, null, table.writes, table.deletes, table.predicates, err);
+}
+
+/// A prepare rejection names its participant, not a predicate ordinal.
+/// A guard can conflict with a live intent even when its version matches.
+/// Only a failed version comparison permits version diagnostics.
+pub fn rowConflict(
+    table_name: []const u8,
+    group_id: ?u64,
+    writes: []const db_types.TransactionWrite,
+    deletes: []const []const u8,
+    predicates: []const db_types.TransactionVersionPredicate,
+    cause: anyerror,
+) CommitConflict {
+    const version = cause == error.VersionConflict and predicates.len != 0;
+    const intent = cause == error.IntentConflict;
+    const guard = if (predicates.len == 1) predicates[0].key else "";
+    const intent_key = if (writes.len == 1 and deletes.len == 0 and predicates.len == 0)
+        writes[0].key
+    else if (deletes.len == 1 and writes.len == 0 and predicates.len == 0)
+        deletes[0]
+    else if (writes.len == 0 and deletes.len == 0)
+        guard
+    else
+        "";
+    return .{
+        .table_name = table_name,
+        .group_id = group_id,
+        .phase = .prepare,
+        .key = if (version) guard else if (intent) intent_key else "",
+        .message = if (version) "version conflict" else if (intent) "intent conflict" else "transaction conflict",
+        .retryable = intent,
     };
-    if (table.writes.len > 0) {
-        return .{ .table_name = table.table_name, .key = table.writes[0].key, .message = message, .phase = .prepare };
-    }
-    if (table.deletes.len > 0) {
-        return .{ .table_name = table.table_name, .key = table.deletes[0], .message = message, .phase = .prepare };
-    }
-    return .{ .table_name = table.table_name, .key = "", .message = message, .phase = .prepare };
 }
