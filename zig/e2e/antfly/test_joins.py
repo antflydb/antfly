@@ -22,17 +22,33 @@ from typing import Any
 
 import pytest
 
-from helpers import wait_until
+from helpers import read_committed_document, wait_until
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+    both_replication_backends,
+)
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 NUM_SHARDS = 4
 
 
 def _create_join_table(
-    stateful_api, prefix: str, *, num_shards: int = NUM_SHARDS
+    stateful_api, prefix: str, *, num_shards: int = NUM_SHARDS, cluster=None
 ) -> str:
     table_name = f"{prefix}_{time.time_ns()}"
-    created = stateful_api.create_table(table_name, num_shards=num_shards)
+    if cluster is None:
+        created = stateful_api.create_table(table_name, num_shards=num_shards)
+    else:
+        created = _create_cluster_table_when_admitted(
+            cluster,
+            stateful_api.s,
+            table_name,
+            {"num_shards": num_shards, "storage": {"dense_embeddings": "primary_lsm"}},
+        )
     assert (created.get("name") or created.get("table_name")) == table_name
     return table_name
 
@@ -67,11 +83,28 @@ def _joined_field(table_name: str, field_name: str) -> str:
     return f"{table_name}.{field_name}"
 
 
-def _seed_join_tables(stateful_api, prefix: str) -> tuple[str, str]:
-    docs_table = _create_join_table(stateful_api, f"{prefix}_docs")
-    customers_table = _create_join_table(stateful_api, f"{prefix}_customers")
+def _seed_join_tables(stateful_api, prefix: str, *, cluster=None) -> tuple[str, str]:
+    docs_table = _create_join_table(stateful_api, f"{prefix}_docs", cluster=cluster)
+    customers_table = _create_join_table(
+        stateful_api, f"{prefix}_customers", cluster=cluster
+    )
 
-    customer_batch = stateful_api.batch_write(
+    def seed(table, *, inserts, sync_level):
+        if cluster is None:
+            batch = stateful_api.batch_write(
+                table, inserts=inserts, sync_level=sync_level
+            )
+        else:
+            batch = _seed_cluster_docs_when_writable(
+                cluster, stateful_api.s, table, inserts, sync_level=sync_level
+            )
+            if batch is None:
+                # The recovery helper already reconciled every document
+                # after an ambiguous response. Do not replay the batch.
+                return
+        assert batch["inserted"] == len(inserts)
+
+    seed(
         customers_table,
         inserts={
             "cust:a": {"name": "Alice", "tier": "gold"},
@@ -80,7 +113,6 @@ def _seed_join_tables(stateful_api, prefix: str) -> tuple[str, str]:
         },
         sync_level="write",
     )
-    assert customer_batch["inserted"] == 3
 
     docs = {
         f"{i:02x}_doc_{i:03d}": {
@@ -96,12 +128,11 @@ def _seed_join_tables(stateful_api, prefix: str) -> tuple[str, str]:
         "body": "distributed join coverage",
     }
 
-    docs_batch = stateful_api.batch_write(
+    seed(
         docs_table,
         inserts=docs,
         sync_level="full_text",
     )
-    assert docs_batch["inserted"] == len(docs)
 
     return docs_table, customers_table
 
@@ -144,6 +175,18 @@ def test_distributed_shuffle_join_uses_antfly_to_antfly_execution(stateful_api):
     docs_table, customers_table = _seed_join_tables(
         stateful_api, "distributed_shuffle_join"
     )
+    _assert_shuffle_join(stateful_api, docs_table, customers_table)
+
+
+def _assert_matches(hits, joined_name):
+    expected = {f"Doc {i}": "Alice" if i % 2 == 0 else "Bob" for i in range(80)}
+    assert len(hits) == len(expected)
+    assert {
+        hit["_source"]["title"]: hit["_source"][joined_name] for hit in hits
+    } == expected
+
+
+def _assert_shuffle_join(stateful_api, docs_table, customers_table):
     joined_name = _joined_field(customers_table, "name")
 
     def query_result() -> dict[str, Any] | None:
@@ -177,23 +220,24 @@ def test_distributed_shuffle_join_uses_antfly_to_antfly_execution(stateful_api):
     assert profile["distributed_execution"] is True
     assert profile["execution_mode"] in {"distributed_transient", "distributed_durable"}
     assert int(profile["shuffle_partitions"]) > 0
-    assert int(profile["rows_matched"]) >= 80
+    assert int(profile["rows_matched"]) == 80
     worker_attempts = profile.get("worker_attempts")
     assert isinstance(worker_attempts, list) and worker_attempts
     assert all(
         isinstance(attempt.get("worker_group_id"), int) for attempt in worker_attempts
     )
 
-    hits = _result_hits(result)
-    assert any(hit["_source"]["title"] == "Doc 0" for hit in hits)
-    assert any(hit["_source"]["title"] == "Doc 1" for hit in hits)
-    assert all(joined_name in hit["_source"] for hit in hits)
+    _assert_matches(_result_hits(result), joined_name)
 
 
 def test_distributed_right_join_returns_unmatched_right_rows(stateful_api):
     docs_table, customers_table = _seed_join_tables(
         stateful_api, "distributed_right_join"
     )
+    _assert_right_join(stateful_api, docs_table, customers_table)
+
+
+def _assert_right_join(stateful_api, docs_table, customers_table):
     joined_name = _joined_field(customers_table, "name")
     joined_tier = _joined_field(customers_table, "tier")
 
@@ -227,6 +271,29 @@ def test_distributed_right_join_returns_unmatched_right_rows(stateful_api):
     zoe_source = zoe_hits[0]["_source"]
     assert zoe_source["title"] is None
     assert zoe_source[joined_tier] == "gold"
+    _assert_matches(
+        [hit for hit in hits if hit["_source"][joined_name] != "Zoe"], joined_name
+    )
+
+
+@both_replication_backends
+def test_replicated_joins_preserve_multiplicity_after_cold_quorum(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    docs, customers = _seed_join_tables(replicated_api, "cold_join", cluster=cluster)
+    _assert_shuffle_join(replicated_api, docs, customers)
+    _assert_right_join(replicated_api, docs, customers)
+
+    # The writing gateway and original catalog voter stay offline. A
+    # successful result must include every match on a cold majority.
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    api = type(replicated_api)(replicated_api.s, cluster.data_api_urls[1], None)
+    read_committed_document(api, f"/tables/{docs}/documents/ff_doc_unmatched")
+    read_committed_document(api, f"/tables/{customers}/documents/cust:z")
+    _assert_shuffle_join(api, docs, customers)
+    _assert_right_join(api, docs, customers)
 
 
 def test_distributed_join_still_works_after_standalone_restart(stateful_api):
@@ -237,44 +304,6 @@ def test_distributed_join_still_works_after_standalone_restart(stateful_api):
         stateful_api, "distributed_join_restart"
     )
 
-    before_restart = wait_until(
-        lambda: _joined_query_result(
-            stateful_api,
-            docs_table,
-            customers_table,
-            join_type="inner",
-            strategy_hint="shuffle",
-        ),
-        timeout_s=30.0,
-        interval_s=0.25,
-    )
-    assert before_restart is not None
-    assert _join_profile(before_restart)["strategy_used"] == "shuffle"
-
+    _assert_shuffle_join(stateful_api, docs_table, customers_table)
     stateful_api.restart_server()
-
-    def query_after_restart() -> dict[str, Any] | None:
-        result = _joined_query_result(
-            stateful_api,
-            docs_table,
-            customers_table,
-            join_type="inner",
-            strategy_hint="shuffle",
-        )
-        hits = _result_hits(result)
-        if len(hits) < 40:
-            return None
-        profile = _join_profile(result)
-        if profile.get("strategy_used") != "shuffle":
-            return None
-        return result
-
-    after_restart = wait_until(query_after_restart, timeout_s=30.0, interval_s=0.25)
-    assert after_restart is not None
-
-    profile = _join_profile(after_restart)
-    assert profile["strategy_used"] == "shuffle"
-    assert profile["distributed_execution"] is True
-    assert int(profile["rows_matched"]) >= 80
-    worker_attempts = profile.get("worker_attempts")
-    assert isinstance(worker_attempts, list) and worker_attempts
+    _assert_shuffle_join(stateful_api, docs_table, customers_table)

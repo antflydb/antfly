@@ -129,6 +129,9 @@ _ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
 _REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
 _CONFORMANCE = "test_replication_conformance.py::"
 RECOVERY_ROLES = {
+    "test_joins.py::test_replicated_joins_preserve_multiplicity_after_cold_quorum[{engine}]": {
+        "data": (_BATCH, f"POST {_TABLE}/query", _READ_DOCUMENT),
+    },
     **{
         f"test_system_catalog.py::test_distributed_scoped_join_keeps_literal_lookalikes_separate[{count}-{{engine}}]": {
             "data": (f"POST {_SCOPED_TABLE}/batch", f"POST {_SCOPED_TABLE}/query"),
