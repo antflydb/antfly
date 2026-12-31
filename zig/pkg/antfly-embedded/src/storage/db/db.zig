@@ -46097,10 +46097,6 @@ pub const DB = struct {
             if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
             defer entry.apply_mutex.unlock();
             if (!self.published) {
-                // Pin both sides of replay together even before a statement
-                // baseline exists. Never wait for replay while holding apply.
-                if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
-                defer entry.apply_mutex.unlock();
                 return if (partial) entry.index.beginEdgeReadContextWithProof(direction) else entry.index.beginEdgeReadContext(direction);
             }
             const source = try GraphSourceCut.capture(database, &self.primary);
@@ -105469,7 +105465,7 @@ test "db portable restore graph repair publishes a paired statement read" {
     var cut = blk: {
         var fence = (try db.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
         defer fence.release();
-        break :blk try db.captureRelationalStatementSnapshotWithGraphs(&.{"links"});
+        break :blk try db.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = &.{"links"} });
     };
     defer cut.deinit();
     var page = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "links", .key = "a", .edge_types = &.{"cites"} });
