@@ -294,9 +294,20 @@ The read never renews a grant, marks the new inventory verified or permits
 deletion. Checkpoint restoration also rejects text that disagrees with its digest.
 
 For Gmail, a failed message read alone does not prove that the selection has
-changed. A `SelectionChangeError` requires a live listing of the same account
-and labels. Use `Confirms` to check each missing parent, including attachments.
-An unrelated deletion cannot confirm a 404. Never publish the incomplete run.
+changed. During discovery and later audits, a `SelectionChangeError` requires
+a live content grant and a complete listing for the same account and labels.
+A mismatched label, a duplicate message or a failed page leaves the selection
+unconfirmed. Use `Confirms` for each missing parent, including attachments.
+If the worker must retry the audit, keep each `ParentChangeError.SelectionKey()`
+with the private run manifest and use `ConfirmsKey` on the new error. These
+keys are only evidence for a fresh scan. Never log them, renew access from
+them or publish an incomplete run. An unrelated deletion cannot confirm a 404.
+
+Before discovery has produced a manifest, a configured acquisition cache keeps
+the opaque mailbox and parent keys for the interrupted check. The next worker
+validates that same parent before using a history cursor or falling back to a
+full scan. Cache entries are scoped to a single run. A new sync must use a
+fresh cache.
 
 Gmail persists history IDs and Calendar persists per-calendar sync tokens after a
 successful publication. Expired cursors trigger a complete rebuild. Successful

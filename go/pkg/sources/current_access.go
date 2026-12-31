@@ -163,9 +163,9 @@ func (c *CollaborationConnector) authorizeInventoryOnce(ctx context.Context, r R
 				}
 			}
 			account = ref.Container
-			parents[ref.ID] = struct{}{}
+			parents[gmailSelectionKey(account, ref.ID)] = struct{}{}
 		}
-		return c.checkGmailParents(ctx, config, account, parents)
+		return c.checkGmailParents(ctx, config, acquisitionKey(account), parents)
 	}
 	for _, item := range inventory.Objects {
 		var ref collaborationRef
@@ -236,11 +236,52 @@ func (c *CollaborationConnector) checkedAuthority(key string, check func() error
 	return nil
 }
 
-// checkGmailParents consumes a private set of required message IDs. Both
+// Discovery can lose a parent before the application has an inventory to
+// checkpoint. Keep only its opaque identity in this acquisition. A retry
+// must resolve it first, before a cursor fallback can select a new parent.
+type gmailParentCheck struct {
+	Account string `json:"account_key"`
+	Parent  string `json:"parent_key"`
+}
+
+func (c *CollaborationConnector) pendingGmailParent(ctx context.Context, config CollaborationConfig, key string, change *ParentChangeError) error {
+	var pending gmailParentCheck
+	if change != nil {
+		pending = gmailParentCheck{Account: acquisitionKey(change.account), Parent: change.SelectionKey()}
+		if c.Cache != nil {
+			raw, err := json.Marshal(pending)
+			if err != nil {
+				return err
+			}
+			if err := saveAcquisitionState(ctx, c.Cache, key, raw); err != nil {
+				return err
+			}
+		}
+	} else {
+		raw, found, err := c.Cache.Load(ctx, key)
+		if err != nil || !found {
+			return err
+		}
+		if json.Unmarshal(raw, &pending) != nil || !validContentSHA(pending.Account) || !validContentSHA(pending.Parent) {
+			return ErrInventoryIncomplete
+		}
+	}
+	if err := c.checkGmailParents(ctx, config, pending.Account, map[string]struct{}{pending.Parent: {}}); err != nil {
+		return err
+	}
+	if change != nil {
+		return change
+	}
+	// The failed parent is still selected. An unrelated removal must not
+	// turn this unconfirmed failure into an automatic inventory refresh.
+	return ErrInventoryIncomplete
+}
+
+// checkGmailParents consumes a private set of required message keys. Both
 // discovery and publication audits need a live, complete view of the same
 // account, labels and content grant. No acquisition cache or preview limit
 // applies. A partial listing can never establish that a message disappeared.
-func (c *CollaborationConnector) checkGmailParents(ctx context.Context, config CollaborationConfig, account string, parents map[string]struct{}) error {
+func (c *CollaborationConnector) checkGmailParents(ctx context.Context, config CollaborationConfig, accountKey string, parents map[string]struct{}) error {
 	live := *c
 	live.Cache = nil
 	live.scopeChecks = nil
@@ -252,24 +293,18 @@ func (c *CollaborationConnector) checkGmailParents(ctx context.Context, config C
 	if err != nil {
 		return err
 	}
-	if account == "" || current != account {
+	if acquisitionKey(current) != accountKey {
 		return ErrInvalidInput
 	}
-	refs, err := live.gmailRefs(ctx, config, current)
-	if err != nil {
+	if err := live.visitGmailSelection(ctx, config, func(id string) {
+		delete(parents, gmailSelectionKey(current, id))
+	}); err != nil {
 		return err
-	}
-	for _, ref := range refs {
-		delete(parents, ref.ID)
 	}
 	if len(parents) == 0 {
 		return nil
 	}
-	missing := make(map[string]struct{}, len(parents))
-	for id := range parents {
-		missing[gmailSelectionKey(account, id)] = struct{}{}
-	}
-	return &SelectionChangeError{missing: missing}
+	return &SelectionChangeError{missing: parents}
 }
 
 // Gmail search is unavailable to gmail.metadata credentials. A one-result,
