@@ -4826,6 +4826,9 @@ fn makeComputeBackend(
             .borrow_bf16_linear_weights = self.arch_config == .gpt and (self.arch_config.gpt.family == .qwen3 or self.arch_config.gpt.family == .qwen3_5),
             .decoder_weight_prefix = if (self.arch_config == .gpt) self.arch_config.gpt.weight_prefix else "model",
             .cache_bf16_weight_mirrors = self.arch_config == .embedding_gemma2,
+            // Whisper's F16 checkpoints keep F16 matrices: an F32 copy held
+            // large-v3-turbo at 2.5x whisper.cpp's memory.
+            .borrow_typed_matrix_weights = self.arch_config == .whisper,
         }),
         .metal => try makeGpuHostedComputeBackend(self, allocator, run_budget),
         // PJRT does not have a generic ComputeBackend VTable of its own.
